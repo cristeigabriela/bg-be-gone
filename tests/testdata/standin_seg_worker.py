@@ -14,13 +14,17 @@ Switches:
 - BGBG_TEST_NO_MASK_INPUT=1: the decoder has no starting-mask input.
 - BGBG_TEST_HOLD=decode|matte: the first decode, or the matting after its
   first object, sends {"type":"probe_hold"} and waits for its cancel.
+- BGBG_TEST_FAIL_REENCODE=1: a model's second encode (the next image's)
+  raises, as running out of VRAM would.
 
 A {"op":"probe"} request answers {"type":"probe"} with what was loaded and run.
 """
 import dataclasses
+import gc
 import os
 import sys
 import time
+import weakref
 
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -47,6 +51,8 @@ hold = os.environ.get("BGBG_TEST_HOLD")
 held = []
 counts = samstandin.Counts()
 picks = []
+models = []          # weak references to every model picked
+alive_at_pick = []   # how many earlier models were still alive at each pick
 
 
 def hold_once(what):
@@ -65,12 +71,28 @@ def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progres
     if os.environ.get("BGBG_TEST_NO_MASK_INPUT"):
         inputs = tuple(n for n in samstandin.SAM2_INPUTS
                        if n not in ("mask_input", "has_mask_input"))
+    gc.collect()
+    alive_at_pick.append(sum(1 for ref in models if ref() is not None))
     session, _ = samstandin.session(decoder_inputs=inputs, counts=counts,
                                     on_decode=lambda: hold_once("decode"))
+    models.append(weakref.ref(session))
+    if os.environ.get("BGBG_TEST_FAIL_REENCODE"):
+        session.encode = failing_second_encode(session.encode)
     if probe_image is not None:
         session.encode(probe_image)
     picks.append(want)
     return worker.seg.SamPick(session, "tiny", "auto", free)
+
+
+def failing_second_encode(encode):
+    calls = []
+
+    def encode_or_fail(image):
+        calls.append(image)
+        if len(calls) == 2:
+            raise RuntimeError("Failed to allocate memory: out of memory (stand-in)")
+        return encode(image)
+    return encode_or_fail
 
 
 real_refine_matte = worker.seg.refine_matte
@@ -90,6 +112,7 @@ def handle_probe(req):
                 "last_has_mask_input": float(last["has_mask_input"][0])
                 if "has_mask_input" in last else None,
                 "encoder_loaded": session.encoder_loaded if session else None,
+                "alive_at_pick": alive_at_pick,
                 "id": req.get("id")})
 
 

@@ -169,3 +169,13 @@ def test_a_draft_says_so(start):
     reply = refine(w, box=BOX, draft=True)
     assert reply["type"] == "seg_mask", reply.get("message")
     assert reply.get("draft") is True, "the reply marks the draft"
+
+
+def test_a_model_that_fails_on_the_next_image_is_let_go_before_the_next_pick(start, tmp_path):
+    """Its VRAM must be free when the fresh pick probes it and loads another."""
+    w = start(BGBG_TEST_FAIL_REENCODE="1")
+    reply, _ = w.ask({"op": "seg_load", "input": str(IMAGE), "maskdir": str(tmp_path)},
+                     until={"seg_ready", "error"})
+    assert reply["type"] == "seg_ready", reply.get("message")
+    assert probe(w)["alive_at_pick"] == [0, 0], \
+        "the model that failed was gone when the next one was picked"

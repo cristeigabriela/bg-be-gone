@@ -1354,6 +1354,26 @@ def _keeps_model(want):
             and _seg["want"] == want and _seg["mode"] != "fallback")
 
 
+def _encode_next_image(pil, path, maskdir):
+    """Encode the next image on the SAM model already loaded; False if it failed.
+
+    The model is reached through _seg only, never a local of the caller's: a
+    model that failed must be free to go before the fresh pick that follows
+    probes the VRAM and loads another.
+    """
+    try:
+        _encode(_seg["session"], pil)
+    except Exception:  # noqa: BLE001 - a fresh load steps down or moves to the CPU
+        print("seg: the loaded model failed on the next image; loading afresh:",
+              file=sys.stderr)
+        traceback.print_exc()
+        sys.stderr.flush()
+        return False
+    _seg.update({"image": pil, "input": path, "size": pil.size, "maskdir": maskdir,
+                 "objects": [], "known": {}})
+    return True
+
+
 def handle_seg_load(req):
     global _seg
     rid = req.get("id")
@@ -1364,20 +1384,9 @@ def handle_seg_load(req):
     maskdir = req.get("maskdir") or tempfile.mkdtemp(prefix="bg-be-gone-masks-")
     os.makedirs(maskdir, exist_ok=True)
 
-    if _keeps_model(want):
-        session = _seg["session"]
-        try:
-            _encode(session, pil)
-        except Exception:  # noqa: BLE001 - a fresh load below steps down or moves to the CPU
-            print("seg: the loaded model failed on the next image; loading afresh:",
-                  file=sys.stderr)
-            traceback.print_exc()
-            sys.stderr.flush()
-        else:
-            _seg.update({"image": pil, "input": path, "size": pil.size, "maskdir": maskdir,
-                         "objects": [], "known": {}})
-            _seg_ready(rid)
-            return
+    if _keeps_model(want) and _encode_next_image(pil, path, maskdir):
+        _seg_ready(rid)
+        return
 
     def on_step(rung, exc):
         out({"type": "seg_step", "rung": rung,
