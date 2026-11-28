@@ -7,6 +7,9 @@ The model loader is replaced by a stand-in that records, when it is asked
 for a session, whether the worker still holds the previous one: free VRAM
 is probed then, and an old session still holding its memory makes the probe
 lower than it should be. Prints one JSON object.
+
+The first image ran another model than the second asks for, so the second
+is picked afresh rather than reusing it.
 """
 import json
 import sys
@@ -34,6 +37,7 @@ def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progres
 worker.seg.auto_select_session = pick
 worker.out = lambda reply: seen.setdefault("replies", []).append(reply["type"])
 worker._seg = {"session": StandInSession(), "image": None, "input": None, "rung": "tiny",
-               "size": (1, 1), "maskdir": None, "objects": [], "prev_low": None}
+               "size": (1, 1), "maskdir": None, "objects": [], "prev_low": None,
+               "known": {}, "want": "large", "mode": "manual", "vram_free": None}
 worker.handle_seg_load({"op": "seg_load", "input": sys.argv[2], "model": "tiny", "id": 1})
 print(json.dumps(seen))

@@ -132,6 +132,7 @@ from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
 import background  # noqa: E402
 import batchnames  # noqa: E402
 import formats  # noqa: E402
+import modelinfo  # noqa: E402
 
 # HEIC/HEIF (phone photos) needs libheif; pi-heif is its decode-only build.
 try:
@@ -269,6 +270,7 @@ def _rembg_download_progress(progress):
 
 def get_session(model, req_id):
     if model not in _sessions:
+        _make_room_for(model)
         session = _torch_session(model, req_id)
         if session is not None:
             _sessions[model] = session
@@ -1250,8 +1252,8 @@ def handle_recomposite(req):
 _cancel = threading.Event()
 # How often Segment everything's progress goes out, at most.
 _SEG_REPORT_S = 0.1
-# {session, image, input, rung, size, maskdir, objects, prev_low, known}; an
-# unload sets only session (and prev_low) to None.
+# {session, image, input, rung, size, maskdir, objects, prev_low, known, want,
+# mode, vram_free}; an unload sets only session (and prev_low) to None.
 # known: {mask PNG: seg.KnownObject} for this image, so an edit of the objects
 # reads only the PNGs it hasn't seen.
 _seg = None
@@ -1266,6 +1268,76 @@ def _gpu_hint():
                for p in ort_engine.preferred_providers())
 
 
+# ---- SAM's encoder makes room on the GPU ----
+# SAM stays loaded from one image to the next. When a background-removal
+# model needs more VRAM than is free (BiRefNet: ~5.3 GB on PyTorch, more than
+# a 12 GB card on DirectML), SAM's encoder, its heavy half, is let go. Its
+# decoder and the image's embedding stay, so clicks keep working.
+
+
+def _release_sam_encoder(why):
+    """Let SAM's encoder go, when it holds GPU memory; the next image loads it again."""
+    session = _seg["session"] if _seg is not None else None
+    if session is None or not session.encoder_loaded:
+        return
+    if session.provider() not in ort_engine.GPU_PROVIDERS:
+        return                      # on the CPU it costs RAM only; keep it for the next image
+    session.release_encoder()
+    gc.collect()
+    sys.stderr.write(f"seg: released SAM's encoder: {why}\n")
+
+
+def _vram_need(model):
+    """`model`'s measured peak VRAM in MiB on the engine that runs it, or None."""
+    info = modelinfo.BG_MODELS.get(model)
+    need = info.vram_mib(_engine) if info else None
+    return need if isinstance(need, int) else None
+
+
+def _make_room_for(model):
+    """Before a background-removal model loads: free SAM's encoder if the model
+    needs more VRAM than is free. The VRAM is probed only while the encoder
+    is on the GPU."""
+    session = _seg["session"] if _seg is not None else None
+    if session is None or not session.encoder_loaded:
+        return
+    need = _vram_need(model)
+    vram = plat.probe_vram() if need is not None else None
+    if vram and need > vram["free"]:
+        _release_sam_encoder(f"{model} needs {need} MiB, {vram['free']} MiB is free")
+
+
+def _encode(session, pil):
+    """Encode `pil`, loading SAM's encoder again first if it was let go."""
+    if session.encoder_loaded:
+        session.encode(pil)
+        return
+    t = time.monotonic()
+    session.encode(pil)
+    sys.stderr.write("seg: loaded SAM's encoder again and encoded in %.2f s\n"
+                     % (time.monotonic() - t))
+
+
+def _seg_ready(rid):
+    session = _seg["session"]
+    prov = session.provider()
+    out({"type": "seg_ready", "rung": _seg["rung"], "model": seg.MODELS[_seg["rung"]]["label"],
+         "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
+         "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": _seg["mode"],
+         "family": session.family, "vram_free": _seg["vram_free"],
+         "id": rid})
+
+
+def _keeps_model(want):
+    """Whether the next image can reuse the loaded SAM model.
+
+    It can when the same model is asked for and the load picked what was
+    asked; a fallback is picked anew, as the GPU may have room again.
+    """
+    return (_seg is not None and _seg["session"] is not None
+            and _seg["want"] == want and _seg["mode"] != "fallback")
+
+
 def handle_seg_load(req):
     global _seg
     rid = req.get("id")
@@ -1275,6 +1347,21 @@ def handle_seg_load(req):
     # The input can be the user's own photo, so the masks never go next to it.
     maskdir = req.get("maskdir") or tempfile.mkdtemp(prefix="bg-be-gone-masks-")
     os.makedirs(maskdir, exist_ok=True)
+
+    if _keeps_model(want):
+        session = _seg["session"]
+        try:
+            _encode(session, pil)
+        except Exception:  # noqa: BLE001 - a fresh load below steps down or moves to the CPU
+            print("seg: the loaded model failed on the next image; loading afresh:",
+                  file=sys.stderr)
+            traceback.print_exc()
+            sys.stderr.flush()
+        else:
+            _seg.update({"image": pil, "input": path, "size": pil.size, "maskdir": maskdir,
+                         "objects": [], "prev_low": None, "known": {}})
+            _seg_ready(rid)
+            return
 
     def on_step(rung, exc):
         out({"type": "seg_step", "rung": rung,
@@ -1299,15 +1386,10 @@ def handle_seg_load(req):
     except _Canceled:
         out({"type": "seg_canceled", "id": rid})
         return
-    session, rung = pick.session, pick.rung
-    prov = session.provider()
-    _seg = {"session": session, "image": pil, "input": path, "rung": rung,
+    _seg = {"session": pick.session, "image": pil, "input": path, "rung": pick.rung,
             "size": pil.size, "maskdir": maskdir, "objects": [], "prev_low": None,
-            "known": {}}
-    out({"type": "seg_ready", "rung": rung, "model": seg.MODELS[rung]["label"],
-         "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
-         "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": pick.mode,
-         "family": session.family, "vram_free": pick.vram_free, "id": rid})
+            "known": {}, "want": want, "mode": pick.mode, "vram_free": pick.vram_free}
+    _seg_ready(rid)
 
 
 def _require_seg(rid):
