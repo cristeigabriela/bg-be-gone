@@ -35,7 +35,7 @@ DEFAULT_PATTERN = "{name}_nobg"
 _PATTERN_HINT = ("<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> its number "
                  "in the run. A name that's taken gets a number, so nothing is "
                  "overwritten.</small>")
-# Failed or skipped files a summary lists by name, so the dialog fits on screen.
+# Failed files a summary lists by name, so the dialog fits on screen.
 _MAX_LISTED = 15
 # The Output card's width: room for [PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
@@ -123,7 +123,7 @@ class _ExampleAsk:
 
     source: str              # the run's first image, or a stand-in name
     stem: str                # its result's name, before a number or suffix
-    suffix: str
+    still: formats.ImageFormat   # what a still is written as; an animation keeps its own
     outdir: Optional[str]
     sources: tuple           # the run's images: their names are taken too
 
@@ -195,9 +195,8 @@ def scan_folder(folder):
     """The images in `folder`, by name: [(path, formats.Animation)].
 
     Hidden files are left out, as the worker's own folder scan leaves them
-    out: a batch's unfinished part files are hidden. A GIF counts as
-    animated even when it is a still, since batch leaves every GIF out; any
-    other file is judged by its header, as the worker judges it by content.
+    out: a batch's unfinished part files are hidden. Each file is judged by
+    its structure, as the worker judges it by content.
     """
     found = []
     with os.scandir(folder) as entries:
@@ -207,22 +206,17 @@ def scan_folder(folder):
             fmt = formats.format_of(entry.name)
             if fmt is None:
                 continue
-            if fmt is formats.GIF:
-                animation = formats.Animation.ANIMATED
-            else:
-                animation = formats.animation_in(entry.path)
-            found.append((entry.path, animation))
+            found.append((entry.path, formats.animation_in(entry.path)))
     found.sort(key=lambda image: os.path.basename(image[0]).casefold())
     return found
 
 
 def _count_text(images):
-    """'23 images · 2 animated, open those in Single'."""
+    """'26 images · 2 animated'."""
     animated = sum(1 for _, a in images if a is formats.Animation.ANIMATED)
     text = "1 image" if len(images) == 1 else "%d images" % len(images)
     if animated:
-        text += " · %d animated, open %s in Single" % (animated,
-                                                       "it" if animated == 1 else "those")
+        text += " · %d animated" % animated
     return text
 
 
@@ -589,6 +583,13 @@ class BatchPage:
         self.format_hint.add_css_class("caption")
         card.append(self.format_hint)
 
+        # An animation is written as one again, so the format above is for stills.
+        self.animation_hint = Gtk.Label(label="Animations keep their own format.",
+                                        xalign=0, wrap=True, visible=False)
+        self.animation_hint.add_css_class("dim-label")
+        self.animation_hint.add_css_class("caption")
+        card.append(self.animation_hint)
+
         self.output_card = card
         scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
                                       propagate_natural_height=True)
@@ -755,6 +756,8 @@ class BatchPage:
             self._images = images
             self._scanned = folder
             self.count_label.set_text(_count_text(images))
+            self.animation_hint.set_visible(
+                any(a is formats.Animation.ANIMATED for _, a in images))
             self.gallery.set_images(images)
             if images:
                 self.gallery_stack.set_visible_child_name("grid")
@@ -811,7 +814,7 @@ class BatchPage:
         source = selected[0].path if selected else "photo.jpg"
         self._example_wanted = _ExampleAsk(
             source, batchnames.stem_for(self._pattern(), source, 1),
-            self._out.format.suffix, self.output, tuple(item.path for item in selected))
+            self._out.format, self.output, tuple(item.path for item in selected))
         if self._example_resolving is None:
             self._resolve_example()
 
@@ -821,21 +824,25 @@ class BatchPage:
             return
 
         def resolve():
+            # Read from the file, as the run decides: an animation keeps its format.
+            plain = ask.stem + formats.output_suffix(ask.source, ask.still)
             if not ask.outdir:
-                return ask.stem + ask.suffix
+                return plain, plain
             taken = batchnames.taken_by(ask.sources)
-            return os.path.basename(batchnames.first_free(ask.outdir, ask.stem, ask.suffix,
-                                                          taken))
+            suffix = plain[len(ask.stem):]
+            return plain, os.path.basename(batchnames.first_free(ask.outdir, ask.stem, suffix,
+                                                                 taken))
 
-        def resolved(name):
+        def resolved(result):
             if self._example_wanted is not ask:
                 self._resolve_example()       # stale: the newest ask goes next
                 return
             self._example_resolving = None
-            if isinstance(name, Exception):
-                _log.warning("can't name the example's result", exc_info=name)
-                name = ask.stem + ask.suffix
-            plain = ask.stem + ask.suffix
+            if isinstance(result, Exception):
+                _log.warning("can't name the example's result", exc_info=result)
+                plain = name = ask.stem + ask.still.suffix
+            else:
+                plain, name = result
             self.example.set_text("%s → %s" % (os.path.basename(ask.source), name))
             self.example.set_tooltip_text(
                 None if name == plain else "%s is taken, so the result gets a number." % plain)
@@ -843,12 +850,12 @@ class BatchPage:
 
     # ---------- selection ----------
     def _on_selection_changed(self):
-        selectable = len(self.gallery.selectable())
+        total = len(self.gallery.items)
         selected = len(self.gallery.selected())
-        self.selected_label.set_text("%d of %d selected" % (selected, selectable)
+        self.selected_label.set_text("%d of %d selected" % (selected, total)
                                      if self.gallery.items else "")
         self.run_btn.get_child().set_label(
-            "Run batch on %d of %d" % (selected, selectable) if self.gallery.items
+            "Run batch on %d of %d" % (selected, total) if self.gallery.items
             else "Run batch")
         self._update_example()
         self._sync()
@@ -899,6 +906,7 @@ class BatchPage:
             return
         item.state = TileState(msg["state"])
         item.message = msg.get("message")
+        item.frame = (msg["frame"], msg["frames"]) if "frame" in msg else None
         if item.state is TileState.DONE:
             item.output = msg.get("output")
             item.result_thumb = msg.get("thumb")
@@ -945,29 +953,22 @@ class BatchPage:
                                       and self._cancel is Cancel.OFFERED)
 
     def _summarise(self, msg):
-        """Say how the run went; list what failed or was skipped."""
-        failed, skipped = msg["failed"], msg["skipped"]
+        """Say how the run went; list what failed."""
+        failed = msg["failed"]
         parts = ["%d done" % msg["count"]]
         if failed:
             parts.append("%d failed" % len(failed))
-        if skipped:
-            parts.append("%d skipped" % len(skipped))
         summary = ", ".join(parts)
         if msg["renamed"]:
             summary += " (%d numbered, so nothing was overwritten)" % msg["renamed"]
         self.status.set_text("%s in %.1fs → %s" % (summary, msg["seconds"], msg["outdir"]))
-        if not (failed or skipped):
+        if not failed:
             self._host.toast("Batch finished: " + summary)
             return
-        lines = []
-        for title, entries in (("Failed", failed), ("Skipped", skipped)):
-            if not entries:
-                continue
-            lines.append(title + ":")
-            lines += ["%s: %s" % (e["name"], e["message"]) for e in entries[:_MAX_LISTED]]
-            if len(entries) > _MAX_LISTED:
-                lines.append("…and %d more; the log has them all."
-                             % (len(entries) - _MAX_LISTED))
+        lines = ["Failed:"]
+        lines += ["%s: %s" % (e["name"], e["message"]) for e in failed[:_MAX_LISTED]]
+        if len(failed) > _MAX_LISTED:
+            lines.append("…and %d more; the log has them all." % (len(failed) - _MAX_LISTED))
         dlg = Adw.AlertDialog(heading="Batch finished: " + summary, body="\n".join(lines))
         dlg.add_response("close", "Close")
         dlg.add_response("open", "Open folder")

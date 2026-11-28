@@ -214,13 +214,13 @@ def test_a_thumbnail_conversion_fits_the_size_asked_for(worker, tmp_path, fixtur
     assert Image.open(out).size == (64, 64), "the 256 px square shrinks to the size asked for"
 
 
-def test_batch_cuts_out_every_still_format_and_skips_gifs_and_other_files(worker, tmp_path):
-    """A GIF in batch would lose all but its first frame, so batch leaves it out."""
+def test_batch_cuts_out_every_still_format_and_skips_other_files(worker, tmp_path):
+    """A one-frame GIF is a still like the rest; animations are in test_batch.py."""
     inp, outdir = tmp_path / "in", tmp_path / "out"
     inp.mkdir()
     stills = ["subject.png", "subject.jpg", "subject.webp", "subject.avif",
-              "subject.heic", "subject.tif", "subject.bmp"]
-    for name in stills + ["subject.gif"]:
+              "subject.heic", "subject.tif", "subject.bmp", "subject.gif"]
+    for name in stills:
         # Named after the format, so no two outputs collide; upper case, as
         # cameras write them, so the scan must ignore case.
         suffix = name.rsplit(".", 1)[1]
@@ -233,28 +233,9 @@ def test_batch_cuts_out_every_still_format_and_skips_gifs_and_other_files(worker
     assert reply["type"] == "done_batch", "the batch must succeed: %s" % reply.get("message")
     want = {name.rsplit(".", 1)[1] + "_nobg.png" for name in stills}
     assert {p.name for p in outdir.iterdir()} == want, \
-        "every still format is cut out; the GIF and the text file are not"
+        "every still format is cut out; the text file is not"
     for out in outdir.iterdir():
         assert_cut_out(out)
-
-
-def test_batch_skips_an_animated_webp_and_says_where_it_goes(worker, tmp_path):
-    """Batch would keep only its first frame, as with a GIF."""
-    inp, outdir = tmp_path / "in", tmp_path / "out"
-    inp.mkdir()
-    shutil.copyfile(TESTDATA / "subject.webp", inp / "still.webp")
-    shutil.copyfile(TESTDATA / "animated.webp", inp / "moving.webp")
-    reply, seen = worker.ask(
-        {"op": "batch", "model": "u2netp", "id": 1,
-         "input_dir": str(inp), "output_dir": str(outdir)},
-        until={"done_batch", "error"})
-    assert reply["type"] == "done_batch", "the still WebP is still processed: %s" \
-        % reply.get("message")
-    assert [p.name for p in outdir.iterdir()] == ["still_nobg.png"], \
-        "the animation is skipped, not cut down to one frame"
-    notices = [r["message"] for r in seen if r.get("type") == "notice"]
-    assert any("moving.webp" in n and "Single" in n for n in notices), \
-        "the user is told which file was skipped and where to open it: %s" % notices
 
 
 @pytest.mark.parametrize("fixture, frames", [

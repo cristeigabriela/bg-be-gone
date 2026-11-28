@@ -20,6 +20,8 @@ Requests (one JSON object per line on stdin):
       # optional "files":[P,...]: exactly these, in order, not input_dir's images
       # optional "thumbs":D: a folder for each result's small preview, named
       #   in its batch_file reply
+      # an animated GIF, WebP or PNG is written as one again, in its own
+      #   format, every frame cut out as "gif" cuts them
   {"op":"gif","input":P,"output":P,"model":M,"alpha":bool,"bg":BG,"blur":S,
    "rot":0..3,"fh":bool,"fv":bool,"keep_dir":D?,"id":N}   # per-frame removal;
                                              # GIF or WebP (animated) by output
@@ -65,11 +67,12 @@ Responses (one JSON object per line on stdout):
       # D: {"provider","label","gpu"} it last ran on; done_batch and gif_done
       # carry it too, so every finished job says where it ran
   {"type":"batch_file","input":P,"name":str,"state":S,"output":P,"thumb":P,
-   "message":str,"id":N}
-      # one image of a batch: S is "working", "done" (with output, and thumb
-      # when asked for), "failed" or "skipped" (both with message)
+   "message":str,"frame":i,"frames":n,"id":N}
+      # one image of a batch: S is "working" (an animation's again for each
+      # frame, with the frame it's on), "done" (with output, and thumb when
+      # asked for) or "failed" (with message)
   {"type":"done_batch","count":n,"total":n,"failed":[{"name","message"}],
-   "skipped":[{"name","message"}],"renamed":n,"seconds":f,"outdir":P,"id":N}
+   "renamed":n,"seconds":f,"outdir":P,"id":N}
   {"type":"gif_progress","done":i,"total":n,"id":N}
   {"type":"gif_done","output":P,"preview":P,"frames":n,"seconds":f,"device":D,"id":N}
   {"type":"converted","output":P,"frames":n,"id":N}
@@ -114,8 +117,10 @@ import threading  # noqa: E402
 import traceback  # noqa: E402
 import warnings  # noqa: E402
 import urllib.error  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from typing import Optional  # noqa: E402
 
-from PIL import Image, ImageOps, UnidentifiedImageError  # noqa: E402
+from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError  # noqa: E402
 # Imports onnxruntime, then rembg when it is installed.
 from engines import ort as ort_engine  # noqa: E402
 from engines import selection  # noqa: E402
@@ -657,13 +662,14 @@ def handle_single(req):
          "seconds": round(time.time() - t, 2), "id": rid})
 
 
-# Containers whose extra frames are an animation, by Pillow's format name. A
-# multi-page TIFF or multi-image HEIC is a set of stills: a batch keeps the first.
-_ANIMATED_CONTAINERS = {"GIF": "GIF", "PNG": "PNG", "WEBP": "WebP"}
+# Containers whose extra frames are an animation, by Pillow's format name, and
+# the format a batch writes each one's result in: its own. A multi-page TIFF or
+# multi-image HEIC is a set of stills: a batch keeps the first.
+_ANIMATED_CONTAINERS = {"GIF": formats.GIF, "PNG": formats.PNG, "WEBP": formats.WEBP}
 
 
-def _animated_container(path):
-    """The container's name when the file animates, whatever its name says; else None.
+def _animation_format(path):
+    """The format an animated file is, whatever its name says; None for a still.
 
     A file that won't open counts as a still, so the batch reports it with its
     name like any other unreadable image.
@@ -675,24 +681,6 @@ def _animated_container(path):
     except (UnidentifiedImageError, OSError):
         pass
     return None
-
-
-def _batch_skip_reason(path):
-    """Why a batch leaves out an image it can read, or None to process it.
-
-    Batch keeps one frame per file, so animations go through the Single page,
-    which keeps them all; a GIF is left out even as a still. Single animates
-    by the file's name, so a .png that animates isn't sent there.
-    """
-    if not path.lower().endswith(formats.BATCH_SUFFIXES):
-        return "it's a GIF; open it on the Single page, which keeps every frame."
-    container = _animated_container(path)
-    if container is None:
-        return None
-    if formats.can_animate(path):
-        return ("it's an animated %s; open it on the Single page, which keeps every frame."
-                % container)
-    return "it's an animated %s; a batch would keep only its first frame." % container
 
 
 def _batch_sources(req):
@@ -730,6 +718,56 @@ def _batch_render(model, req_id, src, alpha, bg, blur):
     return _composite(img, res, bg, blur)
 
 
+def _batch_animation(req, src, framedir, on_frame):
+    """One animated batch file's frames, cut out and composed into `framedir`
+    as Single's Generate makes them: the _Frames, or None once a cancel
+    arrived between frames. Only the frames are on disk, outside the output
+    folder, so a quit or a crash leaves no file there."""
+    model, rid, alpha = req["model"], req.get("id"), req.get("alpha", False)
+    with open_image(src) as im:
+        on_frame(0, _frame_count(im))      # before the first, slowest frame
+        return _render_frames(im, src, framedir,
+                              lambda _i, frame: _cut_frame(model, rid, frame, alpha),
+                              req, on_frame)
+
+
+def _first_frame(path):
+    """The first frame of a written animation, as it shows: for a thumbnail."""
+    with Image.open(path) as im:
+        return _plain(im).convert("RGBA")
+
+
+def _batch_file(req, src, stem, still_fmt, outdir, taken, on_frame):
+    """Cut out one batch file and publish its result.
+
+    A still is written in `still_fmt`. An animation is written in its own
+    format, every frame kept, with `on_frame(done, total)` before its first
+    frame and after each.
+
+    Returns (the published path, its suffix, a function giving the picture
+    its thumbnail shows), or None when a cancel came between frames.
+    """
+    bg = req.get("bg", "transparent")
+    animated = _animation_format(src)
+    if animated is None:
+        result = _batch_render(req["model"], req.get("id"), src, req.get("alpha", False), bg,
+                               req.get("blur", background.STRENGTH_DEFAULT))
+        dst = _publish_result(lambda part: save_image(result, part), outdir, stem,
+                              still_fmt.suffix, taken)
+        return dst, still_fmt.suffix, lambda: result
+    suffix = formats.result_suffix(src, animated)
+    framedir = tempfile.mkdtemp(prefix="bgbg-batch-frames-")
+    try:
+        rendered = _batch_animation(req, src, framedir, on_frame)
+        if rendered is None:
+            return None
+        dst = _publish_result(lambda part: _write_animation(rendered, part, animated, bg),
+                              outdir, stem, suffix, taken)
+    finally:
+        shutil.rmtree(framedir, ignore_errors=True)
+    return dst, suffix, lambda: _first_frame(dst)
+
+
 # Held from a result's part file being made until the part has its real name
 # or is deleted. At exit _exit_cleanly takes it, so an exit doesn't cut a
 # write short, and no new one starts.
@@ -759,20 +797,21 @@ def _remove_part(part):
     return Part.GONE
 
 
-def _publish_result(image, outdir, stem, fmt, taken):
-    """Write a finished result into a part file of the batch's own, then give
-    it its name; returns the published path.
+def _publish_result(write, outdir, stem, suffix, taken):
+    """Write a finished result into a part file of the batch's own, with
+    `write(part)`, then give it its name, ending in `suffix`; returns the
+    published path.
 
     It gets its name from a call that never replaces a file, so one that
     appears under that name meanwhile is kept. On any failure, the part goes.
     """
     global _part_in_progress
     with _writing:
-        part = _part_in_progress = batchnames.new_part(outdir, stem, fmt.suffix)
+        part = _part_in_progress = batchnames.new_part(outdir, stem, suffix)
         published = None
         try:
-            save_image(image, part)
-            published = batchnames.publish(part, outdir, stem, fmt.suffix, taken)
+            write(part)
+            published = batchnames.publish(part, outdir, stem, suffix, taken)
         finally:
             if published is None:
                 _remove_part(part)
@@ -823,34 +862,17 @@ def handle_batch(req):
     batchnames.check_pattern(pattern)      # before any work, so nothing half-runs
     bg = req.get("bg", "transparent")
     fmt = _batch_format(req, bg)
-    files, skipped = [], []                # skipped: [{"name", "message"}], in order
-    for f in _batch_sources(req):
-        reason = _batch_skip_reason(f)
-        if reason is None:
-            files.append(f)
-        else:
-            skipped.append({"name": os.path.basename(f), "message": reason})
-            out({"type": "batch_file", "input": f, "name": os.path.basename(f),
-                 "state": "skipped", "message": reason, "id": rid})
-    if skipped:
-        out({"type": "notice", "id": rid, "message":
-             "Skipped %d GIF or animated WebP (%s): open them on the Single page."
-             % (len(skipped), ", ".join(s["name"] for s in skipped))})
+    files = _batch_sources(req)
     total = len(files)
     if total == 0:
         listed = req.get("files") is not None
         found = "No images are selected." if listed else "No images found in the input folder."
-        if skipped:
-            found += " Skipped %d GIF or animated WebP: open them on the Single page." \
-                % len(skipped)
         raise NoImagesError(req.get("input_dir") or outdir, found)
     os.makedirs(outdir, exist_ok=True)
     thumbs = req.get("thumbs")
     if thumbs:
         os.makedirs(thumbs, exist_ok=True)
     get_session(req["model"], rid)         # load + emit the device message
-    alpha = req.get("alpha", False)
-    blur = req.get("blur", background.STRENGTH_DEFAULT)
     taken = batchnames.taken_by(files)     # a source is never an output
     renamed = 0                            # results written under a numbered name
     failed = []                            # [{"name", "message"}], in order
@@ -862,12 +884,18 @@ def handle_batch(req):
             return
         name = os.path.basename(f)
         out({"type": "progress", "done": i - 1, "total": total, "name": name, "id": rid})
-        out({"type": "batch_file", "input": f, "name": name, "state": "working", "id": rid})
+        working = {"type": "batch_file", "input": f, "name": name, "state": "working",
+                   "id": rid}
+        out(working)
+
+        def on_frame(done, frames, working=working):
+            # The tile counts the frames as they finish; done=0 before the first.
+            out({**working, "frame": min(done + 1, frames), "frames": frames})
+
         # One file that can't be read must not cost the rest of the run.
         try:
             stem = batchnames.stem_for(pattern, f, i)
-            result = _batch_render(req["model"], rid, f, alpha, bg, blur)
-            dst = _publish_result(result, outdir, stem, fmt, taken)
+            written = _batch_file(req, f, stem, fmt, outdir, taken, on_frame)
         except _Canceled:
             raise                          # a cancel that stopped a model download
         except Exception as e:  # noqa: BLE001 - reported per file, run goes on
@@ -879,17 +907,22 @@ def handle_batch(req):
             out({"type": "batch_file", "input": f, "name": name, "state": "failed",
                  "message": message, "id": rid})
             continue
-        if os.path.basename(dst) != stem + fmt.suffix:
+        if written is None:                # a cancel between an animation's frames
+            out({"type": "canceled", "scope": "batch", "done": i - 1,
+                 "total": total, "id": rid})
+            return
+        dst, suffix, shown = written
+        if os.path.basename(dst) != stem + suffix:
             renamed += 1
         done = {"type": "batch_file", "input": f, "name": name, "state": "done",
                 "output": dst, "id": rid}
         if thumbs:
-            done["thumb"] = _write_batch_thumb(result, thumbs, i, bg)
+            done["thumb"] = _write_batch_thumb(shown(), thumbs, i, bg)
         out(done)
     out({"type": "progress", "done": total, "total": total, "name": "",
          "id": rid})
     out({"type": "done_batch", "count": total - len(failed), "total": total,
-         "failed": failed, "skipped": skipped, "renamed": renamed,
+         "failed": failed, "renamed": renamed,
          "device": _last_device,
          "seconds": round(time.time() - t, 1), "outdir": outdir, "id": rid})
 
@@ -942,25 +975,152 @@ def _gif_palette_frame(path, transparent):
     return p
 
 
-def _frames_to_gif(paths, dst, durations, loop, transparent):
+@dataclass
+class _Frames:
+    """An animation's composed frames, as PNG files: what a writer assembles."""
+
+    paths: list                  # one per frame, in order
+    durations: list              # each frame's, in milliseconds
+    loop: Optional[int]          # the source's loop count (0: forever); None: it had none
+    poster: Optional[str] = None  # an APNG's default image, shown where it can't play
+
+
+def _loop_option(frames):
+    """The writer's loop argument: none when the source had no loop count,
+    since a GIF written with any loop count, even 0, plays forever."""
+    return {} if frames.loop is None else {"loop": frames.loop}
+
+
+def _read_frame(path):
+    """One frame PNG, read in full. Opened by name, Pillow closes a still's
+    file once it's read, so a long animation doesn't run out of handles."""
+    im = Image.open(path)
+    im.load()
+    return im
+
+
+class _FrameFiles:
+    """Frame PNGs for a writer's append_images, read one at a time.
+
+    A writer may walk them twice (Pillow's PNG writer reads their modes
+    first), so each walk reads the files again rather than holding them.
+    """
+
+    def __init__(self, paths):
+        self._paths = paths
+
+    def __iter__(self):
+        return (_read_frame(p) for p in self._paths)
+
+
+def _frames_to_gif(frames, dst, transparent):
     """Assemble frame PNGs into an animated GIF, loading them one at a time
     (streamed via a generator) so the rebuild stays memory-bounded."""
-    first = _gif_palette_frame(paths[0], transparent)
-    rest = (_gif_palette_frame(p, transparent) for p in paths[1:])
-    kw = dict(save_all=True, append_images=rest, duration=durations,
-              loop=loop, optimize=False)
+    first = _gif_palette_frame(frames.paths[0], transparent)
+    rest = (_gif_palette_frame(p, transparent) for p in frames.paths[1:])
+    kw = dict(save_all=True, append_images=rest, duration=frames.durations,
+              optimize=False, **_loop_option(frames))
     if transparent:
         kw.update(transparency=255, disposal=2)
     first.save(dst, **kw)
 
 
-def _frames_to_webp(paths, dst, durations, loop):
+def _frames_to_webp(frames, dst):
     """Assemble frame PNGs into an animated WebP, streamed like _frames_to_gif.
     WebP keeps the full alpha channel, so cut-out edges stay soft."""
-    first = Image.open(paths[0])
-    rest = (Image.open(p) for p in paths[1:])
-    first.save(dst, save_all=True, append_images=rest, duration=durations,
-               loop=loop, **_SAVE_OPTIONS[formats.WEBP])
+    first = _read_frame(frames.paths[0])
+    first.save(dst, save_all=True, append_images=_FrameFiles(frames.paths[1:]),
+               duration=frames.durations, **_loop_option(frames), **_SAVE_OPTIONS[formats.WEBP])
+
+
+def _frames_to_apng(frames, dst):
+    """Assemble frame PNGs into an animated PNG. Each frame replaces the last
+    (blend "source"), so a transparent pixel stays transparent instead of
+    showing the frame before it. A poster goes first, as the default image."""
+    options = dict(format="PNG", save_all=True, duration=frames.durations,
+                   blend=PngImagePlugin.Blend.OP_SOURCE, **_loop_option(frames))
+    if frames.poster is None:
+        first, rest = _read_frame(frames.paths[0]), frames.paths[1:]
+    else:
+        first, rest = _read_frame(frames.poster), frames.paths
+        options["default_image"] = True    # durations then count only the frames
+    first.save(dst, append_images=_FrameFiles(rest), **options)
+
+
+def _write_animation(frames, dst, fmt, bg):
+    """Assemble composed `frames` into an animation in `fmt` at `dst`.
+
+    Single and a batch both write through here, so the same frames and
+    settings give the same file.
+    """
+    if fmt is formats.WEBP:
+        _frames_to_webp(frames, dst)
+    elif fmt is formats.PNG:
+        _frames_to_apng(frames, dst)
+    else:
+        _frames_to_gif(frames, dst, bg == "transparent")
+
+
+def _cut_frame(model, req_id, frame, alpha):
+    """One frame's cut-out, with the frame's own colours."""
+    return _straight_cutout(frame, _remove_resilient(model, req_id, frame, alpha), alpha)
+
+
+def _has_poster(im):
+    """Whether animation `im` opens with a poster: an APNG's default image,
+    which Pillow reads as frame 0 but isn't played."""
+    return bool(im.info.get("default_image"))
+
+
+def _frame_count(im):
+    """How many frames animation `im` plays: its poster isn't one."""
+    return getattr(im, "n_frames", 1) - (1 if _has_poster(im) else 0)
+
+
+def _render_frames(im, src, framedir, cut_of, look, on_frame):
+    """Cut out and compose every frame of animation `im` (opened from `src`)
+    as PNGs in `framedir`, upright and turned as `look` says, and its poster
+    if it has one.
+
+    `look` is the request: its "bg", "blur", "rot", "fh" and "fv".
+    `on_frame(done, total)` runs after each frame; the poster isn't counted.
+    Returns the _Frames, or None when a cancel arrived between frames.
+
+    Raises:
+        UnreadableImageError: a frame won't decode, as in a cut-off download.
+    """
+    bg = look.get("bg", "transparent")
+    blur = look.get("blur", background.STRENGTH_DEFAULT)
+    rot = int(look.get("rot", 0))
+    fh, fv = bool(look.get("fh")), bool(look.get("fv"))
+    n = getattr(im, "n_frames", 1)
+    total = _frame_count(im)
+    frames = _Frames([], [], im.info.get("loop"))
+    for i in range(n):
+        if _cancel.is_set():
+            return None
+        try:
+            im.seek(i)
+            decoded = im.convert("RGBA")
+        except (OSError, EOFError) as e:
+            name = os.path.basename(src)
+            raise UnreadableImageError(
+                src, "frame %d of %d: %s" % (i + 1, n, e),
+                f"Can't read frame {i + 1} of {n} in {name}: {e}.") from e
+        frame = _apply_transform(ImageOps.exif_transpose(decoded), rot, fh, fv)
+        cut = cut_of(i, frame)
+        fp = os.path.join(framedir, "f%05d.png" % i)
+        _compose_frame(frame, cut, bg, blur).save(fp)
+        if i == 0 and _has_poster(im):
+            frames.poster = fp
+            continue
+        frames.paths.append(fp)
+        # After decoding: a WebP frame's duration is set only once it loads.
+        frames.durations.append(im.info.get("duration", 100))
+        on_frame(len(frames.paths), total)
+    if _cancel.is_set():
+        return None
+    return frames
 
 
 def handle_gif(req):
@@ -983,7 +1143,7 @@ def handle_gif(req):
         if not loaded:
             get_session(model, rid)        # once; reused for every frame
             loaded.append(True)
-        cut = _straight_cutout(frame, _remove_resilient(model, rid, frame, alpha), alpha)
+        cut = _cut_frame(model, rid, frame, alpha)
         if kept:
             cut.save(_kept_frame(kept, i))
         return cut
@@ -1020,43 +1180,27 @@ def _render_animation(req, cut_of, done_type, scope):
     """
     rid = req.get("id")
     src, dst = req["input"], req["output"]
-    bg = req.get("bg", "transparent")
-    blur = req.get("blur", background.STRENGTH_DEFAULT)
-    rot = int(req.get("rot", 0))
-    fh, fv = bool(req.get("fh")), bool(req.get("fv"))
     im = open_image(src)
-    n = getattr(im, "n_frames", 1)
-    loop = im.info.get("loop", 0)
+    n = _frame_count(im)
     # Report 0/N up front so the progress bar appears immediately — the model
     # load + first-frame warmup (slow on BiRefNet) happen before frame 1 lands.
     out({"type": "gif_progress", "done": 0, "total": n, "id": rid})
     framedir = tempfile.mkdtemp(prefix="gifframes-", dir=os.path.dirname(dst) or None)
-    paths, durations = [], []
     t = time.time()
     try:
-        for i in range(n):
-            if _cancel.is_set():
-                out({"type": "canceled", "scope": scope, "id": rid})
-                return
-            im.seek(i)
-            frame = _apply_transform(ImageOps.exif_transpose(im.convert("RGBA")), rot, fh, fv)
-            # After decoding: a WebP frame's duration is set only once it loads.
-            durations.append(im.info.get("duration", 100))
-            cut = cut_of(i, frame)
-            fp = os.path.join(framedir, "f%05d.png" % i)
-            _compose_frame(frame, cut, bg, blur).save(fp)
-            paths.append(fp)
-            out({"type": "gif_progress", "done": i + 1, "total": n, "id": rid})
-        if _cancel.is_set():
+        rendered = _render_frames(
+            im, src, framedir, cut_of, req,
+            lambda done, total: out({"type": "gif_progress", "done": done, "total": total,
+                                     "id": rid}))
+        if rendered is None:
             out({"type": "canceled", "scope": scope, "id": rid})
             return
-        if formats.format_of(dst) is formats.WEBP:
-            _frames_to_webp(paths, dst, durations, loop)
-        else:
-            _frames_to_gif(paths, dst, durations, loop, bg == "transparent")
+        # Single writes GIF or WebP, as its output's name says.
+        fmt = formats.WEBP if formats.format_of(dst) is formats.WEBP else formats.GIF
+        _write_animation(rendered, dst, fmt, req.get("bg", "transparent"))
         # For a frontend whose GdkPixbuf has no loader for the animation.
         preview = dst + ".preview.png"
-        shutil.copyfile(paths[0], preview)
+        shutil.copyfile(rendered.paths[0], preview)
         out({"type": done_type, "output": dst, "preview": preview, "frames": n,
              "device": _last_device, "seconds": round(time.time() - t, 2), "id": rid})
     finally:
