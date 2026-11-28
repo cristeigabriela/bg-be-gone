@@ -106,28 +106,59 @@ rembg_home() {
     'from rembg.sessions.base import BaseSession; print(BaseSession.u2net_home())'
 }
 
+# Which file the default model is for the engine BiRefNet will run on: the
+# PyTorch checkpoint once the venv has PyTorch (its profile lists it), else
+# rembg's ONNX export.
+model_engine() {
+  if [ -f "$TORCH_PROFILE" ] && grep -q '"torch"' "$TORCH_PROFILE"; then echo torch; else echo onnx; fi
+}
+
+# The checkpoint the PyTorch engine loads, asked of the engine itself.
+torch_checkpoint() {
+  "$VENV/bin/python" -I - "$ROOT/src/bgbg" "$DEFAULT_MODEL" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from engines import torch_birefnet
+print(os.path.join(torch_birefnet.checkpoint_dir(), torch_birefnet.MODELS[sys.argv[2]][0]))
+PY
+}
+
 # rembg 2.0.88 keeps a model in <home>/models/<name>/; 2.0.76, in <home>.
 model_downloaded() {
+  local checkpoint
+  if [ "$(model_engine)" = torch ]; then
+    checkpoint="$(torch_checkpoint)" && [ -f "$checkpoint" ]
+    return
+  fi
   [ -f "$U2NET_DIR/$DEFAULT_MODEL.onnx" ] ||
     [ -f "$U2NET_DIR/models/$DEFAULT_MODEL/$DEFAULT_MODEL.onnx" ]
 }
 
 fetch_default_model() {
   [ "$SEGMENT_ONLY" = 1 ] && return
+  local engine size dest="" checkpoint
+  engine="$(model_engine)"
+  if [ "$engine" = torch ]; then
+    size="~850 MB"
+    if checkpoint="$(torch_checkpoint)"; then dest="$(dirname "$checkpoint")"; fi
+  else
+    size="~970 MB"
+    dest="$U2NET_DIR"
+  fi
   if [ "$FETCH_MODEL" = no ]; then
     msg "Not downloading $DEFAULT_MODEL now; the first background removal will."
     return
   fi
   if [ -t 0 ]; then
     local answer=""
-    read -r -p "Download the background-removal model now (BiRefNet General, ~970 MB), so the first run works offline? [Y/n] " answer || true
+    read -r -p "Download the background-removal model now (BiRefNet General, $size), so the first run works offline? [Y/n] " answer || true
     case "$answer" in
       n|N|no|No|NO) msg "Skipped; the first background removal downloads it."; return ;;
     esac
   fi
-  msg "Downloading $DEFAULT_MODEL (~970 MB)"
-  # With the worker's own interpreter and rembg, into the folder it reads.
-  if "$VENV/bin/python" "$ROOT/src/bgbg/prefetch.py" onnx "$DEFAULT_MODEL" "$U2NET_DIR"; then
+  msg "Downloading $DEFAULT_MODEL ($size, for $([ "$engine" = torch ] && echo PyTorch || echo "ONNX Runtime"))"
+  # With the worker's own interpreter, into the folder the engine reads.
+  if [ -n "$dest" ] && "$VENV/bin/python" "$ROOT/src/bgbg/prefetch.py" "$engine" "$DEFAULT_MODEL" "$dest" && model_downloaded; then
     ok "Model ready; background removal works offline"
   else
     warn "The download failed; the first background removal will try again."
@@ -629,7 +660,7 @@ if [ "$SEGMENT_ONLY" = 1 ]; then
   msg "Segmentation-only build. First segment downloads a SAM model to"
   msg "  ~/.cache/bg-be-gone/models/ (~110-770 MB depending on your GPU/VRAM)."
 elif ! model_downloaded; then
-  msg "First background removal downloads the model (~1 GB) to $U2NET_DIR/."
+  msg "First background removal downloads the model (~1 GB)."
   msg "First segmentation downloads a SAM model to ~/.cache/bg-be-gone/models/."
 else
   msg "First segmentation downloads a SAM model to ~/.cache/bg-be-gone/models/."
