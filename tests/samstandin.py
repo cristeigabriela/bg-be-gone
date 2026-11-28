@@ -115,4 +115,5 @@ def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None):
         return FakeEncoder(counts)
 
     decoder = FakeDecoder(counts, family, decoder_inputs, on_decode)
-    return seg.SamSession("tiny", family, load_encoder(), decoder, load_encoder), counts
+    backend = seg.OnnxSam(family, load_encoder(), decoder, load_encoder)
+    return seg.SamSession("tiny", family, backend), counts

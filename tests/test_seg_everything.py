@@ -14,24 +14,35 @@ import segmentation as seg
 SIZE = (400, 300)
 
 
+class Boxes:
+    """A backend whose left grid points find the left box and right ones the
+    right box, each with a confident score."""
+
+    batch = 1
+
+    def __init__(self, content_width):
+        self.half = content_width / 2
+
+    def decode(self, coords, labels, prior=None):
+        logits = np.full((len(coords), 1, 256, 256), -8.0, np.float32)
+        for k, (x, _) in enumerate(coords[:, 0]):
+            if x < self.half:
+                logits[k, 0, 20:170, 10:110] = 8.0
+            else:
+                logits[k, 0, 40:150, 140:240] = 8.0
+        return logits, np.full((len(coords), 1), 0.95, np.float32)
+
+
 class BoxesSession(seg.SamSession):
-    """SamSession with the model replaced: left points find the left box, right
-    points the right one, each with a confident score."""
+    """SamSession with the model replaced by Boxes, on a 400x300 photo."""
 
     def __init__(self):  # noqa: D107 - no encoder or decoder to load
-        self.family = "sam2"
+        super().__init__("tiny", "sam2", None)
         self._size = SIZE
         self._scale = 1024.0 / max(SIZE)
         self._nw = round(SIZE[0] * self._scale)
         self._nh = round(SIZE[1] * self._scale)
-
-    def _grid_decode(self, x, y):
-        logits = np.full((256, 256), -8.0, np.float32)
-        if x < self._nw / 2:
-            logits[20:170, 10:110] = 8.0
-        else:
-            logits[40:150, 140:240] = 8.0
-        return logits, 0.95
+        self.backend = Boxes(self._nw)
 
 
 def test_progress_is_reported_for_every_grid_point():
