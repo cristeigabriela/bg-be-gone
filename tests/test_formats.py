@@ -108,7 +108,35 @@ TESTDATA = Path(__file__).parent / "testdata"
     ("subject.gif", formats.Animation.STILL),
     # Cut off in its last frame: its second image is still there to count.
     ("broken-frame.gif", formats.Animation.ANIMATED),
+    # acTL after 64 other chunks, which the format allows (make_apng_fixture.py).
+    ("late-actl.png", formats.Animation.ANIMATED),
+    # A poster image, then the animation's frames.
+    ("poster.apng", formats.Animation.ANIMATED),
+    # A chunk that claims to run 4 GB past the end of the file: a still, read quickly.
+    ("bad-length.png", formats.Animation.STILL),
 ], ids=["webp-animated", "webp-still", "not-a-webp", "apng", "png-still", "jpeg",
-        "gif-animated", "gif-still", "gif-cut-off"])
+        "gif-animated", "gif-still", "gif-cut-off", "apng-late-actl", "apng-poster",
+        "png-bad-length"])
 def test_the_gallery_tells_an_animation_from_its_header(fixture, want):
     assert formats.animation_in(str(TESTDATA / fixture)) is want
+
+
+def test_an_apng_named_apng_is_an_image_the_app_reads():
+    """A folder scan keeps only files whose names it reads."""
+    assert formats.format_of("poster.apng") is PNG, "an .apng file is a PNG"
+
+
+@pytest.mark.parametrize("fixture, still, want", [
+    # A still is written in the format picked.
+    ("subject.jpg", PNG, ".png"),
+    # An animation keeps its own format, whatever was picked for stills.
+    ("animated.gif", PNG, ".gif"),
+    # An APNG keeps the name it came with.
+    ("poster.apng", WEBP, ".apng"),
+    ("animated.png", JPEG, ".png"),
+    # An animated WebP keeps WebP; the picked format is for stills.
+    ("animated.webp", PNG, ".webp"),
+], ids=["still", "gif", "apng-named-apng", "apng-named-png", "webp"])
+def test_a_batch_result_is_named_in_the_format_it_is_written_in(fixture, still, want):
+    """The rename example shows the suffix the run will write."""
+    assert formats.output_suffix(str(TESTDATA / fixture), still) == want

@@ -41,7 +41,7 @@ class ImageFormat:
         return self.suffixes[0]
 
 
-PNG = ImageFormat("PNG", (".png",), ("image/png",), Animation.STILL)
+PNG = ImageFormat("PNG", (".png", ".apng"), ("image/png",), Animation.STILL)
 JPEG = ImageFormat("JPEG", (".jpg", ".jpeg", ".jpe"), ("image/jpeg",), Animation.STILL)
 WEBP = ImageFormat("WebP", (".webp",), ("image/webp",), Animation.ANIMATED)
 AVIF = ImageFormat("AVIF", (".avif",), ("image/avif",), Animation.STILL)
@@ -90,11 +90,11 @@ def batch_output_key(fmt):
 # libwebp's ANIMATION_FLAG, in the flags byte of an extended (VP8X) header.
 _WEBP_ANIMATION_FLAG = 0x02
 # The PNG signature, and the chunks that settle it: the APNG spec puts acTL
-# before the first IDAT, so reaching IDAT first means a still.
+# before the first IDAT, so reaching IDAT, or the end, first means a still.
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_PNG_ANIMATION_CHUNK, _PNG_IMAGE_CHUNK = b"acTL", b"IDAT"
-# Chunks read at most before giving up and calling it a still.
-_PNG_MAX_CHUNKS = 64
+_PNG_ANIMATION_CHUNK, _PNG_IMAGE_CHUNK, _PNG_END_CHUNK = b"acTL", b"IDAT", b"IEND"
+# A chunk's header (its length and type) and its CRC, around its data.
+_PNG_CHUNK_HEADER, _PNG_CHUNK_CRC = 8, 4
 # A GIF's signatures, and the blocks that follow its header: an image (one
 # frame), an extension (data about the next frame, or the file), the end.
 _GIF_SIGNATURES = (b"GIF87a", b"GIF89a")
@@ -114,35 +114,58 @@ def animation_in(path):
     counts as a still: a batch then reports it like any other image it can't
     read, or animates.
     """
+    return Animation.STILL if animated_format(path) is None else Animation.ANIMATED
+
+
+def animated_format(path):
+    """The format an animated file is, by content as animation_in reads it;
+    None for a still."""
     try:
         with open(path, "rb") as f:
             head = f.read(21)
             if head.startswith(_PNG_SIGNATURE):
-                return _png_animation(f)
+                return PNG if _png_animates(f) else None
             if head[:6] in _GIF_SIGNATURES:
-                return _gif_animation(f)
+                return GIF if _gif_animation(f) is Animation.ANIMATED else None
     except OSError:
-        return Animation.STILL
+        return None
     if len(head) < 21 or head[0:4] != b"RIFF" or head[8:12] != b"WEBP" \
             or head[12:16] != b"VP8X":
-        return Animation.STILL
-    return Animation.ANIMATED if head[20] & _WEBP_ANIMATION_FLAG else Animation.STILL
+        return None
+    return WEBP if head[20] & _WEBP_ANIMATION_FLAG else None
 
 
-def _png_animation(f):
-    """Walk a PNG's chunks, from just after its signature, to acTL or IDAT."""
-    f.seek(len(_PNG_SIGNATURE))
-    for _ in range(_PNG_MAX_CHUNKS):
-        header = f.read(8)
-        if len(header) < 8:
-            break
-        length, kind = struct.unpack(">I4s", header)
+def result_suffix(path, animated):
+    """The suffix a batch gives the result of `path`, an animation in format
+    `animated`: the source's own when it names that format (".apng" stays
+    ".apng"), else the format's."""
+    suffix = os.path.splitext(path)[1].lower()
+    return suffix if suffix in animated.suffixes else animated.suffix
+
+
+def output_suffix(path, still):
+    """The suffix a batch writes `path`'s result under: `still`'s, unless
+    the file animates, which keeps its own format."""
+    animated = animated_format(path)
+    return still.suffix if animated is None else result_suffix(path, animated)
+
+
+def _png_animates(f):
+    """Walk a PNG's chunk headers, from just after its signature, to acTL,
+    IDAT, IEND or the end of the file. Only the headers are read."""
+    size = os.fstat(f.fileno()).st_size
+    at = len(_PNG_SIGNATURE)
+    while at + _PNG_CHUNK_HEADER <= size:
+        f.seek(at)
+        length, kind = struct.unpack(">I4s", f.read(_PNG_CHUNK_HEADER))
         if kind == _PNG_ANIMATION_CHUNK:
-            return Animation.ANIMATED
-        if kind == _PNG_IMAGE_CHUNK:
-            break
-        f.seek(length + 4, os.SEEK_CUR)        # the chunk's data and its CRC
-    return Animation.STILL
+            return True
+        if kind in (_PNG_IMAGE_CHUNK, _PNG_END_CHUNK):
+            return False
+        # Each step moves past at least a header, so the walk ends at the
+        # file's end, even when a damaged length points far beyond it.
+        at += _PNG_CHUNK_HEADER + length + _PNG_CHUNK_CRC
+    return False
 
 
 def _gif_animation(f):
