@@ -144,6 +144,7 @@ from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError  # noqa:
 from engines import ort as ort_engine  # noqa: E402
 from engines import selection  # noqa: E402
 from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
+from engines.describe import TORCH_PROVIDER  # noqa: E402
 import background  # noqa: E402
 import batchnames  # noqa: E402
 import formats  # noqa: E402
@@ -205,7 +206,7 @@ def _torch_session(model, req_id):
             _torch.release_memory()
             reason = f"{model} didn't load ({type(err).__name__}: {err})"
         else:
-            out({"type": "device", "provider": "PyTorch", "label": _torch.device,
+            out({"type": "device", "provider": TORCH_PROVIDER, "label": _torch.device,
                  "gpu": True, "model": model, "engine": "torch", "id": req_id})
             return session
     else:
@@ -303,7 +304,7 @@ def get_session(model, req_id):
 def _device(model, session):
     """Where `session`, running `model`, runs, as the frontend's device label wants it."""
     if model in _torch_models and session is _sessions.get(model):
-        return {"provider": "PyTorch", "label": _torch.device, "gpu": True}
+        return {"provider": TORCH_PROVIDER, "label": _torch.device, "gpu": True}
     active = session.inner_session.get_providers()
     prov = active[0] if active else "CPUExecutionProvider"
     return {"provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),

@@ -44,6 +44,10 @@ from gi.repository import GObject, Graphene, Gsk, Pango  # noqa: E402
 import modelinfo  # noqa: E402
 from modelinfo import Device, Pick  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
+from engines.describe import (  # noqa: E402  (standard library only)
+    Vendor,
+    device_vendor,
+)
 import offmain  # noqa: E402
 import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
@@ -372,6 +376,13 @@ ENGINES = [
     ("ONNX Runtime", selection.Engine.ORT),
     ("PyTorch", selection.Engine.TORCH),
 ]
+# The device dot's style for each vendor; the label beside it names the device too.
+_VENDOR_CSS = {
+    Vendor.NVIDIA: "dev-nvidia",
+    Vendor.AMD: "dev-amd",
+    Vendor.DIRECTML: "dev-dml",
+    Vendor.CPU: "dev-cpu",
+}
 # The Output button's short name for each background.
 BG_SHORT_NAMES = {
     "transparent": "Transparent",
@@ -1596,11 +1607,8 @@ class Window(Adw.ApplicationWindow):
 
     def _set_device(self, provider, label):
         self.device_lbl.set_text(label)
-        cls = {"CUDAExecutionProvider": "dev-nvidia",
-               "ROCMExecutionProvider": "dev-amd",
-               "MIGraphXExecutionProvider": "dev-amd",
-               "DmlExecutionProvider": "dev-dml"}.get(provider, "dev-cpu")
-        for c in ("dev-nvidia", "dev-amd", "dev-dml", "dev-cpu"):
+        cls = _VENDOR_CSS[device_vendor(provider, label)]
+        for c in _VENDOR_CSS.values():
             self.device_dot.remove_css_class(c)
         self.device_dot.add_css_class(cls)
         self.device_dot.set_tooltip_text(label)

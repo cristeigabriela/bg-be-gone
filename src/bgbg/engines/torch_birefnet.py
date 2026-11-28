@@ -27,6 +27,7 @@ import urllib.request
 
 import plat
 from engines import EngineError
+from engines.describe import TORCH_AMD, TORCH_NVIDIA
 
 _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
 
@@ -236,7 +237,7 @@ class TorchEngine:
             # RDNA2 MIOpen's exhaustive search is known to hang.
             torch.backends.cudnn.benchmark = False
             self._torch, self._session_module = torch, torch_session
-            self.device = "AMD (ROCm)" if torch.version.hip else "NVIDIA (CUDA)"
+            self.device = TORCH_AMD if torch.version.hip else TORCH_NVIDIA
             self.state = EngineState.READY
         except Exception as err:  # noqa: BLE001  (any failure means: use ONNX Runtime)
             self.state, self.reason = EngineState.FAILED, f"{type(err).__name__}: {err}"
