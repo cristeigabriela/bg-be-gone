@@ -2,7 +2,7 @@
 # requires-python = ">=3.9"
 # dependencies = ["pillow>=11.3"]
 # ///
-"""Write animated.gif and broken-frame.gif, for tests/test_batch.py.
+"""Write animated.gif, broken-frame.gif and once.gif, for tests/test_batch.py.
 
 animated.gif: three frames of a dark disc on light grey, as in subject.png
 (the disc covers (128, 128), the corner (8, 8) is background), each disc a
@@ -11,6 +11,9 @@ and the loop count isn't the default, so a test can see both are kept.
 
 broken-frame.gif: the same file cut off inside its last frame, as a
 download that stopped early. Its first frames still decode.
+
+once.gif: its first two frames with no loop count at all, which a GIF
+viewer plays once and stops on the last frame.
 
 Run with `uv run tests/testdata/make_gif_fixture.py`.
 """
@@ -40,6 +43,9 @@ def main():
                    loop=LOOP)
     data = whole.read_bytes()
     (HERE / "broken-frame.gif").write_bytes(data[:-CUT_BYTES])
+    # No loop argument: Pillow then writes no loop extension.
+    frames[0].save(HERE / "once.gif", save_all=True, append_images=frames[1:2],
+                   duration=DURATIONS[:2])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 It never writes over a file (clashing names get a number), and it never
 leaves its own unfinished file behind.
 """
+import json
 import shutil
 import subprocess
 import sys
@@ -249,6 +250,52 @@ def test_a_still_gif_is_written_in_the_chosen_format(worker, folders, fixture, n
     add_image(indir, name, fixture=fixture)
     run_request(worker, batch_request(indir, outdir, format="webp"))
     assert names(outdir) == ["still_nobg.webp"], "one frame is a still, written as asked"
+
+
+def test_an_apngs_poster_stays_a_poster_not_a_frame(worker, folders):
+    """An APNG's default image shows where animation isn't supported. It was
+    cut out and played as a first frame, with a duration it never had."""
+    indir, outdir = folders
+    add_image(indir, "poster.apng", fixture="poster.apng")
+    _, seen = run_request(worker, batch_request(indir, outdir))
+    result = outdir / "poster_nobg.apng"
+    assert names(outdir) == [result.name], "an .apng comes out under its own suffix"
+    with Image.open(result) as im:
+        assert im.info.get("default_image"), "the result keeps a poster"
+        assert im.n_frames == 3, "the poster and the two frames, no more"
+        assert im.info.get("loop") == 3, "the loop count is kept"
+        durations = []
+        for i in range(1, im.n_frames):
+            im.seek(i)
+            durations.append(im.info.get("duration"))
+    assert durations == [150, 250], "each frame keeps its own duration"
+    totals = {r["frames"] for r in seen if r.get("type") == "batch_file" and "frames" in r}
+    assert totals == {2}, "the tile counts the animation's frames, not the poster"
+
+
+def test_a_gif_without_a_loop_count_still_plays_once(worker, folders, tmp_path):
+    """A GIF with no loop extension plays once. Batch and Single both wrote
+    one that loops forever."""
+    indir, outdir = folders
+    source = add_image(indir, "once.gif", fixture="once.gif")
+    run_request(worker, batch_request(indir, outdir))
+    single = single_animation(worker, source, tmp_path / "single.gif")
+    for written in (outdir / "once_nobg.gif", single):
+        with Image.open(written) as im:
+            assert "loop" not in im.info, "%s has no loop count either" % written.name
+
+
+@pytest.mark.parametrize("kind", ["png", "gif", "webp"])
+def test_writing_an_animation_holds_one_frame_file_open_at_a_time(tmp_path, kind):
+    """The APNG and WebP writers opened every frame before encoding, so a
+    long animation ran out of file handles (testdata/open_frames_probe.py)."""
+    probe = subprocess.run(
+        [sys.executable, str(TESTDATA / "open_frames_probe.py"), str(WORKER.parent),
+         str(tmp_path), kind, "200"],
+        capture_output=True, text=True, timeout=120)
+    assert probe.returncode == 0, probe.stderr
+    most_open = json.loads(probe.stdout.strip().splitlines()[-1])["most_open"]
+    assert most_open <= 1, "%d of 200 frame files were open at once" % most_open
 
 
 @pytest.mark.parametrize("pattern, message", [
