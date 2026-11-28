@@ -798,6 +798,20 @@ function Test-Worker {
     }
 }
 
+function ConvertTo-WorkerProfile {
+    <# profile.json's text for a worker (see Write-WorkerRecord). #>
+    param([Parameter(Mandatory)][string]$Variant, [pscustomobject]$Torch)
+    $engineProfile = [ordered]@{ engines = @('ort'); variant = $Variant }
+    if ($Torch) {
+        $engineProfile.engines = @('torch', 'ort')
+        $torchRecord = [ordered]@{ vendor = $Torch.Vendor }
+        if ($Torch.Gfx) { $torchRecord.gfx = $Torch.Gfx }
+        if ($Torch.Cuda) { $torchRecord.cuda = $Torch.Cuda }
+        $engineProfile.torch = $torchRecord
+    }
+    $engineProfile | ConvertTo-Json -Depth 3
+}
+
 function Write-WorkerRecord {
     <#
     .SYNOPSIS
@@ -900,6 +914,234 @@ function Switch-OwnedFolder {
             Write-Warning "$Path is in place; the old copy at $old is not fully removed yet: $_"
         }
     }
+}
+
+# ---------------------------------------------------------------------------
+# GPU detection: which PyTorch build, if any, runs BiRefNet on this PC
+# ---------------------------------------------------------------------------
+# PCI vendor ids, as PCI-SIG assigns them (pci.ids lists the same values).
+$script:PciVendorAmd = 0x1002
+$script:PciVendorNvidia = 0x10DE
+$script:PciVendorIntel = 0x8086
+
+# PCI device id -> gfx target, for the discrete AMD GPUs that TheRock lists as
+# release-ready on Windows (SUPPORTED_GPUS.md). Device ids and chip names are
+# from the PCI ID database (pci-ids.ucw.cz). APUs are left out: they share
+# system memory with the CPU, and Enable-PyTorch.ps1 -GfxArch can name one.
+$script:AmdChips = @(
+    @{ Gfx = 'gfx1010'; Ids = '7310', '7312', '7319', '731B', '731F' }    # Navi 10: RX 5600 XT/5700 (XT), Pro W5700
+    @{ Gfx = 'gfx1011'; Ids = '7360', '7362' }                            # Navi 12: Pro 5600M, V520
+    @{ Gfx = 'gfx1012'; Ids = '7340', '7341', '7347', '734F' }            # Navi 14: RX 5500, Pro W5500/W5300M
+    @{ Gfx = 'gfx1030'; Ids = '73A1', '73A2', '73A3', '73A5', '73AB', '73AE', '73AF', '73BF' }  # Navi 21: RX 6800/6900/6950 XT, Pro W6800
+    @{ Gfx = 'gfx1031'; Ids = '73C3', '73DF' }                            # Navi 22: RX 6700/6700 XT/6750 XT
+    @{ Gfx = 'gfx1032'; Ids = '73E0', '73E1', '73E3', '73EF', '73FF' }    # Navi 23: RX 6600/6600 XT/6650 XT, Pro W6600
+    @{ Gfx = 'gfx1034'; Ids = '7421', '7422', '7423', '7424', '743F' }    # Navi 24: RX 6300/6400/6500 XT, Pro W6400
+    @{ Gfx = 'gfx1100'; Ids = '7448', '7449', '744A', '744B', '744C', '745E' }  # Navi 31: RX 7900 GRE/XT/XTX, Pro W7800/W7900
+    @{ Gfx = 'gfx1101'; Ids = '7460', '7461', '7470', '747E' }            # Navi 32: RX 7700 XT/7800 XT, Pro W7700
+    @{ Gfx = 'gfx1102'; Ids = '73F0', '7480', '7483', '7489', '7499', '749F' }  # Navi 33: RX 7400-7600 XT, Pro W7500/W7600
+    @{ Gfx = 'gfx1200'; Ids = '7590' }                                    # Navi 44: RX 9060 XT
+    @{ Gfx = 'gfx1201'; Ids = '7550', '7551' }                            # Navi 48: RX 9070 (XT), AI PRO R9700
+)
+
+# PyTorch 2.15's CUDA 13.2 wheels carry kernels for compute capability 7.5
+# (Turing, RTX 20 and GTX 16) up to 12.0 (Blackwell, RTX 50); RTX 40 runs the
+# 8.6 ones. CUDA 13 needs driver branch R580 or later. Both from PyTorch's
+# RELEASE.md and NVIDIA's CUDA 13 release notes.
+$script:CudaMinCapability = [version]'7.5'
+$script:CudaMinDriver = 580
+
+function Get-GpuAdapter {
+    <#
+    .SYNOPSIS
+      Every display adapter DXGI lists, as winvram.py sees them: Index,
+      Name, VendorId, DeviceId, DedicatedVideoMemory, Software.
+    #>
+    if (-not ('BgBeGone.Dxgi' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'DxgiAdapters.cs') -ErrorAction Stop
+    }
+    @([BgBeGone.Dxgi]::List())
+}
+
+function Select-MainAdapter {
+    <#
+    .SYNOPSIS
+      The adapter the app runs on: the hardware one with the most dedicated
+      memory, the first of equals. The same rule as winvram.main_adapter().
+    #>
+    param([object[]]$Adapters = @())
+    $best = $null
+    foreach ($a in $Adapters) {
+        if ($a.Software) { continue }
+        if (-not $best -or [uint64]$a.DedicatedVideoMemory -gt [uint64]$best.DedicatedVideoMemory) { $best = $a }
+    }
+    $best
+}
+
+function Get-NvidiaGpuInfo {
+    <#
+    .SYNOPSIS
+      What the NVIDIA driver says of each GPU: DeviceId, Name, Capability
+      ([version]) and Driver (major branch). None without nvidia-smi.
+
+    .DESCRIPTION
+      nvidia-smi ships with every NVIDIA driver. Its pci.device_id is the
+      device id in the high 16 bits and the vendor id in the low ones.
+    #>
+    $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $smi) { return @() }
+    # Output is data here, so not Invoke-NativeShown: a scope of its own instead.
+    $rows = & { $ErrorActionPreference = 'Continue'
+                & $smi.Source --query-gpu=pci.device_id,name,compute_cap,driver_version --format=csv,noheader 2>$null }
+    if ($LASTEXITCODE -ne 0) { return @() }
+    ConvertFrom-NvidiaSmi $rows
+}
+
+function ConvertFrom-NvidiaSmi {
+    <# Parse nvidia-smi's csv rows (pci.device_id, name, compute_cap, driver_version). #>
+    param([string[]]$Rows = @())
+    foreach ($row in $Rows) {
+        $cells = @($row -split ',' | ForEach-Object { $_.Trim() })
+        if ($cells.Count -ne 4 -or $cells[0] -notmatch '^0x([0-9A-Fa-f]{4})[0-9A-Fa-f]{4}$') { continue }
+        $cap = $null
+        if (-not [version]::TryParse($cells[2], [ref]$cap)) { continue }
+        [pscustomobject]@{
+            DeviceId   = [Convert]::ToUInt32($Matches[1], 16)
+            Name       = $cells[1]
+            Capability = $cap
+            Driver     = [int]($cells[3] -replace '\..*$', '')
+        }
+    }
+}
+
+function Read-LockHeader {
+    <#
+    .SYNOPSIS
+      What lock-torch.ps1 records at the top of a PyTorch lock: IndexUrl,
+      DownloadBytes, Torch (the torch version it pins).
+    #>
+    param([Parameter(Mandatory)][string]$Lock)
+    $header = @{ IndexUrl = $null; DownloadBytes = [long]0; Torch = $null }
+    foreach ($line in Get-Content -LiteralPath $Lock -ErrorAction Stop) {
+        if ($line -match '^# Index-Url: (\S+)$') { $header.IndexUrl = $Matches[1] }
+        elseif ($line -match '^# Download-Bytes: (\d+)$') { $header.DownloadBytes = [long]$Matches[1] }
+        elseif ($line -match '^torch==(\S+)') { $header.Torch = $Matches[1] }
+    }
+    [pscustomobject]$header
+}
+
+function Get-PyTorchBuild {
+    <#
+    .SYNOPSIS
+      Which PyTorch build runs BiRefNet on $Adapter, decided from what the
+      adapter and its driver report. Pure: the caller does the looking.
+
+    .DESCRIPTION
+      - AMD: the gfx target from $script:AmdChips, with a
+        windows-torch-rocm-<gfx>.txt lock in $LockDir (TheRock's wheels).
+      - NVIDIA: compute capability 7.5 or newer and driver R580 or later,
+        from $NvidiaInfo (Get-NvidiaGpuInfo), with windows-torch-cuda.txt.
+      - Intel, anything else, or no adapter: none. PyTorch's Intel build
+        runs on "xpu" devices, and the PyTorch engine only drives "cuda" ones.
+
+      -GfxArch names the AMD target instead of the table.
+
+    .OUTPUTS
+      Status (Supported when bg-be-gone has a PyTorch build for the GPU,
+      else Unsupported), Vendor (amd, nvidia, intel, other or none), Name,
+      Gfx, Cuda, Lock, IndexUrl, DownloadBytes and Reason (why not, when not).
+    #>
+    param(
+        $Adapter,
+        [Parameter(Mandatory)][string]$LockDir,
+        [object[]]$NvidiaInfo = @(),
+        [string]$GfxArch
+    )
+    $build = [pscustomobject]@{
+        Status = 'Unsupported'; Vendor = 'none'; Name = $null; Gfx = $null; Cuda = $null
+        Lock = $null; IndexUrl = $null; DownloadBytes = [long]0; Reason = $null
+    }
+    if ($GfxArch) {
+        $build.Vendor = 'amd'; $build.Gfx = $GfxArch
+        $build.Name = if ($Adapter) { $Adapter.Name } else { "AMD $GfxArch" }
+    } elseif (-not $Adapter) {
+        $build.Reason = 'no GPU was found'
+        return $build
+    } else {
+        $build.Name = $Adapter.Name
+        $device = '{0:X4}' -f [uint32]$Adapter.DeviceId
+        switch ([uint32]$Adapter.VendorId) {
+            $script:PciVendorAmd {
+                $build.Vendor = 'amd'
+                $chip = $script:AmdChips | Where-Object { $_.Ids -contains $device } | Select-Object -First 1
+                if (-not $chip) {
+                    $build.Reason = "bg-be-gone offers AMD's PyTorch on Radeon RX 5000 to 9000 cards, and this GPU (device $device) isn't one"
+                    return $build
+                }
+                $build.Gfx = $chip.Gfx
+            }
+            $script:PciVendorNvidia {
+                $build.Vendor = 'nvidia'
+                $smi = @($NvidiaInfo | Where-Object { $_.DeviceId -eq [uint32]$Adapter.DeviceId }) | Select-Object -First 1
+                if (-not $smi) {
+                    $build.Reason = "the NVIDIA driver's nvidia-smi didn't report this GPU"
+                    return $build
+                }
+                if ($smi.Capability -lt $script:CudaMinCapability) {
+                    $build.Reason = "PyTorch's CUDA build needs an RTX 20 series or newer (compute capability $($script:CudaMinCapability)); this GPU is $($smi.Capability)"
+                    return $build
+                }
+                if ($smi.Driver -lt $script:CudaMinDriver) {
+                    $build.Reason = "PyTorch's CUDA build needs NVIDIA driver $($script:CudaMinDriver) or later; this one is $($smi.Driver). Update the driver, then install again"
+                    return $build
+                }
+            }
+            $script:PciVendorIntel {
+                $build.Vendor = 'intel'
+                $build.Reason = "bg-be-gone's PyTorch engine doesn't run on Intel GPUs yet"
+                return $build
+            }
+            default {
+                $build.Vendor = 'other'
+                $build.Reason = 'bg-be-gone has no PyTorch build for this GPU'
+                return $build
+            }
+        }
+    }
+
+    $lockName = if ($build.Vendor -eq 'amd') { "windows-torch-rocm-$($build.Gfx).txt" } else { 'windows-torch-cuda.txt' }
+    # Full, since pip and uv get it: programs don't share PowerShell's location.
+    $lock = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $LockDir $lockName))
+    if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) {
+        $build.Reason = "bg-be-gone has no PyTorch build for $(if ($build.Gfx) { $build.Gfx } else { 'it' }) yet"
+        return $build
+    }
+    $header = Read-LockHeader $lock
+    if (-not $header.IndexUrl) { throw "$lock names no Index-Url; regenerate it with packaging\lock-torch.ps1" }
+    $build.Lock = $lock
+    $build.IndexUrl = $header.IndexUrl
+    $build.DownloadBytes = $header.DownloadBytes
+    # The CUDA version is in torch's local version, e.g. 2.15.0+cu132 -> 13.2.
+    if ($build.Vendor -eq 'nvidia' -and $header.Torch -match '\+cu(\d+)(\d)$') { $build.Cuda = "$($Matches[1]).$($Matches[2])" }
+    $build.Status = 'Supported'
+    $build
+}
+
+function Find-PyTorchBuild {
+    <#
+    .SYNOPSIS
+      Get-PyTorchBuild for this PC's main adapter (Select-MainAdapter).
+    #>
+    param([Parameter(Mandatory)][string]$LockDir, [string]$GfxArch)
+    $adapter = Select-MainAdapter (Get-GpuAdapter)
+    $nvidia = if ($adapter -and [uint32]$adapter.VendorId -eq $script:PciVendorNvidia) { @(Get-NvidiaGpuInfo) } else { @() }
+    Get-PyTorchBuild -Adapter $adapter -LockDir $LockDir -NvidiaInfo $nvidia -GfxArch $GfxArch
+}
+
+function Format-DownloadSize {
+    <# "about 1.2 GB" for a byte count, as the prompts word it. #>
+    param([long]$Bytes)
+    if ($Bytes -le 0) { return 'a few GB' }
+    'about {0:N1} GB' -f ($Bytes / 1GB)
 }
 
 # ---------------------------------------------------------------------------
@@ -1054,6 +1296,9 @@ Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName
     Remove-Inventory, Assert-InstallIdle, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
     Get-WorkerPython, New-WorkerPython,
     Install-LockedPackage, New-WorkerStartInfo, Invoke-WorkerPython, Test-Worker,
-    Write-WorkerRecord, Complete-Worker, Switch-OwnedFolder, Get-LaunchCommand, Install-LaunchModule,
+    ConvertTo-WorkerProfile, Write-WorkerRecord, Complete-Worker, Switch-OwnedFolder,
+    Get-GpuAdapter, Select-MainAdapter, Get-NvidiaGpuInfo, ConvertFrom-NvidiaSmi, Read-LockHeader,
+    Get-PyTorchBuild, Find-PyTorchBuild, Format-DownloadSize,
+    Get-LaunchCommand, Install-LaunchModule,
     ConvertTo-CommandLine,
     New-AppShortcut, Read-AppShortcut, New-AppIcon

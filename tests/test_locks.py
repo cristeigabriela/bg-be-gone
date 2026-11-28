@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 LOCKS = Path(__file__).resolve().parent.parent / "packaging" / "locks"
+MODULE = LOCKS.parent / "BgBeGone.Windows.psm1"
 TORCH_LOCKS = sorted(LOCKS.glob("*-torch-*.txt"))
 
 PIN = re.compile(r"^([A-Za-z0-9_.-]+)==(\S+)")
@@ -79,6 +80,13 @@ def test_the_build_matches_the_index(lock):
 
 def gfx_targets(prefix):
     return {p.stem.rsplit("-", 1)[1] for p in LOCKS.glob(f"{prefix}-torch-rocm-gfx*.txt")}
+
+
+def test_windows_detects_exactly_the_targets_it_has_locks_for():
+    """The device table in the module and the locks list the same AMD targets."""
+    table = set(re.findall(r"Gfx = '(gfx[0-9a-f]+)'", MODULE.read_text(encoding="ascii")))
+    assert table == gfx_targets("windows"), \
+        "a detected target without a lock is never offered; a lock no GPU maps to is dead weight"
 
 
 def test_linux_and_windows_lock_the_same_targets():

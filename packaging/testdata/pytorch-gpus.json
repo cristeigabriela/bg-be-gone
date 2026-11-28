@@ -1,0 +1,35 @@
+{
+  "_about": "Stand-in GPUs for test-pytorch-detect.ps1: adapters as DXGI lists them, and rows as nvidia-smi --query-gpu=pci.device_id,name,compute_cap,driver_version --format=csv,noheader prints them.",
+  "adapters": {
+    "basic": { "name": "Microsoft Basic Render Driver", "vendor": "0x1414", "device": "0x008C", "mib": 0, "kind": "Software" },
+    "rx6750": { "name": "AMD Radeon RX 6750 XT", "vendor": "0x1002", "device": "0x73DF", "mib": 12243, "kind": "Hardware" },
+    "rx7900": { "name": "AMD Radeon RX 7900 XTX", "vendor": "0x1002", "device": "0x744C", "mib": 24560, "kind": "Hardware" },
+    "rembrandt": { "name": "AMD Radeon(TM) Graphics", "vendor": "0x1002", "device": "0x1681", "mib": 512, "kind": "Hardware" },
+    "rtx4070": { "name": "NVIDIA GeForce RTX 4070", "vendor": "0x10DE", "device": "0x2786", "mib": 12010, "kind": "Hardware" },
+    "gtx1080": { "name": "NVIDIA GeForce GTX 1080", "vendor": "0x10DE", "device": "0x1B80", "mib": 8079, "kind": "Hardware" },
+    "arc": { "name": "Intel(R) Arc(TM) A770 Graphics", "vendor": "0x8086", "device": "0x56A0", "mib": 16032, "kind": "Hardware" },
+    "iris": { "name": "Intel(R) Iris(R) Xe Graphics", "vendor": "0x8086", "device": "0x9A49", "mib": 128, "kind": "Hardware" }
+  },
+  "nvidiaSmi": {
+    "rtx4070": ["0x278610DE, NVIDIA GeForce RTX 4070, 8.9, 591.44"],
+    "rtx4070OldDriver": ["0x278610DE, NVIDIA GeForce RTX 4070, 8.9, 572.16"],
+    "gtx1080": ["0x1B8010DE, NVIDIA GeForce GTX 1080, 6.1, 591.44"],
+    "noGpu": ["No devices were found"]
+  },
+  "mainAdapter": [
+    { "what": "a GPU over the Basic Render Driver", "adapters": ["rx6750", "basic"], "main": "rx6750" },
+    { "what": "a laptop's NVIDIA GPU over its Intel one", "adapters": ["iris", "rtx4070"], "main": "rtx4070" },
+    { "what": "only software rendering", "adapters": ["basic"], "main": null }
+  ],
+  "builds": [
+    { "what": "RX 6750 XT", "adapter": "rx6750", "status": "Supported", "vendor": "amd", "gfx": "gfx1031", "lock": "windows-torch-rocm-gfx1031.txt" },
+    { "what": "RX 7900 XTX", "adapter": "rx7900", "status": "Supported", "vendor": "amd", "gfx": "gfx1100", "lock": "windows-torch-rocm-gfx1100.txt" },
+    { "what": "an AMD APU (Rembrandt)", "adapter": "rembrandt", "status": "Unsupported", "vendor": "amd", "reason": "isn't one" },
+    { "what": "RTX 4070", "adapter": "rtx4070", "smi": "rtx4070", "status": "Supported", "vendor": "nvidia", "cuda": "13.2", "lock": "windows-torch-cuda.txt" },
+    { "what": "RTX 4070 on driver 572", "adapter": "rtx4070", "smi": "rtx4070OldDriver", "status": "Unsupported", "vendor": "nvidia", "reason": "driver 580" },
+    { "what": "RTX 4070 without nvidia-smi", "adapter": "rtx4070", "status": "Unsupported", "vendor": "nvidia", "reason": "nvidia-smi" },
+    { "what": "GTX 1080", "adapter": "gtx1080", "smi": "gtx1080", "status": "Unsupported", "vendor": "nvidia", "reason": "RTX 20 series" },
+    { "what": "Arc A770", "adapter": "arc", "status": "Unsupported", "vendor": "intel", "reason": "Intel" },
+    { "what": "no GPU", "adapter": null, "status": "Unsupported", "vendor": "none", "reason": "no GPU" }
+  ]
+}
