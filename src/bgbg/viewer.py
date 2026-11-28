@@ -32,6 +32,39 @@ class Loaded(enum.Enum):
     DROPPED = "dropped"  # failed, or a newer load or clear replaced it
 
 
+class BoxChange(enum.Enum):
+    """Why on_box_changed fires."""
+
+    DRAGGING = "dragging"    # a new box or a handle is being dragged: decode a draft
+    DONE = "done"            # the drag ended: decode in full
+
+
+class BoxDecode(enum.Enum):
+    """Whether the box's object is being found."""
+
+    IDLE = "idle"
+    RUNNING = "running"      # a decode is out: the box's ants march
+
+
+class _Drag(enum.Enum):
+    """What a drag on the view does."""
+
+    PAN = "pan"
+    BOX = "box"              # draws a new box, or moves a box handle
+
+
+# A box handle -> the box edges it moves: (x edge, y edge), each "x0"/"x1",
+# "y0"/"y1" or None. The name is also its resize cursor's ("nw" -> "nw-resize").
+_HANDLES = {
+    "nw": ("x0", "y0"), "n": (None, "y0"), "ne": ("x1", "y0"), "e": ("x1", None),
+    "se": ("x1", "y1"), "s": (None, "y1"), "sw": ("x0", "y1"), "w": ("x0", None),
+}
+_HANDLE_PX = 9.0        # a handle's side on screen
+_HANDLE_GRAB_PX = 10.0  # how near a press must be to take a handle
+_CLICK_SLOP_PX = 4.0    # a press that moves less than this is a click, not a drag
+_ANT_SPEED = 24.0       # marching-ants dash travel, screen px/s
+
+
 MIN_ZOOM = 0.05
 MAX_ZOOM = 40.0
 _CELL = 16
@@ -124,6 +157,20 @@ def _ease_out_back(p):
     return 1.0 + (c + 1.0) * p ** 3 + c * p ** 2
 
 
+def _animations_on():
+    """Whether the user lets GTK animate (Settings › Accessibility, or GTK's own)."""
+    settings = Gtk.Settings.get_default()
+    return settings is None or settings.props.gtk_enable_animations
+
+
+def _ring_of(contour):
+    """An outline's largest polygon as the morph's ring, or None without one."""
+    if not contour:
+        return None
+    largest = max(contour, key=_polygon_area_abs)
+    return _align_ring(_resample_closed(largest, _MORPH_N))
+
+
 def _append_union(snapshot, textures, rect):
     """Draw mask `textures` as one: each pixel at its lightest among them.
 
@@ -137,6 +184,11 @@ def _append_union(snapshot, textures, rect):
         snapshot.pop()                   # the blend's bottom: everything so far
         snapshot.append_texture(tex, rect)
         snapshot.pop()                   # its top: the next mask
+
+
+def _normalized(box):
+    x0, y0, x1, y1 = box
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
 
 def transform_pixbuf(pb, transform):
@@ -240,6 +292,27 @@ class ImageView(Gtk.Widget):
         self._press_xy = None            # press position, to tell click from drag
         self._grab_cursor = Gdk.Cursor.new_from_name("grabbing", None)
 
+        # ---- box prompt: Click to select, and refining an object ----
+        self._box = None                 # (x0, y0, x1, y1) image px, or None
+        self._drag = _Drag.PAN
+        self._box_handle = None          # handle being dragged, "new" for a new box, or None
+        self._box_from = None            # the box as the drag began, or a new box's start point
+        self._press_handle = None        # the handle a press was on (then it is no click)
+        self._box_decode = BoxDecode.IDLE
+        self._box_ant = 0.0              # the box's dash phase; it holds still when idle
+        # fired as the box changes: (box, BoxChange); box is None when it's dropped
+        self.on_box_changed = None
+        # ---- refining one found object (Everything) ----
+        self._refine_id = 0              # the object being refined, or 0
+        self._refine_label = ""          # its tag on the canvas, e.g. "Refining object 3"
+        self._refine_anchor = (0.0, 0.0)  # where the tag goes: its box's top-left, image px
+        # ---- objects kept in Click to select ----
+        self._kept = []                  # [(Gdk.Texture, Gsk.Path or None)]
+        self._kept_gen = 0
+        self._point_gen = 0              # bumped by every point mask shown or cleared
+        self._point_ring = None          # the point mask's outline ring, for the swoosh
+        self._tick_last = None           # the last tick's frame time (µs)
+
         # ---- animation state (tick-driven; see _on_tick / _snapshot_seg) ----
         self._seg_paths = {}             # id -> Gsk.Path (marching-ants outline)
         self._seg_centroids = {}         # id -> (cx, cy) image px, for "pop"
@@ -285,6 +358,7 @@ class ImageView(Gtk.Widget):
         drag = Gtk.GestureDrag()
         drag.connect("drag-begin", self._on_drag_begin)
         drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
         self.add_controller(drag)
 
         rclick = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
@@ -445,6 +519,7 @@ class ImageView(Gtk.Widget):
     # ---------- segmentation overlays ----------
     def set_seg_mode(self, mode):
         self._seg_mode = mode
+        self.set_cursor(None)
         self.queue_draw()
 
     def set_dwell_ms(self, ms):
@@ -500,9 +575,8 @@ class ImageView(Gtk.Widget):
                 # canonical outline ring (largest polygon) for the focus morph; the
                 # remaining polygons (holes / extra parts) crossfade during a switch.
                 if contours:
+                    layers["morph"][oid] = _ring_of(contours)
                     largest = max(contours, key=_polygon_area_abs)
-                    layers["morph"][oid] = _align_ring(
-                        _resample_closed(largest, _MORPH_N))
                     rest = [poly for poly in contours if poly is not largest]
                     layers["sec_paths"][oid] = (
                         self._path_from_contours(rest) if rest else None)
@@ -557,14 +631,140 @@ class ImageView(Gtk.Widget):
         return sorted(self._seg_selected)
 
     def set_point_mask(self, mask_path, contour=None):
-        try:
-            self._seg_point_tex = Gdk.Texture.new_from_filename(mask_path)
-        except GLib.Error:
+        """Show the object a click, box or refine step found.
+
+        Its outline sweeps over from the last one's (the hover morph), or out
+        of its centre for the first. The mask decodes on a background thread:
+        a 4K mask held the UI thread while a box was dragged.
+        """
+        self._point_gen += 1
+        gen = self._point_gen
+
+        def show(tex):
+            if gen != self._point_gen:
+                return
+            if isinstance(tex, GLib.Error):
+                tex = None
+            elif isinstance(tex, Exception):
+                raise tex
+            if self._seg_point_tex is None:
+                self._begin_reveal()
+            self._seg_point_tex = tex
+            self._point_path = self._path_from_contours(contour)
+            ring = _ring_of(contour)
+            self._sweep_outline(self._point_ring, ring)
+            self._point_ring = ring
+            self._start_anim()
+            self.queue_draw()
+
+        offmain.run(lambda: Gdk.Texture.new_from_filename(mask_path), show)
+
+    def clear_point_mask(self):
+        """Take the click selection off, keeping kept objects and the box."""
+        self._point_gen += 1
+        self._seg_point_tex = None
+        self._point_path = None
+        self._point_ring = None
+        self._morph_t0 = None
+        self.queue_draw()
+
+    def _sweep_outline(self, old, new):
+        """The found outline's swoosh: from `old` to `new` ring, or out of
+        `new`'s centre when there was none. Still when animations are off."""
+        if new is None or not _animations_on():
+            self._morph_t0 = None
+            return
+        self._morph_from, self._morph_to = old, new
+        self._morph_cf = self._morph_ct = self._seg_point_color
+        self._morph_sec_from = self._morph_sec_to = None
+        n = float(len(new))
+        self._morph_cen_from = None
+        self._morph_cen_to = (sum(p[0] for p in new) / n, sum(p[1] for p in new) / n)
+        self._morph_t0 = self._now()
+
+    # ---- the box prompt ----
+    def set_box(self, box):
+        """Show `box` (x0, y0, x1, y1 in image px) with its handles, or none."""
+        self._box = box
+        self._box_handle = None
+        if box is None:
+            self._box_decode = BoxDecode.IDLE
+        self.queue_draw()
+
+    def get_box(self):
+        return self._box
+
+    def set_box_decode(self, state):
+        """Whether the box's object is being found (a BoxDecode): its ants
+        march meanwhile."""
+        if state is self._box_decode:
+            return
+        self._box_decode = state
+        if state is BoxDecode.RUNNING:
+            self._start_anim()
+        self.queue_draw()
+
+    def _box_mode(self):
+        """Whether a drag draws a box and a click adds or removes a part."""
+        return self._seg_mode == "point" or bool(self._refine_id)
+
+    def _box_marching(self):
+        return (self._box is not None and (self._box_decode is BoxDecode.RUNNING
+                                      or self._box_handle is not None)
+                and _animations_on())
+
+    # ---- refining one found object ----
+    def set_refine(self, oid, label="", anchor=(0.0, 0.0)):
+        """Refine object `oid` (0 ends it): the others dim, it shows as the
+        click selection, and clicks and boxes go to it. `label` is shown at
+        `anchor` (image px), its box's top-left."""
+        self._refine_id = oid
+        self._refine_label = label if oid else ""
+        self._refine_anchor = anchor
+        self._seg_hover_id = 0
+        self._hover_gen = self._hover_spec = 0
+        self._hover_dwell_t0 = None
+        self._morph_t0 = None
+        self._point_gen += 1
+        if oid:
+            self._seg_point_tex = self._seg_masks.get(oid)
+            self._point_path = self._seg_paths.get(oid)
+            self._point_ring = self._seg_morph.get(oid)
+        else:
             self._seg_point_tex = None
-        self._point_path = self._path_from_contours(contour)
-        self._begin_reveal()
+            self._point_path = None
+            self._point_ring = None
+            self._box = None
+            self._box_decode = BoxDecode.IDLE
+        self.set_cursor(None)
         self._start_anim()
         self.queue_draw()
+
+    # ---- objects kept in Click to select ----
+    def set_kept(self, items):
+        """Show the objects Click to select has kept: [(mask PNG, contour)].
+        The masks decode on a background thread; a newer call wins."""
+        self._kept_gen += 1
+        gen = self._kept_gen
+        items = list(items)
+
+        def build():
+            return [Gdk.Texture.new_from_filename(path) for path, _ in items]
+
+        def show(textures):
+            if gen != self._kept_gen:
+                return
+            if isinstance(textures, Exception):
+                raise textures
+            self._kept = [(tex, self._path_from_contours(contour))
+                          for tex, (_, contour) in zip(textures, items)]
+            self.queue_draw()
+
+        if not items:
+            self._kept = []
+            self.queue_draw()
+            return
+        offmain.run(build, show)
 
     def seg_texture(self, oid):
         return self._seg_masks.get(oid)
@@ -603,6 +803,15 @@ class ImageView(Gtk.Widget):
         self._morph_from = self._morph_to = None
         self._morph_t0 = None
         self._point_path = None
+        self._point_ring = None
+        self._point_gen += 1
+        self._box = None
+        self._box_handle = None
+        self._box_decode = BoxDecode.IDLE
+        self._refine_id = 0
+        self._refine_label = ""
+        self._kept = []
+        self._kept_gen += 1
         self._pop = {}
         self._reveal = 1.0
         self._reveal_t0 = None
@@ -670,9 +879,14 @@ class ImageView(Gtk.Widget):
         t = clock.get_frame_time()
         if self._t0 is None:
             self._t0 = t
+            self._tick_last = t
         el = (t - self._t0) / 1_000_000.0
         self._pulse = 0.5 * (1.0 + math.sin(el * 2.0 * math.pi * 1.1))
-        self._ant = el * 24.0                      # dash travel, px/s
+        self._ant = el * _ANT_SPEED                # dash travel, px/s
+        if self._box_marching():
+            # Its own phase, so the box's ants pick up where they stopped.
+            self._box_ant += (t - self._tick_last) / 1_000_000.0 * _ANT_SPEED
+        self._tick_last = t
         if self._scanning:
             self._scan_phase = (el / 1.2) % 1.0    # sweep loop, ~1.2 s
         if self._reveal_t0 is not None:
@@ -708,7 +922,7 @@ class ImageView(Gtk.Widget):
             self.queue_draw()
         animating = (self._seg_hover_id or self._seg_selected or self._press_obj
                      or self._seg_point_tex is not None or self._scanning
-                     or self._morph_t0 is not None
+                     or self._morph_t0 is not None or self._box_marching()
                      or self._reveal_t0 is not None or self._pop)
         if animating:
             self.queue_draw()
@@ -805,8 +1019,8 @@ class ImageView(Gtk.Widget):
         self.popover.set_has_arrow(False)
 
     def _on_right_click(self, gesture, n_press, x, y):
-        # In point mode a right-click is a negative point, not the view menu.
-        if self._seg_mode == "point":
+        # Selecting by clicks, a right-click removes, and is no view menu.
+        if self._box_mode():
             self._emit_seg_click(x, y, 0, "point")
             return
         rect = Gdk.Rectangle()
@@ -816,12 +1030,18 @@ class ImageView(Gtk.Widget):
 
     def _on_primary_pressed(self, gesture, n_press, x, y):
         self._press_xy = (x, y)
+        self._press_handle = self._handle_at(x, y) if self._box_mode() else None
         # Double-click zoom toggle stays on press (only when not segmenting).
         if not self._seg_mode and n_press == 2:
             self._actual_size() if abs(self.zoom - 1.0) < 1e-3 else self.reset_view()
             return
+        # A double-click on a found object refines it.
+        if (self._seg_mode == "everything" and not self._refine_id and n_press == 2
+                and not self._space_down):
+            self._emit_seg_click(x, y, None, "refine")
+            return
         # Press-and-hold: ripple + glow on the focused object (the "swizzle").
-        if self._seg_mode == "everything" and not self._space_down:
+        if self._seg_mode == "everything" and not self._refine_id and not self._space_down:
             pt = self.widget_to_image(x, y)
             if pt is not None:
                 ix, iy = int(pt[0]), int(pt[1])
@@ -842,14 +1062,17 @@ class ImageView(Gtk.Widget):
             self.queue_draw()
         # Select on release, and only for a real click — never while panning
         # (Space held) or when the press turned into a drag.
-        if not self._seg_mode or self._space_down:
+        # The second release of a double-click: its press refined, or would
+        # undo the first click's toggle.
+        if (not self._seg_mode or self._space_down or self._press_handle is not None
+                or n_press > 1):
             return
         px, py = self._press_xy or (x, y)
-        if abs(x - px) > 4 or abs(y - py) > 4:
+        if abs(x - px) > _CLICK_SLOP_PX or abs(y - py) > _CLICK_SLOP_PX:
             return
         neg = bool(gesture.get_current_event_state()
                    & Gdk.ModifierType.CONTROL_MASK)
-        if self._seg_mode == "point":
+        if self._box_mode():
             self._emit_seg_click(x, y, 0 if neg else 1, "point")
         else:
             self._emit_seg_click(x, y, None, "toggle")
@@ -890,6 +1113,10 @@ class ImageView(Gtk.Widget):
                 self.toggle_seg(oid)
             if self.on_seg_click:
                 self.on_seg_click(ix, iy, oid, "toggle")
+        elif kind == "refine":
+            oid = self._seg_hover_id or self.hit_test(ix, iy)
+            if oid and self.on_seg_click:
+                self.on_seg_click(ix, iy, oid, "refine")
         else:
             if self.on_seg_click:
                 self.on_seg_click(ix, iy, value, "point")
@@ -937,6 +1164,13 @@ class ImageView(Gtk.Widget):
         held = self._press_obj and self._release_t0 is None
         if self._space_down or held:
             return                       # panning / holding — don't retrack hover
+        if self._box_mode():
+            if self._box_handle is None:  # mid-drag, the cursor stays as it was
+                handle = self._handle_at(x, y)
+                name = handle + "-resize" if handle else "crosshair"
+                if self.get_cursor() is None or self.get_cursor().get_name() != name:
+                    self.set_cursor_from_name(name)
+            return
         if not (self._seg_mode == "everything" and self._seg_masks):
             return
         self._start_anim()               # hovering animates; re-arm an idle tick
@@ -999,11 +1233,105 @@ class ImageView(Gtk.Widget):
 
     def _on_drag_begin(self, gesture, x, y):
         self._ox0, self._oy0 = self.ox, self.oy
+        self._drag = _Drag.PAN
+        # Space+drag still pans when a drag would draw a box.
+        if not self._box_mode() or self._space_down or self.pixbuf is None:
+            return
+        self._drag = _Drag.BOX
+        self._drag_xy = (x, y)
+        self._box_handle = self._handle_at(x, y)
+        # A handle's drag starts from the box as it is; a new box from this point.
+        self._box_from = self._box if self._box_handle else self._clamped_point(x, y)
 
     def _on_drag_update(self, gesture, ox, oy):
-        self.ox = self._ox0 + ox
-        self.oy = self._oy0 + oy
+        if self._drag is _Drag.PAN:
+            self.ox = self._ox0 + ox
+            self.oy = self._oy0 + oy
+            self.queue_draw()
+            return
+        if self._box_from is None:
+            return
+        if self._box_handle is None:
+            if math.hypot(ox, oy) < _CLICK_SLOP_PX:
+                return                   # still a click
+            self._box_handle = "new"
+        pt = self._clamped_point(self._drag_xy[0] + ox, self._drag_xy[1] + oy)
+        if pt is None:
+            return
+        if self._box_handle == "new":
+            box = (*self._box_from, *pt)
+        else:
+            x0, y0, x1, y1 = self._box_from
+            edges = {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
+            ex, ey = _HANDLES[self._box_handle]
+            if ex:
+                edges[ex] = pt[0]
+            if ey:
+                edges[ey] = pt[1]
+            box = (edges["x0"], edges["y0"], edges["x1"], edges["y1"])
+        self._box = _normalized(box)
+        self._start_anim()
         self.queue_draw()
+        if self.on_box_changed:
+            self.on_box_changed(self._box, BoxChange.DRAGGING)
+
+    def _on_drag_end(self, gesture, ox, oy):
+        dragged = self._drag is _Drag.BOX and self._box_handle is not None
+        self._drag = _Drag.PAN
+        self._box_handle = None
+        self._box_from = None
+        if not dragged:
+            return
+        x0, y0, x1, y1 = self._box
+        if x1 - x0 < 1 or y1 - y0 < 1:   # flattened against the image's edge
+            self._box = None
+        self.queue_draw()
+        if self.on_box_changed:
+            self.on_box_changed(self._box, BoxChange.DONE)
+
+    def _clamped_point(self, x, y):
+        """Widget (x, y) as image px, held inside the image; None before layout."""
+        pt = self.widget_to_image(x, y)
+        if pt is None:
+            return None
+        iw, ih = self.pixbuf.get_width(), self.pixbuf.get_height()
+        return (min(max(pt[0], 0.0), float(iw)), min(max(pt[1], 0.0), float(ih)))
+
+    def image_to_widget(self, ix, iy):
+        """do_snapshot's transform: image px -> widget px (or None)."""
+        if self.pixbuf is None:
+            return None
+        w, h = self.get_width(), self.get_height()
+        iw, ih = self.pixbuf.get_width(), self.pixbuf.get_height()
+        ew, eh = self._effective_size()
+        if not ew or not eh or not w or not h:
+            return None
+        scale = min(w / ew, h / eh) * self.zoom
+        ux, uy = ix - iw / 2, iy - ih / 2
+        if self.fh:
+            ux = -ux
+        if self.fv:
+            uy = -uy
+        for _ in range(self.rot % 4):        # each +90deg clockwise step
+            ux, uy = -uy, ux
+        return ux * scale + w / 2 + self.ox, uy * scale + h / 2 + self.oy
+
+    def _handle_points(self):
+        """{handle: (x, y) image px} of the box's handles."""
+        x0, y0, x1, y1 = self._box
+        xs = {"x0": x0, "x1": x1, None: (x0 + x1) / 2}
+        ys = {"y0": y0, "y1": y1, None: (y0 + y1) / 2}
+        return {name: (xs[ex], ys[ey]) for name, (ex, ey) in _HANDLES.items()}
+
+    def _handle_at(self, x, y):
+        """The box handle under widget (x, y), or None."""
+        if self._box is None:
+            return None
+        for name, (hx, hy) in self._handle_points().items():
+            at = self.image_to_widget(hx, hy)
+            if at and abs(at[0] - x) <= _HANDLE_GRAB_PX and abs(at[1] - y) <= _HANDLE_GRAB_PX:
+                return name
+        return None
 
     # ---------- rendering ----------
     def _effective_size(self):
@@ -1069,6 +1397,7 @@ class ImageView(Gtk.Widget):
                 else:
                     self._snapshot_seg(snapshot, rect, scale)
         snapshot.restore()
+        self._snapshot_tag(snapshot, w, h)
 
         if self.on_paint:
             self.on_paint(int(round(scale * 100)))
@@ -1217,6 +1546,10 @@ class ImageView(Gtk.Widget):
         """Faintly tint clickable objects; glow + march ants on the hovered and
         selected ones; dim everything outside the selection. GPU-side (mask
         textures as luminance masks; a Gsk.Path stroke for the ants)."""
+        if self._box_mode():
+            self._snapshot_point(snapshot, rect, scale)
+            self._snapshot_box(snapshot, scale)
+            return
         sel, hover = self._seg_selected, self._seg_hover_id
         gen, spec = self._hover_gen, self._hover_spec
         # over a stack, light up the whole (general) and the part (specific) as
@@ -1283,24 +1616,94 @@ class ImageView(Gtk.Widget):
             self._tint(snapshot, self._seg_masks[hover], col, 0.34, rect)
         self._snapshot_focus_outline(snapshot, hover, sel, scale)
 
-        # Point mode — dim outside the object, glow + tint + ants.
-        if self._seg_point_tex is not None:
-            snapshot.push_mask(Gsk.MaskMode.INVERTED_LUMINANCE)
-            snapshot.append_texture(self._seg_point_tex, rect)
-            snapshot.pop()
-            snapshot.push_opacity(0.55)
-            snapshot.append_color(self._dim, rect)
-            snapshot.pop()
-            snapshot.pop()
-            col = self._seg_point_color
-            self._glow(snapshot, self._seg_point_tex, col, 0.20 + 0.18 * self._pulse,
-                       20.0, rect)
-            self._tint(snapshot, self._seg_point_tex, col, 0.30, rect)
-            self._ants(snapshot, self._point_path, col, scale)
-
         # Press-and-hold "swizzle": ripple inside the object + strong glow outline.
         if self._press_obj in self._seg_masks and self._press_pt:
             self._snapshot_press(snapshot, rect, scale)
+
+    def _snapshot_point(self, snapshot, rect, scale):
+        """Click to select, or an object being refined: dim everything but the
+        kept objects and the current one. Kept ones get a still, solid outline;
+        the current one glows, and its outline marches (or sweeps in)."""
+        current = self._seg_point_tex
+        shown = [tex for tex, _ in self._kept] + ([current] if current is not None else [])
+        if not shown:
+            return
+        snapshot.push_mask(Gsk.MaskMode.INVERTED_LUMINANCE)
+        _append_union(snapshot, shown, rect)
+        snapshot.pop()
+        snapshot.push_opacity(0.55)
+        snapshot.append_color(self._dim, rect)
+        snapshot.pop()
+        snapshot.pop()
+        col = self._seg_point_color
+        for tex, path in self._kept:
+            self._tint(snapshot, tex, col, 0.18, rect)
+            if path is not None:
+                snapshot.append_stroke(path, Gsk.Stroke.new(max(0.8, 1.8 / scale)), col)
+        if current is None:
+            return
+        self._glow(snapshot, current, col, 0.20 + 0.18 * self._pulse, 20.0, rect)
+        self._tint(snapshot, current, col, 0.30, rect)
+        if (self._morph_t0 is not None
+                and (self._now() - self._morph_t0) / 1000.0 < _MORPH_MS):
+            self._draw_morph(snapshot, _ease_out((self._now() - self._morph_t0) / 1000.0
+                                                 / _MORPH_MS), scale)
+        else:
+            self._ants(snapshot, self._point_path, col, scale)
+
+    def _snapshot_box(self, snapshot, scale):
+        """The box prompt: a dashed outline over a dark under-stroke, so it
+        reads on any picture, and a handle at each corner and side. Its dashes
+        march while its object is being found or the box is dragged."""
+        if self._box is None:
+            return
+        x0, y0, x1, y1 = self._box
+        pb = Gsk.PathBuilder()
+        pb.add_rect(Graphene.Rect().init(x0, y0, x1 - x0, y1 - y0))
+        path = pb.to_path()
+        under = Gdk.RGBA()
+        under.red = under.green = under.blue = 0.0
+        under.alpha = 0.6
+        snapshot.append_stroke(path, Gsk.Stroke.new(3.4 / scale), under)
+        dashes = Gsk.Stroke.new(1.8 / scale)
+        dashes.set_dash([7.0 / scale, 5.0 / scale])
+        dashes.set_dash_offset(-self._box_ant / scale)
+        snapshot.append_stroke(path, dashes, self._seg_point_color)
+        side = _HANDLE_PX / scale
+        white = _rgba(1.0, 1.0, 1.0)
+        for hx, hy in self._handle_points().values():
+            snapshot.append_color(under, Graphene.Rect().init(
+                hx - side / 2 - 1.0 / scale, hy - side / 2 - 1.0 / scale,
+                side + 2.0 / scale, side + 2.0 / scale))
+            snapshot.append_color(white, Graphene.Rect().init(
+                hx - side / 2, hy - side / 2, side, side))
+
+    def _snapshot_tag(self, snapshot, w, h):
+        """The refined object's tag, e.g. "Refining object 3", in screen px at
+        the object's top-left: what is being edited is said, not just coloured."""
+        if not (self._refine_id and self._refine_label):
+            return
+        at = self.image_to_widget(*self._refine_anchor)
+        if at is None:
+            return
+        layout = self.create_pango_layout(self._refine_label)
+        tw, th = layout.get_pixel_size()
+        pad_x, pad_y = 9.0, 3.0
+        x = min(max(4.0, at[0]), max(4.0, w - tw - 2 * pad_x - 4.0))
+        y = min(max(4.0, at[1] - th - 2 * pad_y - 6.0), max(4.0, h - th - 2 * pad_y - 4.0))
+        bg = Graphene.Rect().init(x, y, tw + 2 * pad_x, th + 2 * pad_y)
+        rounded = Gsk.RoundedRect()
+        rounded.init_from_rect(bg, (th + 2 * pad_y) / 2)
+        snapshot.push_rounded_clip(rounded)
+        dark = Gdk.RGBA()
+        dark.red = dark.green = dark.blue = 0.0
+        dark.alpha = 0.72
+        snapshot.append_color(dark, bg)
+        snapshot.pop()
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(x + pad_x, y + pad_y))
+        snapshot.append_layout(layout, _rgba(1.0, 1.0, 1.0))
+        snapshot.restore()
 
     def _snapshot_press(self, snapshot, rect, scale):
         """The press "swizzle": a slight press-scale, an intensified glow that
