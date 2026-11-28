@@ -15,6 +15,7 @@ import torch.nn.functional as F
 import mobilesam
 import sam2_image
 from engines.describe import TORCH_PROVIDER
+from sam2_image.position_encoding import PositionEmbeddingSine
 from segmentation import LABEL_BOX_BOTTOM_RIGHT, LABEL_BOX_TOP_LEFT, ComputeError, Prompt
 
 # Grid points one decode takes in Segment everything, at most: 64 at a time
@@ -104,6 +105,11 @@ class _TorchSam:
         ONNX Runtime's has to be loaded from disk again.
         """
         self.model.image_encoder.to("cpu")
+        # SAM 2's position encodings cache their tensors in a dict, which
+        # .to() doesn't move: 85 MiB that would stay on the GPU.
+        for module in self.model.image_encoder.modules():
+            if isinstance(module, PositionEmbeddingSine):
+                module.cache.clear()
         self._encoder_at = EncoderAt.SYSTEM_MEMORY
         torch.cuda.empty_cache()
 

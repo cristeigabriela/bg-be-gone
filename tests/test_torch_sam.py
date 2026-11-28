@@ -8,6 +8,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from engines import torch_sam  # noqa: E402
+from sam2_image.position_encoding import PositionEmbeddingSine  # noqa: E402
 
 GIB = 1 << 30
 
@@ -32,3 +33,23 @@ def test_the_grid_batch_fits_the_free_vram(monkeypatch, free_bytes, batch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (free_bytes, 12 * GIB))
     backend = torch_sam.TorchSam2(Encoderless(), device="cpu")
     assert backend.batch == batch, "fewer points at a time are slower, not out of memory"
+
+
+class Encoder(torch.nn.Module):
+    """An image encoder with SAM 2's position encoding inside, as its neck has it."""
+
+    def __init__(self):
+        super().__init__()
+        self.pe = PositionEmbeddingSine(num_pos_feats=16, warmup_cache=False)
+
+
+def test_releasing_the_encoder_lets_go_of_its_cached_positions():
+    """They were 85 MiB on the GPU, out of reach of .to("cpu")."""
+    model = Encoderless()
+    model.image_encoder = Encoder()
+    backend = torch_sam.TorchSam2(model, device="cpu")
+    for side in (64, 32):
+        model.image_encoder.pe(torch.zeros(1, 1, side, side))
+    assert len(model.image_encoder.pe.cache) == 2, "encoding fills the cache"
+    backend.release_encoder()
+    assert len(model.image_encoder.pe.cache) == 0, "no cached position outlives the release"
