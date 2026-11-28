@@ -141,7 +141,10 @@ Choose an input folder (or drop one on the page) and an output folder. Its image
 Open an image, then pick a mode with the toggle under the buttons.
 
 - **Everything:** click **Segment everything**. It finds the objects and shows them as tinted layers. Click the ones to keep, and the rest dim. Running it again starts over, as **Clear** does.
-- **Click to select:** click an object to select it, and refine it with more clicks. Ctrl-click or right-click removes.
+- **Refine a found object:** double-click it, or select it and click **Refine**. Click to add a part, Ctrl-click to remove one, or drag a box. **Done** or Enter keeps the change, Ctrl+Z steps back, and Esc leaves the object as it was.
+- **Merge:** select several objects and click **Merge** to make them one.
+- **Click to select:** drag a box around an object, or click it. Drag the box's handles to adjust it, and click to add or Ctrl-click (or right-click) to remove a part. **Keep** adds the object to your selection and starts on the next one.
+- **Alpha matting** (the same setting as Single's, shown in Segment's sidebar too) softens the objects' edges for hair and fur. It solves the edge again in a thin band around SAM's, on Keep, Done and Save selection, and adds from a fraction of a second to a few seconds per object.
 - **Hovering** highlights a whole object. Keep hovering to focus the part under the cursor; **Focus speed** sets how long that takes.
 - **Save selection** exports what you picked, with the same background options as Single.
 - **Your objects stay** when you switch modes or pages; leaving the page frees only the model. **Clear** is the one button that drops them.
@@ -162,7 +165,8 @@ The **Model** row picks the SAM model. On **Auto**, it checks your free VRAM eve
 | Ctrl+O | Open an image. |
 | Ctrl+V | Paste an image, or an image file copied in a file manager. |
 | Ctrl+Return | Generate, Segment everything or Run batch, on the page you're on. |
-| Esc | Cancel what the page is running. |
+| Esc | Cancel what the page is running. While refining an object, leave it as it was. |
+| Enter, Ctrl+Z | While refining an object: keep the change, or step back. |
 | Ctrl+S | Save the result or the selection. |
 | Ctrl+Q, Ctrl+W | Quit. It asks first during a batch, and waits for a save to finish writing. |
 | Space (hold) | Pan the canvas. |
