@@ -22,6 +22,7 @@ seen = {}
 
 class StandInSession:
     family = "sam2"
+    prompts = set()
 
     def provider(self):
         return "CPUExecutionProvider"

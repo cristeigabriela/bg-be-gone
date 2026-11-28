@@ -9,6 +9,7 @@ import os
 import sys
 
 import pytest
+from PIL import Image
 
 from workerpipe import TESTDATA, WORKER
 
@@ -35,6 +36,64 @@ def probe(w):
     return w.ask({"op": "probe"}, until={"probe"})[0]
 
 
+def refine(w, **req):
+    return w.ask({"op": "seg_refine", **req}, until={"seg_mask", "seg_canceled", "error"})[0]
+
+
+def ended(w, ids):
+    """Read replies until each of `ids` has its last one; return {id: reply}."""
+    last = {}
+    while set(last) != set(ids):
+        reply = w.next_reply()
+        if reply.get("id") in ids and reply["type"] in ("seg_mask", "seg_canceled", "error"):
+            last[reply["id"]] = reply
+    return last
+
+
+def test_a_box_answers_with_the_object_inside_it(start):
+    w = start()
+    reply = refine(w, box=BOX)
+    assert reply["type"] == "seg_mask", reply.get("message")
+    mask = Image.open(reply["mask"])
+    assert mask.getpixel((128, 128)) == 255, "inside the box is the object"
+    assert mask.getpixel((10, 10)) == 0, "outside it is not"
+    assert probe(w)["decodes"] == 1, "one request, one decoder run"
+
+
+def test_a_refine_step_starts_from_the_objects_own_mask(start):
+    w = start()
+    found = refine(w, box=BOX)
+    reply = refine(w, points=[[70, 70, 0]], box=BOX, mask=found["mask"])
+    assert probe(w)["last_has_mask_input"] == 1.0, "the object's mask starts the decode"
+    assert Image.open(reply["mask"]).getpixel((70, 70)) == 0, "the removing click took its part"
+
+
+def test_a_model_without_a_mask_input_says_it_left_the_mask_out(start):
+    w = start(BGBG_TEST_NO_MASK_INPUT="1")
+    assert w.loaded["prompts"] == ["box", "points"], "the window hears it can't, up front"
+    first = refine(w, box=BOX)
+    reply = refine(w, box=BOX, mask=first["mask"])
+    assert reply["type"] == "seg_mask", "the box still decodes"
+    assert reply["ignored"] == ["mask"], "and the reply says what was left out"
+
+
+def test_while_a_box_is_dragged_only_the_newest_decode_answers(start, tmp_path):
+    """Each drag step cancels the one before: the running one writes no mask,
+    a queued one is skipped, the last one answers."""
+    w = start(BGBG_TEST_HOLD="decode")
+    running = w.send({"op": "seg_refine", "box": BOX})
+    assert w.next_reply()["type"] == "probe_hold", "the first decode is running"
+    queued = w.send({"op": "seg_refine", "box": [60, 60, 190, 190]})
+    w.write({"op": "cancel", "id": queued})
+    newest = w.send({"op": "seg_refine", "box": [50, 50, 180, 180]})
+    w.write({"op": "cancel", "id": running})
+    last = ended(w, [running, queued, newest])
+    assert last[running]["type"] == "seg_canceled", "the running decode is dropped"
+    assert last[queued]["type"] == "seg_canceled", "the queued one is skipped"
+    assert last[newest]["type"] == "seg_mask", "the newest answers"
+    assert not (tmp_path / f"r{running}.png").exists(), "a cancelled decode writes no mask"
+
+
 def test_the_next_image_loads_a_released_encoder_again(start, tmp_path):
     """Short of VRAM, Single's model took the encoder's place; the next image needs it."""
     w = start(BGBG_TEST_FREE_MIB="1000")
@@ -48,6 +107,13 @@ def test_the_next_image_loads_a_released_encoder_again(start, tmp_path):
     assert seen["picks"] == 1, "the same model is kept for the next image"
     assert (seen["encoder_loads"], seen["encoder_runs"]) == (2, 2), \
         "its encoder loaded once more, and encoded the new image"
+
+
+def test_clicks_still_work_after_the_encoder_made_room(start, tmp_path):
+    w = start(BGBG_TEST_FREE_MIB="1000")
+    w.ask({"op": "single", "model": "u2netp", "input": str(IMAGE),
+           "output": str(tmp_path / "single.png")}, until={"done_single", "error"})
+    assert refine(w, box=BOX)["type"] == "seg_mask", "clicks need only the decoder"
 
 
 class Encoder(enum.Enum):
@@ -70,3 +136,11 @@ def test_a_smaller_model_lets_go_of_sams_encoder_only_when_vram_is_short(
            "output": str(tmp_path / "single.png")}, until={"done_single", "error"})
     loaded = probe(w)["encoder_loaded"]
     assert (Encoder.KEPT if loaded else Encoder.RELEASED) is encoder
+
+
+def test_a_draft_says_so(start):
+    """The window scales a draft's smaller mask over the image, and asks again in full."""
+    w = start()
+    reply = refine(w, box=BOX, draft=True)
+    assert reply["type"] == "seg_mask", reply.get("message")
+    assert reply.get("draft") is True, "the reply marks the draft"

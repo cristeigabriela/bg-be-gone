@@ -35,6 +35,12 @@ Requests (one JSON object per line on stdin):
    "maskdir":D,"id":N}
   {"op":"seg_everything","points_per_side":int?,"id":N}
   {"op":"seg_point","points":[[x,y,label],...],"use_prev":bool,"id":N}
+  {"op":"seg_refine","points":[[x,y,label],...]?,"box":[x0,y0,x1,y1]?,
+   "mask":P?,"draft":bool?,"id":N}
+      # one decode from any mix: clicks (label 1 keeps, 0 removes), a box, and
+      # a starting mask (an object's PNG). Answers seg_mask. "draft": a quick
+      # mask at most 1024 px across, while a box is dragged; send one without
+      # it after.
   {"op":"seg_set_objects","objects":[{"id":k,"masks":[P,...]},...],"id":N}
       # the objects after an edit, in order: one PNG each, or several to
       # merge into one. Answers seg_objects with new lookup maps.
@@ -85,11 +91,16 @@ Responses (one JSON object per line on stdout):
   {"type":"seg_download","done":i,"total":n,"id":N}
   {"type":"seg_step","rung":R,"message":str,"id":N}
   {"type":"seg_ready","rung":R,"model":L,"provider":P,"label":L,"gpu":bool,
-   "mode":auto|manual|fallback,"family":str,"vram_free":MiB|null,"id":N}
+   "mode":auto|manual|fallback,"family":str,"vram_free":MiB|null,
+   "prompts":["box","mask","points"],"id":N}
       # vram_free: what Auto's pick was based on; null when nothing was probed
+      # prompts: what seg_refine can use with this model
   {"type":"seg_progress","phase":"points|layers","done":i,"total":n,"id":N}
   {"type":"seg_objects","label_map":P,"count":n,"objects":[...],"id":N}
-  {"type":"seg_mask","mask":P,"score":f,"bbox":[x,y,w,h],"id":N}
+  {"type":"seg_mask","mask":P,"score":f,"bbox":[x,y,w,h],"contour":[...],
+   "ignored":["mask"]?,"draft":true?,"id":N}
+      # ignored (seg_refine): prompts this model can't use, left out
+      # draft: the mask PNG is smaller than the image; scale it to fit
   {"type":"seg_extracted","output":P,"seconds":f,"id":N}
   {"type":"seg_canceled","id":N}
   {"type":"notice","message":str,"id":N|null}   # shown to the user; null at start-up
@@ -1325,6 +1336,7 @@ def _seg_ready(rid):
          "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
          "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": _seg["mode"],
          "family": session.family, "vram_free": _seg["vram_free"],
+         "prompts": sorted(p.value for p in session.prompts),
          "id": rid})
 
 
@@ -1465,6 +1477,65 @@ def handle_seg_point(req):
     bbox = seg.save_mask(mask, mp)
     out({"type": "seg_mask", "mask": mp, "score": round(score, 3),
          "bbox": bbox, "contour": seg.contour(mask), "id": rid})
+
+
+def _clamped_box(box, size):
+    """A box from the window, as (x0, y0, x1, y1) with x0 <= x1, inside the image."""
+    if not box:
+        return None
+    W, H = size
+    x0, y0, x1, y1 = (float(v) for v in box)
+    x0, x1 = sorted((min(max(x0, 0.0), W), min(max(x1, 0.0), W)))
+    y0, y1 = sorted((min(max(y0, 0.0), H), min(max(y1, 0.0), H)))
+    return x0, y0, x1, y1
+
+
+def handle_seg_refine(req):
+    """One decode from clicks, a box and a starting mask, in any mix.
+
+    Dragging a box's handle sends one per step, each cancelling the one
+    before: a decode can't be stopped midway, but writing its mask, which
+    takes longer at 4K, is skipped once it's cancelled.
+    """
+    rid = req.get("id")
+    if not _require_seg(rid):
+        return
+    session = _seg["session"]
+    pts = req.get("points") or []
+    points = [(float(p[0]), float(p[1])) for p in pts]
+    labels = [int(p[2]) for p in pts]
+    box = _clamped_box(req.get("box"), _seg["size"])
+    prior = None
+    if req.get("mask"):
+        prior = session.prior_from_mask(seg.load_union([req["mask"]]))
+    ignored = []
+    if prior is not None and seg.Prompt.MASK not in session.prompts:
+        ignored.append(seg.Prompt.MASK.value)
+        prior = None
+    try:
+        decoded = session.decode(points, labels, box=box, prior=prior)
+    except seg.NoPromptError as e:
+        out({"type": "error", "message": e.user_message, "id": rid})
+        return
+    if _cancel.is_set():
+        out({"type": "seg_canceled", "id": rid})
+        return
+    mp = os.path.join(_seg["maskdir"], f"r{rid}.png")
+    reply = {"type": "seg_mask", "mask": mp, "score": round(decoded.score, 3), "id": rid}
+    if req.get("draft"):
+        mask = session.preview_mask(decoded, seg.PREVIEW_SIDE)
+        reply["bbox"], reply["contour"] = seg.save_preview(mask, _seg["size"], mp)
+        reply["draft"] = True
+    else:
+        mask = session.full_mask(decoded)
+        reply["bbox"] = seg.save_mask(mask, mp)
+        if _cancel.is_set():
+            out({"type": "seg_canceled", "id": rid})
+            return
+        reply["contour"] = seg.contour(mask)
+    if ignored:
+        reply["ignored"] = ignored
+    out(reply)
 
 
 def handle_seg_set_objects(req):
@@ -1616,12 +1687,13 @@ _HANDLERS = {
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,
     "seg_point": handle_seg_point,
+    "seg_refine": handle_seg_refine,
     "seg_set_objects": handle_seg_set_objects,
     "seg_extract": handle_seg_extract,
     "unload": handle_unload,
     "engine_status": handle_engine_status,
 }
-_SEG_OPS = {"seg_load", "seg_everything", "seg_point", "seg_set_objects",
+_SEG_OPS = {"seg_load", "seg_everything", "seg_point", "seg_refine", "seg_set_objects",
             "seg_extract"}
 _BG_OPS = {"single", "batch", "gif"}
 
