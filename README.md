@@ -75,7 +75,7 @@ Each release has two files per variant: an installer (`…-win64-setup.exe`) and
 - **Start Menu and *Open with*:** the installer adds a Start Menu entry, and an *Open with* entry for every image type bg-be-gone reads.
 - **The model, during setup:** it offers to download BiRefNet General (about 1 GB). Untick it, and the app downloads it on first use.
 - **PyTorch for your GPU:** the `directml` installer checks your GPU and, where bg-be-gone has a PyTorch build for it, offers it ticked. That's AMD's ROCm build on a Radeon RX 5000 to 9000, or PyTorch's CUDA build on an NVIDIA RTX 20 or newer (driver 580 or later). It downloads 1.1 to 1.6 GB on AMD and about 2 GB on NVIDIA.
-- **DirectML stays underneath.** BiRefNet runs on PyTorch, faster and in less VRAM, and falls back to DirectML; a failed PyTorch setup leaves the DirectML build working. Intel GPUs and AMD's integrated graphics stay on DirectML.
+- **DirectML stays underneath.** BiRefNet and Segment's SAM models run on PyTorch, faster and in less VRAM, and fall back to DirectML; a failed PyTorch setup leaves the DirectML build working. Intel GPUs and AMD's integrated graphics stay on DirectML.
 - **Upgrades put PyTorch back in.** Every version installs a new worker, so the task is ticked again on each upgrade; untick it to stay on DirectML.
 - **Upgrades are safe:** the new version installs beside the old one and takes over only once it starts. If it doesn't start, the old one stays.
 - **Uninstall removes only what Setup installed.** It stops if bg-be-gone is still running. Your models and settings stay.
@@ -205,7 +205,7 @@ cd bg-be-gone
 `install.sh` checks that GTK 4 and libadwaita load, detects your GPU, builds the worker environment, and registers the app. Start it with `bg-be-gone`, from your app menu, or with *Open With* on an image.
 
 - **The default model:** the installer offers to download BiRefNet General (about 970 MB) into rembg's model folder, so the first run works offline. It asks on a terminal, with yes as the default; `--no-model-download` skips it.
-- **PyTorch:** on an AMD Radeon RX 5000 to 9000 or an NVIDIA RTX 20 or newer, it offers PyTorch for BiRefNet (yes is the default; 1.5 to 3 GB, it says how much). The AMD build is for your card's own target, never another's. If PyTorch can't run, it's taken out again and ONNX Runtime carries on. `--no-pytorch` skips it.
+- **PyTorch:** on an AMD Radeon RX 5000 to 9000 or an NVIDIA RTX 20 or newer, it offers PyTorch for BiRefNet and Segment (yes is the default; 1.5 to 3 GB, it says how much). The AMD build is for your card's own target, never another's. If PyTorch can't run, it's taken out again and ONNX Runtime carries on. `--no-pytorch` skips it.
 - **Segmentation only:** `./install.sh --segment-only` skips rembg and BiRefNet.
 - **Keep the folder where it is:** the app runs from the clone. After moving it, run `./install.sh` again.
 - **Uninstall:** `./uninstall.sh`, plus `--purge` to also remove the environment.
@@ -236,13 +236,13 @@ If PowerShell says "running scripts is disabled on this system", run `powershell
 | Option | Does |
 | --- | --- |
 | `-Variant directml\|cpu\|cuda\|seg` | `directml` is the default, and the one PyTorch goes on top of. `cuda` is for NVIDIA before the RTX 50 series. `seg` is segmentation only. (`rocm`, an older name, means `directml`.) |
-| `-NoPyTorch` | Leave PyTorch out; BiRefNet runs on DirectML. |
+| `-NoPyTorch` | Leave PyTorch out; BiRefNet and Segment run on DirectML. |
 | `-GfxArch gfx1031` | Name the AMD GPU's target instead of detecting it. |
 | `-Msys2Root C:\msys64` | Use an MSYS2 you already have. bg-be-gone never changes it: it checks the GTK packages and version, and prints the `pacman` command to run if they're missing. |
 | `-Prefix <folder>`, `-ShortcutName <name>`, `-AppId <id>` | A second install beside the usual one, with its own Start Menu entry and its own window. |
 | `-SkipModelDownload` | Let the app download the model on first use. |
 
-With PyTorch installed, **Model → Advanced → Engine** switches BiRefNet between PyTorch and ONNX Runtime.
+With PyTorch installed, **Model → Advanced → Engine** switches BiRefNet and Segment between PyTorch and ONNX Runtime. On **Automatic**, PyTorch runs whenever it's installed, and ONNX Runtime takes over when PyTorch can't start or a model can't load on it. The row says which one runs, and why.
 
 > 💡 **Gotcha.** Install paths may hold spaces, accents and even `%` signs. One Windows limit remains: the shell expands `%VAR%` in a file handed to a shortcut. So a photo under a folder named like `%TEMP%` has to be opened from the app, not dropped on its Start Menu entry. With `-Msys2Root`, the install folder itself must not hold a `%`.
 
@@ -263,7 +263,7 @@ With PyTorch installed, **Model → Advanced → Engine** switches BiRefNet betw
 
 **On Linux,** the worker takes the first ONNX Runtime provider that works: CUDA (NVIDIA), then ROCm (AMD), then the CPU.
 
-**On Windows,** it uses DirectML. Where the installer added PyTorch (AMD Radeon RX 5000 to 9000, NVIDIA RTX 20 or newer), BiRefNet runs on PyTorch instead, with DirectML as the fallback.
+**On Windows,** it uses DirectML. Where the installer added PyTorch (AMD Radeon RX 5000 to 9000, NVIDIA RTX 20 or newer), BiRefNet and Segment's SAM models run on PyTorch instead, with DirectML as the fallback.
 
 **From source on Linux,** `install.sh` adds PyTorch the same way on the same GPUs: AMD's ROCm build for your card's own gfx target, or PyTorch's CUDA build. It asks first on a terminal (yes is the default) and says what it downloads; without a terminal it installs it. `--no-pytorch` skips it, and ONNX Runtime stays underneath as the fallback either way.
 
@@ -354,7 +354,7 @@ The menu's **Open log** opens the log for you.
 ## Credits
 
 - Background removal by [rembg](https://github.com/danielgatis/rembg) and [BiRefNet](https://github.com/ZhengPeng7/BiRefNet).
-- Object segmentation by Meta's [Segment Anything / SAM 2.1](https://github.com/facebookresearch/sam2) and [MobileSAM](https://github.com/ChaoningZhang/MobileSAM) (Apache-2.0), through ONNX exports. See [NOTICE](NOTICE) for model and library attribution.
+- Object segmentation by Meta's [Segment Anything / SAM 2.1](https://github.com/facebookresearch/sam2) and [MobileSAM](https://github.com/ChaoningZhang/MobileSAM) (Apache-2.0), through ONNX exports, or on PyTorch from their own code and checkpoints. See [NOTICE](NOTICE) for model and library attribution.
 - The app icon uses the rabbit from [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) (MIT).
 
 ## License
