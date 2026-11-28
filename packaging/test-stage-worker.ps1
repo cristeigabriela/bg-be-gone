@@ -64,3 +64,6 @@ if ($failures.Count) {
     throw "$($failures.Count) staging check(s) failed"
 }
 Write-Host 'Every staging check passed.'
+# Enable-PyTorch.ps1 exits 1 on purpose above, and CI's PowerShell step exits
+# with the last native exit code; this script's result is the checks'.
+exit 0
