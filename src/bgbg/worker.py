@@ -35,6 +35,9 @@ Requests (one JSON object per line on stdin):
    "maskdir":D,"id":N}
   {"op":"seg_everything","points_per_side":int?,"id":N}
   {"op":"seg_point","points":[[x,y,label],...],"use_prev":bool,"id":N}
+  {"op":"seg_set_objects","objects":[{"id":k,"masks":[P,...]},...],"id":N}
+      # the objects after an edit, in order: one PNG each, or several to
+      # merge into one. Answers seg_objects with new lookup maps.
   {"op":"seg_extract","masks":[P,...]|"mask":P|"ids":[...],"input":P,"bg":BG,
    "blur":int,"output":P,"id":N}             # needs no model loaded
   {"op":"seg_cancel","id":N}                 # the same as cancel
@@ -1247,8 +1250,10 @@ def handle_recomposite(req):
 _cancel = threading.Event()
 # How often Segment everything's progress goes out, at most.
 _SEG_REPORT_S = 0.1
-# {session, image, input, rung, size, maskdir, objects, prev_low}; an unload
-# sets only session (and prev_low) to None.
+# {session, image, input, rung, size, maskdir, objects, prev_low, known}; an
+# unload sets only session (and prev_low) to None.
+# known: {mask PNG: seg.KnownObject} for this image, so an edit of the objects
+# reads only the PNGs it hasn't seen.
 _seg = None
 
 
@@ -1297,7 +1302,8 @@ def handle_seg_load(req):
     session, rung = pick.session, pick.rung
     prov = session.provider()
     _seg = {"session": session, "image": pil, "input": path, "rung": rung,
-            "size": pil.size, "maskdir": maskdir, "objects": [], "prev_low": None}
+            "size": pil.size, "maskdir": maskdir, "objects": [], "prev_low": None,
+            "known": {}}
     out({"type": "seg_ready", "rung": rung, "model": seg.MODELS[rung]["label"],
          "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
          "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": pick.mode,
@@ -1341,8 +1347,9 @@ def handle_seg_everything(req):
         out({"type": "seg_canceled", "id": rid})
         return
     try:
-        maps, objs = seg.save_objects(masks, _seg["size"], _seg["maskdir"], f"e{rid}",
-                                      cancel=_cancel, progress=reporter("layers"))
+        maps, objs, layers = seg.save_objects(
+            masks, _seg["size"], _seg["maskdir"], f"e{rid}",
+            cancel=_cancel, progress=reporter("layers"))
     except seg.SegCanceled:
         out({"type": "seg_canceled", "id": rid})
         return
@@ -1350,6 +1357,8 @@ def handle_seg_everything(req):
         out({"type": "seg_canceled", "id": rid})
         return
     _seg["objects"] = objs
+    _seg["known"] = {o["mask"]: seg.KnownObject(o, layer)
+                     for o, (_, layer) in zip(objs, layers)}
     out({"type": "seg_objects", "label_map": maps["label"],
          "general_map": maps["general"], "depth_map": maps["depth"],
          "count": len(objs), "objects": objs,
@@ -1374,6 +1383,20 @@ def handle_seg_point(req):
     bbox = seg.save_mask(mask, mp)
     out({"type": "seg_mask", "mask": mp, "score": round(score, 3),
          "bbox": bbox, "contour": seg.contour(mask), "id": rid})
+
+
+def handle_seg_set_objects(req):
+    """Take the window's objects after an edit, and send them back with new maps."""
+    rid = req.get("id")
+    if _seg is None:
+        _require_seg(rid)
+        return
+    entries = [(int(o["id"]), list(o["masks"])) for o in req.get("objects") or []]
+    maps, objs = seg.rebuild_objects(entries, _seg["size"], _seg["maskdir"], f"s{rid}",
+                                     _seg["known"])
+    _seg["objects"] = objs
+    out({"type": "seg_objects", "label_map": maps["label"], "general_map": maps["general"],
+         "depth_map": maps["depth"], "count": len(objs), "objects": objs, "id": rid})
 
 
 def handle_seg_extract(req):
@@ -1511,11 +1534,13 @@ _HANDLERS = {
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,
     "seg_point": handle_seg_point,
+    "seg_set_objects": handle_seg_set_objects,
     "seg_extract": handle_seg_extract,
     "unload": handle_unload,
     "engine_status": handle_engine_status,
 }
-_SEG_OPS = {"seg_load", "seg_everything", "seg_point", "seg_extract"}
+_SEG_OPS = {"seg_load", "seg_everything", "seg_point", "seg_set_objects",
+            "seg_extract"}
 _BG_OPS = {"single", "batch", "gif"}
 
 

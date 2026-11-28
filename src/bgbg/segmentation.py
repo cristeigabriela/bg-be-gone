@@ -1043,56 +1043,158 @@ def _save_idmap(arr, path):
     return path
 
 
-def save_objects(masks, size, out_dir, prefix, feather=0.8, cancel=None, progress=None):
-    """Write soft per-object mask PNGs + three lookup maps for hit-testing
-    (``masks`` is largest-first). Returns ``(maps, objects)`` where maps has:
+@dataclass(frozen=True)
+class Layer:
+    """One object's hard mask, kept as the part inside its box.
+
+    A 4K photo's full-size mask is 8 MB; most objects' boxes are far smaller,
+    so the worker can keep every object's to rebuild the lookup maps after an
+    edit without reading the PNGs back.
+    """
+
+    x: int
+    y: int
+    crop: np.ndarray          # bool, the object's box
+
+    @classmethod
+    def of(cls, mask):
+        rows = np.flatnonzero(mask.any(axis=1))
+        cols = np.flatnonzero(mask.any(axis=0))
+        if rows.size == 0:
+            return cls(0, 0, np.zeros((0, 0), bool))
+        y0, y1, x0, x1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+        return cls(int(x0), int(y0), np.ascontiguousarray(mask[y0:y1, x0:x1]))
+
+    @property
+    def bbox(self):
+        h, w = self.crop.shape
+        return [self.x, self.y, w, h]
+
+    @property
+    def area(self):
+        return int(np.count_nonzero(self.crop))
+
+    def paint(self, canvas, value):
+        """Set `canvas` to `value` wherever the object is."""
+        h, w = self.crop.shape
+        canvas[self.y:self.y + h, self.x:self.x + w][self.crop] = value
+
+
+def _object_record(oid, mask, layer, path):
+    """What the window gets for one object: its colour, box, area, outline and PNG."""
+    ys, xs = np.nonzero(layer.crop)
+    cx, cy = layer.x + float(xs.mean()), layer.y + float(ys.mean())
+    return {"id": oid, "color": "#%02x%02x%02x" % _obj_color(cx, cy),
+            "bbox": layer.bbox, "area": int(xs.size), "mask": path,
+            "contour": contour(mask)}
+
+
+def write_maps(layers, size, out_dir, prefix):
+    """Write the three lookup maps for hit-testing objects.
+
+    `layers` is [(id, Layer)]. The maps:
       - ``label``   : the most *specific* object per pixel (smallest on top)
       - ``general`` : the most *general* object per pixel (largest on top)
       - ``depth``   : how many objects overlap each pixel (an ``L`` PNG)
-    ids are encoded ``R + G*256`` (0 = background).
-
-    Each object takes ~0.4 s at 4K (its PNG and outline), so ``progress(done,
-    total)`` is called after each one and ``cancel`` (a threading.Event) is
-    checked before each; a set cancel raises SegCanceled."""
+    ids are encoded ``R + G*256`` (0 = background). Returns their paths.
+    """
     W, H = size
-    os.makedirs(out_dir, exist_ok=True)
-    label = np.zeros((H, W), np.uint16)      # specific: smallest painted last
-    general = np.zeros((H, W), np.uint16)    # general: largest painted last
+    label = np.zeros((H, W), np.uint16)
+    general = np.zeros((H, W), np.uint16)
     depth = np.zeros((H, W), np.uint16)
-    objs = []
-    for idx, mask in enumerate(masks):
-        if cancel is not None and cancel.is_set():
-            raise SegCanceled("building layers")
-        if progress and idx:
-            progress(idx, len(masks))
-        oid = idx + 1
-        label[mask] = oid
-        depth += mask
-        ys, xs = np.where(mask)
-        if xs.size == 0:
-            continue
-        cx, cy = float(xs.mean()), float(ys.mean())
-        mp = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
-        _save_soft(mask, mp, feather)
-        x, y, w, h = _bbox(mask)
-        objs.append({"id": oid, "color": "#%02x%02x%02x" % _obj_color(cx, cy),
-                     "bbox": [x, y, w, h], "area": int(xs.size), "mask": mp,
-                     "contour": contour(mask)})
-    # The lookup maps take a while too: check once more, and count the run as
-    # done only once they are written.
-    if cancel is not None and cancel.is_set():
-        raise SegCanceled("building layers")
-    for idx in range(len(masks) - 1, -1, -1):   # largest painted last -> on top
-        general[masks[idx]] = idx + 1
+    by_area = sorted(layers, key=lambda entry: entry[1].area, reverse=True)
+    for oid, layer in by_area:                # smallest painted last -> on top
+        layer.paint(label, oid)
+        h, w = layer.crop.shape
+        depth[layer.y:layer.y + h, layer.x:layer.x + w] += layer.crop
+    for oid, layer in reversed(by_area):      # largest painted last -> on top
+        layer.paint(general, oid)
     maps = {
         "label": _save_idmap(label, os.path.join(out_dir, f"{prefix}_labelmap.png")),
         "general": _save_idmap(general, os.path.join(out_dir, f"{prefix}_general.png")),
         "depth": os.path.join(out_dir, f"{prefix}_depth.png"),
     }
     Image.fromarray(np.minimum(depth, 255).astype(np.uint8), "L").save(maps["depth"])
+    return maps
+
+
+def save_objects(masks, size, out_dir, prefix, feather=0.8, cancel=None, progress=None):
+    """Write soft per-object mask PNGs + the lookup maps (write_maps) for
+    hit-testing (``masks`` is largest-first). Returns ``(maps, objects,
+    layers)``; layers is [(id, Layer)], for later edits.
+
+    Each object takes ~0.4 s at 4K (its PNG and outline), so ``progress(done,
+    total)`` is called after each one and ``cancel`` (a threading.Event) is
+    checked before each; a set cancel raises SegCanceled."""
+    os.makedirs(out_dir, exist_ok=True)
+    objs, layers = [], []
+    for idx, mask in enumerate(masks):
+        if cancel is not None and cancel.is_set():
+            raise SegCanceled("building layers")
+        if progress and idx:
+            progress(idx, len(masks))
+        oid = idx + 1
+        layer = Layer.of(mask)
+        if layer.area == 0:
+            continue
+        mp = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
+        _save_soft(mask, mp, feather)
+        objs.append(_object_record(oid, mask, layer, mp))
+        layers.append((oid, layer))
+    # The lookup maps take a while too: check once more, and count the run as
+    # done only once they are written.
+    if cancel is not None and cancel.is_set():
+        raise SegCanceled("building layers")
+    maps = write_maps(layers, size, out_dir, prefix)
     if progress and masks:
         progress(len(masks), len(masks))
-    return maps, objs
+    return maps, objs, layers
+
+
+@dataclass(frozen=True)
+class KnownObject:
+    """An object mask PNG already read: what the window got for it, and its Layer."""
+
+    record: dict
+    layer: Layer
+
+
+def rebuild_objects(entries, size, out_dir, prefix, known):
+    """Objects after an edit (a refined, merged or removed object), with new maps.
+
+    Args:
+        entries: [(id, [mask PNG, ...])] in the window's order. One PNG is
+            the object as it is; several are merged into one new PNG.
+        size: the image's (W, H).
+        out_dir, prefix: where merged PNGs and the maps go, and their names.
+        known: {PNG path: KnownObject}, read and extended, so an object
+            already seen costs no PNG read or outline.
+
+    Returns:
+        (maps, objects), as save_objects gives them; an object whose mask is empty is left out.
+    """
+    objs, layers = [], []
+    for oid, paths in entries:
+        if len(paths) == 1 and paths[0] in known:
+            seen = known[paths[0]]
+            objs.append({**seen.record, "id": oid})
+            layers.append((oid, seen.layer))
+            continue
+        alpha = load_union(paths)
+        if len(paths) == 1:
+            path = paths[0]
+        else:
+            path = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
+            Image.fromarray(alpha, "L").save(path)
+        mask = alpha >= 128
+        layer = Layer.of(mask)
+        if layer.area == 0:
+            continue
+        record = _object_record(oid, mask, layer, path)
+        known[path] = KnownObject(record, layer)
+        objs.append(record)
+        layers.append((oid, layer))
+    return write_maps(layers, size, out_dir, prefix), objs
 
 
 def save_mask(mask, path, feather=0.8):
