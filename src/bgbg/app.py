@@ -2264,11 +2264,13 @@ class Window(Adw.ApplicationWindow):
     def _on_seg_everything(self):
         if self.seg_busy or self._has_job(Job.OPEN):
             return
+        # A re-run starts clean, as after Clear, so the old objects never
+        # look like the new run's. A cancelled re-run leaves the page empty.
+        if self.seg_objects:
+            self._seg_forget_overlays()
         self._ensure_seg_loaded(self._do_seg_everything)
 
     def _do_seg_everything(self):
-        # The objects already found stay up until the new ones replace them,
-        # so a cancelled re-run costs nothing.
         self._seg_set_busy(True, cancel=True)
         self.seg_panel.view.set_scanning(True)
         self.seg_status.set_text("Finding objects…")

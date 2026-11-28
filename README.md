@@ -138,7 +138,7 @@ Choose an input folder (or drop one on the page) and an output folder. Its image
 
 Open an image, then pick a mode with the toggle under the buttons.
 
-- **Everything:** click **Segment everything**. It finds the objects and shows them as tinted layers. Click the ones to keep, and the rest dim.
+- **Everything:** click **Segment everything**. It finds the objects and shows them as tinted layers. Click the ones to keep, and the rest dim. Running it again starts over, as **Clear** does.
 - **Click to select:** click an object to select it, and refine it with more clicks. Ctrl-click or right-click removes.
 - **Hovering** highlights a whole object. Keep hovering to focus the part under the cursor; **Focus speed** sets how long that takes.
 - **Save selection** exports what you picked, with the same background options as Single.
