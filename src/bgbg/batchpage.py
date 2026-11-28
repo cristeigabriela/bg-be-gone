@@ -23,7 +23,7 @@ import formats
 import offmain
 from gallery import (Conversion, Editing, Gallery, Selection, Thumbnails, TileState,
                      WorkerQueue)
-from widgets import action_bar, pill_button, primary_button
+from widgets import AspectBin, action_bar, pill_button, primary_button
 
 _log = logging.getLogger("bgbg")
 
@@ -39,6 +39,9 @@ _PATTERN_HINT = ("<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> i
 _MAX_LISTED = 15
 # The Output card's width: room for [PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
+# The preview's shape, the art's 720x480, and the narrowest it asks to be: it
+# takes the card's width, so it never widens the card itself.
+_PREVIEW_RATIO, _PREVIEW_MIN_WIDTH = 1.5, 120
 
 
 class BatchHost(Protocol):
@@ -525,7 +528,10 @@ class BatchPage:
         self._preview_picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
         self._preview_picture.set_tooltip_text(
             "What a batch writes, on a sample picture: only the background changes")
-        frame = Gtk.AspectFrame(ratio=1.5, obey_child=False, child=self._preview_picture)
+        # The art's 3:2 at the card's width, whatever rows sit below it: when
+        # the window is short, the card scrolls instead of the picture shrinking.
+        frame = AspectBin(self._preview_picture, ratio=_PREVIEW_RATIO,
+                          min_width=_PREVIEW_MIN_WIDTH, natural_width=_PREVIEW_MIN_WIDTH)
         frame.add_css_class("batch-preview")
         frame.set_overflow(Gtk.Overflow.HIDDEN)
         card.append(frame)

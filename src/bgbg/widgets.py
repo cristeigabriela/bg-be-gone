@@ -1,9 +1,45 @@
-"""The buttons and action row every page shares, so the pages look alike.
+"""The widgets the pages share, so the pages look and lay out alike.
 
-Each page builds its own with these, wherever its module lives. Their look
-is in app.py's CSS (`.pill`, `.action-bar`).
+Each page builds its own with these, wherever its module lives. The
+buttons' look is in app.py's CSS (`.pill`, `.action-bar`).
 """
 from gi.repository import Adw, Gtk
+
+
+class AspectBin(Gtk.Widget):
+    """Lays its child out at one shape: as tall as its width over `ratio`.
+
+    It asks for that height at whatever width it gets, so its parent can't
+    make it shorter. Gtk.AspectFrame doesn't ask: a grid row in one is only
+    as tall as its picture's natural height, and a box short of room shrinks
+    it to fit, so its size would follow whatever else shares the box.
+    """
+
+    def __init__(self, child, *, ratio, min_width, natural_width):
+        super().__init__()
+        self.child = child
+        self._ratio = ratio
+        self._widths = (min_width, natural_width)
+        child.set_parent(self)
+
+    def do_get_request_mode(self):
+        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
+
+    def do_measure(self, orientation, for_size):
+        if orientation == Gtk.Orientation.HORIZONTAL:
+            return self._widths[0], self._widths[1], -1, -1
+        width = for_size if for_size >= 0 else self._widths[1]
+        height = round(width / self._ratio)
+        return height, height, -1, -1
+
+    def do_size_allocate(self, width, height, baseline):
+        self.child.allocate(width, height, baseline, None)
+
+    def do_dispose(self):
+        if self.child is not None:
+            self.child.unparent()
+            self.child = None
+        Gtk.Widget.do_dispose(self)
 
 
 def primary_button(label, icon=None):
