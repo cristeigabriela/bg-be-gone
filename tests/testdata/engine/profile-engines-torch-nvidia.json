@@ -1,0 +1,1 @@
+{"engines": ["torch", "ort"], "variant": "cuda", "torch": {"vendor": "nvidia", "cuda": "13.2"}}

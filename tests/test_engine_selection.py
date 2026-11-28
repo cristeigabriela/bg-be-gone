@@ -32,11 +32,16 @@ def layers(tmp_path):
 @pytest.mark.parametrize(
     "profile, expected",
     [
-        # What a ROCm install will write: the variant and gfx keys are not the engine's business.
+        # What installers write: the engines put in. The variant and the
+        # torch details are not the engine's business.
+        ("profile-engines-torch-amd.json", Engine.TORCH),
+        ("profile-engines-torch-nvidia.json", Engine.TORCH),
+        ("profile-engines-ort.json", Engine.ORT),
+        # What installs from before the list wrote: the one engine.
         ("profile-torch.json", Engine.TORCH),
         ("profile-ort.json", Engine.ORT),
     ],
-    ids=["torch", "ort"],
+    ids=["torch on amd", "torch on nvidia", "ort only", "old shape: torch", "old shape: ort"],
 )
 def test_the_profile_picks_the_engine_when_nothing_else_does(layers, profile, expected):
     choice = layers(profile=profile)
@@ -75,8 +80,17 @@ def test_without_an_engine_anywhere_it_is_onnx_runtime(layers, profile):
         ("profile-unknown.json", UnknownEngineError),
         # An engine that isn't a string.
         ("profile-number.json", UnknownEngineError),
+        # A list of engines with one this build doesn't know.
+        ("profile-engines-unknown.json", UnknownEngineError),
+        # A list with nothing installed.
+        ("profile-engines-empty.json", UnknownEngineError),
+        # "auto" is a preference, not an engine an installer puts in.
+        ("profile-engines-auto.json", UnknownEngineError),
+        # The list's key holding one string.
+        ("profile-engines-string.json", UnknownEngineError),
     ],
-    ids=["not json", "not an object", "not utf-8", "unknown engine", "engine not a string"],
+    ids=["not json", "not an object", "not utf-8", "unknown engine", "engine not a string",
+         "unknown engine in the list", "empty list", "auto in the list", "list not a list"],
 )
 def test_a_broken_profile_means_onnx_runtime_and_is_reported(layers, profile, problem):
     choice = layers(profile=profile)
