@@ -124,6 +124,21 @@ def _ease_out_back(p):
     return 1.0 + (c + 1.0) * p ** 3 + c * p ** 2
 
 
+def _append_union(snapshot, textures, rect):
+    """Draw mask `textures` as one: each pixel at its lightest among them.
+
+    A mask PNG is opaque, black outside its object, so drawn one over another
+    the last one's black hid the rest; LIGHTEN blends keep every object.
+    """
+    for _ in textures[1:]:
+        snapshot.push_blend(Gsk.BlendMode.LIGHTEN)
+    snapshot.append_texture(textures[0], rect)
+    for tex in textures[1:]:
+        snapshot.pop()                   # the blend's bottom: everything so far
+        snapshot.append_texture(tex, rect)
+        snapshot.pop()                   # its top: the next mask
+
+
 def transform_pixbuf(pb, transform):
     """`pb` with an ImageView.transform() baked in: flip horizontal, flip
     vertical, then rotate clockwise. Safe off the UI thread."""
@@ -1221,8 +1236,7 @@ class ImageView(Gtk.Widget):
         # 2. dim everything outside the selection so kept objects stand out.
         if self._seg_masks and sel:
             snapshot.push_mask(Gsk.MaskMode.INVERTED_LUMINANCE)
-            for oid in sel:
-                snapshot.append_texture(self._seg_masks[oid], rect)
+            _append_union(snapshot, [self._seg_masks[oid] for oid in sel], rect)
             snapshot.pop()
             snapshot.push_opacity(0.55)
             snapshot.append_color(self._dim, rect)
