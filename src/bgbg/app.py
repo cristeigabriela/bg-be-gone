@@ -43,7 +43,7 @@ from modelinfo import Device, Pick  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
 import offmain  # noqa: E402
 import settings  # noqa: E402
-from batchpage import BatchPage, Cancel  # noqa: E402
+from batchpage import BatchPage, Cancel, Matting  # noqa: E402
 from widgets import action_bar, pill_button, primary_button, save_button  # noqa: E402
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
@@ -1781,7 +1781,20 @@ class Window(Adw.ApplicationWindow):
         self.seg_grp = grp
         # Mode lives on the page as a segmented control (see _build_segment).
 
-        # Focus speed (visible): how long to hover before drilling to the part.
+        # The model and detail first, as on Single: they decide what a run
+        # finds; focus speed only how hovering picks among it. The device
+        # shows once, in the sidebar footer.
+        self.seg_model_row, _ = model_picker("Model", [(None, [SEG_AUTO])],
+                                             self._describe_seg_model)
+        self.seg_model_row.connect("notify::selected", self._on_seg_model_changed)
+        grp.add(self.seg_model_row)
+
+        self.seg_detail_row = Adw.ComboRow(
+            title="Detail", model=Gtk.StringList.new([d[0] for d in SEG_DETAIL]))
+        self.seg_detail_row.set_subtitle("Finer finds more, but is slower")
+        grp.add(self.seg_detail_row)
+
+        # How long to hover before drilling to the part.
         self.seg_focus_row = Adw.ComboRow(
             title="Focus speed",
             model=Gtk.StringList.new([f[0] for f in SEG_FOCUS]))
@@ -1789,22 +1802,6 @@ class Window(Adw.ApplicationWindow):
         self.seg_focus_row.set_selected(1)     # Normal
         self.seg_focus_row.connect("notify::selected", self._on_seg_focus_changed)
         grp.add(self.seg_focus_row)
-
-        # Advanced (collapsed by default): model override + detail.
-        # (Device is shown once, in the sidebar footer — not duplicated here.)
-        self.seg_adv = Adw.ExpanderRow(title="Advanced",
-                                       subtitle="Model and detail")
-        self.seg_model_row, _ = model_picker("Model", [(None, [SEG_AUTO])],
-                                             self._describe_seg_model)
-        self.seg_model_row.connect("notify::selected", self._on_seg_model_changed)
-        self.seg_adv.add_row(self.seg_model_row)
-
-        self.seg_detail_row = Adw.ComboRow(
-            title="Detail", model=Gtk.StringList.new([d[0] for d in SEG_DETAIL]))
-        self.seg_detail_row.set_subtitle("Finer finds more, but is slower")
-        self.seg_detail_row.connect("notify::selected", lambda *_: None)
-        self.seg_adv.add_row(self.seg_detail_row)
-        grp.add(self.seg_adv)
         grp.set_visible(False)
         self._refresh_seg_subtitles()
         return grp
@@ -1839,7 +1836,7 @@ class Window(Adw.ApplicationWindow):
         return info.short, info.name, modelinfo.entry_subtitle(info, selection.Engine.ORT)
 
     def _seg_model_name(self):
-        """The model Segment uses, for the footer and the Advanced row."""
+        """The model Segment uses, for the footer and the Model row."""
         loaded = self._seg_in_use
         if loaded is not None:
             fallback = " (fallback)" if loaded.get("mode") == Pick.FALLBACK.value else ""
@@ -1869,20 +1866,12 @@ class Window(Adw.ApplicationWindow):
                 pick, modelinfo.SEG_MODELS.get(loaded["rung"]), selection.Engine.ORT,
                 why=_seg_reason(loaded), name=loaded.get("model"),
                 device=Device.GPU if loaded.get("gpu") else Device.CPU)
-            label = self._seg_model_name() + (" (Auto)" if pick is Pick.AUTO else "")
-            adv = "Model: " + modelinfo.model_summary(
-                label, modelinfo.SEG_MODELS.get(loaded["rung"]), selection.Engine.ORT,
-                device=Device.GPU if loaded.get("gpu") else Device.CPU)
         elif choice == SEG_AUTO:
             text = "Auto · picks by free VRAM when you segment"
-            adv = "Model: Auto"
         else:
             text = modelinfo.row_subtitle(Pick.MANUAL, modelinfo.SEG_MODELS.get(choice),
                                           selection.Engine.ORT)
-            adv = "Model: " + modelinfo.model_summary(
-                self._seg_model_name(), modelinfo.SEG_MODELS.get(choice), selection.Engine.ORT)
         self.seg_model_row.set_subtitle(text)
-        self.seg_adv.set_subtitle(adv)
 
     def _seg_detail(self):
         return SEG_DETAIL[self.seg_detail_row.get_selected()][1] or None
@@ -1983,8 +1972,6 @@ class Window(Adw.ApplicationWindow):
         seg = self.stack.get_visible_child_name() == "segment"
         self.model_grp.set_visible(not seg)
         self.seg_grp.set_visible(seg and self._seg_available)
-        # Batch's Output card has its own alpha matting: Single's doesn't apply.
-        self.alpha_row.set_visible(self.stack.get_visible_child_name() != "batch")
 
     def _accel_save(self):
         p = self.stack.get_visible_child_name()
@@ -2277,11 +2264,13 @@ class Window(Adw.ApplicationWindow):
     def _on_seg_everything(self):
         if self.seg_busy or self._has_job(Job.OPEN):
             return
+        # A re-run starts clean, as after Clear, so the old objects never
+        # look like the new run's. A cancelled re-run leaves the page empty.
+        if self.seg_objects:
+            self._seg_forget_overlays()
         self._ensure_seg_loaded(self._do_seg_everything)
 
     def _do_seg_everything(self):
-        # The objects already found stay up until the new ones replace them,
-        # so a cancelled re-run costs nothing.
         self._seg_set_busy(True, cancel=True)
         self.seg_panel.view.set_scanning(True)
         self.seg_status.set_text("Finding objects…")
@@ -2536,7 +2525,8 @@ class Window(Adw.ApplicationWindow):
         self.seg_loaded_for = None  # force re-encode with the new model
         self._seg_in_use = None
         self._refresh_seg_subtitles()
-        self.seg_adv.set_subtitle(self.seg_adv.get_subtitle() + " · loads on next segment")
+        self.seg_model_row.set_subtitle(
+            self.seg_model_row.get_subtitle() + " · loads on next segment")
         self._update_footer()
 
     def _on_seg_focus_changed(self, *_):
@@ -2612,6 +2602,9 @@ class Window(Adw.ApplicationWindow):
 
     def batch_model(self):
         return self._bg_model_key()
+
+    def batch_matting(self):
+        return Matting.ON if self.alpha_row.get_active() else Matting.OFF
 
     def worker_is_up(self):
         return self._worker_state is WorkerState.UP

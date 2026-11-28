@@ -19,6 +19,7 @@ from typing import Callable, Optional
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
 import formats
+from widgets import AspectBin
 
 
 class Selection(enum.Enum):
@@ -307,38 +308,15 @@ def _remove_quietly(path):
         pass
 
 
-class _Square(Gtk.Widget):
-    """Lays its child out as a square as wide as the grid's column.
+# A tile's narrowest and natural side, in pixels: the grid fits as many
+# columns as these allow, and stretches them to fill its width.
+_TILE_MIN_SIDE, _TILE_NATURAL_SIDE = 130, 168
 
-    The grid gives each row the height its cells ask for at the column's
-    width. Gtk.AspectFrame doesn't answer that question, so in one each row
-    is only as tall as its pictures' natural height.
-    """
 
-    MIN_SIDE, NATURAL_SIDE = 130, 168
-
-    def __init__(self, child):
-        super().__init__()
-        self.child = child
-        child.set_parent(self)
-
-    def do_get_request_mode(self):
-        return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
-
-    def do_measure(self, orientation, for_size):
-        if orientation == Gtk.Orientation.HORIZONTAL:
-            return self.MIN_SIDE, self.NATURAL_SIDE, -1, -1
-        side = for_size if for_size >= 0 else self.NATURAL_SIDE
-        return side, side, -1, -1
-
-    def do_size_allocate(self, width, height, baseline):
-        self.child.allocate(width, height, baseline, None)
-
-    def do_dispose(self):
-        if self.child is not None:
-            self.child.unparent()
-            self.child = None
-        Gtk.Widget.do_dispose(self)
+def _square(child):
+    """A grid cell: a square as wide as the grid's column."""
+    return AspectBin(child, ratio=1.0, min_width=_TILE_MIN_SIDE,
+                     natural_width=_TILE_NATURAL_SIDE)
 
 
 class _Tile(Gtk.Overlay):
@@ -674,7 +652,7 @@ class Gallery:
 
     # ---- the grid ----
     def _setup(self, _factory, list_item):
-        list_item.set_child(_Square(_Tile(self)))
+        list_item.set_child(_square(_Tile(self)))
 
     def _bind(self, _factory, list_item):
         # A cell is a tile, or the one "+" tile: swapped here when the grid
@@ -683,7 +661,7 @@ class Gallery:
         kind = _MoreTile if isinstance(item, MoreItem) else _Tile
         cell = list_item.get_child()
         if not isinstance(cell.child, kind):
-            cell = _Square(kind(self))
+            cell = _square(kind(self))
             list_item.set_child(cell)
         cell.child.bind(item)
 
