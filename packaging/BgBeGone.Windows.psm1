@@ -881,6 +881,40 @@ function Complete-Worker {
     Write-Inventory $WorkerDir
 }
 
+function Copy-InventoriedTree {
+    <#
+    .SYNOPSIS
+      Copy only what $Source's inventory lists into $Dest, a new folder, so
+      the copy's own inventory never takes in a file bg-be-gone didn't write.
+
+    .DESCRIPTION
+      A file someone added to $Source stays there alone, and Switch-OwnedFolder
+      reports it once $Source is swapped out. The checks are Remove-Inventory's:
+      every listed path is inside $Source, with no reparse point on the way.
+    #>
+    param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Dest)
+    $from = [IO.Path]::GetFullPath($Source).TrimEnd('\')
+    if (-not (Test-Inventory $from)) { throw "$from has no $($script:InventoryName); bg-be-gone can't tell which of its files are its own" }
+    if (Test-Path -LiteralPath $Dest) { throw "$Dest already exists" }
+    $to = [IO.Path]::GetFullPath($Dest).TrimEnd('\')
+    $cache = @{}
+    [void][IO.Directory]::CreateDirectory($to)
+    foreach ($rel in Read-Inventory $from) {
+        if ([IO.Path]::IsPathRooted($rel) -or ($rel -split '[\\/]') -contains '..') {
+            throw "$from's inventory lists '$rel', which is not a path inside the folder"
+        }
+        $src = [IO.Path]::Combine($from, $rel)
+        Assert-NoReparseBelow -Root $from -Path ([IO.Path]::GetDirectoryName($src.TrimEnd('\'))) -Cache $cache
+        $dst = [IO.Path]::Combine($to, $rel)
+        if ($rel.EndsWith('\')) {
+            [void][IO.Directory]::CreateDirectory($dst)
+        } elseif ([IO.File]::Exists($src)) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+            [IO.File]::Copy($src, $dst)
+        }
+    }
+}
+
 function Switch-OwnedFolder {
     <#
     .SYNOPSIS
@@ -1310,7 +1344,7 @@ Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName
     Remove-Inventory, Assert-InstallIdle, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
     Get-WorkerPython, New-WorkerPython,
     Install-LockedPackage, New-WorkerStartInfo, Invoke-WorkerPython, Test-Worker,
-    ConvertTo-WorkerProfile, Write-WorkerRecord, Complete-Worker, Switch-OwnedFolder,
+    ConvertTo-WorkerProfile, Write-WorkerRecord, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,
     Get-GpuAdapter, Select-MainAdapter, Get-NvidiaGpuInfo, ConvertFrom-NvidiaSmi, Read-LockHeader,
     Get-PyTorchBuild, Find-PyTorchBuild, Format-DownloadSize,
     Get-LaunchCommand, Install-LaunchModule,

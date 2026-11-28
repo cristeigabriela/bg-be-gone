@@ -86,12 +86,11 @@ function Enable-PyTorch {
     }
 
     $staged = New-UniqueName $WorkerDir '.new'
-    Write-Host "==> Copying the worker to $staged"
-    # robocopy exit codes below 8 mean success; 8 and up mean some files failed.
-    & { $ErrorActionPreference = 'Continue'; robocopy $WorkerDir $staged /E /NFL /NDL /NJH /NJS /NP | Out-Null }
-    if ($LASTEXITCODE -ge 8) { throw "Copying the worker failed (robocopy $LASTEXITCODE)" }
-
     try {
+        # Inside the try, so a copy that fails halfway (a full disk) goes too.
+        Write-Host "==> Copying the worker to $staged"
+        Copy-InventoriedTree -Source $WorkerDir -Dest $staged
+
         Write-Host "==> Downloading PyTorch ($size from $source)"
         Install-LockedPackage -WorkerDir $staged -Lock $build.Lock -IndexUrl $build.IndexUrl
 
@@ -110,7 +109,11 @@ function Enable-PyTorch {
     } catch {
         # The staging folder is this run's own, so it goes whole.
         # Tolerated, but said: a leftover must not hide the error that brought us here.
-        try { Remove-Item -LiteralPath $staged -Recurse -Force } catch { Write-Warning "Could not remove $($staged): $_" }
+        try {
+            if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
+        } catch {
+            Write-Warning "Could not remove $($staged): $_"
+        }
         throw
     }
 
