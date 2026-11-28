@@ -3,7 +3,9 @@
 The real models are hundreds of MB; the stand-in answers each grid point with
 logits that cover one of two boxes, which is all `everything` needs.
 """
+import gc
 import threading
+import weakref
 
 import numpy as np
 import pytest
@@ -119,3 +121,32 @@ def test_a_cancel_during_the_last_object_writes_no_maps(tmp_path):
     with pytest.raises(seg.SegCanceled):
         seg.save_objects(masks, SIZE, str(tmp_path), "e1", cancel=cancel, progress=progress)
     assert not (tmp_path / "e1_labelmap.png").exists(), "no lookup map is written after a cancel"
+
+
+class Batch(np.ndarray):
+    """A decode's output that a weak reference can follow (plain arrays can't)."""
+
+
+def test_a_kept_candidate_doesnt_keep_its_whole_batch_alive(monkeypatch):
+    """One survivor per 64-point batch held 16 batches, 768 MiB, on SAM 2.1."""
+    session = BoxesSession()
+    outputs = []
+    decode = session.backend.decode
+
+    def decode_and_watch(coords, labels, prior=None):
+        logits, scores = decode(coords, labels, prior)
+        logits = logits.view(Batch)
+        outputs.append(weakref.ref(logits))
+        return logits, scores
+    session.backend.decode = decode_and_watch
+    alive = []
+    real_nms = seg._nms
+
+    def nms(records, **kwargs):
+        gc.collect()
+        alive.append(sum(ref() is not None for ref in outputs))
+        return real_nms(records, **kwargs)
+    monkeypatch.setattr(seg, "_nms", nms)
+    session.everything(points_per_side=4)
+    # The loop's last variables may still hold its final batch; never more.
+    assert alive[0] <= 1, "the candidates kept their own crops, not their batches (16 of them)"

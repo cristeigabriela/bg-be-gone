@@ -1022,7 +1022,9 @@ class SamSession:
                         low = crop > 0.0
                         # The low-res area, in full-size pixels.
                         if np.count_nonzero(low) * (W * H) / low.size >= min_area:
-                            records.append((score, low, crop))
+                            # A copy: a view would keep the batch's whole output
+                            # (48 MiB of SAM 2.1's 64) alive until the end.
+                            records.append((score, low, crop.copy()))
                 if progress:
                     progress(min(i + step, total), total)
         finally:
