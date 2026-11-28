@@ -132,7 +132,7 @@ Choose an input folder (or drop one on the page) and an output folder. Its image
 - **Name pattern:** `{name}` is the original file name, and `{n}` the file's number. Beside it, the first image's result name shows as you type.
 - **Nothing is ever overwritten.** If a name is taken, the result gets ` (2)`, ` (3)` and so on. That holds even when the output folder is the input folder.
 - **A bad file doesn't stop the run.** Each tile shows how its image went, and a finished one flips to show its result. The summary lists what failed or was skipped, and why.
-- **Animated GIFs and WebPs** are skipped; open them on the Single page.
+- **Animations** (GIF, WebP and animated PNG) keep every frame, as on the Single page. Each comes out in its own format; the Format choice is for stills. A running tile counts its frames.
 
 ### Segment: pick objects
 

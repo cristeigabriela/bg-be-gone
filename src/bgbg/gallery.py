@@ -37,7 +37,6 @@ class TileState(enum.Enum):
     WORKING = "working"
     DONE = "done"
     FAILED = "failed"
-    SKIPPED = "skipped"      # the worker left it out (an animation it found)
 
 
 class Face(enum.Enum):
@@ -77,19 +76,14 @@ class GalleryItem(GObject.Object):
         self.path = path
         self.name = os.path.basename(path)
         self.animation = animation
-        # Batch runs stills only, so an animation is never in a run.
-        self.selection = Selection.KEPT if animation is formats.Animation.STILL \
-            else Selection.LEFT_OUT
+        self.selection = Selection.KEPT
         self.state = TileState.IDLE
-        self.message = None          # FAILED, SKIPPED: why
+        self.frame = None            # WORKING on an animation: (frame, of frames)
+        self.message = None          # FAILED: why
         self.output = None           # DONE: the file written
         self.result_thumb = None     # DONE: the worker's small PNG of the result
         self.face = Face.SOURCE
         self.broken = set()          # the faces neither GdkPixbuf nor the worker could read
-
-    @property
-    def selectable(self):
-        return self.animation is formats.Animation.STILL
 
     def picture_path(self, face):
         """The file a face's thumbnail is decoded from, or None (no result yet)."""
@@ -351,7 +345,7 @@ class _Tile(Gtk.Overlay):
         self._name.set_can_target(False)
         self.add_overlay(self._name)
 
-        self._badge = Gtk.Label(label="Single only")
+        self._badge = Gtk.Label(label="Animated")
         self._badge.add_css_class("tile-badge")
         self._badge.set_halign(Gtk.Align.START)
         self._badge.set_valign(Gtk.Align.END)
@@ -368,8 +362,13 @@ class _Tile(Gtk.Overlay):
         self._state_icon.set_pixel_size(16)
         self._spinner = Adw.Spinner()
         self._spinner.set_size_request(16, 16)
+        # An animation's frame count while it runs, beside the spinner.
+        self._frame = Gtk.Label()
+        self._frame.add_css_class("caption")
+        self._frame.add_css_class("numeric")
         self._state.append(self._state_icon)
         self._state.append(self._spinner)
+        self._state.append(self._frame)
         self.add_overlay(self._state)
 
         self._check = Gtk.CheckButton()
@@ -441,11 +440,10 @@ class _Tile(Gtk.Overlay):
         for cls, on in (("kept", kept), ("left-out", not kept)):
             (self.add_css_class if on else self.remove_css_class)(cls)
         self._check.set_active(kept)
-        self._check.set_visible(item.selectable)
         self._check.set_sensitive(self._gallery.editing is Editing.OPEN)
-        self._badge.set_visible(not item.selectable)
-        # Single animates by the file's name: an animated .png opens as a still there.
-        self._badge.set_text("Single only" if formats.can_animate(item.path) else "Animated")
+        # Its frame count says so while it runs, in the same corner row.
+        counting = item.state is TileState.WORKING and item.frame is not None
+        self._badge.set_visible(item.animation is formats.Animation.ANIMATED and not counting)
         self._name.set_text(item.name)
 
         face = item.face if item.state is TileState.DONE else Face.SOURCE
@@ -471,6 +469,10 @@ class _Tile(Gtk.Overlay):
         if icon is not None:
             self._state_icon.set_from_icon_name(icon)
         self._spinner.set_visible(working)
+        frame = item.frame if working else None
+        self._frame.set_visible(frame is not None)
+        if frame is not None:
+            self._frame.set_text("frame %d / %d" % frame)
         for state in TileState:
             self._state.remove_css_class(state.value)
         self._state.add_css_class(item.state.value)
@@ -492,26 +494,23 @@ _STATE_ICONS = {
     TileState.QUEUED: "content-loading-symbolic",
     TileState.DONE: "object-select-symbolic",
     TileState.FAILED: "dialog-warning-symbolic",
-    TileState.SKIPPED: "action-unavailable-symbolic",
 }
 
 
 def _tooltip(item):
     """The file's name, then what happened to it, in words."""
-    if not item.selectable:
-        if formats.can_animate(item.path):
-            return "%s\nAnimated: open it on the Single page, which keeps every frame." % item.name
-        return "%s\nAnimated: a batch would keep only its first frame." % item.name
     lines = [item.name]
+    if item.animation is formats.Animation.ANIMATED:
+        lines.append("Animated: every frame is processed")
     if item.state is TileState.QUEUED:
         lines.append("Waiting its turn")
     elif item.state is TileState.WORKING:
-        lines.append("Removing the background…")
+        lines.append("Removing the background…" if item.frame is None
+                     else "Removing the background: frame %d of %d" % item.frame)
     elif item.state is TileState.DONE:
         lines.append("Done: " + os.path.basename(item.output or ""))
-    elif item.state in (TileState.FAILED, TileState.SKIPPED):
-        lines.append(("Failed: " if item.state is TileState.FAILED else "Skipped: ")
-                     + (item.message or ""))
+    elif item.state is TileState.FAILED:
+        lines.append("Failed: " + (item.message or ""))
     elif item.selection is Selection.LEFT_OUT:
         lines.append("Left out of the next run")
     return "\n".join(lines)
@@ -617,7 +616,7 @@ class Gallery:
             item.changed()
 
     def set_selection(self, item, selection):
-        if self.editing is Editing.LOCKED or not item.selectable or item.selection is selection:
+        if self.editing is Editing.LOCKED or item.selection is selection:
             return
         item.selection = selection
         item.changed()
@@ -628,16 +627,13 @@ class Gallery:
         if self.editing is Editing.LOCKED:
             return
         for item in self.items:
-            if item.selectable and item.selection is not selection:
+            if item.selection is not selection:
                 item.selection = selection
                 item.changed()
         self._on_changed()
 
     def selected(self):
         return [item for item in self.items if item.selection is Selection.KEPT]
-
-    def selectable(self):
-        return [item for item in self.items if item.selectable]
 
     # ---- thumbnails ----
     @property
@@ -672,6 +668,6 @@ class Gallery:
         item = self._store.get_item(position)
         if isinstance(item, MoreItem):
             self.show_more()
-        elif item.selectable:
+        else:
             self.set_selection(item, Selection.LEFT_OUT if item.selection is Selection.KEPT
                                else Selection.KEPT)

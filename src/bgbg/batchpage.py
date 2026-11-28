@@ -195,9 +195,8 @@ def scan_folder(folder):
     """The images in `folder`, by name: [(path, formats.Animation)].
 
     Hidden files are left out, as the worker's own folder scan leaves them
-    out: a batch's unfinished part files are hidden. A GIF counts as
-    animated even when it is a still, since batch leaves every GIF out; any
-    other file is judged by its header, as the worker judges it by content.
+    out: a batch's unfinished part files are hidden. Each file is judged by
+    its structure, as the worker judges it by content.
     """
     found = []
     with os.scandir(folder) as entries:
@@ -207,22 +206,17 @@ def scan_folder(folder):
             fmt = formats.format_of(entry.name)
             if fmt is None:
                 continue
-            if fmt is formats.GIF:
-                animation = formats.Animation.ANIMATED
-            else:
-                animation = formats.animation_in(entry.path)
-            found.append((entry.path, animation))
+            found.append((entry.path, formats.animation_in(entry.path)))
     found.sort(key=lambda image: os.path.basename(image[0]).casefold())
     return found
 
 
 def _count_text(images):
-    """'23 images · 2 animated, open those in Single'."""
+    """'26 images · 2 animated'."""
     animated = sum(1 for _, a in images if a is formats.Animation.ANIMATED)
     text = "1 image" if len(images) == 1 else "%d images" % len(images)
     if animated:
-        text += " · %d animated, open %s in Single" % (animated,
-                                                       "it" if animated == 1 else "those")
+        text += " · %d animated" % animated
     return text
 
 
@@ -589,6 +583,13 @@ class BatchPage:
         self.format_hint.add_css_class("caption")
         card.append(self.format_hint)
 
+        # An animation is written as one again, so the format above is for stills.
+        self.animation_hint = Gtk.Label(label="Animations keep their own format.",
+                                        xalign=0, wrap=True, visible=False)
+        self.animation_hint.add_css_class("dim-label")
+        self.animation_hint.add_css_class("caption")
+        card.append(self.animation_hint)
+
         self.output_card = card
         scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
                                       propagate_natural_height=True)
@@ -755,6 +756,8 @@ class BatchPage:
             self._images = images
             self._scanned = folder
             self.count_label.set_text(_count_text(images))
+            self.animation_hint.set_visible(
+                any(a is formats.Animation.ANIMATED for _, a in images))
             self.gallery.set_images(images)
             if images:
                 self.gallery_stack.set_visible_child_name("grid")
@@ -843,12 +846,12 @@ class BatchPage:
 
     # ---------- selection ----------
     def _on_selection_changed(self):
-        selectable = len(self.gallery.selectable())
+        total = len(self.gallery.items)
         selected = len(self.gallery.selected())
-        self.selected_label.set_text("%d of %d selected" % (selected, selectable)
+        self.selected_label.set_text("%d of %d selected" % (selected, total)
                                      if self.gallery.items else "")
         self.run_btn.get_child().set_label(
-            "Run batch on %d of %d" % (selected, selectable) if self.gallery.items
+            "Run batch on %d of %d" % (selected, total) if self.gallery.items
             else "Run batch")
         self._update_example()
         self._sync()
@@ -899,6 +902,7 @@ class BatchPage:
             return
         item.state = TileState(msg["state"])
         item.message = msg.get("message")
+        item.frame = (msg["frame"], msg["frames"]) if "frame" in msg else None
         if item.state is TileState.DONE:
             item.output = msg.get("output")
             item.result_thumb = msg.get("thumb")
