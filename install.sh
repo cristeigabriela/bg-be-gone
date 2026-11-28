@@ -21,20 +21,29 @@ SEGMENT_ONLY="${BGBG_SEGMENT_ONLY:-0}"
 # works offline: "ask" on a terminal (the answer defaults to yes), "no".
 FETCH_MODEL=ask
 [ -n "${BGBG_NO_MODEL_DOWNLOAD:-}" ] && FETCH_MODEL=no
+# Whether to add PyTorch for the GPU: "ask" on a terminal (the answer defaults
+# to yes), "yes" without one, "no".
+WANT_TORCH=ask
+[ -t 0 ] || WANT_TORCH=yes
+[ -n "${BGBG_NO_PYTORCH:-}" ] && WANT_TORCH=no
 for arg in "$@"; do
   case "$arg" in
     --segment-only) SEGMENT_ONLY=1 ;;
     --no-model-download) FETCH_MODEL=no ;;
+    --no-pytorch) WANT_TORCH=no ;;
     -h|--help)
-      echo "Usage: ./install.sh [--segment-only] [--no-model-download]"
+      echo "Usage: ./install.sh [--segment-only] [--no-model-download] [--no-pytorch]"
       echo
       echo "  --no-model-download  don't fetch BiRefNet General (~970 MB) now;"
       echo "                       the first background removal downloads it"
+      echo "  --no-pytorch         don't add PyTorch for the GPU; BiRefNet runs"
+      echo "                       on ONNX Runtime"
       echo
       echo "Environment:"
       echo "  BGBG_VENDOR=nvidia|amd|cpu    skip GPU autodetection"
       echo "  BGBG_NO_ROCM=1                make the worker ignore the AMD GPU"
       echo "  BGBG_NO_MODEL_DOWNLOAD=1      same as --no-model-download"
+      echo "  BGBG_NO_PYTORCH=1             same as --no-pytorch"
       exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
@@ -43,6 +52,10 @@ done
 msg()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
+
+# pick_torch_build and the other PyTorch helpers.
+# shellcheck source=packaging/torch-linux.sh
+. "$ROOT/packaging/torch-linux.sh"
 
 # ---------------------------------------------------------------------------
 # Frontend: the window runs on the system Python, with the distro's GTK
@@ -452,6 +465,147 @@ make_venv() {
   esac
 }
 
+# ---------------------------------------------------------------------------
+# PyTorch on top, with ONNX Runtime kept as the fallback
+# ---------------------------------------------------------------------------
+
+TORCH_PROFILE="$VENV/profile.json"   # sys.prefix, where engines/selection.py reads it
+
+venv_install() {
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$VENV/bin/python" "$@"
+  else
+    "$VENV/bin/python" -m pip install --disable-pip-version-check "$@"
+  fi
+}
+
+# Every installed distribution as "name==version", one per line, sorted.
+venv_dists() {
+  "$VENV/bin/python" -I - <<'PY'
+from importlib import metadata
+names = {}
+for d in metadata.distributions():
+    name = d.metadata["Name"]
+    if name:
+        names[name.lower().replace("_", "-")] = d.version
+for name in sorted(names):
+    print(f"{name}=={names[name]}")
+PY
+}
+
+# Already in: the profile names this build, and torch is the version the lock pins.
+torch_installed() {
+  local want have
+  [ -f "$TORCH_PROFILE" ] || return 1
+  grep -q "\"${TORCH_GFX:-$TORCH_CUDA}\"" "$TORCH_PROFILE" || return 1
+  want="$(sed -n 's/^torch==\([^ ]*\).*/\1/p' "$TORCH_LOCK" | head -n 1)"
+  have="$("$VENV/bin/python" -I -c 'from importlib.metadata import version; print(version("torch"))' 2>/dev/null)" || return 1
+  [ -n "$want" ] && [ "$want" = "$have" ]
+}
+
+# Start the worker the way the app does and ask its PyTorch engine whether it
+# runs: the GPU runtime, torchvision's compiled ops and BiRefNet's code, all
+# checked by the worker itself. HSA_OVERRIDE_GFX_VERSION is cleared, for the
+# reason configure_rocm gives: the wheels carry this card's own code.
+torch_probe() {
+  env -u HSA_OVERRIDE_GFX_VERSION -u BGBG_NO_TORCH -u BGBG_NO_ROCM BGBG_ENGINE=torch \
+    "$VENV/bin/python" - "$ROOT/src/bgbg/worker.py" <<'PY' 2>&1
+import json, subprocess, sys, threading
+
+# The worker's own log stays out of the answer: engine_status says why it failed.
+worker = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+# MIOpen compiles its kernels on the first start, which can take minutes.
+timer = threading.Timer(600, worker.kill)
+timer.start()
+
+def wait(kind):
+    for line in worker.stdout:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("type") == kind:
+            return msg
+    sys.exit(f"the worker exited before it sent {kind}")
+
+try:
+    wait("ready")
+    worker.stdin.write('{"op":"engine_status","id":1}\n')
+    worker.stdin.flush()
+    status = wait("engine_status")
+    worker.stdin.write('{"op":"shutdown"}\n')
+    worker.stdin.close()
+    worker.wait(15)
+finally:
+    timer.cancel()
+    if worker.poll() is None:
+        worker.kill()
+if status.get("state") != "ready":
+    sys.exit(f"PyTorch can't run BiRefNet here: {status.get('reason')}")
+print(status.get("device") or "the GPU")
+PY
+}
+
+# Put the venv back as $1 (a venv_dists listing) had it: drop what came
+# since, and put back the versions the lock replaced.
+torch_rollback() {
+  local before="$1" now added=() changed=() line name
+  now="$(venv_dists)"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    name="${line%%==*}"
+    if ! grep -q "^$name==" <<<"$before"; then
+      added+=("$name")
+    elif ! grep -qxF "$line" <<<"$before"; then
+      changed+=("$(grep "^$name==" <<<"$before")")
+    fi
+  done <<<"$now"
+  [ "${#added[@]}" -gt 0 ] && pip_uninstall "${added[@]}"
+  if [ "${#changed[@]}" -gt 0 ] && ! venv_install --no-deps "${changed[@]}" >/dev/null 2>&1; then
+    warn "Couldn't put back ${changed[*]}; re-run ./install.sh --no-pytorch to repair the venv."
+  fi
+}
+
+install_pytorch() {
+  [ "$SEGMENT_ONLY" = 1 ] && return
+  case "$VENDOR" in amd|nvidia) ;; *) return ;; esac
+  pick_torch_build "$VENDOR" "$(amd_gfx_archs | head -n 1)" "$ROOT/packaging/locks"
+  if [ "$TORCH_STATUS" != supported ]; then
+    msg "No PyTorch for $TORCH_GPU: $TORCH_REASON. BiRefNet runs on ONNX Runtime."
+    return
+  fi
+  if torch_installed; then
+    ok "PyTorch for $TORCH_GPU is already installed"
+    return
+  fi
+  local size host answer before out
+  size="$(format_size "$TORCH_BYTES")"
+  host="$(printf '%s' "$TORCH_INDEX" | sed 's|^[a-z]*://\([^/]*\).*|\1|')"
+  if [ "$WANT_TORCH" = no ]; then
+    msg "Not adding PyTorch for $TORCH_GPU (--no-pytorch); BiRefNet runs on ONNX Runtime."
+    return
+  fi
+  if [ "$WANT_TORCH" = ask ]; then
+    read -r -p "Install PyTorch for $TORCH_GPU ($size download from $host)? BiRefNet runs faster on it, with ONNX Runtime as the fallback. [Y/n] " answer || true
+    case "$answer" in
+      n|N|no|No|NO) msg "Skipped; BiRefNet runs on ONNX Runtime. Re-run ./install.sh to add PyTorch later."; return ;;
+    esac
+  fi
+  msg "Installing PyTorch for $TORCH_GPU ($size from $host; --no-pytorch skips it)"
+  before="$(venv_dists)"
+  # Every file pinned and hash-checked by the lock, from the index it names.
+  if venv_install --no-deps --require-hashes --index-url "$TORCH_INDEX" -r "$TORCH_LOCK" \
+     && out="$(torch_probe)"; then
+    torch_profile_json "$(case "$VENDOR" in amd) echo rocm ;; nvidia) echo cuda ;; esac)" > "$TORCH_PROFILE"
+    ok "PyTorch runs on $out; BiRefNet uses it, with ONNX Runtime as the fallback"
+    return
+  fi
+  warn "PyTorch couldn't run on $TORCH_GPU, so it was taken out again; BiRefNet runs on ONNX Runtime."
+  [ -n "${out:-}" ] && printf '%s\n' "$out" | tail -n 6 | sed 's/^/     /' >&2
+  torch_rollback "$before"
+}
+
 install_desktop() {
   mkdir -p "$APPS" "$ICONS" "$BINDIR"
   # Symlink (not copy) so the launcher resolves back to this checkout.
@@ -473,6 +627,7 @@ make_venv
 # Runs on every install, not just a fresh venv: a driver, ROCm or wheel upgrade
 # can change which arch actually works.
 if [ "$VENDOR" = amd ]; then configure_rocm; else rm -f "$GPU_ENV"; fi
+install_pytorch
 # A segmentation-only build has no rembg, and no model of its to fetch.
 U2NET_DIR=""
 if [ "$SEGMENT_ONLY" != 1 ] && ! U2NET_DIR="$(rembg_home)"; then

@@ -1,0 +1,13 @@
+# Stand-in GPUs for test-torch-linux.sh, one per line:
+#   what | vendor install.sh detected | gfx target amdkfd reports | the row nvidia-smi prints
+#   | expected status | expected lock | expected CUDA version | words the reason must hold
+# Empty fields mean "none" (no target, no nvidia-smi row) or "not checked".
+RX 6750 XT|amd|gfx1031||supported|linux-torch-rocm-gfx1031.txt||
+an APU, whose target has no lock|amd|gfx1035||unsupported|||no PyTorch build for gfx1035
+AMD without a compute agent|amd|||unsupported|||no gfx target
+RTX 4070|nvidia||NVIDIA GeForce RTX 4070, 8.9, 591.44|supported|linux-torch-cuda.txt|13.2|
+RTX 5090 (12.0 sorts above 7.5)|nvidia||NVIDIA GeForce RTX 5090, 12.0, 591.44|supported|linux-torch-cuda.txt|13.2|
+GTX 1080|nvidia||NVIDIA GeForce GTX 1080, 6.1, 591.44|unsupported|||RTX 20 series
+RTX 4070 on driver 570|nvidia||NVIDIA GeForce RTX 4070, 8.9, 570.86.15|unsupported|||driver 580
+nvidia-smi without a GPU|nvidia|||unsupported|||nvidia-smi
+no GPU|cpu|||unsupported|||no NVIDIA or AMD GPU
