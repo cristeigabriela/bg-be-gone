@@ -87,14 +87,16 @@ def test_pytorch_is_on_offer_when_installed(start_worker, torch_env):
 @pytest.mark.parametrize(
     "asked, expected",
     [
-        # Nothing asks for PyTorch: ONNX Runtime, as every install starts.
-        ({}, "ort"),
+        # Nothing asks for an engine, and PyTorch is installed: Automatic prefers it.
+        ({}, "torch"),
         # Asked for and installed: PyTorch, before its start-up has even run.
         ({"BGBG_ENGINE": "torch"}, "torch"),
         # Asked for but switched off: ONNX Runtime, the engine that will run.
         ({"BGBG_ENGINE": "torch", "BGBG_NO_TORCH": "1"}, "ort"),
+        # Switched off, and nothing asks: ONNX Runtime, with nothing to tell.
+        ({"BGBG_NO_TORCH": "1"}, "ort"),
     ],
-    ids=["nothing asked", "pytorch asked", "pytorch switched off"],
+    ids=["nothing asked", "pytorch asked", "pytorch switched off", "automatic switched off"],
 )
 def test_ready_names_the_engine_that_runs_birefnet(start_worker, torch_env, asked, expected):
     w = start_worker(dict(torch_env, **asked))

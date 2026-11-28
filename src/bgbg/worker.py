@@ -1650,7 +1650,9 @@ def _settle_engine():
         installed), for _apply_engine_choice to tell the user; else None.
     """
     global _engine
-    choice = selection.resolve()
+    usable = torch_birefnet.installed() and not torch_birefnet.switched_off()
+    choice = selection.resolve(
+        pytorch=selection.PyTorch.USABLE if usable else selection.PyTorch.MISSING)
     for problem in choice.problems:
         sys.stderr.write(f"engine setting ignored: {problem}\n")
     _engine = choice.engine
