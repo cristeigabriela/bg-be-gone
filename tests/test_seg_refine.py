@@ -27,8 +27,8 @@ def test_a_box_goes_to_the_decoder_as_its_two_corners():
     decoded = session.decode(box=(100, 50, 300, 250))
     assert len(counts.decoder_calls) == 1, "one decode answers one request"
     fed = counts.decoder_calls[0]
-    # A padding point (-1) follows; SAM 2's graph adds one of its own too.
-    assert fed["point_labels"][0].tolist() == [2.0, 3.0, -1.0], \
+    # No padding point: SAM 2's graph adds its one, as Meta's predictor does.
+    assert fed["point_labels"][0].tolist() == [2.0, 3.0], \
         "SAM's labels for a box: 2 for the top-left corner, 3 for the bottom-right"
     assert np.allclose(fed["point_coords"][0, :2], [[100 * SCALE, 50 * SCALE],
                                                     [300 * SCALE, 250 * SCALE]]), \
@@ -41,7 +41,7 @@ def test_clicks_keep_their_labels_next_to_the_box():
     session, counts = encoded()
     decoded = session.decode([(200, 150), (120, 70)], [1, 0], box=(100, 50, 300, 250))
     fed = counts.decoder_calls[0]
-    assert fed["point_labels"][0].tolist() == [1.0, 0.0, 2.0, 3.0, -1.0], \
+    assert fed["point_labels"][0].tolist() == [1.0, 0.0, 2.0, 3.0], \
         "a removing click stays 0, so SAM cuts that part out"
     mask = session.full_mask(decoded)
     assert not mask[70, 120], "the removed part is out of the mask"
@@ -138,3 +138,29 @@ def test_a_draft_mask_is_small_but_its_box_and_outline_are_in_image_pixels(tmp_p
     assert abs(w - 2000) <= 16 and abs(h - 2000) <= 16, "and its size"
     xs = [px for poly in outline for px, _ in poly]
     assert min(xs) >= 990 and max(xs) <= 3010, "the outline is scaled back to image px"
+
+
+@pytest.mark.parametrize(
+    "family, labels",
+    [
+        # SAM 2.1: the point alone; the graph adds Meta's one padding point.
+        pytest.param("sam2", [1.0], id="sam2"),
+        # MobileSAM: the point and the padding point Meta's generator gives it.
+        pytest.param("sam1", [1.0, -1.0], id="mobilesam"),
+    ],
+)
+def test_a_grid_point_is_padded_as_metas_generator_pads_it(family, labels):
+    session, counts = encoded(family)
+    session.everything(points_per_side=1)
+    assert counts.decoder_calls[0]["point_labels"][0].tolist() == labels
+
+
+def test_a_head_click_with_a_removing_body_click_reaches_sam2_unpadded():
+    """The dog photo's case: on SAM 2.1 Large an extra padding point turned
+    this into the whole dog (IoU 0.13 against Meta's mask of the head)."""
+    session, counts = encoded()
+    session.decode([(190, 110), (400, 230)], [1, 0])
+    fed = counts.decoder_calls[0]
+    assert fed["point_labels"][0].tolist() == [1.0, 0.0], \
+        "the two clicks and nothing else; the graph adds the one padding point"
+    assert fed["point_coords"].shape == (1, 2, 2), "no padding coordinate either"

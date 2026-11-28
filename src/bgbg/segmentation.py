@@ -610,6 +610,15 @@ def save_alpha(alpha, path):
 # SAM's point labels: a click that keeps (1) or removes (0), a box's top-left
 # (2) and bottom-right (3) corner, and padding (-1). Every decoder the app
 # ships embeds all five: its graph tests point_labels against each.
+#
+# Padding is as Meta's own predictors send it: one padding point after the
+# prompts, except SAM's (MobileSAM's) when a box comes with them. SAM 2.1's
+# ONNX graphs append theirs themselves, so nothing is added for them here;
+# MobileSAM's export leaves it to the caller.
+#
+# A second padding point is not harmless: on the dog photo, SAM 2.1 Large
+# took a click on the head with a removing click on the body for the whole
+# dog (IoU 0.13 against Meta's mask of the head).
 _LABEL_PAD = -1.0
 _LABEL_BOX_TOP_LEFT = 2.0
 _LABEL_BOX_BOTTOM_RIGHT = 3.0
@@ -768,14 +777,11 @@ class SamSession:
 
     # ---- low-level decode ----
     def _decode_sam2(self, coords, labels, mask_input=None):
-        """coords/labels already in 1024-space, shape [G, P, *]. A padding point
-        is appended per prompt. Returns (logits[G,3,256,256], iou[G,3])."""
+        """coords/labels already in 1024-space, shape [G, P, *], with no padding:
+        the graph appends its one. Returns (logits[G,3,256,256], iou[G,3])."""
         emb, he0, he1 = self._emb
         G = coords.shape[0]
-        pad_c = np.zeros((G, 1, 2), np.float32)
-        pad_l = np.full((G, 1), -1.0, np.float32)
-        pc = np.concatenate([coords, pad_c], axis=1)
-        pl = np.concatenate([labels, pad_l], axis=1)
+        pc, pl = coords, labels
         if mask_input is None:
             mi = np.zeros((G, 1, 256, 256), np.float32)
             hmi = np.zeros((G,), np.float32)
@@ -923,17 +929,17 @@ class SamSession:
         decoder is light enough that per-point calls are fine, especially on GPU.
         """
         if self.family == "sam2":
-            pc = np.array([[[x, y], [0, 0]]], np.float32)
-            pl = np.array([[1, -1]], np.float32)
-            logits, iou = self._decode_sam2(pc, pl)
+            logits, iou = self._decode_sam2(np.array([[[x, y]]], np.float32),
+                                            np.array([[1]], np.float32))
             best = int(np.argmax(iou[0]))
             return logits[0, best], float(iou[0, best])
         emb, = self._emb
         W, H = self._size
         out = self.decoder.run(None, {
             "image_embeddings": emb,
-            "point_coords": np.array([[[x, y]]], np.float32),
-            "point_labels": np.array([[1]], np.float32),
+            # Padded, as Meta's automatic mask generator's point has no box.
+            "point_coords": np.array([[[x, y], [0, 0]]], np.float32),
+            "point_labels": np.array([[1, _LABEL_PAD]], np.float32),
             "mask_input": np.zeros((1, 1, 256, 256), np.float32),
             "has_mask_input": np.zeros((1,), np.float32),
             "orig_im_size": np.array([H, W], np.float32)})
