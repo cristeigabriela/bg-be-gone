@@ -930,6 +930,11 @@ function Switch-OwnedFolder {
 $script:PciVendorAmd = 0x1002
 $script:PciVendorNvidia = 0x10DE
 $script:PciVendorIntel = 0x8086
+# The Microsoft Basic Render Driver (WARP, a software renderer) as DXGI names
+# it: vendor 0x1414, device 0x8C, from Microsoft's WARP documentation. A VM
+# can list it without DXGI_ADAPTER_FLAG_SOFTWARE, so it is matched by id too.
+$script:WarpVendor = 0x1414
+$script:WarpDevice = 0x008C
 
 # PCI device id -> gfx target, for the discrete AMD GPUs that TheRock lists as
 # release-ready on Windows (SUPPORTED_GPUS.md). Device ids and chip names are
@@ -974,11 +979,13 @@ function Select-MainAdapter {
     .SYNOPSIS
       The adapter the app runs on: the hardware one with the most dedicated
       memory, the first of equals. The same rule as winvram.main_adapter().
+      A software renderer is no GPU, flagged as one or not.
     #>
     param([object[]]$Adapters = @())
     $best = $null
     foreach ($a in $Adapters) {
         if ($a.Software) { continue }
+        if ([uint32]$a.VendorId -eq $script:WarpVendor -and [uint32]$a.DeviceId -eq $script:WarpDevice) { continue }
         if (-not $best -or [uint64]$a.DedicatedVideoMemory -gt [uint64]$best.DedicatedVideoMemory) { $best = $a }
     }
     $best

@@ -52,6 +52,15 @@ foreach ($c in $data.mainAdapter) {
     Assert-Equal $main.Name $want "main adapter, $($c.what)"
 }
 
+# --- Which PyTorch, from a whole adapter list (as Find-PyTorchBuild sees it) ------
+foreach ($c in $data.fromAdapterLists) {
+    $main = Select-MainAdapter @($c.adapters | ForEach-Object { Get-StandInAdapter $_ })
+    $b = Get-PyTorchBuild -Adapter $main -LockDir $LockDir
+    Assert-Equal $b.Status $c.status "$($c.what): status"
+    if ($c.gfx) { Assert-Equal $b.Gfx $c.gfx "$($c.what): gfx target" }
+    if ($c.reason -and $b.Reason -notlike "*$($c.reason)*") { $failures.Add("$($c.what): reason '$($b.Reason)' doesn't say '$($c.reason)'") }
+}
+
 # --- Which PyTorch, per GPU ---------------------------------------------------------
 foreach ($c in $data.builds) {
     $b = Get-PyTorchBuild -Adapter (Get-StandInAdapter $c.adapter) -LockDir $LockDir -NvidiaInfo (Get-StandInSmi $c.smi)

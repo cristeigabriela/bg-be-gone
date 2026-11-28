@@ -2,6 +2,7 @@
   "_about": "Stand-in GPUs for test-pytorch-detect.ps1: adapters as DXGI lists them, and rows as nvidia-smi --query-gpu=pci.device_id,name,compute_cap,driver_version --format=csv,noheader prints them.",
   "adapters": {
     "basic": { "name": "Microsoft Basic Render Driver", "vendor": "0x1414", "device": "0x008C", "mib": 0, "kind": "Software" },
+    "basicUnflagged": { "name": "Microsoft Basic Render Driver", "vendor": "0x1414", "device": "0x008C", "mib": 0, "kind": "Hardware" },
     "rx6750": { "name": "AMD Radeon RX 6750 XT", "vendor": "0x1002", "device": "0x73DF", "mib": 12243, "kind": "Hardware" },
     "rx7900": { "name": "AMD Radeon RX 7900 XTX", "vendor": "0x1002", "device": "0x744C", "mib": 24560, "kind": "Hardware" },
     "rembrandt": { "name": "AMD Radeon(TM) Graphics", "vendor": "0x1002", "device": "0x1681", "mib": 512, "kind": "Hardware" },
@@ -19,7 +20,13 @@
   "mainAdapter": [
     { "what": "a GPU over the Basic Render Driver", "adapters": ["rx6750", "basic"], "main": "rx6750" },
     { "what": "a laptop's NVIDIA GPU over its Intel one", "adapters": ["iris", "rtx4070"], "main": "rtx4070" },
-    { "what": "only software rendering", "adapters": ["basic"], "main": null }
+    { "what": "only software rendering", "adapters": ["basic"], "main": null },
+    { "what": "a hosted CI runner: WARP without the software flag", "adapters": ["basicUnflagged"], "main": null },
+    { "what": "a GPU beside an unflagged WARP", "adapters": ["basicUnflagged", "rx6750"], "main": "rx6750" }
+  ],
+  "fromAdapterLists": [
+    { "what": "a hosted CI runner", "adapters": ["basicUnflagged"], "status": "Unsupported", "reason": "no GPU was found" },
+    { "what": "an RX 6750 XT beside WARP", "adapters": ["basicUnflagged", "rx6750"], "status": "Supported", "gfx": "gfx1031" }
   ],
   "builds": [
     { "what": "RX 6750 XT", "adapter": "rx6750", "status": "Supported", "vendor": "amd", "gfx": "gfx1031", "lock": "windows-torch-rocm-gfx1031.txt" },
