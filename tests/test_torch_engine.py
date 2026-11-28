@@ -128,8 +128,6 @@ def as_build(env, build):
         pytest.param("BGBG_NO_TORCH", Build.ROCM, id="no-torch-on-rocm"),
         # The AMD GPU's switch stops AMD's build.
         pytest.param("BGBG_NO_ROCM", Build.ROCM, id="no-rocm-on-rocm"),
-        # A torch that doesn't say what it is might be ROCm's: stopped too.
-        pytest.param("BGBG_NO_ROCM", Build.UNSAID, id="no-rocm-on-unsaid"),
     ],
 )
 def test_a_kill_switch_takes_pytorch_off_the_table(start_worker, torch_env, switch, build):
@@ -143,9 +141,15 @@ def test_a_kill_switch_takes_pytorch_off_the_table(start_worker, torch_env, swit
     assert not torch_imported(env), f"{switch} stops PyTorch before it is imported"
 
 
-def test_the_amd_switch_leaves_a_cuda_pytorch_running(start_worker, torch_env):
-    """BGBG_NO_ROCM takes the AMD GPU out; an NVIDIA card's PyTorch has nothing to do with it."""
-    env = as_build(dict(torch_env, BGBG_ENGINE="torch", BGBG_NO_ROCM="1"), Build.CUDA)
+@pytest.mark.parametrize("build", [
+    # An NVIDIA card's PyTorch, as PyTorch's index names it.
+    pytest.param(Build.CUDA, id="cuda"),
+    # A build whose version doesn't say (a plain 2.5.1 from PyPI is CUDA's).
+    pytest.param(Build.UNSAID, id="unsaid"),
+])
+def test_the_amd_switch_leaves_a_pytorch_that_isnt_rocms_running(start_worker, torch_env, build):
+    """BGBG_NO_ROCM takes the AMD GPU out; only a build that says it's ROCm's runs on it."""
+    env = as_build(dict(torch_env, BGBG_ENGINE="torch", BGBG_NO_ROCM="1"), build)
     w = start_worker(env)
     assert w.ready["engines"] == ["ort", "torch"], "PyTorch stays on offer"
     assert w.ready["engine"] == "torch", "and runs BiRefNet"
@@ -318,3 +322,9 @@ def test_sam_without_its_kernels_leaves_birefnet_on_pytorch(checks_worker):
     assert list(status["failed"]) == ["sam"], "SAM alone failed its check"
     assert not sam_offered_pytorch(w), "SAM loads on ONNX Runtime"
     assert "no sam kernels" in w.log_text(), "and the user hears why"
+
+
+def test_automatic_names_the_switch_that_stopped_pytorch(start_worker, torch_env):
+    """PyTorch is installed: the Engine row must not say it isn't."""
+    w = start_worker(dict(torch_env, BGBG_NO_TORCH="1"))
+    assert (w.ready["engine"], w.ready["engine_why"]) == ("ort", "BGBG_NO_TORCH is set")

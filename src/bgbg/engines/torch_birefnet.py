@@ -137,8 +137,9 @@ def installed_build():
 def switched_off(environ=os.environ, build=None):
     """The kill switch that stops this engine, or None.
 
-    BGBG_NO_ROCM takes the AMD GPU out of the picture, so it stops a ROCm
-    build, and a build that doesn't say which it is, but not a CUDA one.
+    BGBG_NO_ROCM takes the AMD GPU out of the picture, so it stops a build
+    that says it's ROCm's. A build that doesn't say may well be CUDA's: a
+    plain 2.5.1 from PyPI is.
 
     Args:
         environ: where to read the switches.
@@ -146,7 +147,7 @@ def switched_off(environ=os.environ, build=None):
     """
     if environ.get(NO_TORCH):
         return NO_TORCH
-    if environ.get(NO_ROCM) and (build or installed_build()) is not TorchBuild.CUDA:
+    if environ.get(NO_ROCM) and (build or installed_build()) is TorchBuild.ROCM:
         return NO_ROCM
     return None
 

@@ -1709,12 +1709,16 @@ def _settle_engine():
         installed), for _apply_engine_choice to tell the user; else None.
     """
     global _engine, _engine_why
-    usable = torch_birefnet.installed() and not torch_birefnet.switched_off()
+    installed, off = torch_birefnet.installed(), torch_birefnet.switched_off()
+    usable = installed and not off
     choice = selection.resolve(
         pytorch=selection.PyTorch.USABLE if usable else selection.PyTorch.MISSING)
-    _engine_why = (selection.AUTOMATIC_WHY.get(choice.source)
-                   or ("it's installed" if choice.engine is selection.Engine.TORCH
-                       else "PyTorch isn't installed"))
+    _engine_why = selection.AUTOMATIC_WHY.get(choice.source)
+    if _engine_why is None:
+        if choice.engine is selection.Engine.TORCH:
+            _engine_why = "it's installed"
+        else:
+            _engine_why = f"{off} is set" if installed and off else "PyTorch isn't installed"
     for problem in choice.problems:
         sys.stderr.write(f"engine setting ignored: {problem}\n")
     _engine = choice.engine
