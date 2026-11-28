@@ -34,7 +34,13 @@ jobs:
           sudo apt-get install -y -qq shellcheck desktop-file-utils appstream
 
       - name: Shell scripts
-        run: shellcheck install.sh uninstall.sh bin/bg-be-gone packaging/build-appimage.sh packaging/lock-windows-gtk.sh
+        run: >-
+          shellcheck install.sh uninstall.sh bin/bg-be-gone packaging/build-appimage.sh packaging/lock-windows-gtk.sh
+          packaging/torch-linux.sh packaging/test-torch-linux.sh
+
+      # Which PyTorch install.sh picks, on stand-in GPUs: no runner has one.
+      - name: PyTorch detection (Linux)
+        run: bash packaging/test-torch-linux.sh
 
       - name: Desktop entry
         run: desktop-file-validate data/io.github.cristeigabriela.BgBeGone.desktop
