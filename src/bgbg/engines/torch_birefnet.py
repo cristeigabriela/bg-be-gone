@@ -206,6 +206,8 @@ def ensure_checkpoint(model, models_dir=None, progress=None):
 def ensure_sam_checkpoint(rung, models_dir=None, progress=None):
     """Path to the verified checkpoint for SAM's `rung`, downloading it if needed."""
     url, fname, digest = SAM_MODELS[rung]
+    # NOTE: as for BiRefNet, a cached file whose size and time match its
+    # .verified sidecar isn't hashed again (see _verified).
     return _ensure_verified(url, fname, digest, models_dir or sam_checkpoint_dir(), progress)
 
 

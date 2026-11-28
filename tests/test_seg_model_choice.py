@@ -4,6 +4,7 @@ A failure on the device steps down for that load only; nothing is
 remembered, and a download failure is an error, never a step down.
 Imports segmentation in-process: it needs only onnxruntime, numpy and Pillow.
 """
+import enum
 import json
 import shutil
 import subprocess
@@ -192,6 +193,13 @@ class TorchBackend:
         pass
 
 
+class Step(enum.Enum):
+    """Where a PyTorch failure sends the load."""
+
+    DOWN = "down"       # a smaller model, still on PyTorch
+    ACROSS = "across"   # ONNX Runtime
+
+
 OOM = RuntimeError("HIP out of memory. Tried to allocate 2.00 GiB")
 
 
@@ -229,11 +237,63 @@ def test_out_of_vram_all_the_way_down_hands_sam_to_onnx_runtime(sam):
     assert [rung for rung, _ in torch.failed] == ["mobile"], "the last failure is the one told"
 
 
-def test_a_failed_checkpoint_download_is_an_error_on_pytorch_too(sam):
-    torch = TorchLadder({"large": urllib.error.URLError("no route to host")})
-    with pytest.raises(seg.SegDownloadError):
+class Acquire(enum.Enum):
+    """How getting a PyTorch checkpoint failed."""
+
+    OFFLINE = "offline"       # the download didn't happen
+    DAMAGED = "damaged"       # it arrived, and failed its SHA-256
+
+
+@pytest.mark.parametrize("failure", [
+    pytest.param(Acquire.OFFLINE, id="offline"),
+    pytest.param(Acquire.DAMAGED, id="damaged"),
+])
+def test_a_pytorch_checkpoint_that_cant_be_had_hands_sam_to_onnx_runtime(sam, failure):
+    """The ONNX model may well be cached: offline, it still runs."""
+    exc = (urllib.error.URLError("no route to host") if failure is Acquire.OFFLINE
+           else seg.SegModelArchiveError("sam2.1_hiera_large.pt", "checksum mismatch"))
+    torch = TorchLadder({"large": exc})
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
+    assert (pick.engine, pick.rung) == (seg.Engine.ORT, "large"), "ONNX Runtime runs Large"
+    assert torch.tried == ["large"], "no smaller checkpoint is fetched for it"
+    assert [rung for rung, _ in torch.failed] == ["large"], "and the user is told why"
+
+
+def test_a_cancel_during_a_pytorch_download_still_cancels(sam):
+    class _Canceled(Exception):
+        """The worker's cancel, which segmentation knows by name."""
+
+    torch = TorchLadder({"large": _Canceled()})
+    with pytest.raises(_Canceled):
         seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
-    assert torch.tried == ["large"] and sam.tried == [], "nothing else stands in"
+    assert sam.tried == [], "a cancel loads nothing else"
+
+
+class OutOfMemoryError(RuntimeError):
+    """Named as torch.cuda.OutOfMemoryError (torch.OutOfMemoryError) is."""
+
+
+@pytest.mark.parametrize("exc, steps_down", [
+    # PyTorch's own out-of-memory error: a smaller model may fit.
+    pytest.param(OutOfMemoryError("HIP out of memory. Tried to allocate 2.00 GiB"),
+                 Step.DOWN, id="typed-oom"),
+    # An allocation failure some other layer words its own way.
+    pytest.param(RuntimeError("miopenStatusAllocFailed"), Step.DOWN, id="miopen-alloc"),
+    # A kernel the GPU doesn't have: no smaller model will have it either.
+    pytest.param(RuntimeError("CUDA error: invalid device function"), Step.ACROSS,
+                 id="cuda-kernel"),
+    pytest.param(RuntimeError("HIP error: hipErrorNoBinaryForGpu"), Step.ACROSS,
+                 id="rocm-kernel"),
+])
+def test_only_running_out_of_vram_steps_down_on_pytorch(sam, exc, steps_down):
+    torch = TorchLadder({"large": exc})
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
+    if steps_down is Step.DOWN:
+        assert (pick.engine, pick.rung) == (seg.Engine.TORCH, "base_plus"), \
+            "out of VRAM: the next smaller model, on PyTorch"
+    else:
+        assert pick.engine is seg.Engine.ORT, "a kernel failure goes straight to ONNX Runtime"
+        assert torch.tried == ["large"], "without fetching smaller checkpoints first"
 
 
 @pytest.mark.parametrize("free_mib, engine, rung", [

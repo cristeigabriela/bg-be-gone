@@ -1060,6 +1060,24 @@ def _looks_like_oom(exc):
                                 "rocm", "miopen"))
 
 
+# Words PyTorch and the GPU stacks under it use for a failed allocation, as
+# opposed to a kernel the GPU lacks, which a smaller model would lack too.
+_ALLOCATION_FAILURES = ("out of memory", "failed to allocate", "miopenstatusallocfailed",
+                        "hiperroroutofmemory", "cuda_error_out_of_memory")
+
+
+def _torch_out_of_memory(exc):
+    """Whether PyTorch failed for want of VRAM: torch.OutOfMemoryError (which
+    torch.cuda.OutOfMemoryError is), or an allocation failure in so many words.
+
+    Judged by name, so this module imports no torch.
+    """
+    if any(cls.__name__ == "OutOfMemoryError" for cls in type(exc).__mro__):
+        return True
+    message = str(exc).lower()
+    return any(words in message for words in _ALLOCATION_FAILURES)
+
+
 @dataclass(frozen=True)
 class SamPick:
     """The SAM session auto_select_session loaded, and how it was picked."""
@@ -1077,7 +1095,9 @@ def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch
 
     Returns a SamPick, or None once PyTorch has failed in some other way, or
     run out of VRAM down to MobileSAM: then on_torch_failed(rung, exc) has
-    been told, and ONNX Runtime's ladder takes over.
+    been told, and ONNX Runtime's ladder takes over. A checkpoint that can't
+    be had (offline, or damaged) is such a failure: ONNX Runtime's model may
+    well be cached.
     """
     if want == "auto":
         vram = probe_vram()
@@ -1095,16 +1115,12 @@ def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch
                 sess.encode(probe_image)
             return SamPick(sess, name, base_mode if name == start else "fallback", vram_free,
                            Engine.TORCH)
-        except SegAcquireError:
-            raise
         except Exception as e:  # noqa: BLE001
             if type(e).__name__ == "_Canceled":
                 raise
-            if _is_download_error(e):
-                raise SegDownloadError(name) from e
             if on_step:
                 on_step(name, e)
-            oom = _looks_like_oom(e)
+            oom = _torch_out_of_memory(e)
             # TRICK: a traceback keeps every frame it passes through alive,
             # the half-built model's included. Dropped, the model's memory can
             # go back to the GPU before the next one loads.
