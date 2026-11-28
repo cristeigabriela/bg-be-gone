@@ -16,6 +16,7 @@ Runtime when it can't start or load.
 """
 import enum
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -48,9 +49,10 @@ MODELS = {
                          "36e932fb35a7b96c9dc1c5f9522b7156cdad241fb40e3a82fe8ea6b0adfbd673"),
 }
 
-# Variables that stop this engine before torch is imported. BGBG_NO_ROCM
-# counts too: on Windows the only GPU build of torch we install is ROCm's.
-KILL_SWITCHES = ("BGBG_NO_TORCH", "BGBG_NO_ROCM")
+# Variables that stop this engine before torch is imported: BGBG_NO_TORCH
+# stops any PyTorch, BGBG_NO_ROCM only a ROCm build of it (see switched_off).
+NO_TORCH = "BGBG_NO_TORCH"
+NO_ROCM = "BGBG_NO_ROCM"
 
 
 class TorchEngineError(EngineError):
@@ -75,9 +77,43 @@ def installed():
     return importlib.util.find_spec("torch") is not None
 
 
-def switched_off(environ=os.environ):
-    """The kill switch that is set, or None."""
-    return next((name for name in KILL_SWITCHES if environ.get(name)), None)
+class TorchBuild(enum.Enum):
+    """Which GPU stack the installed torch was built for."""
+
+    ROCM = "rocm"
+    CUDA = "cuda"
+    UNKNOWN = "unknown"     # no version that says, or no metadata at all
+
+
+def installed_build():
+    """The installed torch's build, from its version (2.15.0+rocm10.2.0), without importing it."""
+    try:
+        version = importlib.metadata.version("torch")
+    except importlib.metadata.PackageNotFoundError:
+        return TorchBuild.UNKNOWN
+    local = version.partition("+")[2].lower()
+    if local.startswith("rocm"):
+        return TorchBuild.ROCM
+    if local.startswith("cu"):
+        return TorchBuild.CUDA
+    return TorchBuild.UNKNOWN
+
+
+def switched_off(environ=os.environ, build=None):
+    """The kill switch that stops this engine, or None.
+
+    BGBG_NO_ROCM takes the AMD GPU out of the picture, so it stops a ROCm
+    build, and a build that doesn't say which it is, but not a CUDA one.
+
+    Args:
+        environ: where to read the switches.
+        build: the installed TorchBuild; read from torch's metadata when None.
+    """
+    if environ.get(NO_TORCH):
+        return NO_TORCH
+    if environ.get(NO_ROCM) and (build or installed_build()) is not TorchBuild.CUDA:
+        return NO_ROCM
+    return None
 
 
 def checkpoint_dir():

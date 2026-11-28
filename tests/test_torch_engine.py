@@ -4,6 +4,7 @@ how the worker falls back and reports when PyTorch can't run.
 The worker tests put a stand-in torch package on PYTHONPATH
 (testdata/fake_torch), which looks installed but has no GPU.
 """
+import enum
 import hashlib
 import os
 import sys
@@ -101,9 +102,36 @@ def test_ready_names_the_engine_that_runs_birefnet(start_worker, torch_env, aske
         "the frontend shows this engine's VRAM from the start"
 
 
-@pytest.mark.parametrize("switch", ["BGBG_NO_TORCH", "BGBG_NO_ROCM"])
-def test_a_kill_switch_takes_pytorch_off_the_table(start_worker, torch_env, switch):
-    env = dict(torch_env, BGBG_ENGINE="torch", **{switch: "1"})
+class Build(enum.Enum):
+    """Which torch the stand-in claims to be, through a dist-info in testdata/torch-builds."""
+
+    ROCM = "rocm"
+    CUDA = "cuda"
+    UNSAID = None       # the stand-in alone: no metadata says
+
+
+def as_build(env, build):
+    """`env` with the stand-in torch's metadata saying `build`."""
+    if build.value is None:
+        return env
+    folder = TESTDATA / "torch-builds" / build.value
+    return dict(env, PYTHONPATH=os.pathsep.join([str(folder), env["PYTHONPATH"]]))
+
+
+@pytest.mark.parametrize(
+    "switch, build",
+    [
+        # Any PyTorch, whatever it was built for.
+        pytest.param("BGBG_NO_TORCH", Build.CUDA, id="no-torch-on-cuda"),
+        pytest.param("BGBG_NO_TORCH", Build.ROCM, id="no-torch-on-rocm"),
+        # The AMD GPU's switch stops AMD's build.
+        pytest.param("BGBG_NO_ROCM", Build.ROCM, id="no-rocm-on-rocm"),
+        # A torch that doesn't say what it is might be ROCm's: stopped too.
+        pytest.param("BGBG_NO_ROCM", Build.UNSAID, id="no-rocm-on-unsaid"),
+    ],
+)
+def test_a_kill_switch_takes_pytorch_off_the_table(start_worker, torch_env, switch, build):
+    env = as_build(dict(torch_env, BGBG_ENGINE="torch", **{switch: "1"}), build)
     w = start_worker(env)
     assert w.ready["engines"] == ["ort"], f"{switch} hides the PyTorch engine"
     reply, seen = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
@@ -111,6 +139,14 @@ def test_a_kill_switch_takes_pytorch_off_the_table(start_worker, torch_env, swit
     assert any(switch in m for m in notices), "the user learns which switch is set"
     assert reply["engine"] == "ort", "BiRefNet runs on ONNX Runtime"
     assert not torch_imported(env), f"{switch} stops PyTorch before it is imported"
+
+
+def test_the_amd_switch_leaves_a_cuda_pytorch_running(start_worker, torch_env):
+    """BGBG_NO_ROCM takes the AMD GPU out; an NVIDIA card's PyTorch has nothing to do with it."""
+    env = as_build(dict(torch_env, BGBG_ENGINE="torch", BGBG_NO_ROCM="1"), Build.CUDA)
+    w = start_worker(env)
+    assert w.ready["engines"] == ["ort", "torch"], "PyTorch stays on offer"
+    assert w.ready["engine"] == "torch", "and runs BiRefNet"
 
 
 def test_pytorch_without_a_gpu_reports_that_it_failed_and_why(start_worker, torch_env):
