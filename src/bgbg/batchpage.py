@@ -123,7 +123,7 @@ class _ExampleAsk:
 
     source: str              # the run's first image, or a stand-in name
     stem: str                # its result's name, before a number or suffix
-    suffix: str
+    still: formats.ImageFormat   # what a still is written as; an animation keeps its own
     outdir: Optional[str]
     sources: tuple           # the run's images: their names are taken too
 
@@ -814,7 +814,7 @@ class BatchPage:
         source = selected[0].path if selected else "photo.jpg"
         self._example_wanted = _ExampleAsk(
             source, batchnames.stem_for(self._pattern(), source, 1),
-            self._out.format.suffix, self.output, tuple(item.path for item in selected))
+            self._out.format, self.output, tuple(item.path for item in selected))
         if self._example_resolving is None:
             self._resolve_example()
 
@@ -824,21 +824,25 @@ class BatchPage:
             return
 
         def resolve():
+            # Read from the file, as the run decides: an animation keeps its format.
+            plain = ask.stem + formats.output_suffix(ask.source, ask.still)
             if not ask.outdir:
-                return ask.stem + ask.suffix
+                return plain, plain
             taken = batchnames.taken_by(ask.sources)
-            return os.path.basename(batchnames.first_free(ask.outdir, ask.stem, ask.suffix,
-                                                          taken))
+            suffix = plain[len(ask.stem):]
+            return plain, os.path.basename(batchnames.first_free(ask.outdir, ask.stem, suffix,
+                                                                 taken))
 
-        def resolved(name):
+        def resolved(result):
             if self._example_wanted is not ask:
                 self._resolve_example()       # stale: the newest ask goes next
                 return
             self._example_resolving = None
-            if isinstance(name, Exception):
-                _log.warning("can't name the example's result", exc_info=name)
-                name = ask.stem + ask.suffix
-            plain = ask.stem + ask.suffix
+            if isinstance(result, Exception):
+                _log.warning("can't name the example's result", exc_info=result)
+                plain = name = ask.stem + ask.still.suffix
+            else:
+                plain, name = result
             self.example.set_text("%s → %s" % (os.path.basename(ask.source), name))
             self.example.set_tooltip_text(
                 None if name == plain else "%s is taken, so the result gets a number." % plain)
