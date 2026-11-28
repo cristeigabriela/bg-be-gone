@@ -201,6 +201,7 @@ cd bg-be-gone
 `install.sh` checks that GTK 4 and libadwaita load, detects your GPU, builds the worker environment, and registers the app. Start it with `bg-be-gone`, from your app menu, or with *Open With* on an image.
 
 - **The default model:** the installer offers to download BiRefNet General (about 970 MB) into rembg's model folder, so the first run works offline. It asks on a terminal, with yes as the default; `--no-model-download` skips it.
+- **PyTorch:** on an AMD Radeon RX 5000 to 9000 or an NVIDIA RTX 20 or newer, it offers PyTorch for BiRefNet (yes is the default; 1.5 to 3 GB, it says how much). The AMD build is for your card's own target, never another's. If PyTorch can't run, it's taken out again and ONNX Runtime carries on. `--no-pytorch` skips it.
 - **Segmentation only:** `./install.sh --segment-only` skips rembg and BiRefNet.
 - **Keep the folder where it is:** the app runs from the clone. After moving it, run `./install.sh` again.
 - **Uninstall:** `./uninstall.sh`, plus `--purge` to also remove the environment.
@@ -259,6 +260,8 @@ With PyTorch installed, **Model → Advanced → Engine** switches BiRefNet betw
 **On Linux,** the worker takes the first ONNX Runtime provider that works: CUDA (NVIDIA), then ROCm (AMD), then the CPU.
 
 **On Windows,** it uses DirectML. Where the installer added PyTorch (AMD Radeon RX 5000 to 9000, NVIDIA RTX 20 or newer), BiRefNet runs on PyTorch instead, with DirectML as the fallback.
+
+**From source on Linux,** `install.sh` adds PyTorch the same way on the same GPUs: AMD's ROCm build for your card's own gfx target, or PyTorch's CUDA build. It asks first on a terminal (yes is the default) and says what it downloads; without a terminal it installs it. `--no-pytorch` skips it, and ONNX Runtime stays underneath as the fallback either way.
 
 The footer always names the device a run actually used, so a CPU result is never reported as a GPU one. If the GPU runs out of memory, that image falls back to the CPU, and the GPU is used again once memory frees up. Leaving a page releases its model, so background removal and segmentation never hold VRAM at the same time.
 
