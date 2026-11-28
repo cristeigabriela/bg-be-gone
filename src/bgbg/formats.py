@@ -51,11 +51,7 @@ BMP = ImageFormat("BMP", (".bmp",), ("image/bmp",), Animation.STILL)
 GIF = ImageFormat("GIF", (".gif",), ("image/gif",), Animation.ANIMATED)
 
 READ_FORMATS = (PNG, JPEG, WEBP, AVIF, HEIF, TIFF, BMP, GIF)
-# Batch cuts out still images only. A GIF there would lose all but its first
-# frame, so GIFs stay on the Single page, which processes every frame.
-BATCH_FORMATS = tuple(f for f in READ_FORMATS if f is not GIF)
 READ_SUFFIXES = tuple(s for f in READ_FORMATS for s in f.suffixes)
-BATCH_SUFFIXES = tuple(s for f in BATCH_FORMATS for s in f.suffixes)
 MIME_TYPES = tuple(m for f in READ_FORMATS for m in f.mime_types)
 
 

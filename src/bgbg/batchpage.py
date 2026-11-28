@@ -35,7 +35,7 @@ DEFAULT_PATTERN = "{name}_nobg"
 _PATTERN_HINT = ("<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> its number "
                  "in the run. A name that's taken gets a number, so nothing is "
                  "overwritten.</small>")
-# Failed or skipped files a summary lists by name, so the dialog fits on screen.
+# Failed files a summary lists by name, so the dialog fits on screen.
 _MAX_LISTED = 15
 # The Output card's width: room for [PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
@@ -945,29 +945,22 @@ class BatchPage:
                                       and self._cancel is Cancel.OFFERED)
 
     def _summarise(self, msg):
-        """Say how the run went; list what failed or was skipped."""
-        failed, skipped = msg["failed"], msg["skipped"]
+        """Say how the run went; list what failed."""
+        failed = msg["failed"]
         parts = ["%d done" % msg["count"]]
         if failed:
             parts.append("%d failed" % len(failed))
-        if skipped:
-            parts.append("%d skipped" % len(skipped))
         summary = ", ".join(parts)
         if msg["renamed"]:
             summary += " (%d numbered, so nothing was overwritten)" % msg["renamed"]
         self.status.set_text("%s in %.1fs → %s" % (summary, msg["seconds"], msg["outdir"]))
-        if not (failed or skipped):
+        if not failed:
             self._host.toast("Batch finished: " + summary)
             return
-        lines = []
-        for title, entries in (("Failed", failed), ("Skipped", skipped)):
-            if not entries:
-                continue
-            lines.append(title + ":")
-            lines += ["%s: %s" % (e["name"], e["message"]) for e in entries[:_MAX_LISTED]]
-            if len(entries) > _MAX_LISTED:
-                lines.append("…and %d more; the log has them all."
-                             % (len(entries) - _MAX_LISTED))
+        lines = ["Failed:"]
+        lines += ["%s: %s" % (e["name"], e["message"]) for e in failed[:_MAX_LISTED]]
+        if len(failed) > _MAX_LISTED:
+            lines.append("…and %d more; the log has them all." % (len(failed) - _MAX_LISTED))
         dlg = Adw.AlertDialog(heading="Batch finished: " + summary, body="\n".join(lines))
         dlg.add_response("close", "Close")
         dlg.add_response("open", "Open folder")

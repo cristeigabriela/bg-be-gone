@@ -6,6 +6,7 @@ When a batch reaches <step>, the worker replies {"type": "held", "step": S}
 first, so the test knows where it is. The steps:
 
 - "model": the cut-out never finishes, as with a slow model on a big photo.
+- "second-frame": an animation's second frame takes a second, then completes.
 - "write": encoding a result takes half a second, then completes.
 - "write-slow": encoding takes 3 s, as to a slow network share, then completes.
 - "write-stuck": encoding never finishes, as on a share that stopped answering.
@@ -22,6 +23,8 @@ import worker  # noqa: E402  (prepares the process first, as the worker does)
 STEP = sys.argv[2]
 # How long each write step takes, well inside the worker's 5 s exit wait.
 WRITE_S = {"write": 0.5, "write-slow": 3.0}
+# How long the second frame's cut-out takes: time for a cancel to arrive.
+SECOND_FRAME_S = 1.0
 
 
 def reached():
@@ -31,6 +34,18 @@ def reached():
 def model_never_finishes(*_args, **_kwargs):
     reached()
     threading.Event().wait()
+
+
+real_remove = worker._remove_resilient
+cut_outs = []
+
+
+def slow_second_frame(*args, **kwargs):
+    cut_outs.append(None)
+    if len(cut_outs) == 2:
+        reached()
+        time.sleep(SECOND_FRAME_S)
+    return real_remove(*args, **kwargs)
 
 
 real_save = worker.save_image
@@ -54,6 +69,8 @@ def failing_save(_im, dst):
 
 if STEP == "model":
     worker._remove_resilient = model_never_finishes
+elif STEP == "second-frame":
+    worker._remove_resilient = slow_second_frame
 elif STEP in WRITE_S:
     worker.save_image = slow_save
 elif STEP == "write-stuck":

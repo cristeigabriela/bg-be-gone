@@ -163,44 +163,92 @@ def test_one_unreadable_file_does_not_stop_the_rest(worker, folders):
     assert "batch: " in worker.log_text(), "the failure's traceback goes to the log"
 
 
-@pytest.mark.parametrize("fixture, kind", [
-    # A GIF, still or not: batch would keep only its first frame.
-    ("subject.gif", "it's a GIF"),
-    # An animated WebP: the same, though a still WebP runs.
-    ("animated.webp", "it's an animated WebP"),
-], ids=["gif", "animated-webp"])
-def test_a_skipped_animation_is_listed_with_its_reason(worker, folders, fixture, kind):
-    """GIFs used to be left out without a word."""
-    indir, outdir = folders
-    add_image(indir, "a.png")
-    name = "moving." + fixture.rsplit(".", 1)[1]
-    add_image(indir, name, fixture=fixture)
-    reply = run_batch(worker, indir, outdir, "{name}_nobg")
-    assert reply["skipped"] == [{
-        "name": name,
-        "message": kind + "; open it on the Single page, which keeps every frame."}], \
-        "the summary names the skipped file, and why"
-    assert names(outdir) == ["a_nobg.png"], "the other images still run"
+def frames_of(path):
+    """Each frame of an animation as RGBA, with its duration."""
+    frames = []
+    with Image.open(path) as im:
+        for i in range(im.n_frames):
+            im.seek(i)
+            frames.append((im.convert("RGBA"), im.info.get("duration")))
+    return frames
 
 
-@pytest.mark.parametrize("fixture, name, kind", [
-    # An animated PNG (make_apng_fixture.py): a batch would write its first frame alone.
-    ("animated.png", "walk.png", "PNG"),
-    # An animated WebP saved as .png: what's inside decides, not the name.
-    ("animated.webp", "moving.png", "WebP"),
-], ids=["apng", "webp-named-png"])
-def test_an_animation_is_skipped_whatever_its_name_says(worker, folders, fixture, name, kind):
-    """Only WebP was checked for frames, so an animated PNG came out a still."""
+def single_animation(worker, source, out, keep=None):
+    """What Generate on the Single page writes for an animation, transparent."""
+    request = {"op": "gif", "model": "u2netp", "input": str(source), "output": str(out)}
+    if keep is not None:
+        request["keep_dir"] = str(keep)
+    reply, _ = worker.ask(request, until={"gif_done", "error"})
+    assert reply["type"] == "gif_done", "Single animates it: %s" % reply.get("message")
+    return out
+
+
+@pytest.mark.parametrize("fixture, suffix", [
+    # Three frames, each with its own duration, looping twice (make_gif_fixture.py).
+    ("animated.gif", ".gif"),
+    # Three frames with soft edges: WebP keeps the full alpha.
+    ("animated.webp", ".webp"),
+], ids=["gif", "webp"])
+def test_an_animation_comes_out_as_the_single_page_writes_it(worker, folders, tmp_path,
+                                                            fixture, suffix):
+    """Batch left animations out; now it runs them through Single's own pipeline."""
     indir, outdir = folders
-    add_image(indir, "a.png")
+    source = add_image(indir, "moving" + suffix, fixture=fixture)
+    reply, seen = run_request(worker, batch_request(indir, outdir))
+    assert reply["count"] == 1, "the animation is processed, not skipped"
+    result = outdir / ("moving_nobg" + suffix)
+    single = single_animation(worker, source, tmp_path / ("single" + suffix))
+    assert result.read_bytes() == single.read_bytes(), \
+        "the same frames and settings give the file Single writes"
+    with Image.open(result) as im, Image.open(source) as original:
+        assert im.n_frames == original.n_frames, "every frame is kept"
+        assert im.info.get("loop") == original.info.get("loop"), "the loop count is kept"
+    frames = [r["frame"] for r in seen if r.get("type") == "batch_file" and "frame" in r]
+    assert frames[:3] == [1, 2, 3], "the tile counts the frames as they're cut out"
+
+
+def test_an_animated_png_keeps_every_frame_single_cuts_out(worker, folders, tmp_path):
+    """Single opens an APNG as a still, so its kept per-frame cut-outs are the
+    reference: with a transparent background, each frame is its cut-out."""
+    indir, outdir = folders
+    source = add_image(indir, "walk.png", fixture="animated.png")
+    run_request(worker, batch_request(indir, outdir))
+    result = outdir / "walk_nobg.png"
+    keep = tmp_path / "kept"
+    single_animation(worker, source, tmp_path / "single.gif", keep=keep)
+    frames = frames_of(result)
+    with Image.open(source) as original:
+        assert len(frames) == original.n_frames, "an APNG comes out an APNG, every frame kept"
+    for i, (frame, duration) in enumerate(frames):
+        kept = Image.open(keep / ("f%05d.png" % i)).convert("RGBA")
+        assert frame.tobytes() == kept.tobytes(), "frame %d is Single's cut-out" % i
+        assert duration == 200, "frame %d keeps its duration" % i
+
+
+def test_a_bad_frame_fails_that_file_only(worker, folders):
+    """An animation cut off in its last frame, as a stopped download."""
+    indir, outdir = folders
+    files = [add_image(indir, "a.png"),
+             add_image(indir, "broken.gif", fixture="broken-frame.gif"),
+             add_image(indir, "c.png")]
+    reply, _ = run_request(worker, batch_request(indir, outdir, files=[str(f) for f in files]))
+    assert names(outdir) == ["a_nobg.png", "c_nobg.png"], \
+        "the files around it still run, and it leaves nothing behind"
+    (failure,) = reply["failed"]
+    assert failure["name"] == "broken.gif", "the summary names the animation"
+    assert failure["message"].startswith("Can't read frame 3 of 3 in broken.gif"), \
+        "and says which frame couldn't be read: %s" % failure["message"]
+
+
+@pytest.mark.parametrize("fixture, name", [
+    # A still GIF: one frame, so it's a still like any other.
+    ("subject.gif", "still.gif"),
+], ids=["still-gif"])
+def test_a_still_gif_is_written_in_the_chosen_format(worker, folders, fixture, name):
+    indir, outdir = folders
     add_image(indir, name, fixture=fixture)
-    reply = run_batch(worker, indir, outdir, "{name}_nobg")
-    # A .png opens as a still on the Single page too, so it isn't sent there.
-    assert reply["skipped"] == [{
-        "name": name,
-        "message": "it's an animated %s; a batch would keep only its first frame." % kind}], \
-        "the summary names the skipped file, and why"
-    assert names(outdir) == ["a_nobg.png"], "the other images still run"
+    run_request(worker, batch_request(indir, outdir, format="webp"))
+    assert names(outdir) == ["still_nobg.webp"], "one frame is a still, written as asked"
 
 
 @pytest.mark.parametrize("pattern, message", [
@@ -270,20 +318,20 @@ def test_every_image_reports_how_it_ended(worker, folders):
     """Each gallery tile shows its own image's state, from these replies."""
     indir, outdir = folders
     files = [add_image(indir, "a.png"), add_image(indir, "b.png", fixture="not_an_image.webp"),
-             add_image(indir, "moving.gif", fixture="subject.gif"), add_image(indir, "c.png")]
+             add_image(indir, "still.gif", fixture="subject.gif"), add_image(indir, "c.png")]
     _, seen = run_request(worker, batch_request(indir, outdir, files=[str(f) for f in files]))
     states = {}
     for reply in seen:
         if reply.get("type") == "batch_file":
             states.setdefault(reply["name"], []).append(reply["state"])
     assert states == {
-        "moving.gif": ["skipped"],
         "a.png": ["working", "done"],
         "b.png": ["working", "failed"],
+        "still.gif": ["working", "done"],
         "c.png": ["working", "done"],
-    }, "every image starts, if it can run, and ends exactly once"
+    }, "every image starts and ends exactly once"
     done = [r for r in seen if r.get("type") == "batch_file" and r["state"] == "done"]
-    want = [str(outdir / "a_nobg.png"), str(outdir / "c_nobg.png")]
+    want = [str(outdir / n) for n in ("a_nobg.png", "still_nobg.png", "c_nobg.png")]
     assert [r["output"] for r in done] == want, "a finished image names the file its result went to"
 
 
@@ -425,6 +473,23 @@ def test_a_worker_killed_during_the_cut_out_leaves_no_unfinished_file(held_worke
     w.proc.kill()
     w.proc.wait()
     assert hidden(outdir) == [], "no file exists until the result does"
+
+
+def test_a_cancel_between_an_animations_frames_leaves_nothing(held_worker, folders):
+    """The cancel lands while the second of three frames is cut out; the run
+    stops before the third, and no part of the animation is in the folder."""
+    indir, outdir = folders
+    add_image(indir, "moving.gif", fixture="animated.gif")
+    w = held_worker("second-frame")
+    request = batch_request(indir, outdir)
+    run_until_held(w, request)
+    w.write({"op": "cancel", "id": request["id"]})
+    while True:
+        reply = w.next_reply()
+        if reply.get("type") in ("canceled", "done_batch", "error"):
+            break
+    assert reply["type"] == "canceled", "the batch stops between frames: %s" % reply
+    assert names(outdir) == [], "no result and no part file is left"
 
 
 def test_a_shutdown_during_the_cut_out_exits_at_once_and_leaves_nothing(held_worker, folders):
