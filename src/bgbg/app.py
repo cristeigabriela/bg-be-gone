@@ -43,7 +43,7 @@ from modelinfo import Device, Pick  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
 import offmain  # noqa: E402
 import settings  # noqa: E402
-from batchpage import BatchPage, Cancel  # noqa: E402
+from batchpage import BatchPage, Cancel, Matting  # noqa: E402
 from widgets import action_bar, pill_button, primary_button, save_button  # noqa: E402
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
@@ -1983,8 +1983,6 @@ class Window(Adw.ApplicationWindow):
         seg = self.stack.get_visible_child_name() == "segment"
         self.model_grp.set_visible(not seg)
         self.seg_grp.set_visible(seg and self._seg_available)
-        # Batch's Output card has its own alpha matting: Single's doesn't apply.
-        self.alpha_row.set_visible(self.stack.get_visible_child_name() != "batch")
 
     def _accel_save(self):
         p = self.stack.get_visible_child_name()
@@ -2612,6 +2610,9 @@ class Window(Adw.ApplicationWindow):
 
     def batch_model(self):
         return self._bg_model_key()
+
+    def batch_matting(self):
+        return Matting.ON if self.alpha_row.get_active() else Matting.OFF
 
     def worker_is_up(self):
         return self._worker_state is WorkerState.UP

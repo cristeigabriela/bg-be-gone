@@ -120,14 +120,15 @@ bg-be-gone has three pages: **Single**, **Batch** and **Segment**. Open an image
 - **Background:** transparent, a blur of the original, or a solid colour (white, black, green screen, or your own).
 - **Animations:** every frame is cut out, and the result saves in the source's format. GIF only has on/off transparency, so a transparent GIF gets hard edges; animated WebP keeps soft ones.
 - **The panels:** scroll to zoom, drag to pan, and right-click to rotate, flip or reset. Each side has its own view.
-- **Advanced:** pick any model directly, and turn on alpha matting for cleaner edges.
+- **Alpha matting**, under the model in the sidebar, gives cleaner edges, a little slower. Batch uses it too.
+- **Any model:** pick **Custom model…** as the subject, and choose the model under it.
 
 ### Batch: a whole folder
 
 Choose an input folder (or drop one on the page) and an output folder. Its images show as tiles: untick the ones to leave out, choose how each is written, and click **Run batch**.
 
 - **The gallery** shows 20 images at a time; the **+** tile shows 20 more. Click a tile, or its check, to keep it or leave it out.
-- **Output** is the batch's own: remove the background, blur it, or put the subject on a colour, written as PNG, WebP or JPEG (JPEG only with a blur or a colour). The preview shows it on a sample picture.
+- **Output** is the batch's own: remove the background, blur it, or put the subject on a colour, written as PNG, WebP or JPEG (JPEG only with a blur or a colour). The preview shows it on a sample picture. The model and alpha matting are the sidebar's, shared with Single.
 - **Name pattern:** `{name}` is the original file name, and `{n}` the file's number. Beside it, the first image's result name shows as you type.
 - **Nothing is ever overwritten.** If a name is taken, the result gets ` (2)`, ` (3)` and so on. That holds even when the output folder is the input folder.
 - **A bad file doesn't stop the run.** Each tile shows how its image went, and a finished one flips to show its result. The summary lists what failed or was skipped, and why.

@@ -63,6 +63,9 @@ class BatchHost(Protocol):
     def batch_model(self) -> str:
         """The background-removal model the sidebar picks."""
 
+    def batch_matting(self) -> "Matting":
+        """The sidebar's Alpha matting switch, which Single uses too."""
+
     def worker_is_up(self) -> bool: ...
 
     def is_busy(self) -> bool:
@@ -90,7 +93,8 @@ class Background(enum.Enum):
 
 
 class Matting(enum.Enum):
-    """Alpha matting: cleaner edges, a little slower."""
+    """Alpha matting: cleaner edges, a little slower. It changes the cut,
+    so it's the sidebar's, next to the model, not the Output card's."""
 
     ON = "on"
     OFF = "off"
@@ -132,7 +136,6 @@ class Output:
     colour: str              # "#rrggbb", for Background.COLOUR
     blur: int
     chosen: formats.ImageFormat   # the format picked; `format` is what is written
-    matting: Matting
 
     @property
     def bg(self):
@@ -158,12 +161,12 @@ class Output:
         return formats.PNG
 
     def look(self):
-        """What the preview depends on: format and matting don't show on it."""
+        """What the preview depends on: the format doesn't show on it."""
         return (self.bg, self.blur if self.background is Background.BLUR else 0)
 
 
 DEFAULT_OUTPUT = Output(Background.REMOVE, "#ffffff", background.STRENGTH_DEFAULT,
-                        formats.PNG, Matting.OFF)
+                        formats.PNG)
 
 
 def _hex(rgba):
@@ -185,8 +188,7 @@ def _restored_output(setting):
         blur = d.blur
     blur = int(min(max(blur, background.STRENGTH_MIN), background.STRENGTH_MAX))
     chosen = formats.BATCH_OUTPUTS.get(setting("batch_format"), d.chosen)
-    matting = Matting.ON if setting("batch_alpha_matting") is True else Matting.OFF
-    return Output(behind, colour, blur, chosen, matting)
+    return Output(behind, colour, blur, chosen)
 
 
 def scan_folder(folder):
@@ -580,10 +582,6 @@ class BatchPage:
             self.format_toggle.add(Adw.Toggle(name=key, label=fmt.name))
         self.format_row.add_suffix(self.format_toggle)
         rows.append(self.format_row)
-
-        self.matting_row = Adw.SwitchRow(title="Alpha matting",
-                                         subtitle="Cleaner edges, a little slower")
-        rows.append(self.matting_row)
         card.append(rows)
 
         self.format_hint = Gtk.Label(xalign=0, wrap=True)
@@ -629,7 +627,6 @@ class BatchPage:
             "notify::active-name", lambda *_: self._on_format_picked())
         self.blur_row.connect("notify::value", lambda *_: self._on_output_changed())
         self.colour_btn.connect("notify::rgba", lambda *_: self._on_output_changed())
-        self.matting_row.connect("notify::active", lambda *_: self._on_output_changed())
         self._restoring = False
         self._on_output_changed()
 
@@ -641,7 +638,6 @@ class BatchPage:
         rgba.parse(out.colour)
         self.colour_btn.set_rgba(rgba)
         self.format_toggle.set_active_name(formats.batch_output_key(out.chosen))
-        self.matting_row.set_active(out.matting is Matting.ON)
         self._chosen = out.chosen
         self._out = out
 
@@ -660,8 +656,7 @@ class BatchPage:
         """
         behind = Background(self.bg_toggle.get_active_name() or Background.REMOVE.value)
         return Output(behind, _hex(self.colour_btn.get_rgba()),
-                      int(self.blur_row.get_value()), self._chosen,
-                      Matting.ON if self.matting_row.get_active() else Matting.OFF)
+                      int(self.blur_row.get_value()), self._chosen)
 
     def _on_output_changed(self):
         if self._restoring:
@@ -695,8 +690,7 @@ class BatchPage:
         self.format_hint.set_visible(out.format is not out.chosen)
         self._host.remember(batch_background=out.background.value, batch_colour=out.colour,
                             batch_blur_strength=out.blur,
-                            batch_format=formats.batch_output_key(out.chosen),
-                            batch_alpha_matting=out.matting is Matting.ON)
+                            batch_format=formats.batch_output_key(out.chosen))
         self.preview.show(out)
         self._update_example()
 
@@ -875,7 +869,7 @@ class BatchPage:
         req = {
             "op": "batch", "input_dir": self._scanned, "output_dir": self.output,
             "files": [item.path for item in selected], "model": self._host.batch_model(),
-            "alpha": out.matting is Matting.ON, "bg": out.bg, "blur": out.blur,
+            "alpha": self._host.batch_matting() is Matting.ON, "bg": out.bg, "blur": out.blur,
             "format": formats.batch_output_key(out.format), "pattern": self._pattern(),
             "thumbs": os.path.join(self._host.tmpdir, "batch-run-%d" % self._runs)}
         for item in self.gallery.items:
