@@ -702,29 +702,6 @@ class SamSession:
         """256x256 logits over the padded 1024 input -> original-size bool mask."""
         return self._upscale(self._crop(low))
 
-    # ---- interactive point prompt ----
-    def decode_points(self, points, labels, prev_low=None):
-        """points: list of (x, y) in ORIGINAL px. labels: 1 fg / 0 bg.
-        Returns (mask_bool HxW, score, low_res[1,256,256] for refinement)."""
-        s = self._scale
-        coords = np.array([[[x * s, y * s] for x, y in points]], np.float32)
-        labs = np.array([labels], np.float32)
-        if self.family == "sam2":
-            logits, iou = self._decode_sam2(coords, labs, prev_low)
-            best = int(np.argmax(iou[0]))
-            low = logits[0, best]
-            return self._crop_upscale(low), float(iou[0, best]), low[None, None]
-        W, H = self._size
-        emb, = self._emb
-        mi = prev_low if prev_low is not None else np.zeros((1, 1, 256, 256), np.float32)
-        hmi = np.array([1.0 if prev_low is not None else 0.0], np.float32)
-        out = self.decoder.run(None, {
-            "image_embeddings": emb, "point_coords": coords, "point_labels": labs,
-            "mask_input": mi, "has_mask_input": hmi,
-            "orig_im_size": np.array([H, W], np.float32)})
-        mask = out[0][0, 0] > 0.0
-        return mask, float(out[1][0, 0]), out[2]
-
     # ---- interactive prompts: points, a box, a starting mask ----
     def prior_from_mask(self, alpha):
         """A mask over the original image, as the decoder's starting-mask logits.

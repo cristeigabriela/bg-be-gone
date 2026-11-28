@@ -34,7 +34,6 @@ Requests (one JSON object per line on stdin):
   {"op":"seg_load","input":P,"model":"auto|large|base_plus|small|tiny|mobile",
    "maskdir":D,"id":N}
   {"op":"seg_everything","points_per_side":int?,"id":N}
-  {"op":"seg_point","points":[[x,y,label],...],"use_prev":bool,"id":N}
   {"op":"seg_refine","points":[[x,y,label],...]?,"box":[x0,y0,x1,y1]?,
    "mask":P?,"draft":bool?,"id":N}
       # one decode from any mix: clicks (label 1 keeps, 0 removes), a box, and
@@ -1268,8 +1267,8 @@ def handle_recomposite(req):
 _cancel = threading.Event()
 # How often Segment everything's progress goes out, at most.
 _SEG_REPORT_S = 0.1
-# {session, image, input, rung, size, maskdir, objects, prev_low, known, want,
-# mode, vram_free}; an unload sets only session (and prev_low) to None.
+# {session, image, input, rung, size, maskdir, objects, known, want, mode,
+# vram_free}; an unload sets only session to None.
 # known: {mask PNG: seg.KnownObject} for this image, so an edit of the objects
 # reads only the PNGs it hasn't seen.
 _seg = None
@@ -1376,7 +1375,7 @@ def handle_seg_load(req):
             sys.stderr.flush()
         else:
             _seg.update({"image": pil, "input": path, "size": pil.size, "maskdir": maskdir,
-                         "objects": [], "prev_low": None, "known": {}})
+                         "objects": [], "known": {}})
             _seg_ready(rid)
             return
 
@@ -1394,7 +1393,6 @@ def handle_seg_load(req):
     # should be, or need room for two models at once. Its masks are files.
     if _seg is not None and _seg["session"] is not None:
         _seg["session"] = None
-        _seg["prev_low"] = None
         gc.collect()
     try:
         pick = seg.auto_select_session(
@@ -1404,8 +1402,8 @@ def handle_seg_load(req):
         out({"type": "seg_canceled", "id": rid})
         return
     _seg = {"session": pick.session, "image": pil, "input": path, "rung": pick.rung,
-            "size": pil.size, "maskdir": maskdir, "objects": [], "prev_low": None,
-            "known": {}, "want": want, "mode": pick.mode, "vram_free": pick.vram_free}
+            "size": pil.size, "maskdir": maskdir, "objects": [], "known": {},
+            "want": want, "mode": pick.mode, "vram_free": pick.vram_free}
     _seg_ready(rid)
 
 
@@ -1462,26 +1460,6 @@ def handle_seg_everything(req):
          "general_map": maps["general"], "depth_map": maps["depth"],
          "count": len(objs), "objects": objs,
          "seconds": round(time.time() - t, 2), "id": rid})
-
-
-def handle_seg_point(req):
-    rid = req.get("id")
-    if not _require_seg(rid):
-        return
-    session = _seg["session"]
-    pts = req.get("points") or []
-    if not pts:
-        out({"type": "error", "message": "No points given.", "id": rid})
-        return
-    points = [(float(p[0]), float(p[1])) for p in pts]
-    labels = [int(p[2]) for p in pts]
-    prev = _seg.get("prev_low") if req.get("use_prev") else None
-    mask, score, low = session.decode_points(points, labels, prev_low=prev)
-    _seg["prev_low"] = low
-    mp = os.path.join(_seg["maskdir"], f"p{rid}.png")
-    bbox = seg.save_mask(mask, mp)
-    out({"type": "seg_mask", "mask": mp, "score": round(score, 3),
-         "bbox": bbox, "contour": seg.contour(mask), "id": rid})
 
 
 def _clamped_box(box, size):
@@ -1645,7 +1623,6 @@ def handle_unload(req):
         # Only the model: the image and masks stay, so Save still works from
         # the objects the window kept.
         _seg["session"] = None
-        _seg["prev_low"] = None
         freed.append("seg")
     if freed:
         gc.collect()
@@ -1729,7 +1706,6 @@ _HANDLERS = {
     "frames": handle_frames,
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,
-    "seg_point": handle_seg_point,
     "seg_refine": handle_seg_refine,
     "seg_set_objects": handle_seg_set_objects,
     "seg_matte": handle_seg_matte,
@@ -1737,7 +1713,7 @@ _HANDLERS = {
     "unload": handle_unload,
     "engine_status": handle_engine_status,
 }
-_SEG_OPS = {"seg_load", "seg_everything", "seg_point", "seg_refine", "seg_set_objects",
+_SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
             "seg_matte", "seg_extract"}
 _BG_OPS = {"single", "batch", "gif"}
 
