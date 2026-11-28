@@ -5,8 +5,9 @@ background-removal worker (onnxruntime + numpy + pillow, no torch). Provides:
 
 - A VRAM-aware model ladder (SAM 2.1 large/base_plus/small/tiny + MobileSAM) with
   auto-selection and step-down on OOM/failure.
-- ``SamSession`` — encode-once, then interactive point decoding or a numpy
-  "segment everything" automatic mask generator (grid sampling + NMS).
+- ``SamSession`` — encode-once, then interactive decoding from points, a box
+  and a starting mask, or a numpy "segment everything" automatic mask
+  generator (grid sampling + NMS). Its encoder can be let go between images.
 - Weight download-on-demand into ``~/.cache/bg-be-gone/models``. The model is
   picked anew on every load; nothing about it is remembered.
 
@@ -14,9 +15,11 @@ Runs inside the worker's venv. The GTK frontend never imports this (it has no
 numpy); masks are exchanged as PNG files on disk.
 """
 import os
+import enum
 import zlib
 import json
 import colorsys
+import functools
 import zipfile
 import tempfile
 import urllib.error
@@ -153,6 +156,22 @@ class SegModelArchiveError(SegAcquireError):
         self.reason = reason
         self.user_message = ("The downloaded Segment model was damaged, so it was removed. "
                              "Try again to download it afresh.")
+
+
+class NoPromptError(SegError, ValueError):
+    """A decode was asked for with no point, box or starting mask to go on."""
+
+    def __init__(self):
+        super().__init__("nothing to decode from: no points, box or starting mask")
+        self.user_message = "Click or drag a box on the picture first."
+
+
+class Prompt(enum.Enum):
+    """A kind of prompt a SAM decoder can be given."""
+
+    POINTS = "points"       # clicks: 1 keeps, 0 removes
+    BOX = "box"             # two corners, SAM's labels 2 and 3
+    MASK = "mask"           # a starting mask, as low-res logits
 
 
 def _is_download_error(exc):
@@ -353,19 +372,47 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
 # ---------------------------------------------------------------------------
 # SAM session
 # ---------------------------------------------------------------------------
+# SAM's point labels: a click that keeps (1) or removes (0), a box's top-left
+# (2) and bottom-right (3) corner, and padding (-1). Every decoder the app
+# ships embeds all five: its graph tests point_labels against each.
+_LABEL_PAD = -1.0
+_LABEL_BOX_TOP_LEFT = 2.0
+_LABEL_BOX_BOTTOM_RIGHT = 3.0
+
+# A starting mask goes in as logits: +10 inside, -10 outside, SAM 2's own
+# scale for a mask turned into logits (out_scale 20, out_bias -10). On the
+# dog photo it kept the object and let a removing click on the head take the
+# head out, on Tiny and MobileSAM; +-20 kept the head on Tiny, 0/1 on MobileSAM.
+_PRIOR_LOGIT = 10.0
+
+
+@dataclass(frozen=True)
+class Decoded:
+    """One decoder run's answer; SamSession.full_mask or preview_mask turn it into a mask."""
+
+    score: float              # the decoder's own IoU estimate
+    low: np.ndarray           # [1, 1, 256, 256] logits, also to start the next decode from
+
+
 class SamSession:
     """Loaded SAM ONNX pair (encoder + decoder) for one rung.
 
-    Call :meth:`encode` once per image, then :meth:`decode_points` (interactive)
-    or :meth:`everything` (automatic). Masks returned as ``bool`` HxW arrays in
+    Call :meth:`encode` once per image, then :meth:`decode` (interactive) or
+    :meth:`everything` (automatic). Masks returned as ``bool`` HxW arrays in
     original-image pixels.
+
+    The encoder is the heavy half (SAM 2.1 Large: 852 MB of weights against
+    the decoder's 17 MB), and only a new image needs it. :meth:`release_encoder`
+    lets it go to make room on the GPU; the decoder and the image's embedding
+    stay, so prompts keep working, and the next :meth:`encode` loads it again.
     """
 
-    def __init__(self, rung, family, encoder, decoder):
+    def __init__(self, rung, family, encoder, decoder, load_encoder=None):
         self.rung = rung
         self.family = family
         self.encoder = encoder
         self.decoder = decoder
+        self._load_encoder = load_encoder   # builds the encoder again after a release
         self._enc_input = encoder.get_inputs()[0].name
         self._emb = None            # tuple of embedding tensors
         self._emb_dev = None        # the same tensors resident on the GPU (DirectML)
@@ -402,19 +449,48 @@ class SamSession:
         # bit-identical embeddings and no NaN over 16 runs, and encodes in
         # 0.58 s (Tiny: 1.82 s -> 0.21 s).
         enc_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC if dml else off
-        enc = ort.InferenceSession(enc_p, options(enc_level), providers=providers)
+        load_encoder = functools.partial(
+            ort.InferenceSession, enc_p, options(enc_level), providers=providers)
+        enc = load_encoder()
         dec = ort.InferenceSession(dec_p, options(off), providers=providers)
-        session = cls(rung, spec["family"], enc, dec)
+        session = cls(rung, spec["family"], enc, dec, load_encoder)
         if dml and isinstance(providers[0], tuple):
             session._dml_device = int(providers[0][1].get("device_id", 0))
         return session
 
     def provider(self):
-        act = self.encoder.get_providers()
+        act = self.decoder.get_providers()
         return act[0] if act else "CPUExecutionProvider"
+
+    @property
+    def encoder_loaded(self):
+        return self.encoder is not None
+
+    def release_encoder(self):
+        """Let the encoder go; prompts on the current image keep working.
+
+        The memory comes back once nothing else holds the session (the
+        caller's gc.collect() makes sure).
+        """
+        self.encoder = None
+
+    @functools.cached_property
+    def prompts(self):
+        """The kinds of prompt this decoder takes.
+
+        A box is two more points to SAM, so every decoder takes one; a starting
+        mask needs the decoder's mask_input.
+        """
+        names = {i.name for i in self.decoder.get_inputs()}
+        kinds = {Prompt.POINTS, Prompt.BOX}
+        if {"mask_input", "has_mask_input"} <= names:
+            kinds.add(Prompt.MASK)
+        return kinds
 
     # ---- encode ----
     def encode(self, pil):
+        if self.encoder is None:
+            self.encoder = self._load_encoder()
         pil = pil.convert("RGB")
         W, H = pil.size
         self._size = (W, H)
@@ -471,8 +547,9 @@ class SamSession:
         else:
             mi = mask_input
             hmi = np.ones((G,), np.float32)
-        prompts = {"point_coords": pc, "point_labels": pl,
-                   "mask_input": mi, "has_mask_input": hmi}
+        prompts = {"point_coords": pc, "point_labels": pl}
+        if Prompt.MASK in self.prompts:
+            prompts.update(mask_input=mi, has_mask_input=hmi)
         if self._emb_dev is not None:
             b = self.decoder.io_binding()
             for name, v in zip(("image_embed", "high_res_feats_0", "high_res_feats_1"),
@@ -527,6 +604,89 @@ class SamSession:
             "orig_im_size": np.array([H, W], np.float32)})
         mask = out[0][0, 0] > 0.0
         return mask, float(out[1][0, 0]), out[2]
+
+    # ---- interactive prompts: points, a box, a starting mask ----
+    def prior_from_mask(self, alpha):
+        """A mask over the original image, as the decoder's starting-mask logits.
+
+        `alpha` is HxW, bool or 0-255. The decoder's 256x256 mask covers the
+        padded 1024 input, so the image's part is its top-left, as in _crop;
+        the padding counts as outside.
+        """
+        vh = max(1, round(self._nh / 4.0))
+        vw = max(1, round(self._nw / 4.0))
+        a = np.asarray(alpha, np.float32)
+        if a.max(initial=0.0) > 1.0:
+            a = a / 255.0
+        small = np.asarray(Image.fromarray(a, mode="F").resize((vw, vh), Image.BILINEAR))
+        logits = np.full((256, 256), -_PRIOR_LOGIT, np.float32)
+        logits[:vh, :vw] = small * (2 * _PRIOR_LOGIT) - _PRIOR_LOGIT
+        return logits[None, None]
+
+    def decode(self, points=(), labels=(), box=None, prior=None):
+        """Decode one object from any mix of clicks, a box and a starting mask.
+
+        Args:
+            points: (x, y) clicks in original pixels.
+            labels: one per point, 1 keeps and 0 removes.
+            box: (x0, y0, x1, y1) in original pixels, or None.
+            prior: [1, 1, 256, 256] starting-mask logits (a previous Decoded's
+                `low`, or prior_from_mask), or None. Dropped on a decoder
+                without Prompt.MASK.
+
+        Returns:
+            A Decoded.
+
+        Raises:
+            NoPromptError: no point, box or usable starting mask was given.
+        """
+        if prior is not None and Prompt.MASK not in self.prompts:
+            prior = None
+        if not points and box is None and prior is None:
+            raise NoPromptError()
+        coords = [tuple(p) for p in points]
+        labs = [float(v) for v in labels]
+        if box is not None:
+            x0, y0, x1, y1 = box
+            coords += [(x0, y0), (x1, y1)]
+            labs += [_LABEL_BOX_TOP_LEFT, _LABEL_BOX_BOTTOM_RIGHT]
+        elif self.family == "sam1":
+            # SAM's own prompt encoder pads clicks that come without a box;
+            # its ONNX export leaves that to the caller. SAM 2's pads itself.
+            coords.append((0.0, 0.0))
+            labs.append(_LABEL_PAD)
+        s = self._scale
+        c = np.array([[[x * s, y * s] for x, y in coords]], np.float32).reshape(1, -1, 2)
+        lab = np.array([labs], np.float32)
+        if self.family == "sam2":
+            logits, iou = self._decode_sam2(c, lab, prior)
+            best = int(np.argmax(iou[0]))
+            return Decoded(float(iou[0, best]), logits[0, best][None, None])
+        W, H = self._size
+        feeds = {"image_embeddings": self._emb[0], "point_coords": c, "point_labels": lab,
+                 "orig_im_size": np.array([H, W], np.float32)}
+        if Prompt.MASK in self.prompts:
+            has_prior = prior is not None
+            feeds["mask_input"] = prior if has_prior else np.zeros((1, 1, 256, 256), np.float32)
+            feeds["has_mask_input"] = np.array([1.0 if has_prior else 0.0], np.float32)
+        out = self.decoder.run(None, feeds)
+        return Decoded(float(out[1][0, 0]), out[2])
+
+    def full_mask(self, decoded):
+        """A Decoded's mask over the original image: bool HxW."""
+        return self._crop_upscale(decoded.low[0, 0])
+
+    def preview_mask(self, decoded, longest):
+        """A Decoded's mask scaled to fit `longest` px: bool, the image's shape.
+
+        While a box is dragged, scaling up to a 4K image and outlining it took
+        ~1 s a step on the CPU; at 1024 px it's ~0.1 s, and the view scales it.
+        """
+        W, H = self._size
+        sc = min(1.0, longest / max(W, H))
+        size = (max(1, round(W * sc)), max(1, round(H * sc)))
+        crop = self._crop(decoded.low[0, 0])
+        return np.asarray(Image.fromarray(crop, mode="F").resize(size, Image.BILINEAR)) > 0.0
 
     def _grid_decode(self, x, y):
         """Decode a single grid point (1024-space). Returns (low256 logit, score).
@@ -818,7 +978,11 @@ def _label(mask, connectivity=8):
     return lab, cur
 
 
-def contour(mask, epsilon=1.8, min_area=80, max_pts=500, max_dim=480):
+# An object smaller than this many px gets no outline.
+_OUTLINE_MIN_AREA = 80
+
+
+def contour(mask, epsilon=1.8, min_area=_OUTLINE_MIN_AREA, max_pts=500, max_dim=480):
     """All boundary polylines of ``mask`` (each a list of [x, y] in original-image
     px): the outer contour of every connected component PLUS its holes, so
     complex or disjoint objects (branchy trees, rings) outline correctly. The
@@ -935,6 +1099,33 @@ def save_mask(mask, path, feather=0.8):
     """Write a single soft-edged mask PNG; return its (x, y, w, h) bbox."""
     _save_soft(mask, path, feather)
     return list(_bbox(mask))
+
+
+# A preview mask's longest side, and the size its outline is traced at: the
+# outline of a full-size mask took 0.3-0.7 s at 4K, this one ~0.08 s.
+PREVIEW_SIDE = 1024
+_PREVIEW_OUTLINE_SIDE = 240
+
+
+def save_preview(mask, size, path):
+    """Write a preview mask (SamSession.preview_mask) quickly, as is.
+
+    Args:
+        mask: the bool preview mask.
+        size: the original image's (W, H).
+        path: where the PNG goes.
+
+    Returns:
+        (bbox, contour), both in original-image px like save_mask's.
+    """
+    Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), "L").save(path, compress_level=1)
+    W, H = size
+    sx, sy = W / mask.shape[1], H / mask.shape[0]
+    x, y, w, h = _bbox(mask)
+    bbox = [round(x * sx), round(y * sy), round(w * sx), round(h * sy)]
+    min_area = max(1, int(_OUTLINE_MIN_AREA / (sx * sy)))     # in the preview's px
+    polys = contour(mask, min_area=min_area, max_dim=_PREVIEW_OUTLINE_SIDE)
+    return bbox, [[[round(px * sx), round(py * sy)] for px, py in poly] for poly in polys]
 
 
 def load_union(paths):
