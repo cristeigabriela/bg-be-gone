@@ -102,6 +102,13 @@ TESTDATA = Path(__file__).parent / "testdata"
     ("subject.png", formats.Animation.STILL),
     # A JPEG never animates.
     ("subject.jpg", formats.Animation.STILL),
-], ids=["webp-animated", "webp-still", "not-a-webp", "apng", "png-still", "jpeg"])
+    # A GIF with three images (make_gif_fixture.py).
+    ("animated.gif", formats.Animation.ANIMATED),
+    # A GIF with one image is a still, and a batch writes it in the chosen format.
+    ("subject.gif", formats.Animation.STILL),
+    # Cut off in its last frame: its second image is still there to count.
+    ("broken-frame.gif", formats.Animation.ANIMATED),
+], ids=["webp-animated", "webp-still", "not-a-webp", "apng", "png-still", "jpeg",
+        "gif-animated", "gif-still", "gif-cut-off"])
 def test_the_gallery_tells_an_animation_from_its_header(fixture, want):
     assert formats.animation_in(str(TESTDATA / fixture)) is want
