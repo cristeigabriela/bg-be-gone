@@ -490,16 +490,17 @@ make_venv() {
 
   if [ "$SEGMENT_ONLY" = 1 ]; then
     msg "Segmentation-only venv (no rembg/BiRefNet)"
+    # pymatting softens Segment's edges when Alpha matting is on.
     case "$VENDOR" in
       nvidia)
-        "${PIP[@]}" onnxruntime-gpu numpy pillow "${CODECS[@]}" \
+        "${PIP[@]}" onnxruntime-gpu numpy pillow pymatting "${CODECS[@]}" \
           nvidia-cuda-runtime nvidia-cublas nvidia-cufft nvidia-curand nvidia-cudnn-cu13
         ;;
       amd)
-        "${PIP[@]}" "$ORT_AMD_WHEEL" "${ORT_AMD_DEPS[@]}" pillow "${CODECS[@]}"
+        "${PIP[@]}" "$ORT_AMD_WHEEL" "${ORT_AMD_DEPS[@]}" pillow pymatting "${CODECS[@]}"
         ;;
       *)
-        "${PIP[@]}" onnxruntime numpy pillow "${CODECS[@]}"
+        "${PIP[@]}" onnxruntime numpy pillow pymatting "${CODECS[@]}"
         ;;
     esac
     return

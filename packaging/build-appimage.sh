@@ -118,7 +118,8 @@ esac
 # Install with the 3.12 venv python for wheel tags, into the bundled
 # site-packages, so linuxdeploy never sees these self-contained wheels.
 # seg* variants ship the lean Segment Anything stack (onnxruntime + numpy +
-# pillow) with no rembg/BiRefNet — a much smaller AppImage. SAM weights are not
+# pillow, and pymatting for Alpha matting) with no rembg/BiRefNet — a much
+# smaller AppImage. SAM weights are not
 # bundled (downloaded on first use), keeping the image small and the Apache
 # weights out of the MIT artifact.
 #
@@ -141,15 +142,15 @@ case "$VARIANT" in
       "$ROCM_WHEEL" coloredlogs sympy ;;
   seg-cuda)
     uv pip install --python "$VPY" --target "$SITE_DST" --quiet \
-      onnxruntime-gpu numpy pillow "${CODECS[@]}" nvidia-cuda-runtime nvidia-cublas \
+      onnxruntime-gpu numpy pillow pymatting "${CODECS[@]}" nvidia-cuda-runtime nvidia-cublas \
       nvidia-cufft nvidia-curand nvidia-cudnn-cu13 ;;
   seg-rocm|seg-rocm-gfx1031)
     uv pip install --python "$VPY" --target "$SITE_DST" --quiet \
-      numpy pillow "${CODECS[@]}" "$ROCM_WHEEL" flatbuffers packaging protobuf \
+      numpy pillow pymatting "${CODECS[@]}" "$ROCM_WHEEL" flatbuffers packaging protobuf \
       coloredlogs sympy ;;
   seg)
     uv pip install --python "$VPY" --target "$SITE_DST" --quiet onnxruntime numpy pillow \
-      "${CODECS[@]}" ;;
+      pymatting "${CODECS[@]}" ;;
   *)
     uv pip install --python "$VPY" --target "$SITE_DST" --quiet "rembg[cpu]" \
       "numba>=0.60" "llvmlite>=0.43" "${CODECS[@]}" ;;

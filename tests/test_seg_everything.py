@@ -59,8 +59,8 @@ def test_a_cancel_stops_the_grid_early():
 def test_building_layers_reports_each_object(tmp_path):
     masks = BoxesSession().everything(points_per_side=4)
     calls = []
-    _, objects = seg.save_objects(masks, SIZE, str(tmp_path), "e1",
-                                  progress=lambda d, t: calls.append((d, t)))
+    _, objects, _ = seg.save_objects(masks, SIZE, str(tmp_path), "e1",
+                                     progress=lambda d, t: calls.append((d, t)))
     assert [o["id"] for o in objects] == [1, 2], "both objects are written"
     assert calls == [(1, 2), (2, 2)], "progress after each object, ending at 2 of 2"
 

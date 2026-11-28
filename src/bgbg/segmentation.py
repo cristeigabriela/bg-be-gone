@@ -5,8 +5,10 @@ background-removal worker (onnxruntime + numpy + pillow, no torch). Provides:
 
 - A VRAM-aware model ladder (SAM 2.1 large/base_plus/small/tiny + MobileSAM) with
   auto-selection and step-down on OOM/failure.
-- ``SamSession`` — encode-once, then interactive point decoding or a numpy
-  "segment everything" automatic mask generator (grid sampling + NMS).
+- ``SamSession`` — encode-once, then interactive decoding from points, a box
+  and a starting mask, or a numpy "segment everything" automatic mask
+  generator (grid sampling + NMS). Its encoder can be let go between images.
+- Alpha matting of a mask's edge, in a band SAM's mask holds it to.
 - Weight download-on-demand into ``~/.cache/bg-be-gone/models``. The model is
   picked anew on every load; nothing about it is remembered.
 
@@ -14,9 +16,11 @@ Runs inside the worker's venv. The GTK frontend never imports this (it has no
 numpy); masks are exchanged as PNG files on disk.
 """
 import os
+import enum
 import zlib
 import json
 import colorsys
+import functools
 import zipfile
 import tempfile
 import urllib.error
@@ -153,6 +157,22 @@ class SegModelArchiveError(SegAcquireError):
         self.reason = reason
         self.user_message = ("The downloaded Segment model was damaged, so it was removed. "
                              "Try again to download it afresh.")
+
+
+class NoPromptError(SegError, ValueError):
+    """A decode was asked for with no point, box or starting mask to go on."""
+
+    def __init__(self):
+        super().__init__("nothing to decode from: no points, box or starting mask")
+        self.user_message = "Click or drag a box on the picture first."
+
+
+class Prompt(enum.Enum):
+    """A kind of prompt a SAM decoder can be given."""
+
+    POINTS = "points"       # clicks: 1 keeps, 0 removes
+    BOX = "box"             # two corners, SAM's labels 2 and 3
+    MASK = "mask"           # a starting mask, as low-res logits
 
 
 def _is_download_error(exc):
@@ -351,21 +371,283 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
 
 
 # ---------------------------------------------------------------------------
+# Specks and pinholes
+# ---------------------------------------------------------------------------
+# SAM's masks can come with specks scattered around the object and pinholes
+# in it. Meta's SAM 2 cleans them the same way, on the low-res logits before
+# they're scaled up: SAM2ImagePredictor's max_sprinkle_area and max_hole_area,
+# and SAM2AutomaticMaskGenerator's min_mask_region_area.
+#
+# All three are 0 (off) by default there, and count pixels; SAM 2's video
+# predictor fills holes up to 8 low-res px. Here the cleanup is on, and sized
+# to the image and the object instead.
+#
+# A part is a speck below the larger of these two shares:
+SPECK_SHARE_OF_OBJECT = 0.02     # of the object's largest part
+SPECK_SHARE_OF_IMAGE = 0.0005    # of the image
+# A hole is a pinhole below this share of the image, never of the object. A
+# click on grass once came back as "everything but scattered patches of the
+# dog": each patch was under 2% of that mask, so filling them swallowed the dog.
+PINHOLE_SHARE_OF_IMAGE = 0.0005
+# What a dropped speck and a filled pinhole become: Meta's -10 and +10.
+_CLEAN_LOGIT = 10.0
+
+
+def _components(mask):
+    """The 4-connected parts of a bool array: (labels, sizes), label 0 outside.
+
+    Union-find over row runs: a run joins every run it overlaps in the row
+    below. A 256x192 mask with specks has a few thousand runs, so this takes
+    milliseconds where a flood fill per pixel took a third of a second.
+    """
+    h, w = mask.shape
+    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
+    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
+    parent = list(range(len(run_x0)))
+
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    row_start = np.searchsorted(run_y, np.arange(h + 1))
+    for y in range(h - 1):
+        below0, below1 = row_start[y + 1], row_start[y + 2]
+        if row_start[y] == below0 or below0 == below1:
+            continue
+        below_x0, below_x1 = run_x0[below0:below1], run_x1[below0:below1]
+        for i in range(row_start[y], below0):
+            # The runs below that overlap this one: they end after it starts
+            # and start before it ends.
+            lo = np.searchsorted(below_x1, run_x0[i], side="right")
+            hi = np.searchsorted(below_x0, run_x1[i], side="left")
+            for j in range(lo, hi):
+                parent[root(below0 + j)] = root(i)
+    roots = np.array([root(i) for i in range(len(run_x0))], np.int64)
+    ids = np.unique(roots, return_inverse=True)[1].reshape(-1).astype(np.int32) + 1
+    lengths = run_x1 - run_x0
+    labels = np.zeros(h * w, np.int32)
+    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
+    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
+    labels[np.arange(lengths.sum()) + firsts] = np.repeat(ids, lengths)
+    sizes = np.bincount(ids, weights=lengths, minlength=int(ids.max()) + 1 if ids.size else 1)
+    return labels.reshape(h, w), sizes.astype(np.int64)
+
+
+def clean_logits(low, keep=(), cut=(), box=None):
+    """SAM's low-res logits without specks around the object or pinholes in it.
+
+    A part a click keeps stays whatever its size, and so does a hole a click
+    cut. With a box, a part entirely outside it goes unless a click keeps it;
+    a part crossing its edge stays. Of the rest, the largest part stays.
+    Holes that reach the edge are the outside, not holes.
+
+    Args:
+        low: 2-D logits over the image (the part _crop keeps).
+        keep: (x, y) points in `low`'s pixels: clicks that keep.
+        cut: the same, for clicks that remove.
+        box: (x0, y0, x1, y1) in `low`'s pixels, or None.
+
+    Returns:
+        The cleaned logits, a new array.
+    """
+    low = np.array(low, np.float32)
+    h, w = low.shape
+
+    def under(labels, points):
+        return {int(labels[min(int(y), h - 1), min(int(x), w - 1)]) for x, y in points}
+
+    parts, sizes = _components(low > 0)
+    clicked = under(parts, keep)
+    candidates = set(range(1, len(sizes)))
+    if box is not None:
+        x0, y0, x1, y1 = (int(round(v)) for v in box)
+        in_box = set(np.unique(parts[max(0, y0):max(0, y1) + 1, max(0, x0):max(0, x1) + 1]))
+        candidates &= in_box | clicked
+    if candidates:
+        largest = max(candidates, key=lambda k: sizes[k])
+        floor = max(SPECK_SHARE_OF_OBJECT * sizes[largest], SPECK_SHARE_OF_IMAGE * low.size)
+        candidates = {k for k in candidates if sizes[k] >= floor or k == largest or k in clicked}
+    low[np.isin(parts, sorted(set(range(1, len(sizes))) - candidates))] = -_CLEAN_LOGIT
+    gaps, sizes = _components(~(low > 0))
+    outside = set(np.unique(np.concatenate([gaps[0], gaps[-1], gaps[:, 0], gaps[:, -1]])))
+    meant = outside | under(gaps, cut)
+    floor = PINHOLE_SHARE_OF_IMAGE * low.size
+    pinholes = [k for k in range(1, len(sizes)) if sizes[k] < floor and k not in meant]
+    low[np.isin(gaps, pinholes)] = _CLEAN_LOGIT
+    return low
+
+
+# ---------------------------------------------------------------------------
+# Alpha matting near SAM's edge
+# ---------------------------------------------------------------------------
+# SAM's masks are hard, so hair, fur and soft edges come out cut flat. Closed-
+# form matting (pymatting's, after Levin et al.) solves the alpha again in a
+# thin band around SAM's edge, from the picture's own colours. It works for
+# any object, not just the photo's subject.
+#
+# The crop it solves: the object's box grown by this share of its longer
+# side, and by at least _MATTE_MARGIN_MIN px.
+MATTE_MARGIN = 0.05
+_MATTE_MARGIN_MIN = 16
+# The band left for the matting to decide, inward and outward of SAM's edge:
+# this share of the object's longer side, at least _MATTE_BAND_MIN px. Deeper
+# in stays kept and further out stays cut, so it can't add far-away pixels.
+MATTE_BAND = 0.015
+_MATTE_BAND_MIN = 2
+# The crop is solved at most this many px across, then scaled back. A 4K
+# photo's cat, solved at 854x1024, took 1.3 s on the CPU; at 768 px, 0.5 s.
+MATTE_SIDE = 1024
+
+
+class MattingMissingError(SegError, ImportError):
+    """pymatting isn't installed, so the alpha matting can't run."""
+
+    def __init__(self):
+        super().__init__("alpha matting needs pymatting, which isn't installed")
+        self.user_message = ("Alpha matting needs pymatting, which this install doesn't "
+                             "have. Run the installer again to add it.")
+
+
+def matte_crop(bbox, size):
+    """The crop around an object's (x, y, w, h) box, inside the image: (x0, y0, x1, y1)."""
+    x, y, w, h = bbox
+    W, H = size
+    pad = max(_MATTE_MARGIN_MIN, round(MATTE_MARGIN * max(w, h)))
+    return max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+
+
+def _window_count(mask, r):
+    """How many pixels of each (2r+1)-square window around a pixel are set.
+
+    Past the edges the mask is taken to go on as it is, so an object cut by
+    the crop's (the image's) edge isn't eaten into there.
+    """
+    # An integral image: one more leading row and column, zeroed, so each
+    # window's sum is four lookups.
+    padded = np.pad(mask.astype(np.int32), ((r + 1, r), (r + 1, r)), mode="edge")
+    padded[0, :] = 0
+    padded[:, 0] = 0
+    s = padded.cumsum(0).cumsum(1)
+    k = 2 * r + 1
+    return s[k:, k:] - s[:-k, k:] - s[k:, :-k] + s[:-k, :-k]
+
+
+def trimap_of(mask, band):
+    """A matting trimap from a hard mask: 1 kept, 0 cut, 0.5 for the matting to decide.
+
+    The undecided band runs `band` px inward and outward of the mask's edge.
+    """
+    count = _window_count(mask, band)
+    trimap = np.full(mask.shape, 0.5)
+    trimap[count == (2 * band + 1) ** 2] = 1.0     # the mask, shrunk by the band
+    trimap[count == 0] = 0.0                       # outside the mask, grown by the band
+    return trimap
+
+
+def _closed_form(image, trimap):
+    try:
+        from pymatting import estimate_alpha_cf
+    except ImportError as e:
+        raise MattingMissingError() from e
+    return estimate_alpha_cf(image, trimap)
+
+
+def refine_matte(image, alpha, solve=_closed_form):
+    """An object's mask with its edge solved again by alpha matting.
+
+    Args:
+        image: the PIL picture.
+        alpha: uint8 HxW, the object's mask as SAM found it (soft is fine).
+        solve: (image float HxWx3 in 0-1, trimap) -> alpha; closed-form
+            matting by default.
+
+    Returns:
+        uint8 HxW alpha; only the band around SAM's edge differs from SAM's.
+    """
+    sam = np.asarray(alpha) >= 128
+    layer = Layer.of(sam)
+    out = np.zeros(sam.shape, np.uint8)
+    if layer.area == 0:
+        return out
+    x0, y0, x1, y1 = matte_crop(layer.bbox, image.size)
+    crop, sam_crop = image.crop((x0, y0, x1, y1)), sam[y0:y1, x0:x1]
+    band = max(_MATTE_BAND_MIN, round(MATTE_BAND * max(layer.bbox[2:])))
+    sc = min(1.0, MATTE_SIDE / max(crop.size))
+    size = (max(1, round(crop.size[0] * sc)), max(1, round(crop.size[1] * sc)))
+    small = np.asarray(crop.convert("RGB").resize(size, Image.BILINEAR), np.float64) / 255.0
+    small_sam = np.asarray(Image.fromarray(sam_crop.astype(np.uint8) * 255, "L")
+                           .resize(size, Image.BILINEAR)) >= 128
+    trimap = trimap_of(small_sam, max(_MATTE_BAND_MIN, round(band * sc)))
+    if not ((trimap == 1.0).any() and (trimap == 0.0).any()):
+        # Nothing sure to learn colours from: a stripe thinner than the band
+        # has no kept part, a full-frame mask no cut one. The solver refuses
+        # both, so the mask stays as SAM had it.
+        return np.array(alpha, np.uint8)
+    solved = np.where(trimap == 0.5, np.clip(solve(small, trimap), 0.0, 1.0), trimap)
+    # Back to the crop's size, and held to the band there too, so scaling up
+    # can't spread the matting past it.
+    solved = np.asarray(Image.fromarray(solved.astype(np.float32), "F")
+                        .resize(crop.size, Image.BILINEAR))
+    full = trimap_of(sam_crop, band)
+    solved = np.where(full == 0.5, solved, full)
+    out[y0:y1, x0:x1] = np.round(np.clip(solved, 0.0, 1.0) * 255).astype(np.uint8)
+    return out
+
+
+def save_alpha(alpha, path):
+    """Write a uint8 mask as is; return what the window gets for it."""
+    Image.fromarray(np.ascontiguousarray(alpha, np.uint8), "L").save(path)
+    hard = alpha >= 128
+    return {"mask": path, "bbox": Layer.of(hard).bbox, "contour": contour(hard)}
+
+
+# ---------------------------------------------------------------------------
 # SAM session
 # ---------------------------------------------------------------------------
+# SAM's point labels: a click that keeps (1) or removes (0), a box's top-left
+# (2) and bottom-right (3) corner, and padding (-1). Every decoder the app
+# ships embeds all five: its graph tests point_labels against each.
+_LABEL_PAD = -1.0
+_LABEL_BOX_TOP_LEFT = 2.0
+_LABEL_BOX_BOTTOM_RIGHT = 3.0
+
+# A starting mask goes in as logits: +10 inside, -10 outside, SAM 2's own
+# scale for a mask turned into logits (out_scale 20, out_bias -10). On the
+# dog photo it kept the object and let a removing click on the head take the
+# head out, on Tiny and MobileSAM; +-20 kept the head on Tiny, 0/1 on MobileSAM.
+_PRIOR_LOGIT = 10.0
+
+
+@dataclass(frozen=True)
+class Decoded:
+    """One decoder run's answer; SamSession.full_mask or preview_mask turn it into a mask."""
+
+    score: float              # the decoder's own IoU estimate
+    low: np.ndarray           # [1, 1, 256, 256] logits, also to start the next decode from
+
+
 class SamSession:
     """Loaded SAM ONNX pair (encoder + decoder) for one rung.
 
-    Call :meth:`encode` once per image, then :meth:`decode_points` (interactive)
-    or :meth:`everything` (automatic). Masks returned as ``bool`` HxW arrays in
+    Call :meth:`encode` once per image, then :meth:`decode` (interactive) or
+    :meth:`everything` (automatic). Masks returned as ``bool`` HxW arrays in
     original-image pixels.
+
+    The encoder is the heavy half (SAM 2.1 Large: 852 MB of weights against
+    the decoder's 17 MB), and only a new image needs it. :meth:`release_encoder`
+    lets it go to make room on the GPU; the decoder and the image's embedding
+    stay, so prompts keep working, and the next :meth:`encode` loads it again.
     """
 
-    def __init__(self, rung, family, encoder, decoder):
+    def __init__(self, rung, family, encoder, decoder, load_encoder=None):
         self.rung = rung
         self.family = family
         self.encoder = encoder
         self.decoder = decoder
+        self._load_encoder = load_encoder   # builds the encoder again after a release
         self._enc_input = encoder.get_inputs()[0].name
         self._emb = None            # tuple of embedding tensors
         self._emb_dev = None        # the same tensors resident on the GPU (DirectML)
@@ -402,19 +684,48 @@ class SamSession:
         # bit-identical embeddings and no NaN over 16 runs, and encodes in
         # 0.58 s (Tiny: 1.82 s -> 0.21 s).
         enc_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC if dml else off
-        enc = ort.InferenceSession(enc_p, options(enc_level), providers=providers)
+        load_encoder = functools.partial(
+            ort.InferenceSession, enc_p, options(enc_level), providers=providers)
+        enc = load_encoder()
         dec = ort.InferenceSession(dec_p, options(off), providers=providers)
-        session = cls(rung, spec["family"], enc, dec)
+        session = cls(rung, spec["family"], enc, dec, load_encoder)
         if dml and isinstance(providers[0], tuple):
             session._dml_device = int(providers[0][1].get("device_id", 0))
         return session
 
     def provider(self):
-        act = self.encoder.get_providers()
+        act = self.decoder.get_providers()
         return act[0] if act else "CPUExecutionProvider"
+
+    @property
+    def encoder_loaded(self):
+        return self.encoder is not None
+
+    def release_encoder(self):
+        """Let the encoder go; prompts on the current image keep working.
+
+        The memory comes back once nothing else holds the session (the
+        caller's gc.collect() makes sure).
+        """
+        self.encoder = None
+
+    @functools.cached_property
+    def prompts(self):
+        """The kinds of prompt this decoder takes.
+
+        A box is two more points to SAM, so every decoder takes one; a starting
+        mask needs the decoder's mask_input.
+        """
+        names = {i.name for i in self.decoder.get_inputs()}
+        kinds = {Prompt.POINTS, Prompt.BOX}
+        if {"mask_input", "has_mask_input"} <= names:
+            kinds.add(Prompt.MASK)
+        return kinds
 
     # ---- encode ----
     def encode(self, pil):
+        if self.encoder is None:
+            self.encoder = self._load_encoder()
         pil = pil.convert("RGB")
         W, H = pil.size
         self._size = (W, H)
@@ -471,8 +782,9 @@ class SamSession:
         else:
             mi = mask_input
             hmi = np.ones((G,), np.float32)
-        prompts = {"point_coords": pc, "point_labels": pl,
-                   "mask_input": mi, "has_mask_input": hmi}
+        prompts = {"point_coords": pc, "point_labels": pl}
+        if Prompt.MASK in self.prompts:
+            prompts.update(mask_input=mi, has_mask_input=hmi)
         if self._emb_dev is not None:
             b = self.decoder.io_binding()
             for name, v in zip(("image_embed", "high_res_feats_0", "high_res_feats_1"),
@@ -505,28 +817,103 @@ class SamSession:
         """256x256 logits over the padded 1024 input -> original-size bool mask."""
         return self._upscale(self._crop(low))
 
-    # ---- interactive point prompt ----
-    def decode_points(self, points, labels, prev_low=None):
-        """points: list of (x, y) in ORIGINAL px. labels: 1 fg / 0 bg.
-        Returns (mask_bool HxW, score, low_res[1,256,256] for refinement)."""
+    # ---- interactive prompts: points, a box, a starting mask ----
+    def prior_from_mask(self, alpha):
+        """A mask over the original image, as the decoder's starting-mask logits.
+
+        `alpha` is HxW, bool or 0-255. The decoder's 256x256 mask covers the
+        padded 1024 input, so the image's part is its top-left, as in _crop;
+        the padding counts as outside.
+        """
+        vh = max(1, round(self._nh / 4.0))
+        vw = max(1, round(self._nw / 4.0))
+        a = np.asarray(alpha, np.float32)
+        if a.max(initial=0.0) > 1.0:
+            a = a / 255.0
+        small = np.asarray(Image.fromarray(a, mode="F").resize((vw, vh), Image.BILINEAR))
+        logits = np.full((256, 256), -_PRIOR_LOGIT, np.float32)
+        logits[:vh, :vw] = small * (2 * _PRIOR_LOGIT) - _PRIOR_LOGIT
+        return logits[None, None]
+
+    def decode(self, points=(), labels=(), box=None, prior=None):
+        """Decode one object from any mix of clicks, a box and a starting mask.
+
+        Args:
+            points: (x, y) clicks in original pixels.
+            labels: one per point, 1 keeps and 0 removes.
+            box: (x0, y0, x1, y1) in original pixels, or None.
+            prior: [1, 1, 256, 256] starting-mask logits (a previous Decoded's
+                `low`, or prior_from_mask), or None. Dropped on a decoder
+                without Prompt.MASK.
+
+        Returns:
+            A Decoded.
+
+        Raises:
+            NoPromptError: no point, box or usable starting mask was given.
+        """
+        if prior is not None and Prompt.MASK not in self.prompts:
+            prior = None
+        if not points and box is None and prior is None:
+            raise NoPromptError()
+        coords = [tuple(p) for p in points]
+        labs = [float(v) for v in labels]
+        if box is not None:
+            x0, y0, x1, y1 = box
+            coords += [(x0, y0), (x1, y1)]
+            labs += [_LABEL_BOX_TOP_LEFT, _LABEL_BOX_BOTTOM_RIGHT]
+        elif self.family == "sam1":
+            # SAM's own prompt encoder pads clicks that come without a box;
+            # its ONNX export leaves that to the caller. SAM 2's pads itself.
+            coords.append((0.0, 0.0))
+            labs.append(_LABEL_PAD)
         s = self._scale
-        coords = np.array([[[x * s, y * s] for x, y in points]], np.float32)
-        labs = np.array([labels], np.float32)
+        c = np.array([[[x * s, y * s] for x, y in coords]], np.float32).reshape(1, -1, 2)
+        lab = np.array([labs], np.float32)
+        # The prompts in the logits' px, for clean_logits: a click keeps or
+        # cuts its part however small, and parts outside the box go.
+        low_px = s / 4.0
+        clicks = [((x * low_px, y * low_px), v) for (x, y), v in zip(points, labels)]
+        cleanup = {"keep": [p for p, v in clicks if v == 1],
+                   "cut": [p for p, v in clicks if v == 0],
+                   "box": None if box is None else tuple(v * low_px for v in box)}
         if self.family == "sam2":
-            logits, iou = self._decode_sam2(coords, labs, prev_low)
+            logits, iou = self._decode_sam2(c, lab, prior)
             best = int(np.argmax(iou[0]))
-            low = logits[0, best]
-            return self._crop_upscale(low), float(iou[0, best]), low[None, None]
+            return Decoded(float(iou[0, best]), self._cleaned(logits[0, best], cleanup))
         W, H = self._size
-        emb, = self._emb
-        mi = prev_low if prev_low is not None else np.zeros((1, 1, 256, 256), np.float32)
-        hmi = np.array([1.0 if prev_low is not None else 0.0], np.float32)
-        out = self.decoder.run(None, {
-            "image_embeddings": emb, "point_coords": coords, "point_labels": labs,
-            "mask_input": mi, "has_mask_input": hmi,
-            "orig_im_size": np.array([H, W], np.float32)})
-        mask = out[0][0, 0] > 0.0
-        return mask, float(out[1][0, 0]), out[2]
+        feeds = {"image_embeddings": self._emb[0], "point_coords": c, "point_labels": lab,
+                 "orig_im_size": np.array([H, W], np.float32)}
+        if Prompt.MASK in self.prompts:
+            has_prior = prior is not None
+            feeds["mask_input"] = prior if has_prior else np.zeros((1, 1, 256, 256), np.float32)
+            feeds["has_mask_input"] = np.array([1.0 if has_prior else 0.0], np.float32)
+        out = self.decoder.run(None, feeds)
+        return Decoded(float(out[1][0, 0]), self._cleaned(out[2][0, 0], cleanup))
+
+    def _cleaned(self, low, cleanup):
+        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256]."""
+        part = clean_logits(self._crop(low), **cleanup)
+        vh, vw = part.shape
+        low = np.array(low, np.float32)
+        low[:vh, :vw] = part
+        return low[None, None]
+
+    def full_mask(self, decoded):
+        """A Decoded's mask over the original image: bool HxW."""
+        return self._crop_upscale(decoded.low[0, 0])
+
+    def preview_mask(self, decoded, longest):
+        """A Decoded's mask scaled to fit `longest` px: bool, the image's shape.
+
+        While a box is dragged, scaling up to a 4K image and outlining it took
+        ~1 s a step on the CPU; at 1024 px it's ~0.1 s, and the view scales it.
+        """
+        W, H = self._size
+        sc = min(1.0, longest / max(W, H))
+        size = (max(1, round(W * sc)), max(1, round(H * sc)))
+        crop = self._crop(decoded.low[0, 0])
+        return np.asarray(Image.fromarray(crop, mode="F").resize(size, Image.BILINEAR)) > 0.0
 
     def _grid_decode(self, x, y):
         """Decode a single grid point (1024-space). Returns (low256 logit, score).
@@ -595,7 +982,7 @@ class SamSession:
         for _, _, crop in kept:
             if canceled():
                 return []
-            masks.append(self._upscale(crop))
+            masks.append(self._upscale(clean_logits(crop)))
         masks.sort(key=np.count_nonzero, reverse=True)
         return masks
 
@@ -818,7 +1205,11 @@ def _label(mask, connectivity=8):
     return lab, cur
 
 
-def contour(mask, epsilon=1.8, min_area=80, max_pts=500, max_dim=480):
+# An object smaller than this many px gets no outline.
+_OUTLINE_MIN_AREA = 80
+
+
+def contour(mask, epsilon=1.8, min_area=_OUTLINE_MIN_AREA, max_pts=500, max_dim=480):
     """All boundary polylines of ``mask`` (each a list of [x, y] in original-image
     px): the outer contour of every connected component PLUS its holes, so
     complex or disjoint objects (branchy trees, rings) outline correctly. The
@@ -879,62 +1270,195 @@ def _save_idmap(arr, path):
     return path
 
 
-def save_objects(masks, size, out_dir, prefix, feather=0.8, cancel=None, progress=None):
-    """Write soft per-object mask PNGs + three lookup maps for hit-testing
-    (``masks`` is largest-first). Returns ``(maps, objects)`` where maps has:
+@dataclass(frozen=True)
+class Layer:
+    """One object's hard mask, kept as the part inside its box.
+
+    A 4K photo's full-size mask is 8 MB; most objects' boxes are far smaller,
+    so the worker can keep every object's to rebuild the lookup maps after an
+    edit without reading the PNGs back.
+    """
+
+    x: int
+    y: int
+    crop: np.ndarray          # bool, the object's box
+
+    @classmethod
+    def of(cls, mask):
+        rows = np.flatnonzero(mask.any(axis=1))
+        cols = np.flatnonzero(mask.any(axis=0))
+        if rows.size == 0:
+            return cls(0, 0, np.zeros((0, 0), bool))
+        y0, y1, x0, x1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+        return cls(int(x0), int(y0), np.ascontiguousarray(mask[y0:y1, x0:x1]))
+
+    @property
+    def bbox(self):
+        h, w = self.crop.shape
+        return [self.x, self.y, w, h]
+
+    @property
+    def area(self):
+        return int(np.count_nonzero(self.crop))
+
+    def paint(self, canvas, value):
+        """Set `canvas` to `value` wherever the object is."""
+        h, w = self.crop.shape
+        canvas[self.y:self.y + h, self.x:self.x + w][self.crop] = value
+
+
+def _object_record(oid, mask, layer, path):
+    """What the window gets for one object: its colour, box, area, outline and PNG."""
+    ys, xs = np.nonzero(layer.crop)
+    cx, cy = layer.x + float(xs.mean()), layer.y + float(ys.mean())
+    return {"id": oid, "color": "#%02x%02x%02x" % _obj_color(cx, cy),
+            "bbox": layer.bbox, "area": int(xs.size), "mask": path,
+            "contour": contour(mask)}
+
+
+def write_maps(layers, size, out_dir, prefix):
+    """Write the three lookup maps for hit-testing objects.
+
+    `layers` is [(id, Layer)]. The maps:
       - ``label``   : the most *specific* object per pixel (smallest on top)
       - ``general`` : the most *general* object per pixel (largest on top)
       - ``depth``   : how many objects overlap each pixel (an ``L`` PNG)
-    ids are encoded ``R + G*256`` (0 = background).
-
-    Each object takes ~0.4 s at 4K (its PNG and outline), so ``progress(done,
-    total)`` is called after each one and ``cancel`` (a threading.Event) is
-    checked before each; a set cancel raises SegCanceled."""
+    ids are encoded ``R + G*256`` (0 = background). Returns their paths.
+    """
     W, H = size
-    os.makedirs(out_dir, exist_ok=True)
-    label = np.zeros((H, W), np.uint16)      # specific: smallest painted last
-    general = np.zeros((H, W), np.uint16)    # general: largest painted last
+    label = np.zeros((H, W), np.uint16)
+    general = np.zeros((H, W), np.uint16)
     depth = np.zeros((H, W), np.uint16)
-    objs = []
-    for idx, mask in enumerate(masks):
-        if cancel is not None and cancel.is_set():
-            raise SegCanceled("building layers")
-        if progress and idx:
-            progress(idx, len(masks))
-        oid = idx + 1
-        label[mask] = oid
-        depth += mask
-        ys, xs = np.where(mask)
-        if xs.size == 0:
-            continue
-        cx, cy = float(xs.mean()), float(ys.mean())
-        mp = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
-        _save_soft(mask, mp, feather)
-        x, y, w, h = _bbox(mask)
-        objs.append({"id": oid, "color": "#%02x%02x%02x" % _obj_color(cx, cy),
-                     "bbox": [x, y, w, h], "area": int(xs.size), "mask": mp,
-                     "contour": contour(mask)})
-    # The lookup maps take a while too: check once more, and count the run as
-    # done only once they are written.
-    if cancel is not None and cancel.is_set():
-        raise SegCanceled("building layers")
-    for idx in range(len(masks) - 1, -1, -1):   # largest painted last -> on top
-        general[masks[idx]] = idx + 1
+    by_area = sorted(layers, key=lambda entry: entry[1].area, reverse=True)
+    for oid, layer in by_area:                # smallest painted last -> on top
+        layer.paint(label, oid)
+        h, w = layer.crop.shape
+        depth[layer.y:layer.y + h, layer.x:layer.x + w] += layer.crop
+    for oid, layer in reversed(by_area):      # largest painted last -> on top
+        layer.paint(general, oid)
     maps = {
         "label": _save_idmap(label, os.path.join(out_dir, f"{prefix}_labelmap.png")),
         "general": _save_idmap(general, os.path.join(out_dir, f"{prefix}_general.png")),
         "depth": os.path.join(out_dir, f"{prefix}_depth.png"),
     }
     Image.fromarray(np.minimum(depth, 255).astype(np.uint8), "L").save(maps["depth"])
+    return maps
+
+
+def save_objects(masks, size, out_dir, prefix, feather=0.8, cancel=None, progress=None):
+    """Write soft per-object mask PNGs + the lookup maps (write_maps) for
+    hit-testing (``masks`` is largest-first). Returns ``(maps, objects,
+    layers)``; layers is [(id, Layer)], for later edits.
+
+    Each object takes ~0.4 s at 4K (its PNG and outline), so ``progress(done,
+    total)`` is called after each one and ``cancel`` (a threading.Event) is
+    checked before each; a set cancel raises SegCanceled."""
+    os.makedirs(out_dir, exist_ok=True)
+    objs, layers = [], []
+    for idx, mask in enumerate(masks):
+        if cancel is not None and cancel.is_set():
+            raise SegCanceled("building layers")
+        if progress and idx:
+            progress(idx, len(masks))
+        oid = idx + 1
+        layer = Layer.of(mask)
+        if layer.area == 0:
+            continue
+        mp = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
+        _save_soft(mask, mp, feather)
+        objs.append(_object_record(oid, mask, layer, mp))
+        layers.append((oid, layer))
+    # The lookup maps take a while too: check once more, and count the run as
+    # done only once they are written.
+    if cancel is not None and cancel.is_set():
+        raise SegCanceled("building layers")
+    maps = write_maps(layers, size, out_dir, prefix)
     if progress and masks:
         progress(len(masks), len(masks))
-    return maps, objs
+    return maps, objs, layers
+
+
+@dataclass(frozen=True)
+class KnownObject:
+    """An object mask PNG already read: what the window got for it, and its Layer."""
+
+    record: dict
+    layer: Layer
+
+
+def rebuild_objects(entries, size, out_dir, prefix, known):
+    """Objects after an edit (a refined, merged or removed object), with new maps.
+
+    Args:
+        entries: [(id, [mask PNG, ...])] in the window's order. One PNG is
+            the object as it is; several are merged into one new PNG.
+        size: the image's (W, H).
+        out_dir, prefix: where merged PNGs and the maps go, and their names.
+        known: {PNG path: KnownObject}, read and brought up to date: an
+            object already seen costs no PNG read or outline, and one no
+            longer among the objects is let go, so 100 refines keep one.
+
+    Returns:
+        (maps, objects), as save_objects gives them; an object whose mask is empty is left out.
+    """
+    objs, layers = [], []
+    for oid, paths in entries:
+        if len(paths) == 1 and paths[0] in known:
+            seen = known[paths[0]]
+            objs.append({**seen.record, "id": oid})
+            layers.append((oid, seen.layer))
+            continue
+        alpha = load_union(paths)
+        if len(paths) == 1:
+            path = paths[0]
+        else:
+            path = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
+            Image.fromarray(alpha, "L").save(path)
+        mask = alpha >= 128
+        layer = Layer.of(mask)
+        if layer.area == 0:
+            continue
+        record = _object_record(oid, mask, layer, path)
+        known[path] = KnownObject(record, layer)
+        objs.append(record)
+        layers.append((oid, layer))
+    current = {o["mask"] for o in objs}
+    for path in [p for p in known if p not in current]:
+        del known[path]
+    return write_maps(layers, size, out_dir, prefix), objs
 
 
 def save_mask(mask, path, feather=0.8):
     """Write a single soft-edged mask PNG; return its (x, y, w, h) bbox."""
     _save_soft(mask, path, feather)
     return list(_bbox(mask))
+
+
+# A preview mask's longest side, and the size its outline is traced at: the
+# outline of a full-size mask took 0.3-0.7 s at 4K, this one ~0.08 s.
+PREVIEW_SIDE = 1024
+_PREVIEW_OUTLINE_SIDE = 240
+
+
+def save_preview(mask, size, path):
+    """Write a preview mask (SamSession.preview_mask) quickly, as is.
+
+    Args:
+        mask: the bool preview mask.
+        size: the original image's (W, H).
+        path: where the PNG goes.
+
+    Returns:
+        (bbox, contour), both in original-image px like save_mask's.
+    """
+    Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), "L").save(path, compress_level=1)
+    W, H = size
+    sx, sy = W / mask.shape[1], H / mask.shape[0]
+    x, y, w, h = _bbox(mask)
+    bbox = [round(x * sx), round(y * sy), round(w * sx), round(h * sy)]
+    min_area = max(1, int(_OUTLINE_MIN_AREA / (sx * sy)))     # in the preview's px
+    polys = contour(mask, min_area=min_area, max_dim=_PREVIEW_OUTLINE_SIDE)
+    return bbox, [[[round(px * sx), round(py * sy)] for px, py in poly] for poly in polys]
 
 
 def load_union(paths):

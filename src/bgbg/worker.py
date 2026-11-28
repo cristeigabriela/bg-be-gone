@@ -34,7 +34,18 @@ Requests (one JSON object per line on stdin):
   {"op":"seg_load","input":P,"model":"auto|large|base_plus|small|tiny|mobile",
    "maskdir":D,"id":N}
   {"op":"seg_everything","points_per_side":int?,"id":N}
-  {"op":"seg_point","points":[[x,y,label],...],"use_prev":bool,"id":N}
+  {"op":"seg_refine","points":[[x,y,label],...]?,"box":[x0,y0,x1,y1]?,
+   "mask":P?,"draft":bool?,"id":N}
+      # one decode from any mix: clicks (label 1 keeps, 0 removes), a box, and
+      # a starting mask (an object's PNG). Answers seg_mask. "draft": a quick
+      # mask at most 1024 px across, while a box is dragged; send one without
+      # it after.
+  {"op":"seg_set_objects","objects":[{"id":k,"masks":[P,...]},...],"id":N}
+      # the objects after an edit, in order: one PNG each, or several to
+      # merge into one. Answers seg_objects with new lookup maps.
+  {"op":"seg_matte","masks":[P,...],"input":P?,"id":N}
+      # alpha matting solves each object's edge again, in a band around it.
+      # Answers seg_matte; needs no SAM model loaded.
   {"op":"seg_extract","masks":[P,...]|"mask":P|"ids":[...],"input":P,"bg":BG,
    "blur":int,"output":P,"id":N}             # needs no model loaded
   {"op":"seg_cancel","id":N}                 # the same as cancel
@@ -82,11 +93,18 @@ Responses (one JSON object per line on stdout):
   {"type":"seg_download","done":i,"total":n,"id":N}
   {"type":"seg_step","rung":R,"message":str,"id":N}
   {"type":"seg_ready","rung":R,"model":L,"provider":P,"label":L,"gpu":bool,
-   "mode":auto|manual|fallback,"family":str,"vram_free":MiB|null,"id":N}
+   "mode":auto|manual|fallback,"family":str,"vram_free":MiB|null,
+   "prompts":["box","mask","points"],"id":N}
       # vram_free: what Auto's pick was based on; null when nothing was probed
-  {"type":"seg_progress","phase":"points|layers","done":i,"total":n,"id":N}
+      # prompts: what seg_refine can use with this model
+  {"type":"seg_progress","phase":"points|layers|matte","done":i,"total":n,"id":N}
   {"type":"seg_objects","label_map":P,"count":n,"objects":[...],"id":N}
-  {"type":"seg_mask","mask":P,"score":f,"bbox":[x,y,w,h],"id":N}
+  {"type":"seg_mask","mask":P,"score":f,"bbox":[x,y,w,h],"contour":[...],
+   "ignored":["mask"]?,"draft":true?,"id":N}
+      # ignored (seg_refine): prompts this model can't use, left out
+      # draft: the mask PNG is smaller than the image; scale it to fit
+  {"type":"seg_matte","masks":[{"source":P,"mask":P,"bbox":[x,y,w,h],
+   "contour":[...]}],"seconds":f,"id":N}
   {"type":"seg_extracted","output":P,"seconds":f,"id":N}
   {"type":"seg_canceled","id":N}
   {"type":"notice","message":str,"id":N|null}   # shown to the user; null at start-up
@@ -129,6 +147,7 @@ from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
 import background  # noqa: E402
 import batchnames  # noqa: E402
 import formats  # noqa: E402
+import modelinfo  # noqa: E402
 
 # HEIC/HEIF (phone photos) needs libheif; pi-heif is its decode-only build.
 try:
@@ -266,6 +285,7 @@ def _rembg_download_progress(progress):
 
 def get_session(model, req_id):
     if model not in _sessions:
+        _make_room_for(model)
         session = _torch_session(model, req_id)
         if session is not None:
             _sessions[model] = session
@@ -465,7 +485,7 @@ def describe_error(exc, req):
             return e.user_message
         if isinstance(e, batchnames.BatchPatternError):
             return e.user_message
-        if _HAVE_SEG and isinstance(e, seg.SegAcquireError):
+        if _HAVE_SEG and isinstance(e, (seg.SegAcquireError, seg.MattingMissingError)):
             return e.user_message
         if isinstance(e, UnidentifiedImageError):
             return f"{name} isn't an image bg-be-gone can read."
@@ -1247,8 +1267,10 @@ def handle_recomposite(req):
 _cancel = threading.Event()
 # How often Segment everything's progress goes out, at most.
 _SEG_REPORT_S = 0.1
-# {session, image, input, rung, size, maskdir, objects, prev_low}; an unload
-# sets only session (and prev_low) to None.
+# {session, image, input, rung, size, maskdir, objects, known, want, mode,
+# vram_free}; an unload sets only session to None.
+# known: {mask PNG: seg.KnownObject} for this image, so an edit of the objects
+# reads only the PNGs it hasn't seen.
 _seg = None
 
 
@@ -1261,6 +1283,97 @@ def _gpu_hint():
                for p in ort_engine.preferred_providers())
 
 
+# ---- SAM's encoder makes room on the GPU ----
+# SAM stays loaded from one image to the next. When a background-removal
+# model needs more VRAM than is free (BiRefNet: ~5.3 GB on PyTorch, more than
+# a 12 GB card on DirectML), SAM's encoder, its heavy half, is let go. Its
+# decoder and the image's embedding stay, so clicks keep working.
+
+
+def _release_sam_encoder(why):
+    """Let SAM's encoder go, when it holds GPU memory; the next image loads it again."""
+    session = _seg["session"] if _seg is not None else None
+    if session is None or not session.encoder_loaded:
+        return
+    if session.provider() not in ort_engine.GPU_PROVIDERS:
+        return                      # on the CPU it costs RAM only; keep it for the next image
+    session.release_encoder()
+    gc.collect()
+    sys.stderr.write(f"seg: released SAM's encoder: {why}\n")
+
+
+def _vram_need(model):
+    """`model`'s measured peak VRAM in MiB on the engine that runs it, or None."""
+    info = modelinfo.BG_MODELS.get(model)
+    need = info.vram_mib(_engine) if info else None
+    return need if isinstance(need, int) else None
+
+
+def _make_room_for(model):
+    """Before a background-removal model loads: free SAM's encoder if the model
+    needs more VRAM than is free. The VRAM is probed only while the encoder
+    is on the GPU."""
+    session = _seg["session"] if _seg is not None else None
+    if session is None or not session.encoder_loaded:
+        return
+    need = _vram_need(model)
+    vram = plat.probe_vram() if need is not None else None
+    if vram and need > vram["free"]:
+        _release_sam_encoder(f"{model} needs {need} MiB, {vram['free']} MiB is free")
+
+
+def _encode(session, pil):
+    """Encode `pil`, loading SAM's encoder again first if it was let go."""
+    if session.encoder_loaded:
+        session.encode(pil)
+        return
+    t = time.monotonic()
+    session.encode(pil)
+    sys.stderr.write("seg: loaded SAM's encoder again and encoded in %.2f s\n"
+                     % (time.monotonic() - t))
+
+
+def _seg_ready(rid):
+    session = _seg["session"]
+    prov = session.provider()
+    out({"type": "seg_ready", "rung": _seg["rung"], "model": seg.MODELS[_seg["rung"]]["label"],
+         "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
+         "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": _seg["mode"],
+         "family": session.family, "vram_free": _seg["vram_free"],
+         "prompts": sorted(p.value for p in session.prompts),
+         "id": rid})
+
+
+def _keeps_model(want):
+    """Whether the next image can reuse the loaded SAM model.
+
+    It can when the same model is asked for and the load picked what was
+    asked; a fallback is picked anew, as the GPU may have room again.
+    """
+    return (_seg is not None and _seg["session"] is not None
+            and _seg["want"] == want and _seg["mode"] != "fallback")
+
+
+def _encode_next_image(pil, path, maskdir):
+    """Encode the next image on the SAM model already loaded; False if it failed.
+
+    The model is reached through _seg only, never a local of the caller's: a
+    model that failed must be free to go before the fresh pick that follows
+    probes the VRAM and loads another.
+    """
+    try:
+        _encode(_seg["session"], pil)
+    except Exception:  # noqa: BLE001 - a fresh load steps down or moves to the CPU
+        print("seg: the loaded model failed on the next image; loading afresh:",
+              file=sys.stderr)
+        traceback.print_exc()
+        sys.stderr.flush()
+        return False
+    _seg.update({"image": pil, "input": path, "size": pil.size, "maskdir": maskdir,
+                 "objects": [], "known": {}})
+    return True
+
+
 def handle_seg_load(req):
     global _seg
     rid = req.get("id")
@@ -1270,6 +1383,10 @@ def handle_seg_load(req):
     # The input can be the user's own photo, so the masks never go next to it.
     maskdir = req.get("maskdir") or tempfile.mkdtemp(prefix="bg-be-gone-masks-")
     os.makedirs(maskdir, exist_ok=True)
+
+    if _keeps_model(want) and _encode_next_image(pil, path, maskdir):
+        _seg_ready(rid)
+        return
 
     def on_step(rung, exc):
         out({"type": "seg_step", "rung": rung,
@@ -1285,7 +1402,6 @@ def handle_seg_load(req):
     # should be, or need room for two models at once. Its masks are files.
     if _seg is not None and _seg["session"] is not None:
         _seg["session"] = None
-        _seg["prev_low"] = None
         gc.collect()
     try:
         pick = seg.auto_select_session(
@@ -1294,14 +1410,10 @@ def handle_seg_load(req):
     except _Canceled:
         out({"type": "seg_canceled", "id": rid})
         return
-    session, rung = pick.session, pick.rung
-    prov = session.provider()
-    _seg = {"session": session, "image": pil, "input": path, "rung": rung,
-            "size": pil.size, "maskdir": maskdir, "objects": [], "prev_low": None}
-    out({"type": "seg_ready", "rung": rung, "model": seg.MODELS[rung]["label"],
-         "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
-         "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": pick.mode,
-         "family": session.family, "vram_free": pick.vram_free, "id": rid})
+    _seg = {"session": pick.session, "image": pil, "input": path, "rung": pick.rung,
+            "size": pil.size, "maskdir": maskdir, "objects": [], "known": {},
+            "want": want, "mode": pick.mode, "vram_free": pick.vram_free}
+    _seg_ready(rid)
 
 
 def _require_seg(rid):
@@ -1341,8 +1453,9 @@ def handle_seg_everything(req):
         out({"type": "seg_canceled", "id": rid})
         return
     try:
-        maps, objs = seg.save_objects(masks, _seg["size"], _seg["maskdir"], f"e{rid}",
-                                      cancel=_cancel, progress=reporter("layers"))
+        maps, objs, layers = seg.save_objects(
+            masks, _seg["size"], _seg["maskdir"], f"e{rid}",
+            cancel=_cancel, progress=reporter("layers"))
     except seg.SegCanceled:
         out({"type": "seg_canceled", "id": rid})
         return
@@ -1350,30 +1463,123 @@ def handle_seg_everything(req):
         out({"type": "seg_canceled", "id": rid})
         return
     _seg["objects"] = objs
+    _seg["known"] = {o["mask"]: seg.KnownObject(o, layer)
+                     for o, (_, layer) in zip(objs, layers)}
     out({"type": "seg_objects", "label_map": maps["label"],
          "general_map": maps["general"], "depth_map": maps["depth"],
          "count": len(objs), "objects": objs,
          "seconds": round(time.time() - t, 2), "id": rid})
 
 
-def handle_seg_point(req):
+def _clamped_box(box, size):
+    """A box from the window, as (x0, y0, x1, y1) with x0 <= x1, inside the image."""
+    if not box:
+        return None
+    W, H = size
+    x0, y0, x1, y1 = (float(v) for v in box)
+    x0, x1 = sorted((min(max(x0, 0.0), W), min(max(x1, 0.0), W)))
+    y0, y1 = sorted((min(max(y0, 0.0), H), min(max(y1, 0.0), H)))
+    return x0, y0, x1, y1
+
+
+def handle_seg_refine(req):
+    """One decode from clicks, a box and a starting mask, in any mix.
+
+    Dragging a box's handle sends one per step, each cancelling the one
+    before: a decode can't be stopped midway, but writing its mask, which
+    takes longer at 4K, is skipped once it's cancelled.
+    """
     rid = req.get("id")
     if not _require_seg(rid):
         return
     session = _seg["session"]
     pts = req.get("points") or []
-    if not pts:
-        out({"type": "error", "message": "No points given.", "id": rid})
-        return
     points = [(float(p[0]), float(p[1])) for p in pts]
     labels = [int(p[2]) for p in pts]
-    prev = _seg.get("prev_low") if req.get("use_prev") else None
-    mask, score, low = session.decode_points(points, labels, prev_low=prev)
-    _seg["prev_low"] = low
-    mp = os.path.join(_seg["maskdir"], f"p{rid}.png")
-    bbox = seg.save_mask(mask, mp)
-    out({"type": "seg_mask", "mask": mp, "score": round(score, 3),
-         "bbox": bbox, "contour": seg.contour(mask), "id": rid})
+    box = _clamped_box(req.get("box"), _seg["size"])
+    prior = None
+    if req.get("mask"):
+        prior = session.prior_from_mask(seg.load_union([req["mask"]]))
+    ignored = []
+    if prior is not None and seg.Prompt.MASK not in session.prompts:
+        ignored.append(seg.Prompt.MASK.value)
+        prior = None
+    try:
+        decoded = session.decode(points, labels, box=box, prior=prior)
+    except seg.NoPromptError as e:
+        out({"type": "error", "message": e.user_message, "id": rid})
+        return
+    if _cancel.is_set():
+        out({"type": "seg_canceled", "id": rid})
+        return
+    mp = os.path.join(_seg["maskdir"], f"r{rid}.png")
+    reply = {"type": "seg_mask", "mask": mp, "score": round(decoded.score, 3), "id": rid}
+    if req.get("draft"):
+        mask = session.preview_mask(decoded, seg.PREVIEW_SIDE)
+        reply["bbox"], reply["contour"] = seg.save_preview(mask, _seg["size"], mp)
+        reply["draft"] = True
+    else:
+        mask = session.full_mask(decoded)
+        reply["bbox"] = seg.save_mask(mask, mp)
+        if _cancel.is_set():
+            out({"type": "seg_canceled", "id": rid})
+            return
+        reply["contour"] = seg.contour(mask)
+    if ignored:
+        reply["ignored"] = ignored
+    out(reply)
+
+
+def handle_seg_set_objects(req):
+    """Take the window's objects after an edit, and send them back with new maps."""
+    rid = req.get("id")
+    if _seg is None:
+        _require_seg(rid)
+        return
+    entries = [(int(o["id"]), list(o["masks"])) for o in req.get("objects") or []]
+    maps, objs = seg.rebuild_objects(entries, _seg["size"], _seg["maskdir"], f"s{rid}",
+                                     _seg["known"])
+    _seg["objects"] = objs
+    out({"type": "seg_objects", "label_map": maps["label"], "general_map": maps["general"],
+         "depth_map": maps["depth"], "count": len(objs), "objects": objs, "id": rid})
+
+
+def handle_seg_matte(req):
+    """Solve each object's edge again with alpha matting (see seg.refine_matte).
+
+    Needs no SAM model: only the picture and the masks. One object took
+    0.2 s on a 700 px photo and 3.7 s on a 4K one; a cancel stops between
+    objects.
+    """
+    rid = req.get("id")
+    src = req.get("input")
+    if _seg is not None and (src is None or src == _seg["input"]):
+        image, maskdir = _seg["image"], _seg["maskdir"]
+    elif src:
+        image = open_image(src).convert("RGB")
+        maskdir = os.path.dirname(req["masks"][0])
+    else:
+        _require_seg(rid)
+        return
+    paths = list(req["masks"])
+    t = time.time()
+    results = []
+    for i, path in enumerate(paths):
+        if _cancel.is_set():
+            out({"type": "seg_canceled", "id": rid})
+            return
+        out({"type": "seg_progress", "phase": "matte", "done": i, "total": len(paths),
+             "id": rid})
+        alpha = seg.refine_matte(image, seg.load_union([path]))
+        saved = seg.save_alpha(alpha, os.path.join(maskdir, f"matte{rid}_{i}.png"))
+        results.append({"source": path, **saved})
+    if _cancel.is_set():
+        out({"type": "seg_canceled", "id": rid})
+        return
+    out({"type": "seg_progress", "phase": "matte", "done": len(paths), "total": len(paths),
+         "id": rid})
+    out({"type": "seg_matte", "masks": results, "seconds": round(time.time() - t, 2),
+         "id": rid})
 
 
 def handle_seg_extract(req):
@@ -1426,7 +1632,6 @@ def handle_unload(req):
         # Only the model: the image and masks stay, so Save still works from
         # the objects the window kept.
         _seg["session"] = None
-        _seg["prev_low"] = None
         freed.append("seg")
     if freed:
         gc.collect()
@@ -1510,12 +1715,15 @@ _HANDLERS = {
     "frames": handle_frames,
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,
-    "seg_point": handle_seg_point,
+    "seg_refine": handle_seg_refine,
+    "seg_set_objects": handle_seg_set_objects,
+    "seg_matte": handle_seg_matte,
     "seg_extract": handle_seg_extract,
     "unload": handle_unload,
     "engine_status": handle_engine_status,
 }
-_SEG_OPS = {"seg_load", "seg_everything", "seg_point", "seg_extract"}
+_SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
+            "seg_matte", "seg_extract"}
 _BG_OPS = {"single", "batch", "gif"}
 
 

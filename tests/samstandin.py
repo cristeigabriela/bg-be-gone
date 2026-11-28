@@ -1,0 +1,118 @@
+"""A SAM model small enough for tests: real SamSession code around fake ONNX sessions.
+
+The real models are hundreds of MB. The fakes take the same inputs and
+answer with masks a test can predict:
+
+- the encoder returns zero embeddings, and counts its loads and runs.
+- the decoder records every call's inputs. Its mask starts from the
+  starting mask when one is given (has_mask_input 1), fills a box (labels
+  2 and 3), adds a square around each click that keeps (1) and clears one
+  around each click that removes (0).
+
+Shared by the in-process tests and testdata/standin_seg_worker.py.
+"""
+from dataclasses import dataclass, field
+
+import numpy as np
+
+import segmentation as seg
+
+# Half the side of the square a click fills or clears, in the decoder's 256-space.
+CLICK_HALF = 4
+# The logits the fake decoder gives inside and outside its mask.
+ON, OFF = 8.0, -8.0
+SAM2_INPUTS = ("image_embed", "high_res_feats_0", "high_res_feats_1", "point_coords",
+               "point_labels", "mask_input", "has_mask_input")
+SAM1_INPUTS = ("image_embeddings", "point_coords", "point_labels", "mask_input",
+               "has_mask_input", "orig_im_size")
+
+
+@dataclass(frozen=True)
+class Named:
+    """What get_inputs() lists: something with a name."""
+
+    name: str
+
+
+@dataclass
+class Counts:
+    """What the fakes saw, for assertions."""
+
+    encoder_loads: int = 0
+    encoder_runs: int = 0
+    decoder_calls: list = field(default_factory=list)   # each call's feeds
+
+
+class FakeEncoder:
+    def __init__(self, counts):
+        self.counts = counts
+
+    def get_inputs(self):
+        return [Named("image")]
+
+    def get_providers(self):
+        return ["CPUExecutionProvider"]
+
+    def run(self, _outputs, _feeds):
+        self.counts.encoder_runs += 1
+        return (np.zeros((1, 32, 256, 256), np.float32),
+                np.zeros((1, 64, 128, 128), np.float32),
+                np.zeros((1, 256, 64, 64), np.float32))
+
+
+class FakeDecoder:
+    def __init__(self, counts, family="sam2", inputs=None, on_run=None):
+        self.counts = counts
+        self.family = family
+        self.inputs = inputs or (SAM2_INPUTS if family == "sam2" else SAM1_INPUTS)
+        self.on_run = on_run          # called before each answer (a test's hold)
+
+    def get_inputs(self):
+        return [Named(n) for n in self.inputs]
+
+    def get_providers(self):
+        return ["CPUExecutionProvider"]
+
+    def run(self, _outputs, feeds):
+        unknown = set(feeds) - set(self.inputs)
+        assert not unknown, f"the decoder has no input {sorted(unknown)}"
+        self.counts.decoder_calls.append({k: np.array(v) for k, v in feeds.items()})
+        if self.on_run is not None:
+            self.on_run()
+        low = self._mask(feeds)
+        if self.family == "sam2":
+            logits = np.stack([low, low, low])[None]
+            return logits, np.array([[0.80, 0.95, 0.90]], np.float32)
+        H, W = (int(v) for v in feeds["orig_im_size"])
+        return (np.zeros((1, 1, H, W), np.float32), np.array([[0.95]], np.float32),
+                low[None, None])
+
+    @staticmethod
+    def _mask(feeds):
+        low = np.full((256, 256), OFF, np.float32)
+        if feeds.get("has_mask_input", np.zeros(1))[0] == 1.0:
+            low[feeds["mask_input"][0, 0] > 0] = ON
+        pts = feeds["point_coords"][0] / 4.0          # 1024-space -> 256-space
+        labels = feeds["point_labels"][0]
+        corners = {int(v): p for p, v in zip(pts, labels) if v in (2.0, 3.0)}
+        if len(corners) == 2:
+            (x0, y0), (x1, y1) = corners[2], corners[3]
+            low[int(y0):int(np.ceil(y1)), int(x0):int(np.ceil(x1))] = ON
+        for (x, y), v in zip(pts, labels):
+            if v in (0.0, 1.0):
+                xi, yi = int(x), int(y)
+                low[max(0, yi - CLICK_HALF):yi + CLICK_HALF,
+                    max(0, xi - CLICK_HALF):xi + CLICK_HALF] = ON if v == 1.0 else OFF
+        return low
+
+
+def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None):
+    """A SamSession on the fakes; returns (session, Counts). Encode before decoding."""
+    counts = counts or Counts()
+
+    def load_encoder():
+        counts.encoder_loads += 1
+        return FakeEncoder(counts)
+
+    decoder = FakeDecoder(counts, family, decoder_inputs, on_decode)
+    return seg.SamSession("tiny", family, load_encoder(), decoder, load_encoder), counts

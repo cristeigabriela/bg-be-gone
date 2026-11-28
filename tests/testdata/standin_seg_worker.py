@@ -1,0 +1,122 @@
+"""Run the worker with a stand-in SAM model, on a CPU that plays the GPU.
+
+Usage: python standin_seg_worker.py <src/bgbg>
+
+What is replaced, so the worker's own code runs on something small:
+- SAM: every pick is a SamSession on samstandin's fakes (tiny, Auto).
+- The GPU: onnxruntime sees only the CPU, and the CPU counts as a GPU, so
+  the worker's VRAM rules apply. plat.probe_vram reports
+  BGBG_TEST_FREE_MIB free (10000 by default) of 12288.
+- A background-removal model: rembg's 4 MB u2netp, listed as needing
+  BGBG_TEST_NEED_MIB of VRAM (5326 by default, BiRefNet's on PyTorch).
+
+Switches:
+- BGBG_TEST_NO_MASK_INPUT=1: the decoder has no starting-mask input.
+- BGBG_TEST_HOLD=decode|matte: the first decode, or the matting after its
+  first object, sends {"type":"probe_hold"} and waits for its cancel.
+- BGBG_TEST_FAIL_REENCODE=1: a model's second encode (the next image's)
+  raises, as running out of VRAM would.
+
+A {"op":"probe"} request answers {"type":"probe"} with what was loaded and run.
+"""
+import dataclasses
+import gc
+import os
+import sys
+import time
+import weakref
+
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import worker  # noqa: E402  (prepares the process first, as the worker does)
+import onnxruntime  # noqa: E402
+import modelinfo  # noqa: E402
+import samstandin  # noqa: E402
+from engines import ort as ort_engine  # noqa: E402
+from engines.selection import Engine  # noqa: E402
+
+# How long a hold waits for its cancel before giving up.
+HOLD_S = 10.0
+
+onnxruntime.get_available_providers = lambda: ["CPUExecutionProvider"]
+ort_engine.GPU_PROVIDERS.add("CPUExecutionProvider")
+free = int(os.environ.get("BGBG_TEST_FREE_MIB", "10000"))
+worker.plat.probe_vram = lambda: {"total": 12288, "free": free, "gpu": True}
+
+modelinfo.BG_MODELS["u2netp"] = dataclasses.replace(
+    modelinfo.BG_MODELS["birefnet-general"], key="u2netp",
+    vram={Engine.ORT: int(os.environ.get("BGBG_TEST_NEED_MIB", "5326"))})
+
+hold = os.environ.get("BGBG_TEST_HOLD")
+held = []
+counts = samstandin.Counts()
+picks = []
+models = []          # weak references to every model picked
+alive_at_pick = []   # how many earlier models were still alive at each pick
+
+
+def hold_once(what):
+    """Hold the request running now until its cancel arrives, the first time only."""
+    if hold != what or held:
+        return
+    held.append(what)
+    worker.out({"type": "probe_hold", "id": None})
+    deadline = time.monotonic() + HOLD_S
+    while not worker._cancel.is_set() and time.monotonic() < deadline:
+        worker._cancel.wait(0.05)
+
+
+def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None):
+    inputs = None
+    if os.environ.get("BGBG_TEST_NO_MASK_INPUT"):
+        inputs = tuple(n for n in samstandin.SAM2_INPUTS
+                       if n not in ("mask_input", "has_mask_input"))
+    gc.collect()
+    alive_at_pick.append(sum(1 for ref in models if ref() is not None))
+    session, _ = samstandin.session(decoder_inputs=inputs, counts=counts,
+                                    on_decode=lambda: hold_once("decode"))
+    models.append(weakref.ref(session))
+    if os.environ.get("BGBG_TEST_FAIL_REENCODE"):
+        session.encode = failing_second_encode(session.encode)
+    if probe_image is not None:
+        session.encode(probe_image)
+    picks.append(want)
+    return worker.seg.SamPick(session, "tiny", "auto", free)
+
+
+def failing_second_encode(encode):
+    calls = []
+
+    def encode_or_fail(image):
+        calls.append(image)
+        if len(calls) == 2:
+            raise RuntimeError("Failed to allocate memory: out of memory (stand-in)")
+        return encode(image)
+    return encode_or_fail
+
+
+real_refine_matte = worker.seg.refine_matte
+
+
+def refine_matte(*args, **kwargs):
+    alpha = real_refine_matte(*args, **kwargs)
+    hold_once("matte")
+    return alpha
+
+
+def handle_probe(req):
+    session = worker._seg["session"] if worker._seg else None
+    last = counts.decoder_calls[-1] if counts.decoder_calls else {}
+    worker.out({"type": "probe", "picks": len(picks), "encoder_loads": counts.encoder_loads,
+                "encoder_runs": counts.encoder_runs, "decodes": len(counts.decoder_calls),
+                "last_has_mask_input": float(last["has_mask_input"][0])
+                if "has_mask_input" in last else None,
+                "encoder_loaded": session.encoder_loaded if session else None,
+                "alive_at_pick": alive_at_pick,
+                "id": req.get("id")})
+
+
+worker.seg.auto_select_session = pick
+worker.seg.refine_matte = refine_matte
+worker._HANDLERS["probe"] = handle_probe
+worker.main()

@@ -8,6 +8,7 @@ resident on the GPU. Frontend and worker talk over line-delimited JSON.
 import os
 import sys
 import enum
+import itertools
 import json
 import math
 import logging
@@ -16,8 +17,8 @@ import shutil
 import tempfile
 import threading
 import subprocess
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Callable, Optional
 
 import plat
 plat.frontend_starting()   # before GTK initialises: it reads GDK_DEBUG then
@@ -30,6 +31,8 @@ gi.require_version("Adw", "1")
 from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Adw  # noqa: E402
 
 from viewer import (  # noqa: E402
+    BoxChange,
+    BoxDecode,
     ImageView,
     Loaded,
     Transform,
@@ -78,7 +81,10 @@ class Job(enum.Enum):
     BATCH_PREVIEW = "batch_preview"  # the Batch page's Output preview
     SAVE = "save"                # re-encode a result as WebP or JPEG for Save
     SEG_LOAD = "seg_load"        # load SAM and encode the image
-    SEG_RUN = "seg_run"          # Segment everything, or a click in point mode
+    SEG_RUN = "seg_run"          # Segment everything
+    SEG_REFINE = "seg_refine"    # one decode of clicks and a box: Click to select, or refining
+    SEG_EDIT = "seg_edit"        # the found objects after a refine or a merge
+    SEG_MATTE = "seg_matte"      # alpha matting of objects' edges
     SEG_PREVIEW = "seg_preview"  # the live composite in Segment's result panel
     SEG_SAVE = "seg_save"        # the full-size render behind Save selection
     RECOMPOSITE = "recomposite"  # the shown result, put onto a changed background
@@ -89,19 +95,75 @@ _JOB_REPLIES = {
     "loading", "done_single", "gif_progress", "gif_done", "canceled", "progress",
     "done_batch", "converted", "frames", "seg_ready", "seg_download", "seg_step",
     "seg_progress", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
-    "download", "recomposited", "batch_file",
+    "download", "recomposited", "batch_file", "seg_matte",
 }
 # Reply types that end their request.
 _JOB_ENDS = {
     "done_single", "gif_done", "canceled", "done_batch", "converted", "frames",
     "seg_ready", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
-    "recomposited",
+    "recomposited", "seg_matte",
 }
 # How long a background setting rests before the shown result follows it.
 _RECOMPOSITE_DELAY_MS = 150
 # Replies after which a Generate's kept folder belongs to the shown result.
 _KEPT_ADOPTED = {"done_single", "gif_done"}
-_SEG_JOBS = {Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_PREVIEW, Job.SEG_SAVE}
+_SEG_JOBS = {Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_REFINE, Job.SEG_EDIT, Job.SEG_MATTE,
+             Job.SEG_PREVIEW, Job.SEG_SAVE}
+# While a box is dragged, how long it rests before its draft decode goes out:
+# about one decode on the GPU (20-35 ms) plus its reply, so drafts keep up.
+_DRAFT_MS = 60
+# Shown over the picture until the first box or click.
+_BOX_HINT = "Drag a box around what you want to cut out, or click it"
+_REFINE_HINT = "Click to add · Ctrl-click to remove · or drag a box  —  Enter: done · Esc: cancel"
+
+
+class Owed(enum.Enum):
+    """Whether the box moved while a draft decode was out."""
+
+    NOTHING = "nothing"
+    DRAFT = "draft"          # send another draft when this one answers
+
+
+class Quality(enum.Enum):
+    """How a Segment decode's mask comes back."""
+
+    DRAFT = "draft"          # small and quick, while a box is dragged
+    FULL = "full"
+
+
+@dataclass
+class _Refine:
+    """A found object being refined in Everything, step by step.
+
+    Every step decodes from the object's mask as found, its box (or one the
+    user drew) and every click so far, so a step taken back is the same as
+    never having taken it.
+    """
+
+    oid: int
+    source: str                      # its mask PNG as found
+    bbox: tuple                      # its box (x0, y0, x1, y1), the box prompt until one is drawn
+    mask: str                        # the mask shown now
+    contour: list
+    rev: int                         # the prompts' revision (see Window._seg_revs)
+    mask_rev: int                    # the revision the shown mask was decoded for
+    points: list = field(default_factory=list)    # clicks so far, [x, y, label]
+    box: Optional[tuple] = None      # a box the user drew
+    quality: Quality = Quality.FULL  # how the shown mask came back
+    history: list = field(default_factory=list)   # a _Step before each step
+
+
+@dataclass(frozen=True)
+class _Step:
+    """A refine as it was before a step, for Ctrl+Z: its prompts, and the mask shown."""
+
+    points: list
+    box: Optional[tuple]
+    rev: int
+    mask: str
+    contour: list
+    quality: Quality
+    mask_rev: int
 
 
 class Abandoned(enum.Enum):
@@ -197,6 +259,10 @@ class _InFlight:
     input: Optional[str] = None              # SINGLE: its input, deleted if we encoded it
     kept: Optional["_Kept"] = None           # SINGLE: what it keeps, the result's once shown
     loads: Optional[tuple] = None            # SEG_LOAD: the (source, model) it loads
+    # SEG_MATTE: what runs on the matted masks; SEG_EDIT: what runs once shown
+    then: Optional[Callable] = None
+    sent_at: float = 0.0                     # SEG_REFINE: when it went, for its latency
+    rev: int = 0                             # SEG_REFINE: the prompt revision it decodes
 
 
 @dataclass
@@ -380,6 +446,11 @@ CSS = """
   background: alpha(black, 0.72); color: white; border-radius: 999px;
   padding: 3px 11px; font-size: 0.8em;
   box-shadow: 0 3px 10px alpha(black, 0.35);
+}
+.canvas-hint {
+  background: alpha(black, 0.72); color: white; border-radius: 999px;
+  padding: 6px 16px; font-size: 0.92em;
+  box-shadow: 0 3px 12px alpha(black, 0.35);
 }
 .panel-title { font-weight: 700; opacity: 0.85; letter-spacing: 0.2px; }
 
@@ -951,7 +1022,29 @@ class Panel:
         self.cursor_badge.set_visible(False)
         overlay.add_overlay(self.cursor_badge)
 
+        # What to do next, over the picture (Segment): it fades in and out, as
+        # GTK's animation setting allows, and lets every click through.
+        hint = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hint.add_css_class("canvas-hint")
+        hint.append(Gtk.Image.new_from_icon_name("input-mouse-symbolic"))
+        self.hint_label = Gtk.Label(label="", wrap=True)
+        hint.append(self.hint_label)
+        self._hint = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.CROSSFADE,
+                                  transition_duration=250, child=hint)
+        self._hint.set_halign(Gtk.Align.CENTER)
+        self._hint.set_valign(Gtk.Align.START)
+        self._hint.set_margin_top(14)
+        self._hint.set_can_target(False)
+        overlay.add_overlay(self._hint)
+
         self.box.append(overlay)
+
+    def show_hint(self, text):
+        self.hint_label.set_text(text)
+        self._hint.set_reveal_child(True)
+
+    def hide_hint(self):
+        self._hint.set_reveal_child(False)
 
     def show_cursor_badge(self, text, wx, wy):
         self.cursor_badge.set_text(text)
@@ -1043,8 +1136,22 @@ class Window(Adw.ApplicationWindow):
         self.seg_busy = False
         self.seg_objects = []
         self.seg_points = []           # accumulated [x, y, label] in point mode
+        self._seg_box = None           # point mode's box prompt (x0, y0, x1, y1), or None
         self.seg_point_mask = None     # last point-mode mask path
         self._seg_point_contour = None  # its outline, to show it again
+        self._seg_point_quality = Quality.FULL   # how that mask came back
+        # Every change of the prompts takes a new revision, and a mask keeps
+        # the one it was decoded for: Keep, Done and Save use a mask only for
+        # the prompts as they are.
+        self._seg_revs = itertools.count(1)
+        self._seg_rev = 0              # Click to select's prompts' revision
+        self._seg_mask_rev = -1        # the revision seg_point_mask was decoded for
+        self._seg_kept = []            # point mode's kept objects: [{"mask", "contour"}]
+        self._refine = None            # the _Refine under way in Everything, or None
+        self._seg_draft_timer = 0      # the rest before a dragged box's draft decode
+        self._seg_box_change = BoxChange.DONE   # DRAGGING while a box is drawn or dragged
+        self._seg_quality = Quality.FULL  # what the newest decode asked for
+        self._seg_draft_owed = Owed.NOTHING
         self._seg_maps = None          # (label, general, depth) map paths of seg_objects
         self._seg_shown_mode = "everything"
         self._seg_stash = {}           # mode -> what it found, while the other mode shows
@@ -1141,6 +1248,9 @@ class Window(Adw.ApplicationWindow):
                 ("<Control>s", self._accel_save),
                 ("<Control>Return", self._accel_primary),
                 ("Escape", self._accel_cancel),
+                ("Return", self._accel_confirm),
+                ("KP_Enter", self._accel_confirm),
+                ("<Control>z", self._accel_undo),
                 ("<Control>q", lambda: self.close()),
                 ("<Control>w", lambda: self.close())):
             # An action that returns False hands the key on to whatever else wants it.
@@ -1802,6 +1912,15 @@ class Window(Adw.ApplicationWindow):
         self.seg_focus_row.set_selected(1)     # Normal
         self.seg_focus_row.connect("notify::selected", self._on_seg_focus_changed)
         grp.add(self.seg_focus_row)
+
+        # Single's Alpha matting, shown here too: one setting, two rows.
+        self.seg_alpha_row = Adw.SwitchRow(
+            title="Alpha matting",
+            subtitle="Soft edges on Keep, Done and Save, for hair and fur. Slower")
+        self.alpha_row.bind_property(
+            "active", self.seg_alpha_row, "active",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
+        grp.add(self.seg_alpha_row)
         grp.set_visible(False)
         self._refresh_seg_subtitles()
         return grp
@@ -2001,10 +2120,31 @@ class Window(Adw.ApplicationWindow):
         if p == "segment" and self.seg_busy and self.seg_cancel_btn.get_sensitive():
             self._on_seg_cancel()
             return True
+        if p == "segment" and not self.seg_busy:
+            if self._refine is not None:
+                self._end_refine("Left the object as it was.")
+                return True
+            if self._seg_mode() == "point" and self._seg_box is not None:
+                self._drop_seg_box()
+                return True
         if p in ("single", "batch") and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()
             return True
         return False
+
+    def _accel_confirm(self):
+        """Enter: finish refining an object. False otherwise, so the key goes
+        on to a focused button or text field."""
+        if self.stack.get_visible_child_name() == "segment" and self._refine is not None:
+            self._on_refine_done()
+            return True
+        return False
+
+    def _accel_undo(self):
+        """Ctrl+Z: take back the last refine step. False when there is none."""
+        if self.stack.get_visible_child_name() != "segment":
+            return False
+        return self._refine_undo()
 
     def _on_paste(self):
         """Ctrl+V: open the clipboard's image, or the image file copied in a file manager."""
@@ -2077,6 +2217,25 @@ class Window(Adw.ApplicationWindow):
             "clicked", lambda *_: self._on_seg_everything())
         self.seg_selall_btn = pill_button("Select all")
         self.seg_selall_btn.connect("clicked", lambda *_: self._on_seg_select_all())
+        # Click to select: keep what's found, and start on the next object.
+        self.seg_keep_btn = primary_button("Keep", icon="list-add-symbolic")
+        self.seg_keep_btn.set_tooltip_text("Add this object to the selection, then find another")
+        self.seg_keep_btn.connect("clicked", lambda *_: self._on_seg_keep())
+        # Everything: refine one object, or merge several into one.
+        self.seg_refine_btn = pill_button("Refine")
+        self.seg_refine_btn.set_tooltip_text(
+            "Add or remove parts of the selected object (or double-click it)")
+        self.seg_refine_btn.connect("clicked", lambda *_: self._on_seg_refine_selected())
+        self.seg_merge_btn = pill_button("Merge")
+        self.seg_merge_btn.set_tooltip_text("Join the selected objects into one")
+        self.seg_merge_btn.connect("clicked", lambda *_: self._on_seg_merge())
+        # While refining: finish (Enter) or put the object back as it was (Esc).
+        self.seg_done_btn = primary_button("Done", icon="object-select-symbolic")
+        self.seg_done_btn.set_tooltip_text("Replace the object with the refined one (Enter)")
+        self.seg_done_btn.connect("clicked", lambda *_: self._on_refine_done())
+        self.seg_discard_btn = pill_button("Discard")
+        self.seg_discard_btn.set_tooltip_text("Leave the object as it was (Esc)")
+        self.seg_discard_btn.connect("clicked", lambda *_: self._end_refine("Refine discarded."))
         self.seg_clear_btn = pill_button("Clear")
         self.seg_clear_btn.connect("clicked", lambda *_: self._seg_clear_overlays())
         self.seg_cancel_btn = pill_button("Cancel")
@@ -2087,12 +2246,14 @@ class Window(Adw.ApplicationWindow):
         self.seg_save_btn.connect("clicked", lambda *_: self._on_seg_save())
         bar, self.seg_status, self.seg_spinner = action_bar(
             primary=self.seg_everything_btn,
-            secondary=(self.seg_selall_btn, self.seg_clear_btn),
+            secondary=(self.seg_keep_btn, self.seg_done_btn, self.seg_selall_btn,
+                       self.seg_refine_btn, self.seg_merge_btn, self.seg_discard_btn,
+                       self.seg_clear_btn),
             cancel=self.seg_cancel_btn, save=self.seg_save_btn,
             status_text="Open an image, then Segment.")
         self.seg_banner = Adw.Banner(
-            title="Tip: hold Space to pan · click to keep objects · "
-                  "in Click to select, Ctrl-click removes")
+            title="Tip: hold Space to pan · click to keep objects · in Click to select, "
+                  "drag a box around an object, and Ctrl-click removes")
         self.seg_banner.set_button_label("Got it")
         self.seg_banner.connect(
             "button-clicked", lambda *_: self.seg_banner.set_revealed(False))
@@ -2118,6 +2279,7 @@ class Window(Adw.ApplicationWindow):
             empty_hint="then Segment everything, or click to select")
         self.seg_panel.view.on_seg_click = self._on_seg_click
         self.seg_panel.view.on_seg_hover = self._on_seg_hover
+        self.seg_panel.view.on_box_changed = self._on_seg_box_changed
         self.seg_panel.view.set_seg_mode("everything")
         self.seg_res_panel = Panel(
             "Result", empty_icon="emblem-photos-symbolic",
@@ -2130,6 +2292,7 @@ class Window(Adw.ApplicationWindow):
         paned.set_resize_end_child(True)
         paned.connect("notify::max-position", self._center_seg_paned)
         page.append(paned)
+        self._sync_seg_buttons()
         return page
 
     def _center_seg_paned(self, paned, *_):
@@ -2146,6 +2309,7 @@ class Window(Adw.ApplicationWindow):
             not busy and self._worker_state is WorkerState.UP)
         self.seg_selall_btn.set_sensitive(not busy)
         self.seg_cancel_btn.set_sensitive(busy and cancel)
+        self._sync_seg_buttons()
         (self.seg_spinner.start if busy else self.seg_spinner.stop)()
         if not busy:                        # any terminal state stops the shimmer
             self.seg_panel.view.set_scanning(False)
@@ -2262,7 +2426,7 @@ class Window(Adw.ApplicationWindow):
         return os.path.normcase(os.path.abspath(path)).startswith(tmp + os.sep)
 
     def _on_seg_everything(self):
-        if self.seg_busy or self._has_job(Job.OPEN):
+        if self.seg_busy or self._has_job(Job.OPEN) or self._refine is not None:
             return
         # A re-run starts clean, as after Clear, so the old objects never
         # look like the new run's. A cancelled re-run leaves the page empty.
@@ -2283,17 +2447,358 @@ class Window(Adw.ApplicationWindow):
     def _on_seg_click(self, ix, iy, value, kind):
         if kind == "toggle":
             self._update_seg_selection_ui()
-        else:  # point mode
+        elif kind == "refine":
+            self._begin_refine(value)
+        else:  # a click that keeps (1) or removes (0): Click to select, or refining
             if self.seg_busy or self._has_job(Job.OPEN):
                 return
-            self.seg_points.append([ix, iy, value])
-            self._ensure_seg_loaded(self._do_seg_point)
+            self.seg_panel.hide_hint()
+            if self._refine is not None:
+                self._refine_checkpoint()
+                self._refine.points.append([ix, iy, value])
+            else:
+                self.seg_points.append([ix, iy, value])
+            self._seg_prompts_changed()
+            self._seg_decode(Quality.FULL)
 
-    def _do_seg_point(self):
+    def _on_seg_box_changed(self, box, change):
+        """The box prompt was drawn, dragged by a handle, or let go.
+
+        Kept even while the model loads: the decode it waits for reads the
+        newest box when it goes.
+        """
+        if self._has_job(Job.OPEN):
+            return
+        self.seg_panel.hide_hint()
+        if self._refine is not None:
+            if self._seg_box_change is not BoxChange.DRAGGING:
+                self._refine_checkpoint()     # once per drag: the drag is one step
+            self._refine.box = box
+        else:
+            self._seg_box = box
+        self._seg_prompts_changed()
+        self._seg_box_change = change
+        if change is BoxChange.DRAGGING:
+            # Drafts while the box moves, at most one per rest, newest first.
+            if not self._seg_draft_timer:
+                self._seg_draft_timer = GLib.timeout_add(_DRAFT_MS, self._send_seg_draft)
+            return
+        self._stop_seg_draft_timer()
+        self._seg_draft_owed = Owed.NOTHING
+        self._seg_decode(Quality.FULL)
+
+    def _send_seg_draft(self):
+        self._seg_draft_timer = 0
+        if self._has_job(Job.SEG_REFINE):
+            # One draft out at a time: on the CPU a decode outlasts the rest,
+            # and each draft dropping the last one would show none.
+            self._seg_draft_owed = Owed.DRAFT
+        else:
+            self._seg_decode(Quality.DRAFT)
+        return False
+
+    def _stop_seg_draft_timer(self):
+        if self._seg_draft_timer:
+            GLib.source_remove(self._seg_draft_timer)
+            self._seg_draft_timer = 0
+
+    def _seg_prompts_changed(self):
+        """The prompts on the page changed: the mask shown no longer answers them."""
+        rev = next(self._seg_revs)
+        if self._refine is not None:
+            self._refine.rev = rev
+        else:
+            self._seg_rev = rev
+
+    def _seg_mask_answers(self):
+        """Whether the mask shown is a full decode of the prompts as they are now."""
+        r = self._refine
+        if r is not None:
+            return r.quality is Quality.FULL and r.mask_rev == r.rev
+        return (self.seg_point_mask is not None and self._seg_point_quality is Quality.FULL
+                and self._seg_mask_rev == self._seg_rev)
+
+    def _seg_answer_prompts(self):
+        """Decode the prompts in full, unless the mask shown already answers
+        them or a decode is out: Keep, Done and Save wait for it."""
+        if not self._seg_mask_answers() and not self._has_job(Job.SEG_REFINE):
+            self._seg_decode(Quality.FULL)
+
+    def _seg_prompt(self):
+        """The seg_refine request for the prompts on the page, or None without any."""
+        r = self._refine
+        if r is not None:
+            # Every step starts from the object as found, inside its box.
+            return {"op": "seg_refine", "points": list(r.points), "box": list(r.box or r.bbox),
+                    "mask": r.source}
+        if not self.seg_points and self._seg_box is None:
+            return None
+        req = {"op": "seg_refine", "points": list(self.seg_points)}
+        if self._seg_box is not None:
+            req["box"] = list(self._seg_box)
+        return req
+
+    def _seg_decode(self, quality):
+        """Decode the page's prompts; the newest decode wins, older ones are dropped."""
+        self._seg_quality = quality
+        self._abandon_jobs({Job.SEG_REFINE})
+        view = self.seg_panel.view
+        if self._seg_prompt() is None:
+            # The last prompt went (Esc dropped the box): nothing is selected.
+            view.set_box_decode(BoxDecode.IDLE)
+            view.clear_point_mask()
+            self.seg_point_mask = None
+            self._seg_point_contour = None
+            self._update_seg_preview()
+            self._sync_seg_buttons()
+            return
+        self._sync_seg_buttons()
+
+        def send():
+            # Built now: the prompts, and whether a draft is enough, may have
+            # moved on while the model loaded.
+            req = self._seg_prompt()
+            if req is None:
+                return
+            if self._seg_quality is Quality.DRAFT:
+                req["draft"] = True
+            view.set_box_decode(BoxDecode.RUNNING)
+            rev = self._refine.rev if self._refine is not None else self._seg_rev
+            self._send_job(Job.SEG_REFINE, req, sent_at=GLib.get_monotonic_time(), rev=rev)
+            self._sync_seg_buttons()
+        self._ensure_seg_loaded(send)
+
+    def _on_seg_mask(self, req, msg):
+        """A decode's mask landed: show it, and say how sure the model is."""
+        ms = (GLib.get_monotonic_time() - req.sent_at) / 1000.0
+        quality = Quality.DRAFT if msg.get("draft") else Quality.FULL
+        _log.info("Segment %s decode answered in %.0f ms", quality.value, ms)
+        view = self.seg_panel.view
+        if (self._seg_draft_owed is Owed.DRAFT
+                and self._seg_box_change is BoxChange.DRAGGING):
+            self._seg_draft_owed = Owed.NOTHING
+            self._seg_decode(Quality.DRAFT)    # the box moved on while this one ran
+        if not self._has_job(Job.SEG_REFINE):
+            view.set_box_decode(BoxDecode.IDLE)
+        view.set_point_mask(msg["mask"], msg.get("contour"))
+        if self._refine is not None:
+            r = self._refine
+            r.mask, r.contour, r.quality = msg["mask"], msg.get("contour"), quality
+            r.mask_rev = req.rev
+        else:
+            self.seg_point_mask = msg["mask"]
+            self._seg_point_contour = msg.get("contour")
+            self._seg_point_quality = quality
+            self._seg_mask_rev = req.rev
+        self._sync_seg_buttons()
+        if quality is Quality.DRAFT:
+            return
+        sure = round(100 * msg["score"])
+        if self._refine is not None:
+            text = ("Refined (the model is %d%% sure) — Done or Enter keeps it, "
+                    "Ctrl+Z steps back, Esc puts it back." % sure)
+        else:
+            self._update_seg_preview()
+            text = ("Object selected (the model is %d%% sure) — Keep it, or click "
+                    "or drag the box to refine." % sure)
+        if msg.get("ignored"):
+            text += " This model can't start from the object's mask, so it used the clicks and box."
+        self.seg_status.set_text(text)
+
+    def _seg_current_mask(self):
+        """Click to select's mask, if it's a full decode of the prompts as they are.
+
+        A draft is smaller than the image, and a mask for earlier prompts
+        would lose the latest click or box.
+        """
+        return self.seg_point_mask if self._seg_mask_answers() else None
+
+    def _seg_prompts_pending(self):
+        """Click to select has prompts whose full mask hasn't come back yet."""
+        has_prompts = bool(self.seg_points) or self._seg_box is not None
+        return self._refine is None and has_prompts and not self._seg_mask_answers()
+
+    def _seg_save_ready(self):
+        """Whether Save selection may run: there's a selection, and none of it
+        waits for its mask."""
+        return (self._refine is None and self._seg_has_selection()
+                and not (self._seg_mode() == "point" and self._seg_prompts_pending()))
+
+    def _with_matting(self, items, then):
+        """then(items) with each [{"mask", "contour"}] item's edge solved again
+        by alpha matting when Alpha matting is on; as is when it's off."""
+        if not self.alpha_row.get_active():
+            then(items)
+            return
+        self._seg_set_busy(True, cancel=True)
+        self.seg_status.set_text("Refining edges with alpha matting…")
+        self._send_job(Job.SEG_MATTE, {
+            "op": "seg_matte", "masks": [i["mask"] for i in items],
+            "input": self._seg_input}, then=then)
+
+    # ---- Click to select: Keep ----
+    def _on_seg_keep(self):
+        mask = self._seg_current_mask()
+        if mask is None or self.seg_busy or self._has_job(Job.SEG_REFINE):
+            self._seg_answer_prompts()     # Keep waits for the prompts' full mask
+            return
+        self._with_matting([{"mask": mask, "contour": self._seg_point_contour}], self._keep)
+
+    def _keep(self, items):
+        """Add `items` to the kept objects, and start on the next one."""
+        self._seg_kept.extend(items)
+        view = self.seg_panel.view
+        view.set_kept([(i["mask"], i["contour"]) for i in self._seg_kept])
+        self.seg_points = []
+        self._seg_box = None
+        self.seg_point_mask = None
+        self._seg_point_contour = None
+        self._seg_prompts_changed()
+        self._abandon_jobs({Job.SEG_REFINE})
+        view.set_box(None)
+        view.clear_point_mask()
+        self.seg_panel.show_hint(_BOX_HINT)
+        n = len(self._seg_kept)
+        self.seg_status.set_text("Kept %d object%s — drag a box around the next one, or "
+                                 "Save selection." % (n, "" if n == 1 else "s"))
+        self._update_seg_preview()
+        self._sync_seg_buttons()
+
+    def _drop_seg_box(self):
+        """Esc in Click to select: the box goes, and the clicks decode on their own."""
+        self._stop_seg_draft_timer()
+        self._seg_box = None
+        self.seg_panel.view.set_box(None)
+        self._seg_prompts_changed()
+        self._seg_decode(Quality.FULL)
+        self.seg_status.set_text("Box removed.")
+
+    # ---- Everything: refine one object, merge several ----
+    def _on_seg_refine_selected(self):
+        sel = self.seg_panel.view.get_seg_selection()
+        if len(sel) == 1:
+            self._begin_refine(sel[0])
+
+    def _begin_refine(self, oid):
+        if self.seg_busy or self._refine is not None or self._has_job(Job.OPEN):
+            return
+        obj = next((o for o in self.seg_objects if o["id"] == oid), None)
+        if obj is None:
+            return
+        x, y, w, h = obj["bbox"]
+        # The object as found answers the prompts a refine starts with.
+        rev = next(self._seg_revs)
+        self._refine = _Refine(oid, obj["mask"], (x, y, x + w, y + h), obj["mask"],
+                               obj.get("contour") or [], rev, rev)
+        self.seg_panel.hide_cursor_badge()
+        self.seg_panel.view.set_refine(oid, "Refining this object", anchor=(x, y))
+        self.seg_panel.show_hint(_REFINE_HINT)
+        self.seg_status.set_text("Refining: click to add, Ctrl-click to remove, or drag a box. "
+                                 "Enter when done, Esc to leave it as it was.")
+        self._sync_seg_buttons()
+
+    def _refine_checkpoint(self):
+        """Remember the refine as it is, before a step, for Ctrl+Z."""
+        r = self._refine
+        r.history.append(_Step(list(r.points), r.box, r.rev, r.mask, r.contour, r.quality,
+                               r.mask_rev))
+
+    def _refine_undo(self):
+        r = self._refine
+        if r is None or not r.history:
+            return False
+        self._stop_seg_draft_timer()
+        self._abandon_jobs({Job.SEG_REFINE})
+        step = r.history.pop()
+        r.points, r.box, r.rev = step.points, step.box, step.rev
+        r.mask, r.contour = step.mask, step.contour
+        r.quality, r.mask_rev = step.quality, step.mask_rev
+        view = self.seg_panel.view
+        view.set_box_decode(BoxDecode.IDLE)
+        view.set_box(r.box)
+        view.set_point_mask(r.mask, r.contour)
+        self.seg_status.set_text("Stepped back." if r.history else "Back to the object as found.")
+        # A step taken before its mask came back: decode those prompts again.
+        self._seg_answer_prompts()
+        self._sync_seg_buttons()
+        return True
+
+    def _end_refine(self, status):
+        """Leave refining; the object stays as it was unless Done replaced it."""
+        if self._refine is None:
+            return
+        self._stop_seg_draft_timer()
+        self._abandon_jobs({Job.SEG_REFINE})
+        self._refine = None
+        self.seg_panel.view.set_refine(0)
+        self.seg_panel.hide_hint()
+        self.seg_status.set_text(status)
+        self._sync_seg_buttons()
+
+    def _on_refine_done(self):
+        r = self._refine
+        if r is None or self.seg_busy:
+            return
+        if not r.history:
+            self._end_refine("Nothing changed.")
+            return
+        if not self._seg_mask_answers():
+            self._seg_answer_prompts()     # its full mask is on its way; Done waits
+            return
+        oid = r.oid
+        self._with_matting([{"mask": r.mask, "contour": r.contour}],
+                         lambda items: self._replace_objects(
+                             {oid: [items[0]["mask"]]}, "Object refined."))
+
+    def _on_seg_merge(self):
+        sel = self.seg_panel.view.get_seg_selection()
+        if len(sel) < 2 or self.seg_busy:
+            return
+        masks = {o["id"]: o["mask"] for o in self.seg_objects}
+        self._replace_objects({sel[0]: [masks[oid] for oid in sel]},
+                              "Merged %d objects into one." % len(sel), gone=sel[1:],
+                              select=[sel[0]])
+
+    def _replace_objects(self, changed, status, gone=(), select=None):
+        """Send the objects with `changed` ({id: [mask PNGs]}, several merge)
+        and without the `gone` ids; they come back with new lookup maps."""
+        self._end_refine(status)
+        sel = select if select is not None else self.seg_panel.view.get_seg_selection()
+        entries = [{"id": o["id"], "masks": changed.get(o["id"], [o["mask"]])}
+                   for o in self.seg_objects if o["id"] not in gone]
+
+        def shown():
+            self.seg_panel.view.set_seg_selection(sel)
+            self._update_seg_selection_ui()
+            self.seg_status.set_text(status)
         self._seg_set_busy(True)
-        self.seg_status.set_text("Refining selection…")
-        self._send_job(Job.SEG_RUN, {"op": "seg_point", "points": self.seg_points,
-                                     "use_prev": len(self.seg_points) > 1})
+        self.seg_status.set_text("Updating the objects…")
+        self._send_job(Job.SEG_EDIT, {"op": "seg_set_objects", "objects": entries}, then=shown)
+
+    def _sync_seg_buttons(self):
+        """Show the buttons the mode has, sensitive when they can act."""
+        mode = self._seg_mode()
+        refining = self._refine is not None
+        busy = self.seg_busy
+        everything = mode == "everything" and not refining
+        n = len(self.seg_panel.view.get_seg_selection()) if everything else 0
+        decoding = self._has_job(Job.SEG_REFINE)
+        self.seg_everything_btn.set_visible(everything)
+        self.seg_selall_btn.set_visible(everything)
+        self.seg_refine_btn.set_visible(everything)
+        self.seg_merge_btn.set_visible(everything)
+        self.seg_refine_btn.set_sensitive(n == 1 and not busy)
+        self.seg_merge_btn.set_sensitive(n >= 2 and not busy)
+        self.seg_keep_btn.set_visible(mode == "point")
+        self.seg_keep_btn.set_sensitive(
+            self._seg_current_mask() is not None and not decoding and not busy)
+        self.seg_done_btn.set_visible(refining)
+        self.seg_discard_btn.set_visible(refining)
+        self.seg_done_btn.set_sensitive(
+            refining and self._seg_mask_answers() and not decoding and not busy)
+        self.seg_clear_btn.set_visible(not refining)
+        if not self._seg_save_ready():
+            self.seg_save_btn.set_sensitive(False)
 
     def _on_seg_select_all(self):
         self.seg_panel.view.set_seg_selection([o["id"] for o in self.seg_objects])
@@ -2304,15 +2809,27 @@ class Window(Adw.ApplicationWindow):
         if self._seg_layers_loading is not None:   # objects still decoding: dropped
             self._seg_layers_loading = None
             self._seg_set_busy(False)
+        self._stop_seg_draft_timer()
+        self._abandon_jobs({Job.SEG_REFINE})
+        self._refine = None
         self.seg_panel.view.clear_seg(keep_mode=True)
         self.seg_objects = []
         self._seg_maps = None
         self.seg_points = []
+        self._seg_box = None
         self.seg_point_mask = None
         self._seg_point_contour = None
+        self._seg_point_quality = Quality.FULL
+        self._seg_rev, self._seg_mask_rev = next(self._seg_revs), -1
+        self._seg_kept = []
         self.seg_result_output = None
         self.seg_res_panel.view.clear()
         self.seg_save_btn.set_sensitive(False)
+        self._sync_seg_buttons()
+        if self._seg_mode() == "point" and self.source_path:
+            self.seg_panel.show_hint(_BOX_HINT)
+        else:
+            self.seg_panel.hide_hint()
 
     def _seg_clear_overlays(self):
         """The Clear button: the one deliberate way to drop what Segment found."""
@@ -2323,10 +2840,14 @@ class Window(Adw.ApplicationWindow):
     def _seg_snapshot(self, mode):
         """What `mode` has on the page, to put back when the user returns to it."""
         if mode == "point":
-            if self.seg_point_mask is None:
+            if not (self.seg_points or self._seg_box or self._seg_kept):
                 return None
-            return {"points": list(self.seg_points), "mask": self.seg_point_mask,
-                    "contour": self._seg_point_contour}
+            # The mask with the revision it answers: a box moved before its
+            # reply is decoded again when the mode comes back.
+            return {"points": list(self.seg_points), "box": self._seg_box,
+                    "rev": self._seg_rev, "mask": self.seg_point_mask,
+                    "contour": self._seg_point_contour, "quality": self._seg_point_quality,
+                    "mask_rev": self._seg_mask_rev, "kept": list(self._seg_kept)}
         if not self.seg_objects:
             return None
         return {"objects": self.seg_objects, "maps": self._seg_maps,
@@ -2339,10 +2860,22 @@ class Window(Adw.ApplicationWindow):
         view = self.seg_panel.view
         if mode == "point":
             self.seg_points = state["points"]
+            self._seg_box = state["box"]
+            self._seg_rev = state["rev"]
             self.seg_point_mask = state["mask"]
             self._seg_point_contour = state["contour"]
-            view.set_point_mask(state["mask"], state["contour"])
+            self._seg_point_quality = state["quality"]
+            self._seg_mask_rev = state["mask_rev"]
+            self._seg_kept = state["kept"]
+            view.set_box(state["box"])
+            view.set_kept([(i["mask"], i["contour"]) for i in self._seg_kept])
+            if state["mask"] is not None:
+                view.set_point_mask(state["mask"], state["contour"])
+            self.seg_panel.hide_hint()
+            if self.seg_points or self._seg_box is not None:
+                self._seg_answer_prompts()
             self._update_seg_preview()
+            self._sync_seg_buttons()
             self.seg_status.set_text("Your click selection is back — Save, or click to refine.")
             return
         self.seg_objects = state["objects"]
@@ -2356,6 +2889,7 @@ class Window(Adw.ApplicationWindow):
 
     def _update_seg_selection_ui(self):
         self._update_seg_preview()
+        self._sync_seg_buttons()
         n = len(self.seg_panel.view.get_seg_selection())
         if not self.seg_busy:
             if not self.seg_objects:       # a click before there is anything to pick
@@ -2400,22 +2934,24 @@ class Window(Adw.ApplicationWindow):
             self.seg_status.set_text("Click to keep this object.")
 
     def _seg_has_selection(self):
-        if self._seg_mode() == "point":
-            return self.seg_point_mask is not None
-        return bool(self.seg_panel.view.get_seg_selection())
+        return bool(self._seg_selected_masks())
 
-    def _seg_extract_req(self, outp):
+    def _seg_selected_masks(self):
+        """The mask PNGs Save selection exports: Click to select's kept objects
+        and the current one, or Everything's selected objects."""
+        if self._seg_mode() == "point":
+            current = self._seg_current_mask()
+            return [i["mask"] for i in self._seg_kept] + ([current] if current else [])
+        sel = set(self.seg_panel.view.get_seg_selection())
+        return [o["mask"] for o in self.seg_objects if o["id"] in sel]
+
+    def _seg_extract_req(self, outp, masks=None):
         bg, blur = self._extract_bg()
         # Mask files and the image by path, not object ids: the worker may have
         # dropped its objects (a reload, a restart) while the page kept them.
-        req = {"op": "seg_extract", "bg": bg, "blur": blur, "output": outp,
-               "input": self._seg_input}
-        if self._seg_mode() == "point":
-            req["mask"] = self.seg_point_mask
-        else:
-            sel = set(self.seg_panel.view.get_seg_selection())
-            req["masks"] = [o["mask"] for o in self.seg_objects if o["id"] in sel]
-        return req
+        return {"op": "seg_extract", "bg": bg, "blur": blur, "output": outp,
+                "input": self._seg_input,
+                "masks": masks if masks is not None else self._seg_selected_masks()}
 
     def _update_seg_preview(self):
         """Debounced worker prerender: the right panel shows the real output —
@@ -2447,14 +2983,27 @@ class Window(Adw.ApplicationWindow):
         """Render the final PNG in the worker, then offer a save dialog."""
         if self.seg_busy or self._has_job(Job.OPEN):
             return
+        if self._refine is not None:
+            self._toast("Finish refining first: Enter keeps it, Esc leaves it as it was.")
+            return
+        if self._seg_mode() == "point" and self._seg_prompts_pending():
+            # Ctrl+S while the latest click or box decodes: it would be left out.
+            self._seg_answer_prompts()
+            self._toast("Wait for the selection to update, then save.")
+            return
         if not self._seg_has_selection():
             self._toast("Pick at least one object first.")
             return
         if self._worker_state is not WorkerState.UP:
             return
+        self._with_matting([{"mask": m, "contour": None} for m in self._seg_selected_masks()],
+                         lambda items: self._seg_export([i["mask"] for i in items]))
+
+    def _seg_export(self, masks):
+        """Render `masks` over the chosen background, for Save selection's dialog."""
         self._seg_set_busy(True)
         self.seg_status.set_text("Preparing export…")
-        req = self._seg_extract_req(os.path.join(self.tmpdir, "seg_result.png"))
+        req = self._seg_extract_req(os.path.join(self.tmpdir, "seg_result.png"), masks)
         if self._send_job(Job.SEG_SAVE, req, alpha=_alpha_of(req["bg"])) == -1:
             # No reply will come to end the busy state: end it here.
             self._seg_set_busy(False)
@@ -2489,7 +3038,7 @@ class Window(Adw.ApplicationWindow):
         # keeps its model for the next run, but runs nothing.
         self.seg_pending = None
         # Its reply (stopped, or skipped if still queued) ends the busy state.
-        self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN)
+        self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_MATTE)
         self.seg_cancel_btn.set_sensitive(False)
         self.seg_status.set_text("Cancelling…")
 
@@ -2499,19 +3048,20 @@ class Window(Adw.ApplicationWindow):
         self._seg_shown_mode = mode
         # A run started in the other mode would land in this one: stop it. A
         # load keeps going, for the next run, but runs nothing.
-        if self._has_job(Job.SEG_RUN, Job.SEG_PREVIEW):
-            self._abandon_jobs({Job.SEG_RUN, Job.SEG_PREVIEW})
+        moving = {Job.SEG_RUN, Job.SEG_REFINE, Job.SEG_MATTE, Job.SEG_EDIT, Job.SEG_PREVIEW}
+        if self._has_job(*moving):
+            self._abandon_jobs(moving)
             self._seg_set_busy(False)
         self.seg_pending = None
+        # A refine under way is left as the object was.
+        self._end_refine("")
         # Each mode keeps what it found, for when the user switches back.
         self._seg_stash[old] = self._seg_snapshot(old)
-        self._seg_forget_overlays()
         self.seg_panel.view.set_seg_mode(mode)
-        self.seg_everything_btn.set_visible(mode == "everything")
-        self.seg_selall_btn.set_visible(mode == "everything")
+        self._seg_forget_overlays()
         if mode == "point":
             self.seg_status.set_text(
-                "Click an object (Ctrl-click or right-click removes).")
+                "Drag a box around an object, or click it (Ctrl-click or right-click removes).")
         else:
             self.seg_status.set_text(
                 "Click Segment everything, then pick the objects to keep.")
@@ -2749,7 +3299,8 @@ class Window(Adw.ApplicationWindow):
         self.save_btn.set_sensitive(self.result_output is not None)
         self.seg_everything_btn.set_sensitive(not self.seg_busy and up)
         # Save selection renders in the worker: without one it can't finish.
-        self.seg_save_btn.set_sensitive(self.seg_result_output is not None and up)
+        self.seg_save_btn.set_sensitive(
+            self.seg_result_output is not None and up and self._seg_save_ready())
 
     def _drop_old_source_jobs(self):
         """A new image replaces the source: drop what is still on its way for
@@ -3348,6 +3899,9 @@ class Window(Adw.ApplicationWindow):
             # also drive the shared footer progress bar.
             if msg.get("phase") == "layers":
                 self.seg_status.set_text("Building layers…")
+            elif msg.get("phase") == "matte":
+                self.seg_status.set_text("Refining edges with alpha matting — %d of %d…"
+                                         % (min(msg["done"] + 1, msg["total"]), msg["total"]))
             else:
                 self.seg_status.set_text("Finding objects…")
             self._footer_progress(msg["done"], msg["total"])
@@ -3371,19 +3925,18 @@ class Window(Adw.ApplicationWindow):
                     self._update_seg_preview()
                     self._seg_base_status = status
                     self.seg_status.set_text(status)
+                    if req is not None and req.then is not None:
+                        req.then()            # an edit's own selection and status
 
             self.seg_panel.view.set_seg_layers(
                 msg["objects"], msg["label_map"],
                 msg.get("general_map"), msg.get("depth_map"), done=shown)
-        elif t == "seg_mask":
+        elif t == "seg_mask" and req is not None:
+            self._on_seg_mask(req, msg)
+        elif t == "seg_matte":
             self._seg_set_busy(False)
-            self.seg_point_mask = msg["mask"]
-            self._seg_point_contour = msg.get("contour")
-            self.seg_panel.view.set_point_mask(msg["mask"], msg.get("contour"))
-            self._update_seg_preview()
-            self.seg_status.set_text(
-                "Object selected (the model is %d%% sure) — Save, or click to refine."
-                % round(100 * msg["score"]))
+            if req is not None and req.then is not None:
+                req.then([{"mask": m["mask"], "contour": m["contour"]} for m in msg["masks"]])
         elif t == "seg_extracted":
             out = msg["output"]
             if job is Job.SEG_PREVIEW:              # live prerender → right panel
@@ -3392,11 +3945,14 @@ class Window(Adw.ApplicationWindow):
                     return False
                 self.seg_res_panel.view.load_file_async(out, transform=Transform.KEEP)
                 self.seg_result_output = out
-                self.seg_save_btn.set_sensitive(True)
+                self.seg_save_btn.set_sensitive(self._seg_save_ready())
             else:                                    # explicit Save → file dialog
                 self._seg_set_busy(False)
                 self.seg_status.set_text("Ready — choose where to save.")
                 self._seg_save_file(out, req.alpha)
+        elif t == "seg_canceled" and job is Job.SEG_REFINE:
+            self.seg_panel.view.set_box_decode(
+                BoxDecode.RUNNING if self._has_job(Job.SEG_REFINE) else BoxDecode.IDLE)
         elif t == "seg_canceled":
             # The model stays loaded, so the next run starts at once; leaving
             # the page is what frees it.
@@ -3425,6 +3981,8 @@ class Window(Adw.ApplicationWindow):
         elif job in _SEG_JOBS:
             self.seg_pending = None
             self._seg_set_busy(False)
+            self.seg_panel.view.set_box_decode(
+                BoxDecode.RUNNING if self._has_job(Job.SEG_REFINE) else BoxDecode.IDLE)
             self.seg_status.set_text(text)
         elif job is Job.BATCH:
             self.batch_status.set_text(text)
@@ -3472,9 +4030,11 @@ class Window(Adw.ApplicationWindow):
         ])
         group("Segment objects", "The Segment tab", [
             ("edit-select-all-symbolic", "Everything → pick layers",
-             "Segment everything, then click the objects to keep — the rest dim."),
+             "Segment everything, then click the objects to keep — the rest dim. "
+             "Double-click one to refine it; select several and Merge joins them."),
             ("edit-find-symbolic", "Click to select",
-             "Click one object; Ctrl-click or right-click removes; click to refine."),
+             "Drag a box around an object, or click it; drag the box's handles to "
+             "adjust. Ctrl-click or right-click removes. Keep adds it and starts the next."),
             ("input-mouse-symbolic", "Hold Space to pan",
              "Space + drag moves the image without selecting. Scroll to zoom."),
             ("document-save-symbolic", "Save selection",
@@ -3487,6 +4047,8 @@ class Window(Adw.ApplicationWindow):
             ("media-playback-start-symbolic", "Ctrl+Return",
              "Generate · Segment everything · Run batch, on the page you're on."),
             ("process-stop-symbolic", "Esc", "Cancel what the page is running."),
+            ("object-select-symbolic", "Enter · Ctrl+Z · Esc",
+             "While refining an object: keep it · step back · leave it as it was."),
             ("document-save-symbolic", "Ctrl+S", "Save the result or the selection."),
             ("window-close-symbolic", "Ctrl+Q · Ctrl+W", "Quit."),
             ("input-keyboard-symbolic", "Space", "Hold to pan the canvas."),

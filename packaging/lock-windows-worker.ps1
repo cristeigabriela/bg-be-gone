@@ -46,7 +46,7 @@ $Variants = [ordered]@{
     cuda     = $Common + @("onnxruntime-gpu==$Ort",
                            'nvidia-cuda-runtime-cu12', 'nvidia-cublas-cu12', 'nvidia-cufft-cu12',
                            'nvidia-curand-cu12', 'nvidia-cudnn-cu12')
-    seg      = @("onnxruntime==$Ort", 'numpy', 'pillow') + $Codecs
+    seg      = @("onnxruntime==$Ort", 'numpy', 'pillow', 'pymatting') + $Codecs
 }
 
 function Invoke-Compile {
