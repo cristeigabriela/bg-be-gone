@@ -23,6 +23,27 @@ Object segmentation uses ONNX exports of Meta AI's Segment Anything models.
     https://github.com/ChaoningZhang/MobileSAM
     ONNX weights: https://huggingface.co/Acly/MobileSAM
 
+With the PyTorch engine, the same models run natively instead, from Meta's and
+MobileSAM's own checkpoints:
+  - SAM 2.1's image path (the Hiera encoder, prompt encoder and mask decoder),
+    vendored in src/bgbg/sam2_image/ (inference only)
+    Copyright (c) Meta Platforms, Inc. and affiliates.
+    Licensed under the Apache License, Version 2.0 (src/bgbg/sam2_image/LICENSE).
+    https://github.com/facebookresearch/sam2 (revision 2b90b9f)
+  - MobileSAM's image path (TinyViT, prompt encoder, mask decoder), vendored
+    in src/bgbg/mobilesam/ (inference only)
+    Copyright (c) 2023 Chaoning Zhang and contributors; TinyViT Copyright (c)
+    2022 Microsoft. Licensed under the Apache License, Version 2.0
+    (src/bgbg/mobilesam/LICENSE).
+    https://github.com/ChaoningZhang/MobileSAM (revision f706ad9)
+  - Three helpers in src/bgbg/mobilesam/timm_helpers.py, from PyTorch Image
+    Models (timm), Copyright 2019 Ross Wightman. Licensed under the Apache
+    License, Version 2.0.
+    https://github.com/huggingface/pytorch-image-models
+  - Weights, downloaded on first use: SAM 2.1's checkpoints from
+    https://dl.fbaipublicfiles.com/segment_anything_2/092824/, and
+    mobile_sam.pt from MobileSAM's repository at revision f706ad9.
+
 A copy of the Apache License 2.0 is available at:
   https://www.apache.org/licenses/LICENSE-2.0
 

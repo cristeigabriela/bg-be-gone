@@ -1,5 +1,5 @@
-"""The PyTorch engine: rembg's BiRefNet models, run natively from the
-checkpoints rembg's ONNX files were exported from.
+"""The PyTorch engine: rembg's BiRefNet models and Segment's SAM models, run
+natively from the checkpoints their ONNX files were exported from.
 
 rembg ships BiRefNet as ONNX exports whose deformable convolutions became
 gather ops that materialise every 7x7 tap at once (784 MB tensors), which
@@ -7,15 +7,23 @@ overflows a 12 GB card on DirectML. PyTorch runs the real op. On the CPU,
 BiRefNet-general-lite reproduced rembg's ONNX masks exactly (mean abs diff
 0.0, IoU 1.0).
 
+SAM 2.1 and MobileSAM run from Meta's and MobileSAM's own checkpoints, on
+the vendored model code in sam2_image/ and mobilesam/. PyTorch batches
+Segment everything's grid, which ONNX exports can't: SAM 2.1 Large took
+8.7 s for a 32x32 grid one point at a time and 4.3 s in batches of 64, on
+an RX 6750 XT, against 48 s on DirectML.
+
 This module imports no torch: :class:`TorchEngine` imports it on a thread of
 its own, so the worker answers at once while PyTorch loads (about 3 s warm on
 Windows, up to 40 s right after install while antivirus scans its DLLs). The
-code that needs torch is in engines/torch_session.py. The worker decides
-when to use this engine (engines/selection.py) and falls back to ONNX
-Runtime when it can't start or load.
+code that needs torch is in engines/torch_session.py (BiRefNet) and
+engines/torch_sam.py (SAM). The worker decides when to use this engine
+(engines/selection.py) and falls back to ONNX Runtime when it can't start
+or load.
 """
 import enum
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -25,7 +33,8 @@ import threading
 import urllib.request
 
 import plat
-from engines import EngineError
+from engines import EngineError, TorchModel
+from engines.describe import TORCH_AMD, TORCH_NVIDIA
 
 _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
 
@@ -48,9 +57,28 @@ MODELS = {
                          "36e932fb35a7b96c9dc1c5f9522b7156cdad241fb40e3a82fe8ea6b0adfbd673"),
 }
 
-# Variables that stop this engine before torch is imported. BGBG_NO_ROCM
-# counts too: on Windows the only GPU build of torch we install is ROCm's.
-KILL_SWITCHES = ("BGBG_NO_TORCH", "BGBG_NO_ROCM")
+# SAM's checkpoints, rung -> (URL, file name, sha256). SAM 2.1's from Meta's
+# release (sam2's checkpoints/download_ckpts.sh), MobileSAM's from its
+# repository at the commit its code is vendored from.
+_SAM2_RELEASE = "https://dl.fbaipublicfiles.com/segment_anything_2/092824/"
+SAM_MODELS = {
+    "large": (_SAM2_RELEASE + "sam2.1_hiera_large.pt", "sam2.1_hiera_large.pt",
+              "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318"),
+    "base_plus": (_SAM2_RELEASE + "sam2.1_hiera_base_plus.pt", "sam2.1_hiera_base_plus.pt",
+                  "a2345aede8715ab1d5d31b4a509fb160c5a4af1970f199d9054ccfb746c004c5"),
+    "small": (_SAM2_RELEASE + "sam2.1_hiera_small.pt", "sam2.1_hiera_small.pt",
+              "6d1aa6f30de5c92224f8172114de081d104bbd23dd9dc5c58996f0cad5dc4d38"),
+    "tiny": (_SAM2_RELEASE + "sam2.1_hiera_tiny.pt", "sam2.1_hiera_tiny.pt",
+             "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69"),
+    "mobile": ("https://github.com/ChaoningZhang/MobileSAM/raw/f706ad9/weights/mobile_sam.pt",
+               "mobile_sam.pt",
+               "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f"),
+}
+
+# Variables that stop this engine before torch is imported: BGBG_NO_TORCH
+# stops any PyTorch, BGBG_NO_ROCM only a ROCm build of it (see switched_off).
+NO_TORCH = "BGBG_NO_TORCH"
+NO_ROCM = "BGBG_NO_ROCM"
 
 
 class TorchEngineError(EngineError):
@@ -66,8 +94,17 @@ class ChecksumMismatchError(TorchEngineError, OSError):
 class EngineState(enum.Enum):
     OFF = "off"             # not asked for, switched off, or not installed
     STARTING = "starting"   # importing torch on its thread
-    READY = "ready"
-    FAILED = "failed"       # torch is there but can't run BiRefNet on a GPU
+    READY = "ready"         # runs on the GPU; each model has passed its check, or not
+    FAILED = "failed"       # torch is there but can't run any model on a GPU
+
+
+# Each model's check that the device has the kernels it needs: the module
+# with its check_device(). A model that fails its check runs on ONNX
+# Runtime while the others still run on PyTorch.
+_CHECKS = {
+    TorchModel.BIREFNET: "engines.torch_session",
+    TorchModel.SAM: "engines.torch_sam",
+}
 
 
 def installed():
@@ -75,13 +112,52 @@ def installed():
     return importlib.util.find_spec("torch") is not None
 
 
-def switched_off(environ=os.environ):
-    """The kill switch that is set, or None."""
-    return next((name for name in KILL_SWITCHES if environ.get(name)), None)
+class TorchBuild(enum.Enum):
+    """Which GPU stack the installed torch was built for."""
+
+    ROCM = "rocm"
+    CUDA = "cuda"
+    UNKNOWN = "unknown"     # no version that says, or no metadata at all
+
+
+def installed_build():
+    """The installed torch's build, from its version (2.15.0+rocm10.2.0), without importing it."""
+    try:
+        version = importlib.metadata.version("torch")
+    except importlib.metadata.PackageNotFoundError:
+        return TorchBuild.UNKNOWN
+    local = version.partition("+")[2].lower()
+    if local.startswith("rocm"):
+        return TorchBuild.ROCM
+    if local.startswith("cu"):
+        return TorchBuild.CUDA
+    return TorchBuild.UNKNOWN
+
+
+def switched_off(environ=os.environ, build=None):
+    """The kill switch that stops this engine, or None.
+
+    BGBG_NO_ROCM takes the AMD GPU out of the picture, so it stops a build
+    that says it's ROCm's. A build that doesn't say may well be CUDA's: a
+    plain 2.5.1 from PyPI is.
+
+    Args:
+        environ: where to read the switches.
+        build: the installed TorchBuild; read from torch's metadata when None.
+    """
+    if environ.get(NO_TORCH):
+        return NO_TORCH
+    if environ.get(NO_ROCM) and (build or installed_build()) is TorchBuild.ROCM:
+        return NO_ROCM
+    return None
 
 
 def checkpoint_dir():
     return os.path.join(plat.models_dir(), "birefnet")
+
+
+def sam_checkpoint_dir():
+    return os.path.join(plat.models_dir(), "sam")
 
 
 def _sha256(path):
@@ -124,14 +200,27 @@ def ensure_checkpoint(model, models_dir=None, progress=None):
     (cut short, or changed on disk) is downloaded again.
     """
     fname, _, digest = MODELS[model]
-    models_dir = models_dir or checkpoint_dir()
+    return _ensure_verified(_RELEASE + fname, fname, digest, models_dir or checkpoint_dir(),
+                            progress)
+
+
+def ensure_sam_checkpoint(rung, models_dir=None, progress=None):
+    """Path to the verified checkpoint for SAM's `rung`, downloading it if needed."""
+    url, fname, digest = SAM_MODELS[rung]
+    # NOTE: as for BiRefNet, a cached file whose size and time match its
+    # .verified sidecar isn't hashed again (see _verified).
+    return _ensure_verified(url, fname, digest, models_dir or sam_checkpoint_dir(), progress)
+
+
+def _ensure_verified(url, fname, digest, models_dir, progress):
+    """`fname` in `models_dir` with `digest`, downloaded from `url` when it isn't."""
     path = os.path.join(models_dir, fname)
     if os.path.exists(path) and _verified(path, digest):
         return path
     os.makedirs(models_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=models_dir, suffix=".part")
     try:
-        with os.fdopen(fd, "wb") as f, urllib.request.urlopen(_RELEASE + fname) as r:
+        with os.fdopen(fd, "wb") as f, urllib.request.urlopen(url) as r:
             total = int(r.headers.get("Content-Length") or 0)
             done = 0
             while True:
@@ -157,16 +246,17 @@ class TorchEngine:
     """PyTorch, loaded on a thread of its own, and the sessions it builds.
 
     ``start()`` returns at once; ``wait()`` blocks until the start-up is over.
-    A failure is kept in ``reason`` for the worker to tell the user.
+    A failure is kept in ``reason`` for the worker to tell the user, and a
+    model's own in ``failed``.
     """
 
     def __init__(self):
         self.state = EngineState.OFF
         self.reason = None
         self.device = None          # e.g. "AMD (ROCm)" once ready
+        self.failed = {}            # TorchModel -> why it can't run here, for those that can't
         self._done = threading.Event()
         self._done.set()
-        self._session_module = None
         self._torch = None
 
     def start(self):
@@ -177,7 +267,7 @@ class TorchEngine:
         cache = plat.kernel_cache_dir()
         os.environ.setdefault("MIOPEN_USER_DB_PATH", os.path.join(cache, "db"))
         os.environ.setdefault("MIOPEN_CUSTOM_CACHE_DIR", os.path.join(cache, "cache"))
-        self.state, self.reason = EngineState.STARTING, None
+        self.state, self.reason, self.failed = EngineState.STARTING, None, {}
         self._done.clear()
         try:
             threading.Thread(target=self._start_up, name="torch-init", daemon=True).start()
@@ -192,37 +282,63 @@ class TorchEngine:
             # The GPU first: without one, nothing else here can run.
             if not torch.cuda.is_available():
                 raise TorchEngineError(f"PyTorch {torch.__version__} sees no ROCm or CUDA GPU")
-            from engines import torch_session
-            # BiRefNet's decoder needs torchvision's compiled deformable
-            # convolution on the device; run it once on a tiny input.
-            torch_session.check_device()
             # No per-shape kernel search: it re-runs on every launch, and on
             # RDNA2 MIOpen's exhaustive search is known to hang.
             torch.backends.cudnn.benchmark = False
-            self._torch, self._session_module = torch, torch_session
-            self.device = "AMD (ROCm)" if torch.version.hip else "NVIDIA (CUDA)"
+            for model in TorchModel:
+                try:
+                    self._check(model)
+                except Exception as err:  # noqa: BLE001  (that model runs on ONNX Runtime)
+                    self.failed[model] = f"{type(err).__name__}: {err}"
+            if len(self.failed) == len(TorchModel):
+                raise TorchEngineError("; ".join(self.failed.values()))
+            self._torch = torch
+            self.device = TORCH_AMD if torch.version.hip else TORCH_NVIDIA
             self.state = EngineState.READY
         except Exception as err:  # noqa: BLE001  (any failure means: use ONNX Runtime)
             self.state, self.reason = EngineState.FAILED, f"{type(err).__name__}: {err}"
         finally:
             self._done.set()
 
+    @staticmethod
+    def _check(model):
+        """Run `model`'s device check (see _CHECKS); raises when the GPU can't run it."""
+        importlib.import_module(_CHECKS[model]).check_device()
+
     def wait(self, timeout=None):
         self._done.wait(timeout)
         return self.state
 
+    def runs(self, model):
+        """Whether `model` runs on PyTorch: started, and its check passed."""
+        return self.state is EngineState.READY and model not in self.failed
+
+    def why_not(self, model):
+        """Why `model` doesn't run on PyTorch: the engine's failure, or its own."""
+        return self.failed.get(model) or self.reason or f"the PyTorch engine is {self.state.value}"
+
     def status(self):
-        return {"state": self.state.value, "reason": self.reason, "device": self.device}
+        """The start-up's outcome, with each model's that failed its check."""
+        return {"state": self.state.value, "reason": self.reason, "device": self.device,
+                "failed": {model.value: why for model, why in self.failed.items()}}
 
     def new_session(self, model, progress=None):
         """A rembg-compatible session for `model`; raises when it can't load."""
-        if self.state is not EngineState.READY:
-            raise TorchEngineError(f"the PyTorch engine is {self.state.value}")
+        if not self.runs(TorchModel.BIREFNET):
+            raise TorchEngineError(self.why_not(TorchModel.BIREFNET))
+        from engines import torch_session
         dtype = "float16" if os.environ.get("BGBG_TORCH_DTYPE") == "fp16" else "float32"
         fname, backbone, _ = MODELS[model]
-        return self._session_module.TorchSession(
+        return torch_session.TorchSession(
             model, ensure_checkpoint(model, progress=progress), backbone,
             dtype=getattr(self._torch, dtype))
+
+    def new_sam(self, rung, progress=None):
+        """A SamSession backend for SAM's `rung` on the GPU; raises when it can't load."""
+        if not self.runs(TorchModel.SAM):
+            raise TorchEngineError(self.why_not(TorchModel.SAM))
+        from engines import torch_sam
+        return torch_sam.load(rung, ensure_sam_checkpoint(rung, progress=progress))
 
     def release_memory(self):
         """Hand PyTorch's cached VRAM back, e.g. before a CPU retry."""

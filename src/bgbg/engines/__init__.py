@@ -9,5 +9,15 @@ use it too.
 """
 
 
+import enum
+
+
 class EngineError(Exception):
     """Base for every failure the engines package raises."""
+
+
+class TorchModel(enum.Enum):
+    """The models PyTorch runs, each behind a start-up check of its own."""
+
+    BIREFNET = "birefnet"    # background removal
+    SAM = "sam"              # Segment

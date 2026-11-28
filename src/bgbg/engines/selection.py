@@ -1,4 +1,4 @@
-"""Which engine runs background removal, from the settings that can name one.
+"""Which engine runs BiRefNet and SAM, from the settings that can name one.
 
 The first layer with an opinion wins:
 
@@ -10,7 +10,11 @@ The first layer with an opinion wins:
    it is there. Installs from before that name one (``"engine": "torch"``).
    ``BGBG_PROFILE`` names another file instead, as ``BGBG_GPU_ENV`` does for
    ``gpu.env``.
-4. ONNX Runtime
+4. PyTorch when it is installed, else ONNX Runtime
+
+PyTorch is always preferred and ONNX Runtime always the fallback: the
+worker falls back to it, with a notice, when PyTorch fails to start or a
+model fails to load on it.
 
 Each layer says ``auto``, ``ort`` or ``torch``. ``auto``, or a missing file,
 key or variable, defers to the next layer. So does a layer that can't be
@@ -40,7 +44,14 @@ _ENGINES_KEY = "engines"
 class Engine(enum.Enum):
     AUTO = "auto"      # no opinion: the next layer decides
     ORT = "ort"        # ONNX Runtime, through rembg
-    TORCH = "torch"    # PyTorch, for BiRefNet
+    TORCH = "torch"    # PyTorch, for BiRefNet and SAM
+
+
+class PyTorch(enum.Enum):
+    """Whether PyTorch is there for Automatic to prefer, as the worker judges it."""
+
+    USABLE = "usable"       # installed, and no kill switch set
+    MISSING = "missing"     # not installed, or switched off
 
 
 class Source(enum.Enum):
@@ -50,6 +61,14 @@ class Source(enum.Enum):
     ENV = ENV_VAR
     PROFILE = "the install profile"
     DEFAULT = "the default"
+
+
+# Why Automatic picked what it did, per layer, for the Engine row: "Automatic:
+# PyTorch, because <why>".
+AUTOMATIC_WHY = {
+    Source.ENV: f"{ENV_VAR} names it",
+    Source.PROFILE: "the installer put it in",
+}
 
 
 class EngineSettingError(EngineError):
@@ -169,17 +188,20 @@ def save_setting(engine: Engine, settings_path: str | None = None) -> None:
 
 
 def resolve(settings_path: str | None = None, environ=os.environ,
-            profile_path: str | None = None) -> Choice:
+            profile_path: str | None = None, pytorch: PyTorch = PyTorch.MISSING) -> Choice:
     """The engine the settings ask for, and which layer asked.
 
     Args:
         settings_path: the app's settings file; by default the config folder's.
         environ: the environment to read ``BGBG_ENGINE`` and ``BGBG_PROFILE`` from.
         profile_path: the installer's profile; by default the worker's.
+        pytorch: whether PyTorch is there to run. The worker judges it;
+            this module imports nothing to know.
 
     Returns:
-        The first layer's choice that isn't ``auto``, or ONNX Runtime. Never
-        raises: a layer that can't be read is in ``problems`` instead.
+        The first layer's choice that isn't ``auto``, or else PyTorch when
+        it's installed and ONNX Runtime when not. Never raises: a layer that
+        can't be read is in ``problems`` instead.
     """
     settings_path = settings_path or default_settings_path()
     profile_path = profile_path or default_profile_path(environ)
@@ -197,4 +219,5 @@ def resolve(settings_path: str | None = None, environ=os.environ,
             continue
         if engine is not Engine.AUTO:
             return Choice(engine, source, tuple(problems))
-    return Choice(Engine.ORT, Source.DEFAULT, tuple(problems))
+    return Choice(Engine.TORCH if pytorch is PyTorch.USABLE else Engine.ORT, Source.DEFAULT,
+                  tuple(problems))

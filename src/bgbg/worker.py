@@ -66,10 +66,14 @@ the keep_dir its "single" or "gif" wrote:
 Responses (one JSON object per line on stdout):
   {"type":"ready","models":[...],"providers":[...],"seg":bool,"bgremove":bool,
    "seg_models":[{"rung":R,"label":L}],"engines":["ort"]|["ort","torch"],
-   "engine":"ort"|"torch",                   # what runs BiRefNet
+   "engine":"ort"|"torch",                   # what runs BiRefNet and SAM
+   "engine_why":str,                         # why, in a few words: "it's installed"
    "settings":P}                             # the settings.json this worker reads
   {"type":"engine_status","engine":"ort"|"torch","state":"ready"|"failed"|...,
-   "reason":str|null,"device":str|null,"id":N}
+   "reason":str|null,"device":str|null,"failed":{"birefnet"|"sam":why},"id":N}
+  {"type":"engine_started","engine":"torch","state":"ready"|"failed",
+   "reason":str|null,"label":str|null,      # PyTorch's start-up is over (no id)
+   "failed":{"birefnet"|"sam":why}}         # models that failed their own check
   {"type":"loading","model":M,"id":N}
   {"type":"download","model":M,"done":bytes,"total":bytes,"id":N}   # first use
   {"type":"device","provider":P,"label":L,"gpu":bool,"model":M,"engine":"ort"|"torch",
@@ -94,7 +98,7 @@ Responses (one JSON object per line on stdout):
   {"type":"seg_step","rung":R,"message":str,"id":N}
   {"type":"seg_ready","rung":R,"model":L,"provider":P,"label":L,"gpu":bool,
    "mode":auto|manual|fallback,"family":str,"vram_free":MiB|null,
-   "prompts":["box","mask","points"],"id":N}
+   "engine":"ort"|"torch","prompts":["box","mask","points"],"id":N}
       # vram_free: what Auto's pick was based on; null when nothing was probed
       # prompts: what seg_refine can use with this model
   {"type":"seg_progress","phase":"points|layers|matte","done":i,"total":n,"id":N}
@@ -141,9 +145,11 @@ from typing import Optional  # noqa: E402
 
 from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError  # noqa: E402
 # Imports onnxruntime, then rembg when it is installed.
+from engines import TorchModel  # noqa: E402
 from engines import ort as ort_engine  # noqa: E402
 from engines import selection  # noqa: E402
 from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
+from engines.describe import TORCH_PROVIDER  # noqa: E402
 import background  # noqa: E402
 import batchnames  # noqa: E402
 import formats  # noqa: E402
@@ -172,12 +178,21 @@ _torch_models = set()       # models whose session in _sessions is PyTorch's
 # The engine BiRefNet runs on, from engines/selection.py; see _settle_engine.
 _engine = selection.Engine.ORT
 _torch = torch_birefnet.TorchEngine()
-_torch_notified = False     # the user heard why PyTorch isn't used, this choice
+_torch_notified = False     # the user heard why PyTorch doesn't run BiRefNet, this choice
+_sam_torch_notified = False  # ...and why it doesn't run SAM
+_engine_why = None          # why _engine was picked, in a few words (see _settle_engine)
+
+
+# One reply at a time on stdout: the PyTorch start-up's watcher writes from a
+# thread of its own (see _apply_engine_choice).
+_out_lock = threading.Lock()
 
 
 def out(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj) + "\n"
+    with _out_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _notice(message, req_id=None):
@@ -195,7 +210,8 @@ def _torch_session(model, req_id):
     global _torch_notified
     if _engine is not selection.Engine.TORCH or model not in torch_birefnet.MODELS:
         return None
-    if _torch.wait() is torch_birefnet.EngineState.READY:
+    _torch.wait()
+    if _torch.runs(TorchModel.BIREFNET):
         try:
             out({"type": "loading", "model": model, "id": req_id})
             session = _torch.new_session(model, progress=_download_reporter(model, req_id))
@@ -205,11 +221,11 @@ def _torch_session(model, req_id):
             _torch.release_memory()
             reason = f"{model} didn't load ({type(err).__name__}: {err})"
         else:
-            out({"type": "device", "provider": "PyTorch", "label": _torch.device,
+            out({"type": "device", "provider": TORCH_PROVIDER, "label": _torch.device,
                  "gpu": True, "model": model, "engine": "torch", "id": req_id})
             return session
     else:
-        reason = _torch.reason
+        reason = _torch.why_not(TorchModel.BIREFNET)
     if not _torch_notified:
         _torch_notified = True
         _notice(f"The PyTorch engine can't run this: {reason}. Using ONNX Runtime.", req_id)
@@ -303,7 +319,7 @@ def get_session(model, req_id):
 def _device(model, session):
     """Where `session`, running `model`, runs, as the frontend's device label wants it."""
     if model in _torch_models and session is _sessions.get(model):
-        return {"provider": "PyTorch", "label": _torch.device, "gpu": True}
+        return {"provider": TORCH_PROVIDER, "label": _torch.device, "gpu": True}
     active = session.inner_session.get_providers()
     prov = active[0] if active else "CPUExecutionProvider"
     return {"provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
@@ -1290,12 +1306,18 @@ def _gpu_hint():
 # decoder and the image's embedding stay, so clicks keep working.
 
 
+def _on_gpu(session):
+    """Whether a SAM session runs on the GPU: on PyTorch, or a GPU provider of ONNX Runtime's."""
+    prov = session.provider()
+    return prov == TORCH_PROVIDER or prov in ort_engine.GPU_PROVIDERS
+
+
 def _release_sam_encoder(why):
     """Let SAM's encoder go, when it holds GPU memory; the next image loads it again."""
     session = _seg["session"] if _seg is not None else None
     if session is None or not session.encoder_loaded:
         return
-    if session.provider() not in ort_engine.GPU_PROVIDERS:
+    if not _on_gpu(session):
         return                      # on the CPU it costs RAM only; keep it for the next image
     session.release_encoder()
     gc.collect()
@@ -1336,9 +1358,11 @@ def _encode(session, pil):
 def _seg_ready(rid):
     session = _seg["session"]
     prov = session.provider()
+    label = (_torch.device if prov == TORCH_PROVIDER
+             else ort_engine.PROVIDER_LABELS.get(prov, prov))
     out({"type": "seg_ready", "rung": _seg["rung"], "model": seg.MODELS[_seg["rung"]]["label"],
-         "provider": prov, "label": ort_engine.PROVIDER_LABELS.get(prov, prov),
-         "gpu": prov in ort_engine.GPU_PROVIDERS, "mode": _seg["mode"],
+         "provider": prov, "label": label, "engine": _seg["engine"].value,
+         "gpu": _on_gpu(session), "mode": _seg["mode"],
          "family": session.family, "vram_free": _seg["vram_free"],
          "prompts": sorted(p.value for p in session.prompts),
          "id": rid})
@@ -1403,17 +1427,53 @@ def handle_seg_load(req):
     if _seg is not None and _seg["session"] is not None:
         _seg["session"] = None
         gc.collect()
+        _torch.release_memory()
     try:
         pick = seg.auto_select_session(
             ort_engine.preferred_providers(), _gpu_hint(), want=want, probe_image=pil,
-            on_step=on_step, on_progress=on_progress)
+            on_step=on_step, on_progress=on_progress, **_sam_on_torch(rid))
     except _Canceled:
         out({"type": "seg_canceled", "id": rid})
         return
     _seg = {"session": pick.session, "image": pil, "input": path, "rung": pick.rung,
             "size": pil.size, "maskdir": maskdir, "objects": [], "known": {},
-            "want": want, "mode": pick.mode, "vram_free": pick.vram_free}
+            "want": want, "mode": pick.mode, "vram_free": pick.vram_free,
+            "engine": pick.engine}
     _seg_ready(rid)
+
+
+def _sam_on_torch(rid):
+    """auto_select_session's PyTorch arguments: none when SAM runs on ONNX Runtime.
+
+    The PyTorch engine runs SAM once its start-up is over. When it failed,
+    or SAM failed its check, the user hears why once, and ONNX Runtime runs
+    it; a model that fails to load says so each time.
+    """
+    global _sam_torch_notified
+    if _engine is not selection.Engine.TORCH:
+        return {}
+    _torch.wait()
+    if not _torch.runs(TorchModel.SAM):
+        if not _sam_torch_notified:
+            _sam_torch_notified = True
+            _notice(f"The PyTorch engine can't run Segment's models: "
+                    f"{_torch.why_not(TorchModel.SAM)}. Using ONNX Runtime.", rid)
+        return {}
+
+    def backend(rung, progress):
+        try:
+            return _torch.new_sam(rung, progress=progress)
+        except torch_birefnet.ChecksumMismatchError as err:
+            raise seg.SegModelArchiveError(err.fname, str(err)) from err
+
+    def failed(rung, exc):
+        _notice(f"The PyTorch engine can't run {seg.MODELS[rung]['label']} "
+                f"({type(exc).__name__}: {exc}). Using ONNX Runtime.", rid)
+
+    def release():
+        gc.collect()
+        _torch.release_memory()
+    return {"torch_backend": backend, "on_torch_failed": failed, "release": release}
 
 
 def _require_seg(rid):
@@ -1429,8 +1489,7 @@ def handle_seg_everything(req):
     if not _require_seg(rid):
         return
     session = _seg["session"]
-    gpu = session.provider() in ort_engine.GPU_PROVIDERS
-    pps = int(req.get("points_per_side") or (32 if gpu else 16))
+    pps = int(req.get("points_per_side") or (32 if _on_gpu(session) else 16))
 
     def reporter(phase):
         """progress(done, total) for `phase`, sent at most every _SEG_REPORT_S and
@@ -1635,12 +1694,15 @@ def handle_unload(req):
         freed.append("seg")
     if freed:
         gc.collect()
+    if "seg" in freed:
+        # On PyTorch the model's VRAM stays in its cache, out of other apps' reach.
+        _torch.release_memory()
     out({"type": "unloaded", "scope": freed, "id": rid})
 
 
 def _settle_engine():
-    """Settle which engine runs BiRefNet, from the engine settings, once at
-    start-up: a change of the setting starts a new worker.
+    """Settle which engine runs BiRefNet and SAM, from the engine settings,
+    once at start-up: a change of the setting starts a new worker.
 
     Settled before "ready", which names it, so the frontend shows that
     engine's VRAM. Skipped layers go to the worker log.
@@ -1649,8 +1711,17 @@ def _settle_engine():
         Why PyTorch was asked for but can't run (switched off, or not
         installed), for _apply_engine_choice to tell the user; else None.
     """
-    global _engine
-    choice = selection.resolve()
+    global _engine, _engine_why
+    installed, off = torch_birefnet.installed(), torch_birefnet.switched_off()
+    usable = installed and not off
+    choice = selection.resolve(
+        pytorch=selection.PyTorch.USABLE if usable else selection.PyTorch.MISSING)
+    _engine_why = selection.AUTOMATIC_WHY.get(choice.source)
+    if _engine_why is None:
+        if choice.engine is selection.Engine.TORCH:
+            _engine_why = "it's installed"
+        else:
+            _engine_why = f"{off} is set" if installed and off else "PyTorch isn't installed"
     for problem in choice.problems:
         sys.stderr.write(f"engine setting ignored: {problem}\n")
     _engine = choice.engine
@@ -1667,11 +1738,25 @@ def _settle_engine():
 def _apply_engine_choice(refusal):
     """Act on _settle_engine's choice, after "ready": tell the user why
     PyTorch can't run, or start loading it on its own thread, which BiRefNet
-    jobs wait for."""
+    and SAM jobs wait for.
+
+    Once that start-up is over, an ``engine_started`` reply says how it went,
+    so the Engine row can say what runs, without a job having to ask first.
+    """
     if refusal:
         _notice(refusal)
     elif _engine is selection.Engine.TORCH:
         _torch.start()
+
+        def report():
+            _torch.wait()
+            status = _torch.status()
+            # "label", not engine_status's "device": a reply's "device" is
+            # where a finished job ran, and the window reads it as that.
+            out({"type": "engine_started", "engine": _engine.value, "state": status["state"],
+                 "reason": status["reason"], "label": status["device"],
+                 "failed": status["failed"]})
+        threading.Thread(target=report, name="torch-report", daemon=True).start()
 
 
 def _torch_status():
@@ -1679,7 +1764,8 @@ def _torch_status():
     off = torch_birefnet.switched_off()
     if off or not torch_birefnet.installed():
         why = f"{off} is set" if off else "this install doesn't have PyTorch"
-        return {"state": torch_birefnet.EngineState.FAILED.value, "reason": why, "device": None}
+        return {"state": torch_birefnet.EngineState.FAILED.value, "reason": why, "device": None,
+                "failed": {}}
     _torch.start()
     _torch.wait()
     return _torch.status()
@@ -1696,7 +1782,7 @@ def handle_engine_status(req):
         out({"type": "engine_status", "engine": selection.Engine.TORCH.value, **_torch_status(),
              "id": req.get("id")})
         return
-    status = {"state": "ready", "reason": None, "device": None}
+    status = {"state": "ready", "reason": None, "device": None, "failed": {}}
     if _engine is selection.Engine.TORCH:
         _torch.wait()
         status = _torch.status()
@@ -1746,7 +1832,8 @@ def _engines_on_offer():
 def _ready():
     out({"type": "ready",
          "engines": _engines_on_offer(),
-         "engine": _engine.value,          # what runs BiRefNet, settled at start-up
+         "engine": _engine.value,          # what runs BiRefNet and SAM, settled at start-up
+         "engine_why": _engine_why,        # why, in a few words, for Automatic
          # Resolved here, after plat.prepare_process() may have moved it, so the
          # frontend's Engine row reads and writes the file this worker reads.
          "settings": selection.default_settings_path(),

@@ -7,6 +7,7 @@ import pytest
 
 from engines.selection import (
     Engine,
+    PyTorch,
     Source,
     UnknownEngineError,
     UnreadableSettingError,
@@ -60,7 +61,7 @@ def test_the_profile_picks_the_engine_when_nothing_else_does(layers, profile, ex
     ],
     ids=["no profile", "no engine key"],
 )
-def test_without_an_engine_anywhere_it_is_onnx_runtime(layers, profile):
+def test_without_an_engine_anywhere_or_pytorch_it_is_onnx_runtime(layers, profile):
     choice = layers(profile=profile)
     assert (choice.engine, choice.source) == (Engine.ORT, Source.DEFAULT), \
         "nothing names an engine, so the worker keeps the engine it has always used"
@@ -165,3 +166,28 @@ def test_the_engine_setting_is_saved_without_losing_other_settings(tmp_path):
         "the saved setting is the first layer resolve() reads"
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["theme"] == "dark", "other keys are kept"
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        # No installer profile: a dev checkout, or an AppImage.
+        pytest.param(None, id="no-profile"),
+        # A profile that only records the variant.
+        pytest.param("profile-no-engine.json", id="no-engine-key"),
+    ],
+)
+def test_with_nothing_named_pytorch_is_preferred_when_installed(tmp_path, profile):
+    path = str(ENGINE_DATA / profile) if profile else str(tmp_path / "absent.json")
+    choice = resolve(settings_path=str(tmp_path / "absent.json"), environ={},
+                     profile_path=path, pytorch=PyTorch.USABLE)
+    assert (choice.engine, choice.source) == (Engine.TORCH, Source.DEFAULT), \
+        "Automatic prefers PyTorch; ONNX Runtime is the fallback"
+
+
+def test_a_profile_without_pytorch_still_wins_over_the_preference(tmp_path):
+    """The installer put ONNX Runtime alone in; a torch found anyway isn't one it vouched for."""
+    choice = resolve(settings_path=str(tmp_path / "absent.json"), environ={},
+                     profile_path=str(ENGINE_DATA / "profile-engines-ort.json"),
+                     pytorch=PyTorch.USABLE)
+    assert (choice.engine, choice.source) == (Engine.ORT, Source.PROFILE)

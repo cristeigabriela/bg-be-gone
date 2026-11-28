@@ -1,7 +1,9 @@
 """Segment Anything backend for bg-be-gone.
 
-Torch-free ONNX Runtime segmentation, kept deliberately in the same stack as the
-background-removal worker (onnxruntime + numpy + pillow, no torch). Provides:
+ONNX Runtime segmentation, in the same stack as the background-removal worker
+(onnxruntime + numpy + pillow). With the PyTorch engine, the same sessions run
+on PyTorch instead (engines/torch_sam.py); this module imports no torch.
+Provides:
 
 - A VRAM-aware model ladder (SAM 2.1 large/base_plus/small/tiny + MobileSAM) with
   auto-selection and step-down on OOM/failure.
@@ -60,13 +62,13 @@ _GATE_FACTOR = 1.25
 _GATE_SLACK_MIB = 512
 
 
-def _gate(rung):
-    """The free VRAM (MiB) Auto wants before it picks `rung`.
+def _gate(rung, engine=Engine.ORT):
+    """The free VRAM (MiB) Auto wants before it picks `rung` on `engine`.
 
-    The peak is modelinfo's: what the SAM 2.1 model used to segment everything
-    on a 1600x1598 photo, measured on DirectML. The pickers show the same number.
+    The peak is modelinfo's: what the model used to segment everything on a
+    photo, measured on that engine. The pickers show the same number.
     """
-    peak = modelinfo.SEG_MODELS[rung].vram_mib(Engine.ORT)
+    peak = modelinfo.SEG_MODELS[rung].vram_mib(engine)
     return round(peak * _GATE_FACTOR) + _GATE_SLACK_MIB
 
 
@@ -210,12 +212,13 @@ def save_config(**kw):
         pass
 
 
-def rung_for_vram(free_mb, gpu):
-    """Auto-select rung from free VRAM: the best one whose gate it clears."""
+def rung_for_vram(free_mb, gpu, engine=Engine.ORT):
+    """Auto-select rung from free VRAM: the best one whose gate on `engine` it clears."""
     if not gpu:
         return "mobile"
     for name in _AUTO_ORDER:
-        if free_mb >= MODELS[name]["vram_gate"]:
+        gate = MODELS[name]["vram_gate"] if engine is Engine.ORT else _gate(name, engine)
+        if free_mb >= gate:
             return name
     return "mobile"
 
@@ -610,9 +613,18 @@ def save_alpha(alpha, path):
 # SAM's point labels: a click that keeps (1) or removes (0), a box's top-left
 # (2) and bottom-right (3) corner, and padding (-1). Every decoder the app
 # ships embeds all five: its graph tests point_labels against each.
-_LABEL_PAD = -1.0
-_LABEL_BOX_TOP_LEFT = 2.0
-_LABEL_BOX_BOTTOM_RIGHT = 3.0
+#
+# Padding is as Meta's own predictors send it: one padding point after the
+# prompts, except SAM's (MobileSAM's) when a box comes with them. SAM 2.1's
+# ONNX graphs append theirs themselves, so nothing is added for them here;
+# MobileSAM's export leaves it to the caller.
+#
+# A second padding point is not harmless: on the dog photo, SAM 2.1 Large
+# took a click on the head with a removing click on the body for the whole
+# dog (IoU 0.13 against Meta's mask of the head).
+LABEL_PAD = -1.0
+LABEL_BOX_TOP_LEFT = 2.0
+LABEL_BOX_BOTTOM_RIGHT = 3.0
 
 # A starting mask goes in as logits: +10 inside, -10 outside, SAM 2's own
 # scale for a mask turned into logits (out_scale 20, out_bias -10). On the
@@ -629,12 +641,12 @@ class Decoded:
     low: np.ndarray           # [1, 1, 256, 256] logits, also to start the next decode from
 
 
-class SamSession:
-    """Loaded SAM ONNX pair (encoder + decoder) for one rung.
+class OnnxSam:
+    """SAM's ONNX pair (encoder + decoder) on ONNX Runtime, for SamSession to run.
 
-    Call :meth:`encode` once per image, then :meth:`decode` (interactive) or
-    :meth:`everything` (automatic). Masks returned as ``bool`` HxW arrays in
-    original-image pixels.
+    The engine half of a SamSession: SamSession prepares the image and the
+    prompts, and this runs them through the two models. engines/torch_sam.py
+    has the PyTorch engine's, with the same methods.
 
     The encoder is the heavy half (SAM 2.1 Large: 852 MB of weights against
     the decoder's 17 MB), and only a new image needs it. :meth:`release_encoder`
@@ -642,8 +654,12 @@ class SamSession:
     stay, so prompts keep working, and the next :meth:`encode` loads it again.
     """
 
-    def __init__(self, rung, family, encoder, decoder, load_encoder=None):
-        self.rung = rung
+    # Grid points per decode: these exports don't take a num_labels>1 batch
+    # (the mask-gate Mul can't broadcast), and their decoder is light enough
+    # for one call per point.
+    batch = 1
+
+    def __init__(self, family, encoder, decoder, load_encoder=None):
         self.family = family
         self.encoder = encoder
         self.decoder = decoder
@@ -652,9 +668,7 @@ class SamSession:
         self._emb = None            # tuple of embedding tensors
         self._emb_dev = None        # the same tensors resident on the GPU (DirectML)
         self._dml_device = 0        # the DirectML adapter, as the session options name it
-        self._size = None           # (W, H) original
-        self._scale = None          # 1024 / max(W, H)
-        self._nw = self._nh = None  # resized-to-1024 content dims
+        self._size = None           # the image's (W, H): MobileSAM's decoder takes it
 
     @classmethod
     def load(cls, rung, providers, progress=None):
@@ -688,10 +702,10 @@ class SamSession:
             ort.InferenceSession, enc_p, options(enc_level), providers=providers)
         enc = load_encoder()
         dec = ort.InferenceSession(dec_p, options(off), providers=providers)
-        session = cls(rung, spec["family"], enc, dec, load_encoder)
+        backend = cls(spec["family"], enc, dec, load_encoder)
         if dml and isinstance(providers[0], tuple):
-            session._dml_device = int(providers[0][1].get("device_id", 0))
-        return session
+            backend._dml_device = int(providers[0][1].get("device_id", 0))
+        return backend
 
     def provider(self):
         act = self.decoder.get_providers()
@@ -702,11 +716,8 @@ class SamSession:
         return self.encoder is not None
 
     def release_encoder(self):
-        """Let the encoder go; prompts on the current image keep working.
-
-        The memory comes back once nothing else holds the session (the
-        caller's gc.collect() makes sure).
-        """
+        """Let the encoder go. The memory comes back once nothing else holds
+        it (the caller's gc.collect() makes sure)."""
         self.encoder = None
 
     @functools.cached_property
@@ -722,24 +733,17 @@ class SamSession:
             kinds.add(Prompt.MASK)
         return kinds
 
-    # ---- encode ----
-    def encode(self, pil):
+    def encode(self, image, size):
+        """Run the encoder on SamSession's prepared input; `size` is the photo's (W, H).
+
+        Raises:
+            ComputeError: the embedding came out NaN.
+        """
         if self.encoder is None:
             self.encoder = self._load_encoder()
-        pil = pil.convert("RGB")
-        W, H = pil.size
-        self._size = (W, H)
-        self._scale = 1024.0 / max(W, H)
-        self._nw = round(W * self._scale)
-        self._nh = round(H * self._scale)
+        self._size = size
         if self.family == "sam2":
-            arr = np.asarray(pil.resize((self._nw, self._nh), Image.BILINEAR),
-                             np.float32) / 255.0
-            arr = (arr - _MEAN) / _STD
-            buf = np.zeros((1024, 1024, 3), np.float32)
-            buf[:self._nh, :self._nw] = arr
-            inp = np.ascontiguousarray(buf.transpose(2, 0, 1)[None])
-            he0, he1, emb = self.encoder.run(None, {"image": inp})
+            he0, he1, emb = self.encoder.run(None, {"image": image})
             self._emb = (emb, he0, he1)
             # Every decode feeds the same ~16 MB of embeddings. On DirectML,
             # upload them once per image instead of once per click: 35.8 ->
@@ -749,40 +753,50 @@ class SamSession:
                 self._emb_dev = tuple(
                     ort.OrtValue.ortvalue_from_numpy(t, "dml", self._dml_device)
                     for t in self._emb)
-        else:  # sam1 / mobile — encoder takes an HWC 0-255 image and does its own
-            # normalise + pad-to-1024, but it does NOT resize: the longest side
-            # must already be 1024 or the content lands in the corner of the
-            # padded canvas at the wrong scale (and >1024 images get cropped,
-            # since the pad amount goes negative).
-            small = pil.resize((self._nw, self._nh), Image.BILINEAR)
-            emb = self.encoder.run(
-                None, {self._enc_input: np.asarray(small, np.float32)})[0]
-            self._emb = (emb,)
+        else:
+            self._emb = (self.encoder.run(None, {self._enc_input: image})[0],)
         # A broken/unsupported GPU kernel (e.g. very new arch) silently emits
         # NaN instead of erroring. Treat that as a compute failure so the ladder
         # can step down / fall back to CPU.
         if any(np.isnan(t).any() for t in self._emb):
-            raise ComputeError(f"{self.rung}: encoder produced NaN on "
-                               f"{self.provider()}")
-        return self
+            raise ComputeError(f"encoder produced NaN on {self.provider()}")
 
-    # ---- low-level decode ----
+    def decode(self, coords, labels, prior=None):
+        """Prompts in the 1024 input's pixels -> (logits [G, K, 256, 256], scores [G, K]).
+
+        `coords` [G, P, 2] and `labels` [G, P] carry no padding (see
+        LABEL_PAD); `prior` is [G, 1, 256, 256] starting-mask logits or None.
+        SAM 2.1 answers K=3 masks, MobileSAM's single-mask decoder K=1.
+        """
+        if self.family == "sam2":
+            return self._decode_sam2(coords, labels, prior)
+        if not np.isin(labels, (LABEL_BOX_TOP_LEFT, LABEL_BOX_BOTTOM_RIGHT)).any():
+            # SAM's own prompt encoder pads clicks that come without a box;
+            # its ONNX export leaves that to the caller.
+            G = coords.shape[0]
+            coords = np.concatenate([coords, np.zeros((G, 1, 2), np.float32)], axis=1)
+            labels = np.concatenate([labels, np.full((G, 1), LABEL_PAD, np.float32)], axis=1)
+        W, H = self._size
+        feeds = {"image_embeddings": self._emb[0], "point_coords": coords,
+                 "point_labels": labels, "orig_im_size": np.array([H, W], np.float32)}
+        if Prompt.MASK in self.prompts:
+            has_prior = prior is not None
+            feeds["mask_input"] = prior if has_prior else np.zeros((1, 1, 256, 256), np.float32)
+            feeds["has_mask_input"] = np.array([1.0 if has_prior else 0.0], np.float32)
+        out = self.decoder.run(None, feeds)
+        return out[2], out[1]
+
     def _decode_sam2(self, coords, labels, mask_input=None):
-        """coords/labels already in 1024-space, shape [G, P, *]. A padding point
-        is appended per prompt. Returns (logits[G,3,256,256], iou[G,3])."""
+        """SAM 2.1's decoder; its graph appends the one padding point itself."""
         emb, he0, he1 = self._emb
         G = coords.shape[0]
-        pad_c = np.zeros((G, 1, 2), np.float32)
-        pad_l = np.full((G, 1), -1.0, np.float32)
-        pc = np.concatenate([coords, pad_c], axis=1)
-        pl = np.concatenate([labels, pad_l], axis=1)
         if mask_input is None:
             mi = np.zeros((G, 1, 256, 256), np.float32)
             hmi = np.zeros((G,), np.float32)
         else:
             mi = mask_input
             hmi = np.ones((G,), np.float32)
-        prompts = {"point_coords": pc, "point_labels": pl}
+        prompts = {"point_coords": coords, "point_labels": labels}
         if Prompt.MASK in self.prompts:
             prompts.update(mask_input=mi, has_mask_input=hmi)
         if self._emb_dev is not None:
@@ -801,6 +815,79 @@ class SamSession:
             "image_embed": emb, "high_res_feats_0": he0, "high_res_feats_1": he1,
             **prompts})
         return out[0], out[1]
+
+
+class SamSession:
+    """A SAM model for one rung, on either engine: one image at a time.
+
+    Call :meth:`encode` once per image, then :meth:`decode` (interactive) or
+    :meth:`everything` (automatic). Masks returned as ``bool`` HxW arrays in
+    original-image pixels.
+
+    The engine-neutral half: the image's preparation, the prompts, the
+    clean-up and the automatic generator. The `backend` runs the models: an
+    OnnxSam, or engines/torch_sam.py's on PyTorch. Both get the same input
+    and the same prompts, so they answer with the same masks.
+    """
+
+    def __init__(self, rung, family, backend):
+        self.rung = rung
+        self.family = family
+        self.backend = backend
+        self._size = None           # (W, H) original
+        self._scale = None          # 1024 / max(W, H)
+        self._nw = self._nh = None  # resized-to-1024 content dims
+
+    @classmethod
+    def load(cls, rung, providers, progress=None):
+        """A session for `rung` on ONNX Runtime, with `providers`."""
+        return cls(rung, MODELS[rung]["family"], OnnxSam.load(rung, providers, progress))
+
+    def provider(self):
+        return self.backend.provider()
+
+    @property
+    def encoder_loaded(self):
+        return self.backend.encoder_loaded
+
+    def release_encoder(self):
+        """Let the encoder go; prompts on the current image keep working."""
+        self.backend.release_encoder()
+
+    @property
+    def prompts(self):
+        return self.backend.prompts
+
+    # ---- encode ----
+    def encode(self, pil):
+        pil = pil.convert("RGB")
+        W, H = pil.size
+        self._size = (W, H)
+        self._scale = 1024.0 / max(W, H)
+        self._nw = round(W * self._scale)
+        self._nh = round(H * self._scale)
+        small = pil.resize((self._nw, self._nh), Image.BILINEAR)
+        if self.family == "sam2":
+            arr = (np.asarray(small, np.float32) / 255.0 - _MEAN) / _STD
+            buf = np.zeros((1024, 1024, 3), np.float32)
+            buf[:self._nh, :self._nw] = arr
+            image = np.ascontiguousarray(buf.transpose(2, 0, 1)[None])
+        else:  # sam1 / mobile — the encoder takes an HWC 0-255 image and does its own
+            # normalise + pad-to-1024, but it does NOT resize: the longest side
+            # must already be 1024 or the content lands in the corner of the
+            # padded canvas at the wrong scale (and >1024 images get cropped,
+            # since the pad amount goes negative).
+            image = np.asarray(small, np.float32)
+        try:
+            self.backend.encode(image, self._size)
+        except ComputeError as err:
+            raise ComputeError(f"{self.rung}: {err}") from err
+        return self
+
+    def _best(self, logits, scores):
+        """The likeliest of a prompt's masks: (its logits [256, 256], its score)."""
+        best = int(np.argmax(scores))
+        return logits[best], float(scores[best])
 
     def _crop(self, low):
         """The part of 256x256 logits over the padded 1024 input that covers the image."""
@@ -861,15 +948,10 @@ class SamSession:
         if box is not None:
             x0, y0, x1, y1 = box
             coords += [(x0, y0), (x1, y1)]
-            labs += [_LABEL_BOX_TOP_LEFT, _LABEL_BOX_BOTTOM_RIGHT]
-        elif self.family == "sam1":
-            # SAM's own prompt encoder pads clicks that come without a box;
-            # its ONNX export leaves that to the caller. SAM 2's pads itself.
-            coords.append((0.0, 0.0))
-            labs.append(_LABEL_PAD)
+            labs += [LABEL_BOX_TOP_LEFT, LABEL_BOX_BOTTOM_RIGHT]
         s = self._scale
         c = np.array([[[x * s, y * s] for x, y in coords]], np.float32).reshape(1, -1, 2)
-        lab = np.array([labs], np.float32)
+        lab = np.array([labs], np.float32).reshape(1, -1)
         # The prompts in the logits' px, for clean_logits: a click keeps or
         # cuts its part however small, and parts outside the box go.
         low_px = s / 4.0
@@ -877,19 +959,9 @@ class SamSession:
         cleanup = {"keep": [p for p, v in clicks if v == 1],
                    "cut": [p for p, v in clicks if v == 0],
                    "box": None if box is None else tuple(v * low_px for v in box)}
-        if self.family == "sam2":
-            logits, iou = self._decode_sam2(c, lab, prior)
-            best = int(np.argmax(iou[0]))
-            return Decoded(float(iou[0, best]), self._cleaned(logits[0, best], cleanup))
-        W, H = self._size
-        feeds = {"image_embeddings": self._emb[0], "point_coords": c, "point_labels": lab,
-                 "orig_im_size": np.array([H, W], np.float32)}
-        if Prompt.MASK in self.prompts:
-            has_prior = prior is not None
-            feeds["mask_input"] = prior if has_prior else np.zeros((1, 1, 256, 256), np.float32)
-            feeds["has_mask_input"] = np.array([1.0 if has_prior else 0.0], np.float32)
-        out = self.decoder.run(None, feeds)
-        return Decoded(float(out[1][0, 0]), self._cleaned(out[2][0, 0], cleanup))
+        logits, scores = self.backend.decode(c, lab, prior)
+        low, score = self._best(logits[0], scores[0])
+        return Decoded(score, self._cleaned(low, cleanup))
 
     def _cleaned(self, low, cleanup):
         """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256]."""
@@ -915,38 +987,15 @@ class SamSession:
         crop = self._crop(decoded.low[0, 0])
         return np.asarray(Image.fromarray(crop, mode="F").resize(size, Image.BILINEAR)) > 0.0
 
-    def _grid_decode(self, x, y):
-        """Decode a single grid point (1024-space). Returns (low256 logit, score).
-
-        Decodes one prompt at a time: these ONNX decoder exports don't support a
-        ``num_labels>1`` batch (the mask-gate Mul can't broadcast), and the
-        decoder is light enough that per-point calls are fine, especially on GPU.
-        """
-        if self.family == "sam2":
-            pc = np.array([[[x, y], [0, 0]]], np.float32)
-            pl = np.array([[1, -1]], np.float32)
-            logits, iou = self._decode_sam2(pc, pl)
-            best = int(np.argmax(iou[0]))
-            return logits[0, best], float(iou[0, best])
-        emb, = self._emb
-        W, H = self._size
-        out = self.decoder.run(None, {
-            "image_embeddings": emb,
-            "point_coords": np.array([[[x, y]]], np.float32),
-            "point_labels": np.array([[1]], np.float32),
-            "mask_input": np.zeros((1, 1, 256, 256), np.float32),
-            "has_mask_input": np.zeros((1,), np.float32),
-            "orig_im_size": np.array([H, W], np.float32)})
-        return out[2][0, 0], float(out[1][0, 0])
-
     # ---- automatic "everything" ----
     def everything(self, points_per_side=32, pred_iou_thresh=0.86,
                    stability_thresh=0.90, min_area_frac=0.0008,
                    cancel=None, progress=None):
         """Grid-sampled automatic mask generation. Returns a list of bool masks
         (HxW) sorted largest-first. Cooperative-cancellable via ``cancel`` (a
-        threading.Event); ``progress(done, total)`` is called after every grid
-        point, whether or not it found an object.
+        threading.Event); ``progress(done, total)`` is called after every
+        batch of grid points (the backend's ``batch``), whether or not one
+        found an object.
 
         Candidates are filtered and de-duplicated on their low-resolution masks
         (at most 256x256), and only the survivors are scaled to full size: at
@@ -955,22 +1004,32 @@ class SamSession:
         W, H = self._size
         xs = np.linspace(0, self._nw, points_per_side + 2)[1:-1]
         ys = np.linspace(0, self._nh, points_per_side + 2)[1:-1]
-        grid = [(float(x), float(y)) for y in ys for x in xs]
+        grid = np.array([(float(x), float(y)) for y in ys for x in xs], np.float32)
         total = len(grid)
         min_area = max(64, int(min_area_frac * W * H))
         records = []          # (score, low-res bool mask, low-res logits)
-        for i, (x, y) in enumerate(grid):
-            if cancel is not None and cancel.is_set():
-                break
-            lg, score = self._grid_decode(x, y)
-            if score >= pred_iou_thresh and _stability(lg) >= stability_thresh:
-                crop = self._crop(lg)
-                low = crop > 0.0
-                # The low-res area, in full-size pixels.
-                if np.count_nonzero(low) * (W * H) / low.size >= min_area:
-                    records.append((score, low, crop))
-            if progress:
-                progress(i + 1, total)
+        step = max(1, self.backend.batch)
+        try:
+            for i in range(0, total, step):
+                if cancel is not None and cancel.is_set():
+                    break
+                points = grid[i:i + step, None, :]
+                logits, scores = self.backend.decode(points, np.ones((len(points), 1), np.float32))
+                for k in range(len(points)):
+                    lg, score = self._best(logits[k], scores[k])
+                    if score >= pred_iou_thresh and _stability(lg) >= stability_thresh:
+                        crop = self._crop(lg)
+                        low = crop > 0.0
+                        # The low-res area, in full-size pixels.
+                        if np.count_nonzero(low) * (W * H) / low.size >= min_area:
+                            # A copy: a view would keep the batch's whole output
+                            # (48 MiB of SAM 2.1's 64) alive until the end.
+                            records.append((score, low, crop.copy()))
+                if progress:
+                    progress(min(i + step, total), total)
+        finally:
+            # A batched grid leaves the engine scratch memory to hand back.
+            getattr(self.backend, "after_grid", lambda: None)()
 
         def canceled():
             return cancel is not None and cancel.is_set()
@@ -1003,6 +1062,24 @@ def _looks_like_oom(exc):
                                 "rocm", "miopen"))
 
 
+# Words PyTorch and the GPU stacks under it use for a failed allocation, as
+# opposed to a kernel the GPU lacks, which a smaller model would lack too.
+_ALLOCATION_FAILURES = ("out of memory", "failed to allocate", "miopenstatusallocfailed",
+                        "hiperroroutofmemory", "cuda_error_out_of_memory")
+
+
+def _torch_out_of_memory(exc):
+    """Whether PyTorch failed for want of VRAM: torch.OutOfMemoryError (which
+    torch.cuda.OutOfMemoryError is), or an allocation failure in so many words.
+
+    Judged by name, so this module imports no torch.
+    """
+    if any(cls.__name__ == "OutOfMemoryError" for cls in type(exc).__mro__):
+        return True
+    message = str(exc).lower()
+    return any(words in message for words in _ALLOCATION_FAILURES)
+
+
 @dataclass(frozen=True)
 class SamPick:
     """The SAM session auto_select_session loaded, and how it was picked."""
@@ -1011,10 +1088,56 @@ class SamPick:
     rung: str
     mode: str                     # auto, manual or fallback
     vram_free: Optional[int]      # MiB free when Auto picked; None when not probed
+    engine: Engine = Engine.ORT   # what runs it
+
+
+def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch_failed,
+                release):
+    """SAM on PyTorch, stepping down a rung when one runs out of VRAM.
+
+    Returns a SamPick, or None once PyTorch has failed in some other way, or
+    run out of VRAM down to MobileSAM: then on_torch_failed(rung, exc) has
+    been told, and ONNX Runtime's ladder takes over. A checkpoint that can't
+    be had (offline, or damaged) is such a failure: ONNX Runtime's model may
+    well be cached.
+    """
+    if want == "auto":
+        vram = probe_vram()
+        vram_free = vram["free"] if vram else None
+        start = rung_for_vram(vram_free or 0, bool(vram), Engine.TORCH)
+        base_mode = "auto"
+    else:
+        start = want if want in LADDER else "base_plus"
+        vram_free = None
+        base_mode = "manual"
+    for name in LADDER[LADDER.index(start):]:
+        try:
+            sess = SamSession(name, MODELS[name]["family"], torch_backend(name, on_progress))
+            if probe_image is not None:
+                sess.encode(probe_image)
+            return SamPick(sess, name, base_mode if name == start else "fallback", vram_free,
+                           Engine.TORCH)
+        except Exception as e:  # noqa: BLE001
+            if type(e).__name__ == "_Canceled":
+                raise
+            if on_step:
+                on_step(name, e)
+            oom = _torch_out_of_memory(e)
+            # TRICK: a traceback keeps every frame it passes through alive,
+            # the half-built model's included. Dropped, the model's memory can
+            # go back to the GPU before the next one loads.
+            failure = e.with_traceback(None)
+        sess = None
+        release()
+        if not oom or name == LADDER[-1]:
+            on_torch_failed(name, failure)
+            return None
+    return None
 
 
 def auto_select_session(providers, gpu, want="auto", probe_image=None,
-                        on_step=None, on_progress=None):
+                        on_step=None, on_progress=None, torch_backend=None,
+                        on_torch_failed=None, release=lambda: None):
     """Pick and load a SAM session, stepping down the ladder on failure.
 
     ``providers``    onnxruntime provider list (from the worker).
@@ -1023,6 +1146,12 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
     ``probe_image``  a PIL image used to force the first encode (where the GPU
                      actually reserves workspace and OOM/NaN surface).
     ``on_step``      called ``(rung, exc)`` each time an attempt is abandoned.
+    ``torch_backend`` ``(rung, progress)`` -> a backend on PyTorch, when the
+                     PyTorch engine runs SAM. Tried first, Auto picking by
+                     PyTorch's VRAM figures. Out of memory steps down a rung on
+                     PyTorch; any other failure goes to ``on_torch_failed(rung,
+                     exc)``, and ONNX Runtime's ladder runs as below.
+    ``release``      hands a failed PyTorch model's VRAM back (empty its cache).
 
     Auto picks from the VRAM free right now, on every load. Failure handling
     differs by cause, and lasts for this load only; nothing is remembered:
@@ -1037,6 +1166,13 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
 
     Returns a SamPick.
     """
+    if any(k in load_config() for k in _STALE_KEYS):
+        save_config(**{k: None for k in _STALE_KEYS})
+    if torch_backend is not None:
+        pick = _torch_pick(torch_backend, want, probe_image, on_step, on_progress,
+                           on_torch_failed or (lambda rung, exc: None), release)
+        if pick is not None:
+            return pick
     cpu_only = ["CPUExecutionProvider"]
     have_gpu = gpu and any(_provider_name(p) != "CPUExecutionProvider"
                            for p in providers)
@@ -1046,8 +1182,6 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
         vram_free = vram["free"] if vram else None
         start = rung_for_vram(vram_free or 0, have_gpu and bool(vram))
         base_mode = "auto"
-        if any(k in load_config() for k in _STALE_KEYS):
-            save_config(**{k: None for k in _STALE_KEYS})
     else:
         start = want if want in LADDER else "base_plus"
         base_mode = "manual"

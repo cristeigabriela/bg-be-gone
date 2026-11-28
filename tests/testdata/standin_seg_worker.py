@@ -53,6 +53,7 @@ counts = samstandin.Counts()
 picks = []
 models = []          # weak references to every model picked
 alive_at_pick = []   # how many earlier models were still alive at each pick
+torch_offered = []   # whether each pick was offered the PyTorch engine
 
 
 def hold_once(what):
@@ -66,7 +67,11 @@ def hold_once(what):
         worker._cancel.wait(0.05)
 
 
-def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None):
+def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None,
+         **on_torch):
+    """Every load: the stand-in on ONNX Runtime. `on_torch` (the PyTorch engine's
+    arguments) is recorded, never used: this worker's SAM has no PyTorch model."""
+    torch_offered.append(bool(on_torch))
     inputs = None
     if os.environ.get("BGBG_TEST_NO_MASK_INPUT"):
         inputs = tuple(n for n in samstandin.SAM2_INPUTS
@@ -112,7 +117,7 @@ def handle_probe(req):
                 "last_has_mask_input": float(last["has_mask_input"][0])
                 if "has_mask_input" in last else None,
                 "encoder_loaded": session.encoder_loaded if session else None,
-                "alive_at_pick": alive_at_pick,
+                "alive_at_pick": alive_at_pick, "torch_offered": torch_offered,
                 "id": req.get("id")})
 
 

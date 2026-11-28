@@ -3,7 +3,9 @@
 The real models are hundreds of MB; the stand-in answers each grid point with
 logits that cover one of two boxes, which is all `everything` needs.
 """
+import gc
 import threading
+import weakref
 
 import numpy as np
 import pytest
@@ -14,24 +16,35 @@ import segmentation as seg
 SIZE = (400, 300)
 
 
+class Boxes:
+    """A backend whose left grid points find the left box and right ones the
+    right box, each with a confident score."""
+
+    batch = 1
+
+    def __init__(self, content_width):
+        self.half = content_width / 2
+
+    def decode(self, coords, labels, prior=None):
+        logits = np.full((len(coords), 1, 256, 256), -8.0, np.float32)
+        for k, (x, _) in enumerate(coords[:, 0]):
+            if x < self.half:
+                logits[k, 0, 20:170, 10:110] = 8.0
+            else:
+                logits[k, 0, 40:150, 140:240] = 8.0
+        return logits, np.full((len(coords), 1), 0.95, np.float32)
+
+
 class BoxesSession(seg.SamSession):
-    """SamSession with the model replaced: left points find the left box, right
-    points the right one, each with a confident score."""
+    """SamSession with the model replaced by Boxes, on a 400x300 photo."""
 
     def __init__(self):  # noqa: D107 - no encoder or decoder to load
-        self.family = "sam2"
+        super().__init__("tiny", "sam2", None)
         self._size = SIZE
         self._scale = 1024.0 / max(SIZE)
         self._nw = round(SIZE[0] * self._scale)
         self._nh = round(SIZE[1] * self._scale)
-
-    def _grid_decode(self, x, y):
-        logits = np.full((256, 256), -8.0, np.float32)
-        if x < self._nw / 2:
-            logits[20:170, 10:110] = 8.0
-        else:
-            logits[40:150, 140:240] = 8.0
-        return logits, 0.95
+        self.backend = Boxes(self._nw)
 
 
 def test_progress_is_reported_for_every_grid_point():
@@ -108,3 +121,32 @@ def test_a_cancel_during_the_last_object_writes_no_maps(tmp_path):
     with pytest.raises(seg.SegCanceled):
         seg.save_objects(masks, SIZE, str(tmp_path), "e1", cancel=cancel, progress=progress)
     assert not (tmp_path / "e1_labelmap.png").exists(), "no lookup map is written after a cancel"
+
+
+class Batch(np.ndarray):
+    """A decode's output that a weak reference can follow (plain arrays can't)."""
+
+
+def test_a_kept_candidate_doesnt_keep_its_whole_batch_alive(monkeypatch):
+    """One survivor per 64-point batch held 16 batches, 768 MiB, on SAM 2.1."""
+    session = BoxesSession()
+    outputs = []
+    decode = session.backend.decode
+
+    def decode_and_watch(coords, labels, prior=None):
+        logits, scores = decode(coords, labels, prior)
+        logits = logits.view(Batch)
+        outputs.append(weakref.ref(logits))
+        return logits, scores
+    session.backend.decode = decode_and_watch
+    alive = []
+    real_nms = seg._nms
+
+    def nms(records, **kwargs):
+        gc.collect()
+        alive.append(sum(ref() is not None for ref in outputs))
+        return real_nms(records, **kwargs)
+    monkeypatch.setattr(seg, "_nms", nms)
+    session.everything(points_per_side=4)
+    # The loop's last variables may still hold its final batch; never more.
+    assert alive[0] <= 1, "the candidates kept their own crops, not their batches (16 of them)"
