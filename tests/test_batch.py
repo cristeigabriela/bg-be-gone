@@ -20,6 +20,9 @@ _ONLY_BARE_TOKENS = ("The rename pattern can only use {name} and {n}, with nothi
 _EXIT_S = 5
 # ... and with a write stuck: the worker waits 5 s for it, then deletes its part.
 _STUCK_EXIT_S = 10
+# A failure guard only, for a worker held by a handshake: a passing run exits
+# as soon as its write is done.
+_HANDSHAKE_GUARD_S = 120
 
 
 def batch_request(indir, outdir, pattern="{name}_nobg", **options):
@@ -552,21 +555,22 @@ def test_a_shutdown_during_the_cut_out_exits_at_once_and_leaves_nothing(held_wor
     assert hidden(outdir) == [], "no file exists until the result does"
 
 
-@pytest.mark.parametrize("step", [
-    # Five times over: exiting while the worker thread still sent its last
-    # replies aborted at shutdown in a third of the runs (stdout's lock).
-    "write", "write", "write", "write", "write",
-    # Longer than the 1.5 s the exit used to wait.
-    "write-slow",
-], ids=["write-1", "write-2", "write-3", "write-4", "write-5", "write-slow"])
-def test_a_shutdown_during_a_write_lets_the_result_get_its_name(held_worker, folders, step):
-    """The worker thread dies wherever it is at exit; mid-write, that was its part file."""
+# Five times over: exiting while the worker thread still sent its last replies
+# aborted at shutdown in a third of the runs (stdout's lock).
+@pytest.mark.parametrize("run", range(1, 6), ids=lambda run: "run-%d" % run)
+def test_a_shutdown_during_a_write_lets_the_result_get_its_name(held_worker, folders, run):
+    """The worker thread dies wherever it is at exit; mid-write, that was its part file.
+
+    The write finishes only once the exit is waiting for it (a handshake in
+    testdata/held_batch_worker.py), so it is always in progress at exit,
+    however busy the machine is.
+    """
     indir, outdir = folders
     add_image(indir, "a.png")
-    w = held_worker(step)
+    w = held_worker("write-during-exit")
     run_until_held(w, batch_request(indir, outdir))
     w.write({"op": "shutdown"})
-    code = w.proc.wait(timeout=_EXIT_S)
+    code = w.proc.wait(timeout=_HANDSHAKE_GUARD_S)
     assert names(outdir) == ["a_nobg.png"], \
         "the result being written is finished and named before the worker exits"
     assert w.last_replies()[-1] == {"type": "exiting", "part_left": False}, \
