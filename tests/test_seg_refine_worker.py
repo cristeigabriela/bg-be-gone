@@ -116,6 +116,31 @@ def test_clicks_still_work_after_the_encoder_made_room(start, tmp_path):
     assert refine(w, box=BOX)["type"] == "seg_mask", "clicks need only the decoder"
 
 
+def test_matting_answers_with_each_objects_mask(start):
+    """It needs no model: the picture and the masks."""
+    w = start()
+    mask = str(TESTDATA / "subject-mask.png")
+    reply, _ = w.ask({"op": "seg_matte", "masks": [mask]}, until={"seg_matte", "error"})
+    assert reply["type"] == "seg_matte", reply.get("message")
+    matted = reply["masks"][0]
+    assert matted["source"] == mask, "each result names the mask it came from"
+    alpha = Image.open(matted["mask"])
+    assert alpha.getpixel((128, 128)) == 255, "the middle stays kept"
+    assert alpha.getpixel((8, 8)) == 0, "far outside stays cut"
+
+
+def test_a_cancel_stops_the_matting_between_objects(start, tmp_path):
+    w = start(BGBG_TEST_HOLD="matte")
+    mask = str(TESTDATA / "subject-mask.png")
+    rid = w.send({"op": "seg_matte", "masks": [mask, mask]})
+    while w.next_reply()["type"] != "probe_hold":
+        pass
+    w.write({"op": "cancel", "id": rid})
+    reply = w.next_reply()
+    assert (reply["type"], reply["id"]) == ("seg_canceled", rid), "it ends at the cancel"
+    assert not (tmp_path / f"matte{rid}_1.png").exists(), "the second object isn't matted"
+
+
 class Encoder(enum.Enum):
     """What SAM's encoder should do when another model loads."""
 
