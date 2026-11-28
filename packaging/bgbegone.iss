@@ -117,7 +117,7 @@ Root: HKCU; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string;
 #if Variant == "directml"
 ; In a visible console, so the download shows its progress. On any failure
 ; the directml worker stays as it was, and DirectML runs BiRefNet.
-Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1"" -WaitOnExit"; WorkingDir: "{app}"; StatusMsg: "Installing PyTorch for {code:GpuName} (downloading {code:PyTorchSize})..."; Tasks: pytorch; Check: RuntimeInstalled; Flags: waituntilterminated
+Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1""{code:WaitOnExitArg}"; WorkingDir: "{app}"; StatusMsg: "Installing PyTorch for {code:GpuName} (downloading {code:PyTorchSize})..."; Tasks: pytorch; Check: RuntimeInstalled; Flags: waituntilterminated
 ; The PyTorch engine loads BiRefNet's original checkpoint, not rembg's ONNX
 ; file; only once PyTorch went in, else the app needs the ONNX one.
 Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" torch birefnet-general ""{localappdata}\bg-be-gone\models\birefnet"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: pytorch and model; Check: RuntimeInstalled and WorkerHasPyTorch; Flags: waituntilterminated runhidden
@@ -276,6 +276,15 @@ var
 begin
   Result := LoadStringFromFile(ExpandConstant('{app}\runtime\worker\profile.json'), Profile) and
             (Pos('"torch"', Profile) > 0);
+end;
+
+// Enable-PyTorch.ps1's -WaitOnExit keeps its console open for the user to
+// read; a silent install has no one to press Enter, so it would never end.
+function WaitOnExitArg(Param: String): String;
+begin
+  Result := ' -WaitOnExit';
+  if WizardSilent then
+    Result := '';
 end;
 #endif
 
