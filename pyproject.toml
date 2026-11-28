@@ -28,9 +28,24 @@ gpu = ["onnxruntime-gpu"]
 line-length = 100
 target-version = "py39"
 src = ["src"]
-# Upstream's file, kept verbatim (see its header) so it stays diffable against
-# the code the BiRefNet checkpoints were exported from.
-extend-exclude = ["src/bgbg/birefnet/swin_v1.py"]
+# Upstream's files, kept verbatim (see each one's header) so they stay
+# diffable against the code the checkpoints were made with.
+extend-exclude = [
+    "src/bgbg/birefnet/swin_v1.py",
+    "src/bgbg/sam2_image/backbone_utils.py",
+    "src/bgbg/sam2_image/hieradet.py",
+    "src/bgbg/sam2_image/image_encoder.py",
+    "src/bgbg/sam2_image/mask_decoder.py",
+    "src/bgbg/sam2_image/position_encoding.py",
+    "src/bgbg/sam2_image/prompt_encoder.py",
+    "src/bgbg/sam2_image/sam2_utils.py",
+    "src/bgbg/sam2_image/transformer.py",
+    "src/bgbg/mobilesam/common.py",
+    "src/bgbg/mobilesam/mask_decoder.py",
+    "src/bgbg/mobilesam/prompt_encoder.py",
+    "src/bgbg/mobilesam/tiny_vit_sam.py",
+    "src/bgbg/mobilesam/transformer.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "UP"]
