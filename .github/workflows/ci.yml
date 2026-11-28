@@ -34,7 +34,13 @@ jobs:
           sudo apt-get install -y -qq shellcheck desktop-file-utils appstream
 
       - name: Shell scripts
-        run: shellcheck install.sh uninstall.sh bin/bg-be-gone packaging/build-appimage.sh packaging/lock-windows-gtk.sh
+        run: >-
+          shellcheck install.sh uninstall.sh bin/bg-be-gone packaging/build-appimage.sh packaging/lock-windows-gtk.sh
+          packaging/torch-linux.sh packaging/test-torch-linux.sh
+
+      # Which PyTorch install.sh picks, on stand-in GPUs: no runner has one.
+      - name: PyTorch detection (Linux)
+        run: bash packaging/test-torch-linux.sh
 
       - name: Desktop entry
         run: desktop-file-validate data/io.github.cristeigabriela.BgBeGone.desktop
@@ -64,6 +70,38 @@ jobs:
 
       - name: Tests
         run: python -m pytest tests -q
+
+  # install.sh end to end on a machine with no GPU, in a home of its own: it
+  # must get past the PyTorch step to the launcher and the desktop entry.
+  linux-install-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # What README's "Build from source" asks for: the distro's GTK 4,
+      # libadwaita and PyGObject, and uv (the runner's Python is newer than
+      # the worker's 3.12).
+      - name: GTK 4, libadwaita and PyGObject
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gir1.2-gtk-4.0 gir1.2-adw-1 python3-gi
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+
+      - name: install.sh with no GPU
+        env:
+          BGBG_VENDOR: cpu
+        run: |
+          set -o pipefail
+          export HOME="$RUNNER_TEMP/home"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config"
+          mkdir -p "$HOME"
+          ./install.sh --no-model-download </dev/null | tee "$RUNNER_TEMP/install.log"
+          grep -q "Installed. Launch 'bg-be-gone'" "$RUNNER_TEMP/install.log"
+          test -f "$XDG_DATA_HOME/applications/io.github.cristeigabriela.BgBeGone.desktop"
+          test -L "$HOME/.local/bin/bg-be-gone"
 
   windows-check:
     runs-on: windows-latest
@@ -125,6 +163,18 @@ jobs:
         shell: pwsh
         run: ./packaging/test-uninstall-running.ps1
 
+      # Which PyTorch Setup and install.ps1 pick, on stand-in GPUs, in the
+      # Windows PowerShell they run in.
+      - name: PyTorch detection (Windows)
+        shell: powershell
+        run: ./packaging/test-pytorch-detect.ps1
+
+      # What Enable-PyTorch.ps1 copies into its staging folder, and that a
+      # copy that fails leaves none behind.
+      - name: PyTorch staging
+        shell: powershell
+        run: ./packaging/test-stage-worker.ps1
+
   # The worker as releases build it: a standalone CPython from the real script,
   # probed for "ready" before it is kept.
   windows-worker:
@@ -149,6 +199,20 @@ jobs:
         shell: pwsh
         run: ./packaging/build-windows-worker.ps1 -Variant ${{ matrix.variant }} -Dest "$env:RUNNER_TEMP\worker"
 
+      # Its dry run, on the worker it would extend: what it would download,
+      # with nothing changed. A runner has no GPU, so detection must say so.
+      - name: Enable-PyTorch.ps1 -WhatIf
+        if: matrix.variant == 'directml'
+        shell: powershell
+        run: |
+          $worker = "$env:RUNNER_TEMP\worker"
+          $before = (Get-Item "$worker\bg-be-gone-files.txt").LastWriteTimeUtc
+          ./packaging/Enable-PyTorch.ps1 -WorkerDir $worker -GfxArch gfx1031 -WhatIf
+          if ((Get-Item "$worker\bg-be-gone-files.txt").LastWriteTimeUtc -ne $before) { throw '-WhatIf changed the worker' }
+          $out = try { ./packaging/Enable-PyTorch.ps1 -WorkerDir $worker -WhatIf 2>&1 | Out-String } catch { "$_" }
+          Write-Host $out
+          if ($out -notmatch 'no GPU was found') { throw "Without a GPU, Enable-PyTorch.ps1 must say so: $out" }
+
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         if: matrix.variant == 'cpu'
         with:
@@ -163,6 +227,32 @@ jobs:
           uv pip install --quiet --python $py pytest
           & $py -m pytest "tests/test_worker.py::test_a_single_cutout_succeeds" -q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # Setup's PyTorch task on a stand-in release: Setup builds with it, the GPU
+  # check runs before the wizard, and a runner (no GPU) isn't offered it.
+  windows-setup:
+    runs-on: windows-latest
+    env:
+      # Inno Setup 6.7.4, checked against this digest before it runs (as release.yml).
+      INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+      INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $setup
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+          if ($actual -ne $env:INNO_SHA256) { throw "Inno Setup's SHA-256 is $actual, expected $env:INNO_SHA256" }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Start-Process -FilePath $setup -Wait -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dir`""
+          "ISCC=$(Join-Path $dir 'ISCC.exe')" >> $env:GITHUB_ENV
+
+      - name: Setup's PyTorch task
+        shell: powershell
+        run: ./packaging/test-setup-pytorch-task.ps1 -Iscc $env:ISCC -Expect NotOffered
 
   # A source install end to end, for a user named José whose install folder
   # holds a literal %TEMP%: bg-be-gone's own pinned MSYS2, the worker, the

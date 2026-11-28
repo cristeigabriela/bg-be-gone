@@ -1,0 +1,5 @@
+# A stand-in lock for test-torch-linux.sh: lock-torch.ps1's header and a torch pin.
+# Index-Url: https://stable.repo.amd.com/rocm/whl-next/
+# Download-Bytes: 1288490188
+torch==2.15.0+rocm10.2.0 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

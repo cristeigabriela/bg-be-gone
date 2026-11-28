@@ -21,20 +21,29 @@ SEGMENT_ONLY="${BGBG_SEGMENT_ONLY:-0}"
 # works offline: "ask" on a terminal (the answer defaults to yes), "no".
 FETCH_MODEL=ask
 [ -n "${BGBG_NO_MODEL_DOWNLOAD:-}" ] && FETCH_MODEL=no
+# Whether to add PyTorch for the GPU: "ask" on a terminal (the answer defaults
+# to yes), "yes" without one, "no".
+WANT_TORCH=ask
+[ -t 0 ] || WANT_TORCH=yes
+[ -n "${BGBG_NO_PYTORCH:-}" ] && WANT_TORCH=no
 for arg in "$@"; do
   case "$arg" in
     --segment-only) SEGMENT_ONLY=1 ;;
     --no-model-download) FETCH_MODEL=no ;;
+    --no-pytorch) WANT_TORCH=no ;;
     -h|--help)
-      echo "Usage: ./install.sh [--segment-only] [--no-model-download]"
+      echo "Usage: ./install.sh [--segment-only] [--no-model-download] [--no-pytorch]"
       echo
       echo "  --no-model-download  don't fetch BiRefNet General (~970 MB) now;"
       echo "                       the first background removal downloads it"
+      echo "  --no-pytorch         don't add PyTorch for the GPU; BiRefNet runs"
+      echo "                       on ONNX Runtime"
       echo
       echo "Environment:"
       echo "  BGBG_VENDOR=nvidia|amd|cpu    skip GPU autodetection"
       echo "  BGBG_NO_ROCM=1                make the worker ignore the AMD GPU"
       echo "  BGBG_NO_MODEL_DOWNLOAD=1      same as --no-model-download"
+      echo "  BGBG_NO_PYTORCH=1             same as --no-pytorch"
       exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 1 ;;
   esac
@@ -43,6 +52,10 @@ done
 msg()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m  ok\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
+
+# pick_torch_build and the other PyTorch helpers.
+# shellcheck source=packaging/torch-linux.sh
+. "$ROOT/packaging/torch-linux.sh"
 
 # ---------------------------------------------------------------------------
 # Frontend: the window runs on the system Python, with the distro's GTK
@@ -93,28 +106,59 @@ rembg_home() {
     'from rembg.sessions.base import BaseSession; print(BaseSession.u2net_home())'
 }
 
+# Which file the default model is for the engine BiRefNet will run on: the
+# PyTorch checkpoint once the venv has PyTorch (its profile lists it), else
+# rembg's ONNX export.
+model_engine() {
+  if [ -f "$TORCH_PROFILE" ] && grep -q '"torch"' "$TORCH_PROFILE"; then echo torch; else echo onnx; fi
+}
+
+# The checkpoint the PyTorch engine loads, asked of the engine itself.
+torch_checkpoint() {
+  "$VENV/bin/python" -I - "$ROOT/src/bgbg" "$DEFAULT_MODEL" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from engines import torch_birefnet
+print(os.path.join(torch_birefnet.checkpoint_dir(), torch_birefnet.MODELS[sys.argv[2]][0]))
+PY
+}
+
 # rembg 2.0.88 keeps a model in <home>/models/<name>/; 2.0.76, in <home>.
 model_downloaded() {
+  local checkpoint
+  if [ "$(model_engine)" = torch ]; then
+    checkpoint="$(torch_checkpoint)" && [ -f "$checkpoint" ]
+    return
+  fi
   [ -f "$U2NET_DIR/$DEFAULT_MODEL.onnx" ] ||
     [ -f "$U2NET_DIR/models/$DEFAULT_MODEL/$DEFAULT_MODEL.onnx" ]
 }
 
 fetch_default_model() {
   [ "$SEGMENT_ONLY" = 1 ] && return
+  local engine size dest="" checkpoint
+  engine="$(model_engine)"
+  if [ "$engine" = torch ]; then
+    size="~850 MB"
+    if checkpoint="$(torch_checkpoint)"; then dest="$(dirname "$checkpoint")"; fi
+  else
+    size="~970 MB"
+    dest="$U2NET_DIR"
+  fi
   if [ "$FETCH_MODEL" = no ]; then
     msg "Not downloading $DEFAULT_MODEL now; the first background removal will."
     return
   fi
   if [ -t 0 ]; then
     local answer=""
-    read -r -p "Download the background-removal model now (BiRefNet General, ~970 MB), so the first run works offline? [Y/n] " answer || true
+    read -r -p "Download the background-removal model now (BiRefNet General, $size), so the first run works offline? [Y/n] " answer || true
     case "$answer" in
       n|N|no|No|NO) msg "Skipped; the first background removal downloads it."; return ;;
     esac
   fi
-  msg "Downloading $DEFAULT_MODEL (~970 MB)"
-  # With the worker's own interpreter and rembg, into the folder it reads.
-  if "$VENV/bin/python" "$ROOT/src/bgbg/prefetch.py" onnx "$DEFAULT_MODEL" "$U2NET_DIR"; then
+  msg "Downloading $DEFAULT_MODEL ($size, for $([ "$engine" = torch ] && echo PyTorch || echo "ONNX Runtime"))"
+  # With the worker's own interpreter, into the folder the engine reads.
+  if [ -n "$dest" ] && "$VENV/bin/python" "$ROOT/src/bgbg/prefetch.py" "$engine" "$DEFAULT_MODEL" "$dest" && model_downloaded; then
     ok "Model ready; background removal works offline"
   else
     warn "The download failed; the first background removal will try again."
@@ -251,9 +295,7 @@ rocm_packages_hint() {
 # Decide how the worker should talk to the AMD GPU and record it in gpu.env,
 # which worker.py sources before it imports onnxruntime.
 configure_rocm() {
-  local archs arch out
-  archs="$(amd_gfx_archs)"
-  arch="$(echo "$archs" | head -n1)"
+  local arch="$AMD_ARCH" out
 
   if [ -z "$arch" ]; then
     warn "AMD GPU detected but the kernel exposes no compute agent."
@@ -261,8 +303,8 @@ configure_rocm() {
     rm -f "$GPU_ENV"; return
   fi
   msg "AMD compute agent: $arch"
-  [ "$(echo "$archs" | wc -l)" -gt 1 ] && \
-    warn "Multiple agents ($(echo "$archs" | tr '\n' ' ')); tuning for $arch."
+  [ "$(echo "$AMD_AGENTS" | wc -l)" -gt 1 ] && \
+    warn "Multiple agents ($(echo "$AMD_AGENTS" | cut -d' ' -f2 | tr '\n' ' ')); using $arch, agent $AMD_AGENT."
 
   if [ ! -w /dev/kfd ]; then
     warn "No write access to /dev/kfd — ROCm needs it. Add yourself to the"
@@ -315,6 +357,33 @@ configure_rocm() {
 # ---------------------------------------------------------------------------
 
 VENDOR="$(detect_vendor)"
+
+# On AMD, the one GPU both engines run on (torch-linux.sh, pick_amd_agent):
+# its index among the GPUs amdkfd lists, and its gfx target.
+AMD_AGENTS="" AMD_AGENT="" AMD_ARCH=""
+if [ "$VENDOR" = amd ]; then
+  AMD_AGENTS="$(amd_gpu_agents)"
+  read -r AMD_AGENT AMD_ARCH <<<"$(pick_amd_agent "$AMD_AGENTS" "$ROOT/packaging/locks")" || true
+  # With two GPUs (an APU and a Radeon, say), every probe below and the
+  # worker (bind_amd_gpu) see only that one, so what passed is what runs.
+  if [ -n "$AMD_AGENT" ] && [ "$(echo "$AMD_AGENTS" | wc -l)" -gt 1 ]; then
+    export ROCR_VISIBLE_DEVICES="$AMD_AGENT"
+  fi
+fi
+
+# Record the GPU binding in gpu.env, which the worker reads at start-up.
+# After configure_rocm, which rewrites or removes the file.
+bind_amd_gpu() {
+  [ -n "${ROCR_VISIBLE_DEVICES:-}" ] || return 0
+  mkdir -p "$DATA"
+  if [ ! -f "$GPU_ENV" ]; then
+    echo "# Written by bg-be-gone install.sh; sourced by the worker at startup." > "$GPU_ENV"
+  fi
+  {
+    echo "# The one GPU bg-be-gone runs on: $AMD_ARCH, GPU $AMD_AGENT in amdkfd's order."
+    echo "ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES"
+  } >> "$GPU_ENV"
+}
 
 have_module() {
   # Look up the package without importing it (importing onnxruntime needs the
@@ -452,6 +521,105 @@ make_venv() {
   esac
 }
 
+# ---------------------------------------------------------------------------
+# PyTorch on top, with ONNX Runtime kept as the fallback
+# ---------------------------------------------------------------------------
+
+TORCH_PROFILE="$VENV/profile.json"   # sys.prefix, where engines/selection.py reads it
+
+# Already in: the profile names this build, and torch is the version the lock pins.
+torch_installed() {
+  local want have
+  [ -f "$TORCH_PROFILE" ] || return 1
+  grep -q "\"${TORCH_GFX:-$TORCH_CUDA}\"" "$TORCH_PROFILE" || return 1
+  want="$(sed -n 's/^torch==\([^ ]*\).*/\1/p' "$TORCH_LOCK" | head -n 1)"
+  have="$("$VENV/bin/python" -I -c 'from importlib.metadata import version; print(version("torch"))' 2>/dev/null)" || return 1
+  [ -n "$want" ] && [ "$want" = "$have" ]
+}
+
+# Start the worker in the venv at $1 the way the app does, and ask its PyTorch
+# engine whether it runs: the GPU runtime, torchvision's compiled ops and
+# BiRefNet's code, all checked by the worker itself. The worker drops any
+# HSA_OVERRIDE_GFX_VERSION itself (plat/linux.py), as the app's will.
+torch_probe() {
+  env -u BGBG_NO_TORCH -u BGBG_NO_ROCM BGBG_ENGINE=torch \
+    "$1/bin/python" - "$ROOT/src/bgbg/worker.py" <<'PY' 2>&1
+import json, subprocess, sys, threading
+
+# The worker's own log stays out of the answer: engine_status says why it failed.
+worker = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+# MIOpen compiles its kernels on the first start, which can take minutes.
+timer = threading.Timer(600, worker.kill)
+timer.start()
+
+def wait(kind):
+    for line in worker.stdout:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("type") == kind:
+            return msg
+    sys.exit(f"the worker exited before it sent {kind}")
+
+try:
+    wait("ready")
+    # By name: PyTorch's own state, whatever a saved setting chose.
+    worker.stdin.write('{"op":"engine_status","engine":"torch","id":1}\n')
+    worker.stdin.flush()
+    status = wait("engine_status")
+    worker.stdin.write('{"op":"shutdown"}\n')
+    worker.stdin.close()
+    worker.wait(15)
+finally:
+    timer.cancel()
+    if worker.poll() is None:
+        worker.kill()
+if status.get("engine") != "torch" or status.get("state") != "ready":
+    sys.exit(f"PyTorch can't run BiRefNet here: {status.get('reason')}")
+print(status.get("device") or "the GPU")
+PY
+}
+
+install_pytorch() {
+  # return 0, not a bare return: under set -e a bare one hands back the
+  # failed test before it, which would stop the install here.
+  [ "$SEGMENT_ONLY" = 1 ] && return 0
+  case "$VENDOR" in amd|nvidia) ;; *) return 0 ;; esac
+  pick_torch_build "$VENDOR" "$AMD_ARCH" "$ROOT/packaging/locks"
+  if [ "$TORCH_STATUS" != supported ]; then
+    msg "No PyTorch for $TORCH_GPU: $TORCH_REASON. BiRefNet runs on ONNX Runtime."
+    return
+  fi
+  if torch_installed; then
+    ok "PyTorch for $TORCH_GPU is already installed"
+    return
+  fi
+  local size host answer
+  size="$(format_size "$TORCH_BYTES")"
+  host="$(printf '%s' "$TORCH_INDEX" | sed 's|^[a-z]*://\([^/]*\).*|\1|')"
+  if [ "$WANT_TORCH" = no ]; then
+    msg "Not adding PyTorch for $TORCH_GPU (--no-pytorch); BiRefNet runs on ONNX Runtime."
+    return
+  fi
+  if [ "$WANT_TORCH" = ask ]; then
+    read -r -p "Install PyTorch for $TORCH_GPU ($size download from $host)? BiRefNet runs faster on it, with ONNX Runtime as the fallback. [Y/n] " answer || true
+    case "$answer" in
+      n|N|no|No|NO) msg "Skipped; BiRefNet runs on ONNX Runtime. Re-run ./install.sh to add PyTorch later."; return ;;
+    esac
+  fi
+  msg "Installing PyTorch for $TORCH_GPU ($size from $host; --no-pytorch skips it)"
+  local flavour
+  flavour="$(case "$VENDOR" in amd) echo rocm ;; nvidia) echo cuda ;; esac)"
+  if stage_torch "$VENV" "$TORCH_LOCK" "$TORCH_INDEX" torch_probe "$(torch_profile_json "$flavour")"; then
+    ok "PyTorch runs on $TORCH_PROBE_OUT; BiRefNet uses it, with ONNX Runtime as the fallback"
+    return 0
+  fi
+  warn "PyTorch couldn't run on $TORCH_GPU, so it stays out; BiRefNet runs on ONNX Runtime as before."
+  if [ -n "$TORCH_PROBE_OUT" ]; then printf '%s\n' "$TORCH_PROBE_OUT" | tail -n 6 | sed 's/^/     /' >&2; fi
+}
+
 install_desktop() {
   mkdir -p "$APPS" "$ICONS" "$BINDIR"
   # Symlink (not copy) so the launcher resolves back to this checkout.
@@ -472,7 +640,8 @@ check_frontend
 make_venv
 # Runs on every install, not just a fresh venv: a driver, ROCm or wheel upgrade
 # can change which arch actually works.
-if [ "$VENDOR" = amd ]; then configure_rocm; else rm -f "$GPU_ENV"; fi
+if [ "$VENDOR" = amd ]; then configure_rocm; bind_amd_gpu; else rm -f "$GPU_ENV"; fi
+install_pytorch
 # A segmentation-only build has no rembg, and no model of its to fetch.
 U2NET_DIR=""
 if [ "$SEGMENT_ONLY" != 1 ] && ! U2NET_DIR="$(rembg_home)"; then
@@ -491,7 +660,7 @@ if [ "$SEGMENT_ONLY" = 1 ]; then
   msg "Segmentation-only build. First segment downloads a SAM model to"
   msg "  ~/.cache/bg-be-gone/models/ (~110-770 MB depending on your GPU/VRAM)."
 elif ! model_downloaded; then
-  msg "First background removal downloads the model (~1 GB) to $U2NET_DIR/."
+  msg "First background removal downloads the model (~1 GB)."
   msg "First segmentation downloads a SAM model to ~/.cache/bg-be-gone/models/."
 else
   msg "First segmentation downloads a SAM model to ~/.cache/bg-be-gone/models/."

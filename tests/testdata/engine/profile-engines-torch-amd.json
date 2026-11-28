@@ -1,0 +1,1 @@
+{"engines": ["torch", "ort"], "variant": "directml", "torch": {"vendor": "amd", "gfx": "gfx1031"}}

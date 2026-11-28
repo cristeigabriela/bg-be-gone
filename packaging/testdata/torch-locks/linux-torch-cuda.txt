@@ -1,0 +1,5 @@
+# A stand-in lock for test-torch-linux.sh: lock-torch.ps1's header and a torch pin.
+# Index-Url: https://download.pytorch.org/whl/cu132/
+# Download-Bytes: 1288490188
+torch==2.15.0+cu132 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

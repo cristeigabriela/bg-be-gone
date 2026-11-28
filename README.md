@@ -74,10 +74,12 @@ Each release has two files per variant: an installer (`…-win64-setup.exe`) and
 
 - **Start Menu and *Open with*:** the installer adds a Start Menu entry, and an *Open with* entry for every image type bg-be-gone reads.
 - **The model, during setup:** it offers to download BiRefNet General (about 1 GB). Untick it, and the app downloads it on first use.
-- **AMD's PyTorch build (ROCm):** on an RX 6700/6750 XT, the `directml` installer offers it, about 4 GB on top. BiRefNet then runs two to three times faster, in a third of the VRAM. If that setup fails, the DirectML build keeps working.
+- **PyTorch for your GPU:** the `directml` installer checks your GPU and, where bg-be-gone has a PyTorch build for it, offers it ticked. That's AMD's ROCm build on a Radeon RX 5000 to 9000, or PyTorch's CUDA build on an NVIDIA RTX 20 or newer (driver 580 or later). It downloads 1.1 to 1.6 GB on AMD and about 2 GB on NVIDIA.
+- **DirectML stays underneath.** BiRefNet runs on PyTorch, faster and in less VRAM, and falls back to DirectML; a failed PyTorch setup leaves the DirectML build working. Intel GPUs and AMD's integrated graphics stay on DirectML.
+- **Upgrades put PyTorch back in.** Every version installs a new worker, so the task is ticked again on each upgrade; untick it to stay on DirectML.
 - **Upgrades are safe:** the new version installs beside the old one and takes over only once it starts. If it doesn't start, the old one stays.
 - **Uninstall removes only what Setup installed.** It stops if bg-be-gone is still running. Your models and settings stay.
-- **The zip runs from any folder.** Start `BgBeGone.cmd` to keep a console open with the app's output, or point a shortcut at `bin\pythonw.exe -m bg_be_gone_launch`. `tools\Enable-AmdRocm.ps1` adds ROCm to it.
+- **The zip runs from any folder.** Start `BgBeGone.cmd` to keep a console open with the app's output, or point a shortcut at `bin\pythonw.exe -m bg_be_gone_launch`. `tools\Enable-PyTorch.ps1` adds PyTorch for your GPU to it (`-WhatIf` says what it would download).
 
 </details>
 
@@ -199,6 +201,7 @@ cd bg-be-gone
 `install.sh` checks that GTK 4 and libadwaita load, detects your GPU, builds the worker environment, and registers the app. Start it with `bg-be-gone`, from your app menu, or with *Open With* on an image.
 
 - **The default model:** the installer offers to download BiRefNet General (about 970 MB) into rembg's model folder, so the first run works offline. It asks on a terminal, with yes as the default; `--no-model-download` skips it.
+- **PyTorch:** on an AMD Radeon RX 5000 to 9000 or an NVIDIA RTX 20 or newer, it offers PyTorch for BiRefNet (yes is the default; 1.5 to 3 GB, it says how much). The AMD build is for your card's own target, never another's. If PyTorch can't run, it's taken out again and ONNX Runtime carries on. `--no-pytorch` skips it.
 - **Segmentation only:** `./install.sh --segment-only` skips rembg and BiRefNet.
 - **Keep the folder where it is:** the app runs from the clone. After moving it, run `./install.sh` again.
 - **Uninstall:** `./uninstall.sh`, plus `--purge` to also remove the environment.
@@ -218,7 +221,9 @@ cd bg-be-gone
 
 If PowerShell says "running scripts is disabled on this system", run `powershell -ExecutionPolicy Bypass -File .\install.ps1` instead.
 
-`install.ps1` sets up bg-be-gone's own copy of MSYS2 (about 1 GB), with GTK pinned to the version bg-be-gone was tested on. Then it builds the worker, adds a Start Menu entry, and downloads the default model.
+`install.ps1` sets up bg-be-gone's own copy of MSYS2 (about 1 GB), with GTK pinned to the version bg-be-gone was tested on. Then it builds the worker, adds PyTorch for your GPU where it can, adds a Start Menu entry, and downloads the default model.
+
+- **PyTorch by default.** Before anything downloads, it says which GPU it found and what PyTorch it adds, with its size (as in Setup, above). DirectML stays underneath as the fallback, and a failed PyTorch setup leaves the DirectML install working. `-NoPyTorch` skips it.
 
 - **Re-running updates in place.** A failed worker build keeps the previous one.
 - **It never overwrites a file it didn't create.** If one is in the way, it stops before changing anything.
@@ -226,7 +231,9 @@ If PowerShell says "running scripts is disabled on this system", run `powershell
 
 | Option | Does |
 | --- | --- |
-| `-Variant directml\|rocm\|cpu\|cuda\|seg` | `directml` is the default. `rocm` adds AMD's PyTorch build (about 4 GB) for an RX 6700/6750 XT, where DirectML can't fit BiRefNet in 12 GB. `cuda` is for NVIDIA before the RTX 50 series. `seg` is segmentation only. |
+| `-Variant directml\|cpu\|cuda\|seg` | `directml` is the default, and the one PyTorch goes on top of. `cuda` is for NVIDIA before the RTX 50 series. `seg` is segmentation only. (`rocm`, an older name, means `directml`.) |
+| `-NoPyTorch` | Leave PyTorch out; BiRefNet runs on DirectML. |
+| `-GfxArch gfx1031` | Name the AMD GPU's target instead of detecting it. |
 | `-Msys2Root C:\msys64` | Use an MSYS2 you already have. bg-be-gone never changes it: it checks the GTK packages and version, and prints the `pacman` command to run if they're missing. |
 | `-Prefix <folder>`, `-ShortcutName <name>`, `-AppId <id>` | A second install beside the usual one, with its own Start Menu entry and its own window. |
 | `-SkipModelDownload` | Let the app download the model on first use. |
@@ -252,7 +259,9 @@ With PyTorch installed, **Model → Advanced → Engine** switches BiRefNet betw
 
 **On Linux,** the worker takes the first ONNX Runtime provider that works: CUDA (NVIDIA), then ROCm (AMD), then the CPU.
 
-**On Windows,** it uses DirectML. On an RX 6700/6750 XT with the `rocm` variant, BiRefNet runs on AMD's PyTorch instead.
+**On Windows,** it uses DirectML. Where the installer added PyTorch (AMD Radeon RX 5000 to 9000, NVIDIA RTX 20 or newer), BiRefNet runs on PyTorch instead, with DirectML as the fallback.
+
+**From source on Linux,** `install.sh` adds PyTorch the same way on the same GPUs: AMD's ROCm build for your card's own gfx target, or PyTorch's CUDA build. It asks first on a terminal (yes is the default) and says what it downloads; without a terminal it installs it. `--no-pytorch` skips it, and ONNX Runtime stays underneath as the fallback either way.
 
 The footer always names the device a run actually used, so a CPU result is never reported as a GPU one. If the GPU runs out of memory, that image falls back to the CPU, and the GPU is used again once memory frees up. Leaving a page releases its model, so background removal and segmentation never hold VRAM at the same time.
 

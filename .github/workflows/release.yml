@@ -91,9 +91,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # directml replaces the Linux rocm variant (any DirectX 12 GPU). ROCm is
-        # not an asset: the directml build carries tools\Enable-AmdRocm.ps1,
-        # which downloads TheRock's pinned wheels on the user's PC.
+        # directml replaces the Linux rocm variant (any DirectX 12 GPU). PyTorch
+        # is not an asset: the directml build carries tools\Enable-PyTorch.ps1,
+        # which downloads the pinned wheels for the user's GPU on their PC.
         variant: [cpu, directml, cuda, seg]
     env:
       VERSION: ${{ needs.version.outputs.version }}

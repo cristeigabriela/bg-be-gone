@@ -28,6 +28,10 @@ def _guid(s):
 # Interface ids and constants from dxgi.h / pdh.h; Python ships no binding for them.
 _IID_IDXGIFactory1 = _guid("770aae78-f26f-4dba-a829-253c83d1b387")
 _DXGI_ADAPTER_FLAG_SOFTWARE = 2
+# The Microsoft Basic Render Driver (WARP, a software renderer), from
+# Microsoft's WARP documentation. A VM can list it without the flag above.
+_WARP_VENDOR_ID = 0x1414
+_WARP_DEVICE_ID = 0x008C
 _PDH_FMT_LARGE = 0x00000400
 
 # COM vtable slots. IUnknown: 0-2. IDXGIObject: 3-6. IDXGIFactory: 7-11, so
@@ -69,6 +73,12 @@ class Adapter(NamedTuple):
     luid_high: int
 
 
+def _is_software(desc):
+    """True for a software renderer, flagged as one or not: it is no GPU."""
+    return bool(desc.Flags & _DXGI_ADAPTER_FLAG_SOFTWARE) or (
+        desc.VendorId == _WARP_VENDOR_ID and desc.DeviceId == _WARP_DEVICE_ID)
+
+
 @functools.lru_cache(maxsize=1)
 def main_adapter():
     """The hardware adapter with the most dedicated memory, or None.
@@ -97,7 +107,7 @@ def main_adapter():
                     adapter, ctypes.byref(d))
             finally:
                 _release(adapter)
-            if not d.Flags & _DXGI_ADAPTER_FLAG_SOFTWARE and (
+            if not _is_software(d) and (
                     best is None or d.DedicatedVideoMemory > best.dedicated):
                 best = Adapter(i, d.Description, d.DedicatedVideoMemory, d.LuidLow, d.LuidHigh)
             i += 1

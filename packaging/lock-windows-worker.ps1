@@ -4,10 +4,10 @@
 
 .DESCRIPTION
   Writes packaging\locks\windows-worker-<variant>.txt for each variant in
-  $Variants, and windows-rocm-<gfx>.txt for each ROCm target in $RocmTargets.
-  build-windows-worker.ps1 and Enable-AmdRocm.ps1 install from these files
-  with --no-deps and --require-hashes, so a build only changes when a lock
-  does.
+  $Variants. build-windows-worker.ps1 installs from these files with
+  --no-deps and --require-hashes, so a build only changes when a lock does.
+  The PyTorch locks on top of the directml worker are lock-torch.ps1's; run
+  it after this one, since it leaves out what the directml lock installs.
 
   uv keeps the versions already in a lock, so a plain re-run only adds what an
   edited requirement list needs. Pass -Upgrade to move everything to the
@@ -31,7 +31,6 @@ $ErrorActionPreference = 'Continue'   # uv writes progress to stderr; exit codes
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Locks = 'packaging\locks'
 $PythonVersion = '3.12'
-$AmdIndex = 'https://stable.repo.amd.com/rocm/whl-next/'
 
 # One onnxruntime release for every variant, so a mask difference between two
 # builds is never an ORT difference. rembg is pinned for the same reason, and
@@ -50,13 +49,8 @@ $Variants = [ordered]@{
     seg      = @("onnxruntime==$Ort", 'numpy', 'pillow') + $Codecs
 }
 
-# ROCm targets with a lock. Only gfx1031 (RX 6700/6750 XT) has been run; add a
-# target here to ship one, after testing it on that card.
-$RocmTargets = @('gfx1031')
-$RocmTorch = @{ torch = '2.15.0+rocm10.2.0'; torchvision = '0.29.2+rocm10.2.0' }
-
 function Invoke-Compile {
-    param([string[]]$Requirements, [string]$Out, [string[]]$Extra)
+    param([string[]]$Requirements, [string]$Out)
     # Requirements go in on stdin and every path is relative to the repo, so
     # the "# via" notes in the lock name no file on this machine.
     $uvArgs = @('pip', 'compile', '-', '-o', $Out,
@@ -66,28 +60,8 @@ function Invoke-Compile {
                 '--custom-compile-command', 'packaging\lock-windows-worker.ps1')
     if ($Upgrade) { $uvArgs += '--upgrade' }
     if ($Constraint) { $uvArgs += @('-c', $Constraint) }
-    $Requirements | & uv @uvArgs @Extra
+    $Requirements | & uv @uvArgs
     if ($LASTEXITCODE -ne 0) { throw "uv pip compile failed for $Out" }
-}
-
-# Package name of each `name==version \` line in a lock.
-function Get-LockedName {
-    param([string]$Path)
-    Get-Content $Path | Where-Object { $_ -match '^([A-Za-z0-9_.-]+)==' } | ForEach-Object { $Matches[1] }
-}
-
-# Drop the entries `$Base` already installs, so the ROCm lock lists only what
-# Enable-AmdRocm.ps1 downloads on top of the directml worker.
-function Remove-BaseEntry {
-    param([string]$Path, [string]$Base)
-    $skip = @(Get-LockedName $Base)
-    $keep = $true
-    $out = foreach ($line in Get-Content $Path) {
-        if ($line -match '^([A-Za-z0-9_.-]+)==') { $keep = $skip -notcontains $Matches[1] }
-        elseif ($line -notmatch '^\s') { $keep = $true }   # header comments
-        if ($keep) { $line }
-    }
-    Set-Content -Path $Path -Value $out -Encoding ASCII
 }
 
 Push-Location $Root
@@ -97,18 +71,6 @@ try {
         $out = Join-Path $Locks "windows-worker-$v.txt"
         Write-Host "==> $out"
         Invoke-Compile -Requirements $Variants[$v] -Out $out
-    }
-
-    $directml = Join-Path $Locks 'windows-worker-directml.txt'
-    foreach ($gfx in $RocmTargets) {
-        $out = Join-Path $Locks "windows-rocm-$gfx.txt"
-        Write-Host "==> $out"
-        # AMD's index alone: TheRock's torch and ROCm runtime exist nowhere else,
-        # and a PyPI torch of the same version would be a CPU build.
-        $reqs = @("torch[device-$gfx]==$($RocmTorch.torch)",
-                  "torchvision[device-$gfx]==$($RocmTorch.torchvision)")
-        Invoke-Compile -Requirements $reqs -Out $out -Extra @('--index-url', $AmdIndex, '-c', $directml)
-        Remove-BaseEntry -Path $out -Base $directml
     }
 } finally {
     Pop-Location

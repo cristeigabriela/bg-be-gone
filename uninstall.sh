@@ -15,8 +15,15 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 if [ "${1:-}" = "--purge" ]; then
+  # The venv holds PyTorch too, when install.sh added it.
   rm -rf "$DATA"
   echo "Removed venv at $DATA"
+  # The kernels PyTorch's MIOpen compiled on AMD (plat/linux.py kernel_cache_dir).
+  MIOPEN_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/bg-be-gone/miopen"
+  if [ -d "$MIOPEN_CACHE" ]; then
+    rm -rf "$MIOPEN_CACHE"
+    echo "Removed PyTorch's kernel cache at $MIOPEN_CACHE"
+  fi
 else
   echo "Left worker venv at $DATA (re-run with --purge to remove it)."
 fi

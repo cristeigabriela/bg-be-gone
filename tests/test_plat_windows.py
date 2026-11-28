@@ -84,7 +84,7 @@ def test_the_callers_environment_is_left_alone(frontend, dirs):
 
 
 def test_the_install_scripts_probe_gets_the_same_environment(dirs):
-    """install.ps1 and Enable-AmdRocm.ps1 start their worker probe through
+    """install.ps1 and Enable-PyTorch.ps1 start their worker probe through
     ``python -I windows.py``, so the probe and the frontend share one policy."""
     env = dict(os.environ, PYTHONHOME=dirs["frontend_bin"],
                PATH=os.pathsep.join([dirs["other_msys2"], os.environ.get("PATH", "")]))

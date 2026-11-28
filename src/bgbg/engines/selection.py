@@ -4,9 +4,12 @@ The first layer with an opinion wins:
 
 1. the in-app setting: ``engine`` in ``settings.json`` in the config folder
 2. the ``BGBG_ENGINE`` environment variable
-3. the installer's profile: ``engine`` in ``profile.json`` in the worker
-   interpreter's ``sys.prefix`` (the venv on Linux). ``BGBG_PROFILE`` names
-   another file instead, as ``BGBG_GPU_ENV`` does for ``gpu.env``.
+3. the installer's profile: ``profile.json`` in the worker interpreter's
+   ``sys.prefix`` (the venv on Linux). It lists the engines the installer
+   put in (``"engines": ["torch", "ort"]``), and PyTorch is its choice when
+   it is there. Installs from before that name one (``"engine": "torch"``).
+   ``BGBG_PROFILE`` names another file instead, as ``BGBG_GPU_ENV`` does for
+   ``gpu.env``.
 4. ONNX Runtime
 
 Each layer says ``auto``, ``ort`` or ``torch``. ``auto``, or a missing file,
@@ -30,6 +33,8 @@ ENV_VAR = "BGBG_ENGINE"
 PROFILE_ENV_VAR = "BGBG_PROFILE"
 # The key both JSON files name the engine under.
 _ENGINE_KEY = "engine"
+# The profile's list of the engines installed, in place of _ENGINE_KEY.
+_ENGINES_KEY = "engines"
 
 
 class Engine(enum.Enum):
@@ -85,21 +90,45 @@ def _parse(source: Source, value: object) -> Engine:
         raise UnknownEngineError(source, value) from err
 
 
-def _from_file(source: Source, path: str) -> Engine:
+def _read_object(source: Source, path: str) -> dict | None:
+    """The JSON object in `path`, or None when there is no file."""
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except FileNotFoundError:
-        return Engine.AUTO
+        return None
     # ValueError covers bad JSON and bytes that aren't UTF-8; RecursionError,
     # JSON nested deeper than the parser can follow.
     except (OSError, ValueError, RecursionError) as err:
         raise UnreadableSettingError(source, path, str(err)) from err
     if not isinstance(data, dict):
         raise UnreadableSettingError(source, path, "not a JSON object")
-    if _ENGINE_KEY not in data:
+    return data
+
+
+def _from_file(source: Source, path: str) -> Engine:
+    data = _read_object(source, path)
+    if data is None or _ENGINE_KEY not in data:
         return Engine.AUTO
     return _parse(source, data[_ENGINE_KEY])
+
+
+def _from_profile(path: str) -> Engine:
+    """The profile's engine: PyTorch when the installer put it in, else ONNX Runtime."""
+    data = _read_object(Source.PROFILE, path)
+    if data is None:
+        return Engine.AUTO
+    if _ENGINES_KEY not in data:
+        # A profile from before the list names one engine, if any.
+        return _parse(Source.PROFILE, data[_ENGINE_KEY]) if _ENGINE_KEY in data else Engine.AUTO
+    engines = data[_ENGINES_KEY]
+    if not isinstance(engines, list) or not engines:
+        raise UnknownEngineError(Source.PROFILE, engines)
+    installed = {_parse(Source.PROFILE, e) for e in engines}
+    if Engine.AUTO in installed:
+        # "auto" is a preference, not something an installer puts in.
+        raise UnknownEngineError(Source.PROFILE, engines)
+    return Engine.TORCH if Engine.TORCH in installed else Engine.ORT
 
 
 def _from_env(environ) -> Engine:
@@ -157,7 +186,7 @@ def resolve(settings_path: str | None = None, environ=os.environ,
     layers = [
         (Source.SETTING, lambda: _from_file(Source.SETTING, settings_path)),
         (Source.ENV, lambda: _from_env(environ)),
-        (Source.PROFILE, lambda: _from_file(Source.PROFILE, profile_path)),
+        (Source.PROFILE, lambda: _from_profile(profile_path)),
     ]
     problems = []
     for source, read in layers:
