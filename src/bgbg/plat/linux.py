@@ -100,6 +100,24 @@ def _check_rocm_arch():
         _rocm_unsafe = True
 
 
+# Variables that make ROCm run a card as another gfx target: the one for every
+# GPU, and its per-device forms (HSA_OVERRIDE_GFX_VERSION_<n>).
+_GFX_OVERRIDE_PREFIX = "HSA_OVERRIDE_GFX_VERSION"
+
+
+def _drop_gfx_overrides(environ=os.environ):
+    """Take every gfx override out of `environ`, and return their names.
+
+    A desktop session that exports one would otherwise reach the worker
+    (see _check_rocm_arch for why one is never safe), and run it on another
+    target than the one install.sh's PyTorch probe passed on.
+    """
+    dropped = sorted(name for name in environ if name.startswith(_GFX_OVERRIDE_PREFIX))
+    for name in dropped:
+        del environ[name]
+    return dropped
+
+
 def _load_gpu_env():
     """Apply the GPU settings install.sh recorded in ``gpu.env``.
 
@@ -156,9 +174,13 @@ def prepare_process():
 
     The order matters. ``gpu.env`` can set ``BGBG_NO_ROCM``, so it is read
     before the device-code check. The loader re-exec comes last, because it
-    replaces the process and the new one runs all three again.
+    replaces the process and the new one runs all of them again. A gfx
+    override goes after gpu.env, so neither the session nor that file can
+    set one.
     """
     _load_gpu_env()
+    for name in _drop_gfx_overrides():
+        sys.stderr.write(f"ignoring {name}: bg-be-gone runs the GPU as the target it is\n")
     _check_rocm_arch()
     _ensure_gpu_libs()
 
