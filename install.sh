@@ -569,8 +569,10 @@ torch_rollback() {
 }
 
 install_pytorch() {
-  [ "$SEGMENT_ONLY" = 1 ] && return
-  case "$VENDOR" in amd|nvidia) ;; *) return ;; esac
+  # return 0, not a bare return: under set -e a bare one hands back the
+  # failed test before it, which would stop the install here.
+  [ "$SEGMENT_ONLY" = 1 ] && return 0
+  case "$VENDOR" in amd|nvidia) ;; *) return 0 ;; esac
   pick_torch_build "$VENDOR" "$(amd_gfx_archs | head -n 1)" "$ROOT/packaging/locks"
   if [ "$TORCH_STATUS" != supported ]; then
     msg "No PyTorch for $TORCH_GPU: $TORCH_REASON. BiRefNet runs on ONNX Runtime."

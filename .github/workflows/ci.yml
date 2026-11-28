@@ -71,6 +71,25 @@ jobs:
       - name: Tests
         run: python -m pytest tests -q
 
+  # install.sh end to end on a machine with no GPU, in a home of its own: it
+  # must get past the PyTorch step to the launcher and the desktop entry.
+  linux-install-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: install.sh with no GPU
+        env:
+          BGBG_VENDOR: cpu
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config"
+          mkdir -p "$HOME"
+          ./install.sh --no-model-download </dev/null | tee "$RUNNER_TEMP/install.log"
+          grep -q "Installed. Launch 'bg-be-gone'" "$RUNNER_TEMP/install.log"
+          test -f "$XDG_DATA_HOME/applications/io.github.cristeigabriela.BgBeGone.desktop"
+          test -L "$HOME/.local/bin/bg-be-gone"
+
   windows-check:
     runs-on: windows-latest
     steps:
