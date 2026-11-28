@@ -1,0 +1,4 @@
+cpu_cores_count 0
+simd_count 4
+gfx_target_version 100306
+unique_id 0

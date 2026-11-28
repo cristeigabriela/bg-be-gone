@@ -14,23 +14,63 @@ import subprocess
 _rocm_unsafe = False       # provider has no code for this card — skip ROCm
 
 
-def _gfx_arch():
-    """The AMD GPU's LLVM target (``"gfx1031"``) via amdkfd, or None.
+# Where amdkfd lists its nodes: CPUs and GPUs, one folder each.
+KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"
 
-    The driver packs it as major*10000 + minor*100 + step, with minor and step
-    as nibbles in the name, so 100301 is gfx1031 and 90010 is gfx90a.
+
+def _kfd_gpus(nodes=KFD_NODES):
+    """The GPUs amdkfd lists, in node order: [{"gfx", "simds", "uuid"}].
+
+    That order is the one ROCm numbers them in for ROCR_VISIBLE_DEVICES. The
+    driver packs the target as major*10000 + minor*100 + step, with minor and
+    step as nibbles in the name, so 100301 is gfx1031 and 90010 is gfx90a. A
+    CPU node reports target 0.
     """
-    for props in sorted(glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties")):
+    def node_number(path):
+        name = os.path.basename(os.path.dirname(path))
+        return int(name) if name.isdigit() else -1
+
+    gpus = []
+    for props in sorted(glob.glob(os.path.join(nodes, "*", "properties")), key=node_number):
+        fields = {}
         try:
             with open(props) as f:
                 for line in f:
-                    if line.startswith("gfx_target_version"):
-                        v = int(line.split()[1])
-                        if v:
-                            return "gfx%d%x%x" % (v // 10000, v // 100 % 100, v % 100)
-        except (OSError, ValueError, IndexError):
+                    key, _, value = line.strip().partition(" ")
+                    fields[key] = value
+            v = int(fields.get("gfx_target_version", "0"))
+            simds = int(fields.get("simd_count", "0"))
+            unique = int(fields.get("unique_id", "0"))
+        except (OSError, ValueError):
             continue
-    return None
+        if v:
+            gpus.append({"gfx": "gfx%d%x%x" % (v // 10000, v // 100 % 100, v % 100),
+                         "simds": simds,
+                         # ROCm's name for it in ROCR_VISIBLE_DEVICES: GPU-<unique_id in hex>.
+                         "uuid": "GPU-%016x" % unique if unique else None})
+    return gpus
+
+
+def _gfx_arch(nodes=KFD_NODES, environ=os.environ):
+    """The LLVM target (``"gfx1031"``) of the AMD GPU the worker runs on, or None.
+
+    The GPU ROCR_VISIBLE_DEVICES names first, which install.sh's gpu.env sets
+    on a PC with two. Without it, the one with the most SIMDs: on a PC with an
+    APU and a Radeon, ROCm's runtime hands work to both, and the Radeon is
+    the one that does it.
+    """
+    gpus = _kfd_gpus(nodes)
+    visible = environ.get("ROCR_VISIBLE_DEVICES", "").split(",")[0].strip()
+    if visible:
+        if visible.isdigit():
+            index = int(visible)
+            return gpus[index]["gfx"] if index < len(gpus) else None
+        named = [g for g in gpus if g["uuid"] and g["uuid"].lower() == visible.lower()]
+        return named[0]["gfx"] if named else None
+    if not gpus:
+        return None
+    # max() keeps the first of a tie: node order.
+    return max(gpus, key=lambda g: g["simds"])["gfx"]
 
 
 def _rocm_ep_path():

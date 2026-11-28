@@ -1,0 +1,4 @@
+cpu_cores_count 0
+simd_count 80
+gfx_target_version 100301
+unique_id 9837285172371718911
