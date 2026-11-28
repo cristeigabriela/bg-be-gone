@@ -67,9 +67,13 @@ Responses (one JSON object per line on stdout):
   {"type":"ready","models":[...],"providers":[...],"seg":bool,"bgremove":bool,
    "seg_models":[{"rung":R,"label":L}],"engines":["ort"]|["ort","torch"],
    "engine":"ort"|"torch",                   # what runs BiRefNet and SAM
+   "engine_why":str,                         # why, in a few words: "it's installed"
    "settings":P}                             # the settings.json this worker reads
   {"type":"engine_status","engine":"ort"|"torch","state":"ready"|"failed"|...,
    "reason":str|null,"device":str|null,"failed":{"birefnet"|"sam":why},"id":N}
+  {"type":"engine_started","engine":"torch","state":"ready"|"failed",
+   "reason":str|null,"label":str|null,      # PyTorch's start-up is over (no id)
+   "failed":{"birefnet"|"sam":why}}         # models that failed their own check
   {"type":"loading","model":M,"id":N}
   {"type":"download","model":M,"done":bytes,"total":bytes,"id":N}   # first use
   {"type":"device","provider":P,"label":L,"gpu":bool,"model":M,"engine":"ort"|"torch",
@@ -176,11 +180,19 @@ _engine = selection.Engine.ORT
 _torch = torch_birefnet.TorchEngine()
 _torch_notified = False     # the user heard why PyTorch doesn't run BiRefNet, this choice
 _sam_torch_notified = False  # ...and why it doesn't run SAM
+_engine_why = None          # why _engine was picked, in a few words (see _settle_engine)
+
+
+# One reply at a time on stdout: the PyTorch start-up's watcher writes from a
+# thread of its own (see _apply_engine_choice).
+_out_lock = threading.Lock()
 
 
 def out(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj) + "\n"
+    with _out_lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _notice(message, req_id=None):
@@ -1696,10 +1708,13 @@ def _settle_engine():
         Why PyTorch was asked for but can't run (switched off, or not
         installed), for _apply_engine_choice to tell the user; else None.
     """
-    global _engine
+    global _engine, _engine_why
     usable = torch_birefnet.installed() and not torch_birefnet.switched_off()
     choice = selection.resolve(
         pytorch=selection.PyTorch.USABLE if usable else selection.PyTorch.MISSING)
+    _engine_why = (selection.AUTOMATIC_WHY.get(choice.source)
+                   or ("it's installed" if choice.engine is selection.Engine.TORCH
+                       else "PyTorch isn't installed"))
     for problem in choice.problems:
         sys.stderr.write(f"engine setting ignored: {problem}\n")
     _engine = choice.engine
@@ -1717,11 +1732,24 @@ def _apply_engine_choice(refusal):
     """Act on _settle_engine's choice, after "ready": tell the user why
     PyTorch can't run, or start loading it on its own thread, which BiRefNet
     and SAM jobs wait for.
+
+    Once that start-up is over, an ``engine_started`` reply says how it went,
+    so the Engine row can say what runs, without a job having to ask first.
     """
     if refusal:
         _notice(refusal)
     elif _engine is selection.Engine.TORCH:
         _torch.start()
+
+        def report():
+            _torch.wait()
+            status = _torch.status()
+            # "label", not engine_status's "device": a reply's "device" is
+            # where a finished job ran, and the window reads it as that.
+            out({"type": "engine_started", "engine": _engine.value, "state": status["state"],
+                 "reason": status["reason"], "label": status["device"],
+                 "failed": status["failed"]})
+        threading.Thread(target=report, name="torch-report", daemon=True).start()
 
 
 def _torch_status():
@@ -1798,6 +1826,7 @@ def _ready():
     out({"type": "ready",
          "engines": _engines_on_offer(),
          "engine": _engine.value,          # what runs BiRefNet and SAM, settled at start-up
+         "engine_why": _engine_why,        # why, in a few words, for Automatic
          # Resolved here, after plat.prepare_process() may have moved it, so the
          # frontend's Engine row reads and writes the file this worker reads.
          "settings": selection.default_settings_path(),

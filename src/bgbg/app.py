@@ -17,6 +17,7 @@ import shutil
 import tempfile
 import threading
 import subprocess
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -44,9 +45,14 @@ from gi.repository import GObject, Graphene, Gsk, Pango  # noqa: E402
 import modelinfo  # noqa: E402
 from modelinfo import Device, Pick  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
+from engines import TorchModel  # noqa: E402
 from engines.describe import (  # noqa: E402  (standard library only)
+    ROW_PURPOSE,
+    EngineReport,
+    TorchStart,
     Vendor,
     device_vendor,
+    engine_row_subtitle,
 )
 import offmain  # noqa: E402
 import settings  # noqa: E402
@@ -1144,6 +1150,8 @@ class Window(Adw.ApplicationWindow):
         # rows show its download size and VRAM.
         self._bg_engine = selection.Engine.ORT
         self._seg_engine = selection.Engine.ORT   # what runs SAM, as _bg_engine BiRefNet
+        # What Automatic picked and why, from "ready", and how PyTorch's start-up went.
+        self._engine_report = EngineReport(selection.Engine.AUTO, selection.Engine.ORT)
         self._engine_used = {}         # model -> the engine its session was made on
         self.seg_busy = False
         self.seg_objects = []
@@ -1400,7 +1408,7 @@ class Window(Adw.ApplicationWindow):
         self.model_adv = Adw.ExpanderRow(title="Advanced")
         self.engine_row = Adw.ComboRow(
             title="Engine", model=Gtk.StringList.new([e[0] for e in ENGINES]))
-        self.engine_row.set_subtitle("What runs BiRefNet")
+        self.engine_row.set_subtitle(ROW_PURPOSE)
         self._engine_handler = self.engine_row.connect("notify::selected", self._on_engine_changed)
         self._engine_saved = self.engine_row.get_selected()   # the row's last saved choice
         self.model_adv.add_row(self.engine_row)
@@ -1734,6 +1742,30 @@ class Window(Adw.ApplicationWindow):
         self._seg_engine = engine
         if getattr(self, "seg_model_row", None) is not None:
             self._refresh_seg_subtitles()
+
+    def _on_engine_started(self, msg):
+        """The worker's PyTorch start-up is over. A model it can't run runs on
+        ONNX Runtime, so the costs shown for it are ONNX Runtime's."""
+        failed = {TorchModel(k): why for k, why in (msg.get("failed") or {}).items()}
+        if msg.get("state") == TorchStart.READY.value:
+            start, detail = TorchStart.READY, msg.get("label")
+        else:
+            start, detail = TorchStart.FAILED, msg.get("reason")
+            failed = dict.fromkeys(TorchModel, detail)
+        if TorchModel.BIREFNET in failed:
+            self._set_bg_engine(selection.Engine.ORT)
+        if TorchModel.SAM in failed:
+            self._set_seg_engine(selection.Engine.ORT)
+        self._engine_report = dataclasses.replace(
+            self._engine_report, start=start, detail=detail,
+            failed=failed if start is TorchStart.READY else {})
+        self._sync_engine_subtitle()
+
+    def _sync_engine_subtitle(self):
+        """Say under the Engine row what runs where, and on Automatic, why."""
+        report = dataclasses.replace(self._engine_report,
+                                     setting=ENGINES[self.engine_row.get_selected()][1])
+        self.engine_row.set_subtitle(engine_row_subtitle(report))
 
     def _note_engine_used(self, model, engine):
         """A session for `model` was made on `engine`, which can differ from the
@@ -3779,6 +3811,9 @@ class Window(Adw.ApplicationWindow):
             engine = selection.Engine(msg.get("engine", "ort"))
             self._set_bg_engine(engine)
             self._set_seg_engine(engine)
+            self._engine_report = EngineReport(selection.Engine.AUTO, engine,
+                                               msg.get("engine_why"))
+            self._sync_engine_subtitle()
             provs = msg.get("providers") or []
             if provs:
                 # Installed is not proven: the first run says where it really ran.
@@ -3805,6 +3840,8 @@ class Window(Adw.ApplicationWindow):
             else:
                 self.status.set_text(
                     "Loading %s… (the first run is slower)" % msg["model"])
+        elif t == "engine_started":
+            self._on_engine_started(msg)
         elif t == "notice":
             # Stays: it explains a slow run, or why files were left out.
             self.toasts.add_toast(Adw.Toast(title=msg["message"], timeout=0))

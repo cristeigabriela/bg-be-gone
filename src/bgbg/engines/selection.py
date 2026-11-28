@@ -63,6 +63,14 @@ class Source(enum.Enum):
     DEFAULT = "the default"
 
 
+# Why Automatic picked what it did, per layer, for the Engine row: "Automatic:
+# PyTorch, because <why>".
+AUTOMATIC_WHY = {
+    Source.ENV: f"{ENV_VAR} names it",
+    Source.PROFILE: "the installer put it in",
+}
+
+
 class EngineSettingError(EngineError):
     """A layer names an engine in a way that can't be used, so it is skipped."""
 

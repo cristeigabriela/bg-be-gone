@@ -151,6 +151,24 @@ def test_the_amd_switch_leaves_a_cuda_pytorch_running(start_worker, torch_env):
     assert w.ready["engine"] == "torch", "and runs BiRefNet"
 
 
+def test_automatic_without_pytorch_is_onnx_runtime_and_says_why(start_worker, torch_env):
+    env = {k: v for k, v in torch_env.items() if k != "PYTHONPATH"}
+    w = start_worker(env)
+    assert (w.ready["engine"], w.ready["engine_why"]) == ("ort", "PyTorch isn't installed"), \
+        "the Engine row says what Automatic picked, and why"
+
+
+def test_automatic_reports_how_the_pytorch_start_up_went_unasked(start_worker, torch_env):
+    """The Engine row's subtitle follows it: no job has to ask first."""
+    w = start_worker(torch_env)
+    assert (w.ready["engine"], w.ready["engine_why"]) == ("torch", "it's installed")
+    started = w.next_reply()
+    assert started["type"] == "engine_started", "the start-up's outcome comes after ready"
+    assert (started["engine"], started["state"]) == ("torch", "failed"), \
+        "the stand-in has no GPU, so PyTorch didn't start"
+    assert "sees no ROCm or CUDA GPU" in started["reason"], "and it says why"
+
+
 def test_pytorch_without_a_gpu_reports_that_it_failed_and_why(start_worker, torch_env):
     """What Enable-AmdRocm.ps1 checks before it keeps a ROCm worker."""
     env = dict(torch_env, BGBG_ENGINE="torch")
