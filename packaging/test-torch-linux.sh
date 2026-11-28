@@ -60,6 +60,41 @@ check "RTX 4070: name" "$TORCH_GPU" "NVIDIA GeForce RTX 4070"
 check "RTX 4070: profile" "$(torch_profile_json cuda)" \
   '{"engines": ["torch", "ort"], "variant": "cuda", "torch": {"vendor": "nvidia", "cuda": "13.2"}}'
 
+# --- Staging: the venv changes only once the probe passes ---------------------
+# A real venv and a real (small) package from PyPI, so Linux only: a Windows
+# venv has no bin/.
+if [ "$(uname -s)" = Linux ] && python3 -m venv "$scratch/venv" >/dev/null 2>&1; then
+  venv="$scratch/venv"
+  stage_lock="$HERE/testdata/torch-locks-stage/six.txt"
+  stage_index="$(lock_header "$stage_lock" Index-Url)"
+  stage_profile='{"engines": ["torch", "ort"]}'
+  listing() { (cd "$venv" && find . -print | sort); }
+  probe_fails() { echo "PyTorch can't run BiRefNet here: no GPU"; return 1; }
+  # It also leaves a script as an installer would, naming the copy's python.
+  probe_passes() { printf '#!%s/bin/python\nprint(1)\n' "$1" >"$1/bin/stand-in-tool"; echo "the stand-in GPU"; }
+  leftovers() { find "$scratch" -maxdepth 1 -name 'venv.*' | wc -l | tr -d ' '; }
+
+  before="$(listing)"
+  if stage_torch "$venv" "$stage_lock" "$stage_index" probe_fails "$stage_profile"; then result=kept; else result=refused; fi
+  check "a probe that fails: result" "$result" refused
+  check "a probe that fails: the venv is as it was" "$([ "$(listing)" = "$before" ] && echo same)" same
+  check "a probe that fails: the probe's words are kept" "$TORCH_PROBE_OUT" "PyTorch can't run BiRefNet here: no GPU"
+  check "a probe that fails: no copy is left" "$(leftovers)" 0
+
+  if stage_torch "$venv" "$stage_lock" "$stage_index" probe_passes "$stage_profile"; then result=kept; else result=refused; fi
+  check "a probe that passes: result" "$result" kept
+  check "a probe that passes: the lock is in the venv" "$("$venv/bin/python" -I -c 'import six' && echo yes)" yes
+  check "a probe that passes: the profile is written" "$(cat "$venv/profile.json")" "$stage_profile"
+  check "a probe that passes: no copy or old venv is left" "$(leftovers)" 0
+  check "a probe that passes: its script names the venv, not the copy" \
+    "$(head -n 1 "$venv/bin/stand-in-tool")" "#!$venv/bin/python"
+elif [ "$(uname -s)" = Linux ] && [ -n "${CI:-}" ]; then
+  # CI is where these run; skipping there would prove nothing.
+  check "staging checks: python3 -m venv works on the runner" no yes
+else
+  echo "(staging checks skipped: they need Linux and python3 -m venv)"
+fi
+
 # --- The repo's own locks -----------------------------------------------------
 for lock in "$HERE"/locks/linux-torch-*.txt; do
   [ -e "$lock" ] || continue

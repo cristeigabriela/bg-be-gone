@@ -471,28 +471,6 @@ make_venv() {
 
 TORCH_PROFILE="$VENV/profile.json"   # sys.prefix, where engines/selection.py reads it
 
-venv_install() {
-  if command -v uv >/dev/null 2>&1; then
-    uv pip install --python "$VENV/bin/python" "$@"
-  else
-    "$VENV/bin/python" -m pip install --disable-pip-version-check "$@"
-  fi
-}
-
-# Every installed distribution as "name==version", one per line, sorted.
-venv_dists() {
-  "$VENV/bin/python" -I - <<'PY'
-from importlib import metadata
-names = {}
-for d in metadata.distributions():
-    name = d.metadata["Name"]
-    if name:
-        names[name.lower().replace("_", "-")] = d.version
-for name in sorted(names):
-    print(f"{name}=={names[name]}")
-PY
-}
-
 # Already in: the profile names this build, and torch is the version the lock pins.
 torch_installed() {
   local want have
@@ -503,13 +481,13 @@ torch_installed() {
   [ -n "$want" ] && [ "$want" = "$have" ]
 }
 
-# Start the worker the way the app does and ask its PyTorch engine whether it
-# runs: the GPU runtime, torchvision's compiled ops and BiRefNet's code, all
-# checked by the worker itself. HSA_OVERRIDE_GFX_VERSION is cleared, for the
-# reason configure_rocm gives: the wheels carry this card's own code.
+# Start the worker in the venv at $1 the way the app does, and ask its PyTorch
+# engine whether it runs: the GPU runtime, torchvision's compiled ops and
+# BiRefNet's code, all checked by the worker itself. The worker drops any
+# HSA_OVERRIDE_GFX_VERSION itself (plat/linux.py), as the app's will.
 torch_probe() {
-  env -u HSA_OVERRIDE_GFX_VERSION -u BGBG_NO_TORCH -u BGBG_NO_ROCM BGBG_ENGINE=torch \
-    "$VENV/bin/python" - "$ROOT/src/bgbg/worker.py" <<'PY' 2>&1
+  env -u BGBG_NO_TORCH -u BGBG_NO_ROCM BGBG_ENGINE=torch \
+    "$1/bin/python" - "$ROOT/src/bgbg/worker.py" <<'PY' 2>&1
 import json, subprocess, sys, threading
 
 # The worker's own log stays out of the answer: engine_status says why it failed.
@@ -548,26 +526,6 @@ print(status.get("device") or "the GPU")
 PY
 }
 
-# Put the venv back as $1 (a venv_dists listing) had it: drop what came
-# since, and put back the versions the lock replaced.
-torch_rollback() {
-  local before="$1" now added=() changed=() line name
-  now="$(venv_dists)"
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    name="${line%%==*}"
-    if ! grep -q "^$name==" <<<"$before"; then
-      added+=("$name")
-    elif ! grep -qxF "$line" <<<"$before"; then
-      changed+=("$(grep "^$name==" <<<"$before")")
-    fi
-  done <<<"$now"
-  [ "${#added[@]}" -gt 0 ] && pip_uninstall "${added[@]}"
-  if [ "${#changed[@]}" -gt 0 ] && ! venv_install --no-deps "${changed[@]}" >/dev/null 2>&1; then
-    warn "Couldn't put back ${changed[*]}; re-run ./install.sh --no-pytorch to repair the venv."
-  fi
-}
-
 install_pytorch() {
   # return 0, not a bare return: under set -e a bare one hands back the
   # failed test before it, which would stop the install here.
@@ -582,7 +540,7 @@ install_pytorch() {
     ok "PyTorch for $TORCH_GPU is already installed"
     return
   fi
-  local size host answer before out
+  local size host answer
   size="$(format_size "$TORCH_BYTES")"
   host="$(printf '%s' "$TORCH_INDEX" | sed 's|^[a-z]*://\([^/]*\).*|\1|')"
   if [ "$WANT_TORCH" = no ]; then
@@ -596,17 +554,14 @@ install_pytorch() {
     esac
   fi
   msg "Installing PyTorch for $TORCH_GPU ($size from $host; --no-pytorch skips it)"
-  before="$(venv_dists)"
-  # Every file pinned and hash-checked by the lock, from the index it names.
-  if venv_install --no-deps --require-hashes --index-url "$TORCH_INDEX" -r "$TORCH_LOCK" \
-     && out="$(torch_probe)"; then
-    torch_profile_json "$(case "$VENDOR" in amd) echo rocm ;; nvidia) echo cuda ;; esac)" > "$TORCH_PROFILE"
-    ok "PyTorch runs on $out; BiRefNet uses it, with ONNX Runtime as the fallback"
-    return
+  local flavour
+  flavour="$(case "$VENDOR" in amd) echo rocm ;; nvidia) echo cuda ;; esac)"
+  if stage_torch "$VENV" "$TORCH_LOCK" "$TORCH_INDEX" torch_probe "$(torch_profile_json "$flavour")"; then
+    ok "PyTorch runs on $TORCH_PROBE_OUT; BiRefNet uses it, with ONNX Runtime as the fallback"
+    return 0
   fi
-  warn "PyTorch couldn't run on $TORCH_GPU, so it was taken out again; BiRefNet runs on ONNX Runtime."
-  [ -n "${out:-}" ] && printf '%s\n' "$out" | tail -n 6 | sed 's/^/     /' >&2
-  torch_rollback "$before"
+  warn "PyTorch couldn't run on $TORCH_GPU, so it stays out; BiRefNet runs on ONNX Runtime as before."
+  if [ -n "$TORCH_PROBE_OUT" ]; then printf '%s\n' "$TORCH_PROBE_OUT" | tail -n 6 | sed 's/^/     /' >&2; fi
 }
 
 install_desktop() {

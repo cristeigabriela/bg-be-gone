@@ -124,3 +124,72 @@ torch_profile_json() {
   fi
   printf '{"engines": ["torch", "ort"], "variant": "%s", "torch": {%s}}\n' "$1" "$detail"
 }
+
+# Install into the venv at $1, with uv where there is one.
+venv_install() {
+  local venv="$1"
+  shift
+  if command -v uv >/dev/null 2>&1; then
+    uv pip install --python "$venv/bin/python" "$@"
+  else
+    "$venv/bin/python" -m pip install --disable-pip-version-check "$@"
+  fi
+}
+
+# The scripts a package installs into the copy at $1 name that copy's own
+# python in their first lines. Point them at $2, where the copy will live.
+retarget_scripts() {
+  "$1/bin/python" -I - "$1" "$2" <<'PY'
+import os, sys
+
+staged, live = (os.fsencode(p) for p in sys.argv[1:3])
+bindir = os.path.join(staged, b"bin")
+for name in os.listdir(bindir):
+    path = os.path.join(bindir, name)
+    if os.path.islink(path) or not os.path.isfile(path):
+        continue
+    with open(path, "rb") as f:
+        if f.read(2) != b"#!":
+            continue
+        f.seek(0)
+        text = f.read()
+    if staged + b"/" in text:
+        with open(path, "wb") as f:
+            f.write(text.replace(staged + b"/", live + b"/"))
+PY
+}
+
+# Put the copy at $2 in place of the venv at $1. The venv is renamed aside
+# first and removed only once the copy is in, so a whole venv is at $1 at
+# every step but the two renames.
+swap_venv() {
+  local venv="$1" staged="$2" old="$1.old-$$"
+  [ ! -e "$old" ] || return 1
+  mv "$venv" "$old" || return 1
+  if ! mv "$staged" "$venv"; then
+    mv "$old" "$venv"
+    return 1
+  fi
+  rm -rf "$old"
+}
+
+# Add PyTorch to the venv at $1 without ever changing it: the lock $2 goes
+# into a copy beside it, from the index $3, every file hash-checked. Then
+# "$4 <copy>" probes the copy, its profile.json becomes $5, and only then
+# does the copy replace the venv. On any failure the copy goes and the venv
+# is as it was. TORCH_PROBE_OUT holds what the probe printed.
+stage_torch() {
+  local venv="$1" lock="$2" index="$3" probe="$4" profile="$5" staged
+  TORCH_PROBE_OUT=""
+  staged="$(mktemp -d "$venv.new-XXXXXXXX")" || return 1
+  if cp -a "$venv/." "$staged/" \
+     && venv_install "$staged" --no-deps --require-hashes --index-url "$index" -r "$lock" \
+     && TORCH_PROBE_OUT="$("$probe" "$staged")" \
+     && retarget_scripts "$staged" "$venv" \
+     && printf '%s\n' "$profile" >"$staged/profile.json" \
+     && swap_venv "$venv" "$staged"; then
+    return 0
+  fi
+  rm -rf "$staged"
+  return 1
+}
