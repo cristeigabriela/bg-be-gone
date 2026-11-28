@@ -54,6 +54,19 @@ def test_an_empty_mask_runs_no_matting():
     assert not out.any() and solve.calls == 0, "nothing to matte, nothing solved"
 
 
+@pytest.mark.parametrize("mask", [
+    # A 3 px stripe: the 2 px band leaves no part sure to be kept.
+    pytest.param(np.pad(np.full((80, 3), 255, np.uint8), ((40, 40), (100, 97))), id="thin-stripe"),
+    # The whole frame: nothing sure to be cut.
+    pytest.param(np.full((SIZE[1], SIZE[0]), 255, np.uint8), id="full-frame"),
+])
+def test_a_mask_with_nothing_sure_on_one_side_stays_as_it_was(mask):
+    solve = says(0.5)
+    out = seg.refine_matte(Image.new("RGB", SIZE), mask, solve)
+    assert solve.calls == 0, "the solver can't run without both kept and cut samples"
+    assert np.array_equal(out, mask), "the mask comes back as SAM had it"
+
+
 def test_a_soft_edge_comes_out_soft():
     """A white square on black, its edge blurred over 8 px; SAM cut it hard."""
     pytest.importorskip("pymatting")

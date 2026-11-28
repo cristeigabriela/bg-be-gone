@@ -581,6 +581,11 @@ def refine_matte(image, alpha, solve=_closed_form):
     small_sam = np.asarray(Image.fromarray(sam_crop.astype(np.uint8) * 255, "L")
                            .resize(size, Image.BILINEAR)) >= 128
     trimap = trimap_of(small_sam, max(_MATTE_BAND_MIN, round(band * sc)))
+    if not ((trimap == 1.0).any() and (trimap == 0.0).any()):
+        # Nothing sure to learn colours from: a stripe thinner than the band
+        # has no kept part, a full-frame mask no cut one. The solver refuses
+        # both, so the mask stays as SAM had it.
+        return np.array(alpha, np.uint8)
     solved = np.where(trimap == 0.5, np.clip(solve(small, trimap), 0.0, 1.0), trimap)
     # Back to the crop's size, and held to the band there too, so scaling up
     # can't spread the matting past it.
