@@ -371,6 +371,116 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
 
 
 # ---------------------------------------------------------------------------
+# Specks and pinholes
+# ---------------------------------------------------------------------------
+# SAM's masks can come with specks scattered around the object and pinholes
+# in it. Meta's SAM 2 cleans them the same way, on the low-res logits before
+# they're scaled up: SAM2ImagePredictor's max_sprinkle_area and max_hole_area,
+# and SAM2AutomaticMaskGenerator's min_mask_region_area.
+#
+# All three are 0 (off) by default there, and count pixels; SAM 2's video
+# predictor fills holes up to 8 low-res px. Here the cleanup is on, and sized
+# to the image and the object instead.
+#
+# A part is a speck below the larger of these two shares:
+SPECK_SHARE_OF_OBJECT = 0.02     # of the object's largest part
+SPECK_SHARE_OF_IMAGE = 0.0005    # of the image
+# A hole is a pinhole below this share of the image, never of the object. A
+# click on grass once came back as "everything but scattered patches of the
+# dog": each patch was under 2% of that mask, so filling them swallowed the dog.
+PINHOLE_SHARE_OF_IMAGE = 0.0005
+# What a dropped speck and a filled pinhole become: Meta's -10 and +10.
+_CLEAN_LOGIT = 10.0
+
+
+def _components(mask):
+    """The 4-connected parts of a bool array: (labels, sizes), label 0 outside.
+
+    Union-find over row runs: a run joins every run it overlaps in the row
+    below. A 256x192 mask with specks has a few thousand runs, so this takes
+    milliseconds where a flood fill per pixel took a third of a second.
+    """
+    h, w = mask.shape
+    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
+    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
+    parent = list(range(len(run_x0)))
+
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    row_start = np.searchsorted(run_y, np.arange(h + 1))
+    for y in range(h - 1):
+        below0, below1 = row_start[y + 1], row_start[y + 2]
+        if row_start[y] == below0 or below0 == below1:
+            continue
+        below_x0, below_x1 = run_x0[below0:below1], run_x1[below0:below1]
+        for i in range(row_start[y], below0):
+            # The runs below that overlap this one: they end after it starts
+            # and start before it ends.
+            lo = np.searchsorted(below_x1, run_x0[i], side="right")
+            hi = np.searchsorted(below_x0, run_x1[i], side="left")
+            for j in range(lo, hi):
+                parent[root(below0 + j)] = root(i)
+    roots = np.array([root(i) for i in range(len(run_x0))], np.int64)
+    ids = np.unique(roots, return_inverse=True)[1].reshape(-1).astype(np.int32) + 1
+    lengths = run_x1 - run_x0
+    labels = np.zeros(h * w, np.int32)
+    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
+    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
+    labels[np.arange(lengths.sum()) + firsts] = np.repeat(ids, lengths)
+    sizes = np.bincount(ids, weights=lengths, minlength=int(ids.max()) + 1 if ids.size else 1)
+    return labels.reshape(h, w), sizes.astype(np.int64)
+
+
+def clean_logits(low, keep=(), cut=(), box=None):
+    """SAM's low-res logits without specks around the object or pinholes in it.
+
+    A part a click keeps stays whatever its size, and so does a hole a click
+    cut. With a box, a part entirely outside it goes unless a click keeps it;
+    a part crossing its edge stays. Of the rest, the largest part stays.
+    Holes that reach the edge are the outside, not holes.
+
+    Args:
+        low: 2-D logits over the image (the part _crop keeps).
+        keep: (x, y) points in `low`'s pixels: clicks that keep.
+        cut: the same, for clicks that remove.
+        box: (x0, y0, x1, y1) in `low`'s pixels, or None.
+
+    Returns:
+        The cleaned logits, a new array.
+    """
+    low = np.array(low, np.float32)
+    h, w = low.shape
+
+    def under(labels, points):
+        return {int(labels[min(int(y), h - 1), min(int(x), w - 1)]) for x, y in points}
+
+    parts, sizes = _components(low > 0)
+    clicked = under(parts, keep)
+    candidates = set(range(1, len(sizes)))
+    if box is not None:
+        x0, y0, x1, y1 = (int(round(v)) for v in box)
+        in_box = set(np.unique(parts[max(0, y0):max(0, y1) + 1, max(0, x0):max(0, x1) + 1]))
+        candidates &= in_box | clicked
+    if candidates:
+        largest = max(candidates, key=lambda k: sizes[k])
+        floor = max(SPECK_SHARE_OF_OBJECT * sizes[largest], SPECK_SHARE_OF_IMAGE * low.size)
+        candidates = {k for k in candidates if sizes[k] >= floor or k == largest or k in clicked}
+    low[np.isin(parts, sorted(set(range(1, len(sizes))) - candidates))] = -_CLEAN_LOGIT
+    gaps, sizes = _components(~(low > 0))
+    outside = set(np.unique(np.concatenate([gaps[0], gaps[-1], gaps[:, 0], gaps[:, -1]])))
+    meant = outside | under(gaps, cut)
+    floor = PINHOLE_SHARE_OF_IMAGE * low.size
+    pinholes = [k for k in range(1, len(sizes)) if sizes[k] < floor and k not in meant]
+    low[np.isin(gaps, pinholes)] = _CLEAN_LOGIT
+    return low
+
+
+# ---------------------------------------------------------------------------
 # Alpha matting near SAM's edge
 # ---------------------------------------------------------------------------
 # SAM's masks are hard, so hair, fur and soft edges come out cut flat. Closed-
@@ -755,10 +865,17 @@ class SamSession:
         s = self._scale
         c = np.array([[[x * s, y * s] for x, y in coords]], np.float32).reshape(1, -1, 2)
         lab = np.array([labs], np.float32)
+        # The prompts in the logits' px, for clean_logits: a click keeps or
+        # cuts its part however small, and parts outside the box go.
+        low_px = s / 4.0
+        clicks = [((x * low_px, y * low_px), v) for (x, y), v in zip(points, labels)]
+        cleanup = {"keep": [p for p, v in clicks if v == 1],
+                   "cut": [p for p, v in clicks if v == 0],
+                   "box": None if box is None else tuple(v * low_px for v in box)}
         if self.family == "sam2":
             logits, iou = self._decode_sam2(c, lab, prior)
             best = int(np.argmax(iou[0]))
-            return Decoded(float(iou[0, best]), logits[0, best][None, None])
+            return Decoded(float(iou[0, best]), self._cleaned(logits[0, best], cleanup))
         W, H = self._size
         feeds = {"image_embeddings": self._emb[0], "point_coords": c, "point_labels": lab,
                  "orig_im_size": np.array([H, W], np.float32)}
@@ -767,7 +884,15 @@ class SamSession:
             feeds["mask_input"] = prior if has_prior else np.zeros((1, 1, 256, 256), np.float32)
             feeds["has_mask_input"] = np.array([1.0 if has_prior else 0.0], np.float32)
         out = self.decoder.run(None, feeds)
-        return Decoded(float(out[1][0, 0]), out[2])
+        return Decoded(float(out[1][0, 0]), self._cleaned(out[2][0, 0], cleanup))
+
+    def _cleaned(self, low, cleanup):
+        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256]."""
+        part = clean_logits(self._crop(low), **cleanup)
+        vh, vw = part.shape
+        low = np.array(low, np.float32)
+        low[:vh, :vw] = part
+        return low[None, None]
 
     def full_mask(self, decoded):
         """A Decoded's mask over the original image: bool HxW."""
@@ -852,7 +977,7 @@ class SamSession:
         for _, _, crop in kept:
             if canceled():
                 return []
-            masks.append(self._upscale(crop))
+            masks.append(self._upscale(clean_logits(crop)))
         masks.sort(key=np.count_nonzero, reverse=True)
         return masks
 
