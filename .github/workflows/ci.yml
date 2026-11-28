@@ -137,6 +137,12 @@ jobs:
         shell: powershell
         run: ./packaging/test-pytorch-detect.ps1
 
+      # What Enable-PyTorch.ps1 copies into its staging folder, and that a
+      # copy that fails leaves none behind.
+      - name: PyTorch staging
+        shell: powershell
+        run: ./packaging/test-stage-worker.ps1
+
   # The worker as releases build it: a standalone CPython from the real script,
   # probed for "ready" before it is kept.
   windows-worker:
