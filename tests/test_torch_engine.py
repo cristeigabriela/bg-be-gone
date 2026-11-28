@@ -124,6 +124,44 @@ def test_pytorch_without_a_gpu_reports_that_it_failed_and_why(start_worker, torc
     assert torch_imported(env), "the start-up really ran"
 
 
+@pytest.fixture
+def settings_pin_ort(torch_env):
+    """settings.json choosing ONNX Runtime, where the worker reads it on Windows and on Linux."""
+    for folder in (os.path.join(torch_env["LOCALAPPDATA"], "bg-be-gone", "config"),
+                   os.path.join(torch_env["XDG_CONFIG_HOME"], "bg-be-gone")):
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "settings.json"), "w", encoding="utf-8") as f:
+            f.write((TESTDATA / "engine" / "settings-ort.json").read_text(encoding="utf-8"))
+    return torch_env
+
+
+def test_the_installers_probe_asks_pytorch_even_when_settings_pin_onnx_runtime(
+        start_worker, settings_pin_ort):
+    """What Enable-PyTorch.ps1 and install.sh ask before they keep PyTorch.
+
+    A plain engine_status answers for the settled engine, here ONNX Runtime,
+    which is "ready" whether PyTorch works or not. Asking for torch by name
+    runs PyTorch's start-up, which fails on the stand-in with no GPU.
+    """
+    env = dict(settings_pin_ort, BGBG_ENGINE="torch")
+    w = start_worker(env)
+    plain, _ = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
+    assert (plain["engine"], plain["state"]) == ("ort", "ready"), \
+        "the saved setting wins over BGBG_ENGINE, so a plain probe would see ONNX Runtime"
+    probe, _ = w.ask({"op": "engine_status", "engine": "torch", "id": 2}, until={"engine_status"})
+    assert probe["engine"] == "torch", "the probe's answer is PyTorch's"
+    assert probe["state"] == "failed", "a PyTorch that can't reach a GPU isn't reported ready"
+    assert "sees no ROCm or CUDA GPU" in probe["reason"], "and it says why"
+
+
+def test_the_probe_reports_a_pytorch_that_isnt_there(start_worker, settings_pin_ort):
+    env = {k: v for k, v in settings_pin_ort.items() if k != "PYTHONPATH"}
+    w = start_worker(env)
+    probe, _ = w.ask({"op": "engine_status", "engine": "torch", "id": 1}, until={"engine_status"})
+    assert (probe["engine"], probe["state"]) == ("torch", "failed"), "no PyTorch, no ready"
+    assert "doesn't have PyTorch" in probe["reason"]
+
+
 def test_a_birefnet_job_without_a_gpu_runs_on_onnx_runtime_and_says_why(
         start_worker, torch_env, tmp_path):
     """u2netp stands in for BiRefNet (testdata/torch_fallback_worker.py)."""

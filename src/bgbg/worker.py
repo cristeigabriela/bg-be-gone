@@ -37,6 +37,7 @@ Requests (one JSON object per line on stdin):
    "blur":int,"output":P,"id":N}             # needs no model loaded
   {"op":"seg_cancel","id":N}                 # the same as cancel
   {"op":"engine_status","id":N}              # waits for PyTorch's start-up, if any
+  {"op":"engine_status","engine":"torch","id":N}   # PyTorch's own state, whatever the settings chose
   {"op":"shutdown"}       # stops what runs; a batch result being written gets its
                           # name first (up to 5 s), then "exiting" goes out
 
@@ -1324,11 +1325,28 @@ def _apply_engine_choice(refusal):
         _torch.start()
 
 
+def _torch_status():
+    """The PyTorch engine's own state, started now if the settings chose ONNX Runtime."""
+    off = torch_birefnet.switched_off()
+    if off or not torch_birefnet.installed():
+        why = f"{off} is set" if off else "this install doesn't have PyTorch"
+        return {"state": torch_birefnet.EngineState.FAILED.value, "reason": why, "device": None}
+    _torch.start()
+    _torch.wait()
+    return _torch.status()
+
+
 def handle_engine_status(req):
     """Which engine BiRefNet runs on, once PyTorch's start-up (if any) is over.
 
-    The install scripts ask this before they keep a ROCm worker.
+    With ``"engine": "torch"``, PyTorch's own state instead, whatever the
+    settings chose. The install scripts ask that before they keep PyTorch,
+    so a saved choice of ONNX Runtime can't answer for it.
     """
+    if req.get("engine") == selection.Engine.TORCH.value:
+        out({"type": "engine_status", "engine": selection.Engine.TORCH.value, **_torch_status(),
+             "id": req.get("id")})
+        return
     status = {"state": "ready", "reason": None, "device": None}
     if _engine is selection.Engine.TORCH:
         _torch.wait()

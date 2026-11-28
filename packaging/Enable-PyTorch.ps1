@@ -98,7 +98,8 @@ function Enable-PyTorch {
         Write-Host "==> Starting the new worker's PyTorch engine"
         $probe = Test-Worker -WorkerDir $staged -AppDir $AppDir -Engine Torch -TimeoutSeconds 600
         $status = $probe.EngineStatus
-        if ($status.state -ne 'ready') {
+        # PyTorch's own answer: a saved choice of ONNX Runtime would be "ready" too.
+        if ($status.engine -ne 'torch' -or $status.state -ne 'ready') {
             throw ("PyTorch can't run BiRefNet on this GPU: $($status.reason). Update the graphics " +
                    "driver and retry; DirectML keeps running BiRefNet meanwhile.")
         }

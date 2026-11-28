@@ -730,8 +730,9 @@ function Test-Worker {
 
       -Engine Torch instead runs the worker's real PyTorch start-up (the GPU
       runtime, torchvision's compiled ops, BiRefNet's code) and asks for its
-      engine_status. It returns @{ Ready; EngineStatus }, and the caller
-      keeps a worker only when EngineStatus.state is "ready".
+      engine_status by name, so a saved choice of ONNX Runtime can't answer
+      for it. It returns @{ Ready; EngineStatus }, and the caller keeps a
+      worker only when EngineStatus.engine is "torch" and .state "ready".
 
       Throws when the worker exits or stays silent instead of answering.
     #>
@@ -783,7 +784,8 @@ function Test-Worker {
         $ready = Wait-Reply 'ready'
         $status = $null
         if ($Engine -eq 'Torch') {
-            $stdin.WriteLine('{"op":"engine_status","id":1}')
+            # By name: PyTorch's own state, whatever a saved setting chose.
+            $stdin.WriteLine('{"op":"engine_status","engine":"torch","id":1}')
             $stdin.Flush()
             $status = Wait-Reply 'engine_status'
         }

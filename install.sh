@@ -531,7 +531,8 @@ def wait(kind):
 
 try:
     wait("ready")
-    worker.stdin.write('{"op":"engine_status","id":1}\n')
+    # By name: PyTorch's own state, whatever a saved setting chose.
+    worker.stdin.write('{"op":"engine_status","engine":"torch","id":1}\n')
     worker.stdin.flush()
     status = wait("engine_status")
     worker.stdin.write('{"op":"shutdown"}\n')
@@ -541,7 +542,7 @@ finally:
     timer.cancel()
     if worker.poll() is None:
         worker.kill()
-if status.get("state") != "ready":
+if status.get("engine") != "torch" or status.get("state") != "ready":
     sys.exit(f"PyTorch can't run BiRefNet here: {status.get('reason')}")
 print(status.get("device") or "the GPU")
 PY
