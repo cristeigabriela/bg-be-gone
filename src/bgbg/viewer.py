@@ -17,6 +17,7 @@ from gi.repository import Gtk, Gdk, Gsk, Graphene, GdkPixbuf, Gio, GLib  # noqa:
 
 import formats  # noqa: E402
 import offmain  # noqa: E402
+from gesture import Press  # noqa: E402
 
 class Transform(enum.Enum):
     """What a new image does to the view's rotate/flip and zoom."""
@@ -61,7 +62,6 @@ _HANDLES = {
 }
 _HANDLE_PX = 9.0        # a handle's side on screen
 _HANDLE_GRAB_PX = 10.0  # how near a press must be to take a handle
-_CLICK_SLOP_PX = 4.0    # a press that moves less than this is a click, not a drag
 _ANT_SPEED = 24.0       # marching-ants dash travel, screen px/s
 
 
@@ -290,6 +290,7 @@ class ImageView(Gtk.Widget):
         # ---- interaction: space-to-pan, click-vs-drag ----
         self._space_down = False
         self._press_xy = None            # press position, to tell click from drag
+        self._press = Press()            # this press: a click, or once it moves, a drag
         self._grab_cursor = Gdk.Cursor.new_from_name("grabbing", None)
 
         # ---- box prompt: Click to select, and refining an object ----
@@ -1030,6 +1031,7 @@ class ImageView(Gtk.Widget):
 
     def _on_primary_pressed(self, gesture, n_press, x, y):
         self._press_xy = (x, y)
+        self._press = Press()
         self._press_handle = self._handle_at(x, y) if self._box_mode() else None
         # Double-click zoom toggle stays on press (only when not segmenting).
         if not self._seg_mode and n_press == 2:
@@ -1068,7 +1070,7 @@ class ImageView(Gtk.Widget):
                 or n_press > 1):
             return
         px, py = self._press_xy or (x, y)
-        if abs(x - px) > _CLICK_SLOP_PX or abs(y - py) > _CLICK_SLOP_PX:
+        if not self._press.is_click(x - px, y - py):
             return
         neg = bool(gesture.get_current_event_state()
                    & Gdk.ModifierType.CONTROL_MASK)
@@ -1244,6 +1246,8 @@ class ImageView(Gtk.Widget):
         self._box_from = self._box if self._box_handle else self._clamped_point(x, y)
 
     def _on_drag_update(self, gesture, ox, oy):
+        # The same Press the release asks, so a gesture is a box or a click, not both.
+        dragged = self._press.moved(ox, oy)
         if self._drag is _Drag.PAN:
             self.ox = self._ox0 + ox
             self.oy = self._oy0 + oy
@@ -1252,7 +1256,7 @@ class ImageView(Gtk.Widget):
         if self._box_from is None:
             return
         if self._box_handle is None:
-            if math.hypot(ox, oy) < _CLICK_SLOP_PX:
+            if not dragged:
                 return                   # still a click
             self._box_handle = "new"
         pt = self._clamped_point(self._drag_xy[0] + ox, self._drag_xy[1] + oy)
