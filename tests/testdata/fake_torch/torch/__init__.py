@@ -3,7 +3,9 @@
 Put on PYTHONPATH, it makes torch look installed to the worker
 (importlib.util.find_spec finds it) without the 4 GB of a real build. It
 reports no CUDA or ROCm device, so the PyTorch engine fails its start-up and
-the worker has to fall back to ONNX Runtime.
+the worker has to fall back to ONNX Runtime. With BGBG_TEST_TORCH_GPU=1 it
+reports an AMD one instead, for a test that stands in for each model's
+device check (testdata/torch_checks_worker.py).
 
 Each import appends a line to the file BGBG_TEST_TORCH_IMPORTS names, so a
 test can prove torch was never imported.
@@ -16,13 +18,24 @@ if os.environ.get("BGBG_TEST_TORCH_IMPORTS"):
     with open(os.environ["BGBG_TEST_TORCH_IMPORTS"], "a", encoding="utf-8") as _f:
         _f.write("imported\n")
 
+_GPU = bool(os.environ.get("BGBG_TEST_TORCH_GPU"))
+
 
 class version:  # noqa: N801  (torch.version is a module in the real package)
-    hip = None
+    hip = "10.2.0-stand-in" if _GPU else None
     cuda = None
 
 
 class cuda:  # noqa: N801
     @staticmethod
     def is_available():
-        return False
+        return _GPU
+
+    @staticmethod
+    def empty_cache():
+        pass
+
+
+class backends:  # noqa: N801
+    class cudnn:  # noqa: N801
+        benchmark = True

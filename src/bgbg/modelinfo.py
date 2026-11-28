@@ -5,7 +5,8 @@ and a row on Auto can say what Auto chose. The frontend reads this module,
 and segmentation.py sets Segment's Auto VRAM gates from the same SAM peaks.
 
 Download sizes are the files' real sizes: rembg's release assets, SAM 2.1's
-zips, MobileSAM's two ONNX files, and BiRefNet's PyTorch checkpoints.
+zips, MobileSAM's two ONNX files, and BiRefNet's, SAM 2.1's and MobileSAM's
+PyTorch checkpoints.
 
 VRAM is measured, never estimated, as the peak GPU memory of the worker's own
 process (Windows' "GPU Process Memory" counters, every 50 ms) through the real
@@ -57,7 +58,7 @@ class ModelInfo:
     def engine_for(self, engine: Engine) -> Engine:
         """The engine that runs this model when `engine` is asked for.
 
-        PyTorch runs BiRefNet only; every other model stays on ONNX Runtime.
+        PyTorch runs BiRefNet and SAM; every other model stays on ONNX Runtime.
         """
         return engine if engine in self.download else Engine.ORT
 
@@ -140,20 +141,33 @@ NOT_OFFERED = {
     "birefnet-dynamic": "BiRefNet for any input size, not measured",
 }
 
-# Segment's models, best first: rung -> what it is. Download is the zip
-# (SAM 2.1) or the two ONNX files (MobileSAM). All run on ONNX Runtime.
+def _sam(key, name, family, purpose, onnx, pt, vram_ort, vram_torch):
+    return ModelInfo(key, name, name, family, purpose,
+                     download={Engine.ORT: onnx, Engine.TORCH: pt},
+                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch})
+
+
+# Segment's models, best first: rung -> what it is. On ONNX Runtime the
+# download is the zip (SAM 2.1) or the two ONNX files (MobileSAM); on
+# PyTorch, Meta's or MobileSAM's checkpoint.
+#
+# PyTorch's VRAM is the peak of the app's own SamSession in fp32, on the cat
+# and dog photos: load, encode, prompts, then Segment everything with its
+# grid batched 64 points at a time, which takes 1.8 to 3.4 GB of it. With
+# less free, the grid goes in smaller batches (engines/torch_sam.py).
 SEG_MODELS = {m.key: m for m in [
-    _ort("large", "SAM 2.1 Large", "SAM 2.1 Large", Family.SAM2,
-         "most precise, slowest", 805_244_997, 3_041),
-    _ort("base_plus", "SAM 2.1 Base+", "SAM 2.1 Base+", Family.SAM2,
-         "precise, a little lighter than Large", 271_998_747, 2_591),
-    _ort("small", "SAM 2.1 Small", "SAM 2.1 Small", Family.SAM2,
-         "balanced", 142_896_844, 2_392),
-    _ort("tiny", "SAM 2.1 Tiny", "SAM 2.1 Tiny", Family.SAM2,
-         "fast, for smaller GPUs", 116_507_723, 2_347),
-    _ort("mobile", "MobileSAM", "MobileSAM", Family.MOBILESAM,
-         "fastest, fine on the CPU", 28_157_093 + 16_501_323,
-         Measured.RUNS_ON_CPU),     # its encoder computes NaN on DirectML
+    _sam("large", "SAM 2.1 Large", Family.SAM2, "most precise, slowest",
+         805_244_997, 898_083_611, 3_041, 5_184),
+    _sam("base_plus", "SAM 2.1 Base+", Family.SAM2, "precise, a little lighter than Large",
+         271_998_747, 323_606_802, 2_591, 4_601),
+    _sam("small", "SAM 2.1 Small", Family.SAM2, "balanced",
+         142_896_844, 184_416_285, 2_392, 4_632),
+    _sam("tiny", "SAM 2.1 Tiny", Family.SAM2, "fast, for smaller GPUs",
+         116_507_723, 156_008_466, 2_347, 4_354),
+    _sam("mobile", "MobileSAM", Family.MOBILESAM, "fastest, fine on the CPU",
+         28_157_093 + 16_501_323, 40_728_226,
+         Measured.RUNS_ON_CPU,      # its encoder computes NaN on DirectML
+         4_258),
 ]}
 
 

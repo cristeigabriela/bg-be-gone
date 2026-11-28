@@ -179,3 +179,17 @@ def test_a_model_that_fails_on_the_next_image_is_let_go_before_the_next_pick(sta
     assert reply["type"] == "seg_ready", reply.get("message")
     assert probe(w)["alive_at_pick"] == [0, 0], \
         "the model that failed was gone when the next one was picked"
+
+
+def test_a_pytorch_that_cant_start_leaves_sam_on_onnx_runtime_and_says_why(start, tmp_path):
+    """Automatic picks PyTorch when it's installed; the stand-in torch has no GPU."""
+    fake_torch = TESTDATA / "fake_torch"
+    env = {"PYTHONPATH": os.pathsep.join([str(fake_torch), os.environ.get("PYTHONPATH", "")]),
+           "BGBG_PROFILE": str(tmp_path / "no-profile.json")}
+    w = start(**env)
+    assert w.ready["engine"] == "torch", "Automatic prefers the PyTorch it finds"
+    assert w.loaded["engine"] == "ort", "SAM still loaded, on ONNX Runtime"
+    assert probe(w)["torch_offered"] == [False], "PyTorch wasn't offered a model it can't run"
+    log = w.log_text()
+    assert "sees no ROCm or CUDA GPU" in log and "Using ONNX Runtime" in log, \
+        "the user is told why, once"

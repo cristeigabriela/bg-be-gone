@@ -1143,6 +1143,7 @@ class Window(Adw.ApplicationWindow):
         # The engine that runs BiRefNet, from the worker's "ready": the model
         # rows show its download size and VRAM.
         self._bg_engine = selection.Engine.ORT
+        self._seg_engine = selection.Engine.ORT   # what runs SAM, as _bg_engine BiRefNet
         self._engine_used = {}         # model -> the engine its session was made on
         self.seg_busy = False
         self.seg_objects = []
@@ -1728,6 +1729,12 @@ class Window(Adw.ApplicationWindow):
         self._engine_used.clear()
         self._refresh_bg_costs()
 
+    def _set_seg_engine(self, engine):
+        """SAM runs on `engine`; the Model row's costs follow."""
+        self._seg_engine = engine
+        if getattr(self, "seg_model_row", None) is not None:
+            self._refresh_seg_subtitles()
+
     def _note_engine_used(self, model, engine):
         """A session for `model` was made on `engine`, which can differ from the
         start-up choice: PyTorch failed for it, say, and ONNX Runtime took over."""
@@ -1960,7 +1967,7 @@ class Window(Adw.ApplicationWindow):
         if info is None:
             label = self._seg_label(key)
             return label, label, ""
-        return info.short, info.name, modelinfo.entry_subtitle(info, selection.Engine.ORT)
+        return info.short, info.name, modelinfo.entry_subtitle(info, self._seg_engine)
 
     def _seg_model_name(self):
         """The model Segment uses, for the footer and the Model row."""
@@ -1990,14 +1997,15 @@ class Window(Adw.ApplicationWindow):
         if loaded is not None:
             pick = SEG_PICKS.get(loaded.get("mode"), Pick.MANUAL)
             text = modelinfo.row_subtitle(
-                pick, modelinfo.SEG_MODELS.get(loaded["rung"]), selection.Engine.ORT,
+                pick, modelinfo.SEG_MODELS.get(loaded["rung"]),
+                selection.Engine(loaded.get("engine", "ort")),
                 why=_seg_reason(loaded), name=loaded.get("model"),
                 device=Device.GPU if loaded.get("gpu") else Device.CPU)
         elif choice == SEG_AUTO:
             text = "Auto · picks by free VRAM when you segment"
         else:
             text = modelinfo.row_subtitle(Pick.MANUAL, modelinfo.SEG_MODELS.get(choice),
-                                          selection.Engine.ORT)
+                                          self._seg_engine)
         self.seg_model_row.set_subtitle(text)
 
     def _seg_detail(self):
@@ -3768,7 +3776,9 @@ class Window(Adw.ApplicationWindow):
             if self._worker_state is WorkerState.DOWN:
                 self._show_worker_up()      # whatever started it, a worker is up
             self._offer_engines(msg.get("engines") or ["ort"], msg.get("settings"))
-            self._set_bg_engine(selection.Engine(msg.get("engine", "ort")))
+            engine = selection.Engine(msg.get("engine", "ort"))
+            self._set_bg_engine(engine)
+            self._set_seg_engine(engine)
             provs = msg.get("providers") or []
             if provs:
                 # Installed is not proven: the first run says where it really ran.

@@ -157,3 +157,95 @@ def test_a_new_image_lets_go_of_the_old_model_before_the_pick():
     seen = json.loads(done.stdout.strip().splitlines()[-1])
     assert seen["old_session_held"] is False, "the old model is released before the pick"
     assert seen["replies"] == ["seg_ready"], "the new model still loads"
+
+
+class TorchLadder:
+    """PyTorch's side of a load: which rungs fail and how, and what was asked of it."""
+
+    def __init__(self, fails=None):
+        self.fails = fails or {}
+        self.tried = []
+        self.released = 0
+        self.failed = []
+
+    def backend(self, rung, progress):
+        self.tried.append(rung)
+        if rung in self.fails:
+            raise self.fails[rung]
+        return TorchBackend()
+
+    def kwargs(self):
+        return {"torch_backend": self.backend, "release": self.release,
+                "on_torch_failed": lambda rung, exc: self.failed.append((rung, str(exc)))}
+
+    def release(self):
+        self.released += 1
+
+
+class TorchBackend:
+    """A backend that loads and encodes, as engines/torch_sam.py's does on a GPU."""
+
+    def provider(self):
+        return "PyTorch"
+
+    def encode(self, image, size):
+        pass
+
+
+OOM = RuntimeError("HIP out of memory. Tried to allocate 2.00 GiB")
+
+
+def test_pytorch_runs_sam_when_it_loads(sam):
+    torch = TorchLadder()
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, probe_image=None, **torch.kwargs())
+    assert (pick.engine, pick.rung, pick.mode) == (seg.Engine.TORCH, "large", "auto"), \
+        "10 GB free clears Large's PyTorch gate (6992 MiB)"
+    assert sam.tried == [], "ONNX Runtime loads nothing"
+
+
+def test_out_of_vram_on_pytorch_steps_down_on_pytorch(sam):
+    torch = TorchLadder({"large": OOM})
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
+    assert (pick.engine, pick.rung, pick.mode) == (seg.Engine.TORCH, "base_plus", "fallback"), \
+        "a smaller model, still on PyTorch"
+    assert torch.released == 1, "Large's memory is handed back before Base+ loads"
+    assert torch.failed == [], "running out of VRAM isn't PyTorch failing"
+
+
+def test_any_other_pytorch_failure_hands_sam_to_onnx_runtime(sam):
+    torch = TorchLadder({"large": RuntimeError("HIP error: invalid device function")})
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
+    assert (pick.engine, pick.rung) == (seg.Engine.ORT, "large"), \
+        "ONNX Runtime runs the model Auto picked by its own figures"
+    assert torch.tried == ["large"], "no smaller model is tried on a PyTorch that is broken"
+    assert [rung for rung, _ in torch.failed] == ["large"], "and the user is told why"
+
+
+def test_out_of_vram_all_the_way_down_hands_sam_to_onnx_runtime(sam):
+    torch = TorchLadder({r: OOM for r in seg.LADDER})
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
+    assert pick.engine is seg.Engine.ORT, "ONNX Runtime gets its turn"
+    assert torch.tried == seg.LADDER, "every model was tried on PyTorch first"
+    assert [rung for rung, _ in torch.failed] == ["mobile"], "the last failure is the one told"
+
+
+def test_a_failed_checkpoint_download_is_an_error_on_pytorch_too(sam):
+    torch = TorchLadder({"large": urllib.error.URLError("no route to host")})
+    with pytest.raises(seg.SegDownloadError):
+        seg.auto_select_session(PROVIDERS, gpu=True, **torch.kwargs())
+    assert torch.tried == ["large"] and sam.tried == [], "nothing else stands in"
+
+
+@pytest.mark.parametrize("free_mib, engine, rung", [
+    # 6 GB free: Large on ONNX Runtime (gate about 4.3 GB)...
+    pytest.param(6000, seg.Engine.ORT, "large", id="6gb-onnx"),
+    # ...but on PyTorch, whose batched grid peaks higher, Tiny (gate 5954 MiB).
+    pytest.param(6000, seg.Engine.TORCH, "tiny", id="6gb-pytorch"),
+    # Below Tiny's PyTorch gate: MobileSAM.
+    pytest.param(5953, seg.Engine.TORCH, "mobile", id="below-tiny-pytorch"),
+    # Large's PyTorch peak (5184 MiB) plus headroom: 6992 MiB.
+    pytest.param(6992, seg.Engine.TORCH, "large", id="large-fits-pytorch"),
+    pytest.param(6991, seg.Engine.TORCH, "base_plus", id="just-short-pytorch"),
+])
+def test_auto_picks_by_the_engines_own_vram_figures(free_mib, engine, rung):
+    assert seg.rung_for_vram(free_mib, True, engine) == rung

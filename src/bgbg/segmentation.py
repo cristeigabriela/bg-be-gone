@@ -1,7 +1,9 @@
 """Segment Anything backend for bg-be-gone.
 
-Torch-free ONNX Runtime segmentation, kept deliberately in the same stack as the
-background-removal worker (onnxruntime + numpy + pillow, no torch). Provides:
+ONNX Runtime segmentation, in the same stack as the background-removal worker
+(onnxruntime + numpy + pillow). With the PyTorch engine, the same sessions run
+on PyTorch instead (engines/torch_sam.py); this module imports no torch.
+Provides:
 
 - A VRAM-aware model ladder (SAM 2.1 large/base_plus/small/tiny + MobileSAM) with
   auto-selection and step-down on OOM/failure.
@@ -60,13 +62,13 @@ _GATE_FACTOR = 1.25
 _GATE_SLACK_MIB = 512
 
 
-def _gate(rung):
-    """The free VRAM (MiB) Auto wants before it picks `rung`.
+def _gate(rung, engine=Engine.ORT):
+    """The free VRAM (MiB) Auto wants before it picks `rung` on `engine`.
 
-    The peak is modelinfo's: what the SAM 2.1 model used to segment everything
-    on a 1600x1598 photo, measured on DirectML. The pickers show the same number.
+    The peak is modelinfo's: what the model used to segment everything on a
+    photo, measured on that engine. The pickers show the same number.
     """
-    peak = modelinfo.SEG_MODELS[rung].vram_mib(Engine.ORT)
+    peak = modelinfo.SEG_MODELS[rung].vram_mib(engine)
     return round(peak * _GATE_FACTOR) + _GATE_SLACK_MIB
 
 
@@ -210,12 +212,13 @@ def save_config(**kw):
         pass
 
 
-def rung_for_vram(free_mb, gpu):
-    """Auto-select rung from free VRAM: the best one whose gate it clears."""
+def rung_for_vram(free_mb, gpu, engine=Engine.ORT):
+    """Auto-select rung from free VRAM: the best one whose gate on `engine` it clears."""
     if not gpu:
         return "mobile"
     for name in _AUTO_ORDER:
-        if free_mb >= MODELS[name]["vram_gate"]:
+        gate = MODELS[name]["vram_gate"] if engine is Engine.ORT else _gate(name, engine)
+        if free_mb >= gate:
             return name
     return "mobile"
 
@@ -1065,10 +1068,58 @@ class SamPick:
     rung: str
     mode: str                     # auto, manual or fallback
     vram_free: Optional[int]      # MiB free when Auto picked; None when not probed
+    engine: Engine = Engine.ORT   # what runs it
+
+
+def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch_failed,
+                release):
+    """SAM on PyTorch, stepping down a rung when one runs out of VRAM.
+
+    Returns a SamPick, or None once PyTorch has failed in some other way, or
+    run out of VRAM down to MobileSAM: then on_torch_failed(rung, exc) has
+    been told, and ONNX Runtime's ladder takes over.
+    """
+    if want == "auto":
+        vram = probe_vram()
+        vram_free = vram["free"] if vram else None
+        start = rung_for_vram(vram_free or 0, bool(vram), Engine.TORCH)
+        base_mode = "auto"
+    else:
+        start = want if want in LADDER else "base_plus"
+        vram_free = None
+        base_mode = "manual"
+    for name in LADDER[LADDER.index(start):]:
+        try:
+            sess = SamSession(name, MODELS[name]["family"], torch_backend(name, on_progress))
+            if probe_image is not None:
+                sess.encode(probe_image)
+            return SamPick(sess, name, base_mode if name == start else "fallback", vram_free,
+                           Engine.TORCH)
+        except SegAcquireError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if type(e).__name__ == "_Canceled":
+                raise
+            if _is_download_error(e):
+                raise SegDownloadError(name) from e
+            if on_step:
+                on_step(name, e)
+            oom = _looks_like_oom(e)
+            # TRICK: a traceback keeps every frame it passes through alive,
+            # the half-built model's included. Dropped, the model's memory can
+            # go back to the GPU before the next one loads.
+            failure = e.with_traceback(None)
+        sess = None
+        release()
+        if not oom or name == LADDER[-1]:
+            on_torch_failed(name, failure)
+            return None
+    return None
 
 
 def auto_select_session(providers, gpu, want="auto", probe_image=None,
-                        on_step=None, on_progress=None):
+                        on_step=None, on_progress=None, torch_backend=None,
+                        on_torch_failed=None, release=lambda: None):
     """Pick and load a SAM session, stepping down the ladder on failure.
 
     ``providers``    onnxruntime provider list (from the worker).
@@ -1077,6 +1128,12 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
     ``probe_image``  a PIL image used to force the first encode (where the GPU
                      actually reserves workspace and OOM/NaN surface).
     ``on_step``      called ``(rung, exc)`` each time an attempt is abandoned.
+    ``torch_backend`` ``(rung, progress)`` -> a backend on PyTorch, when the
+                     PyTorch engine runs SAM. Tried first, Auto picking by
+                     PyTorch's VRAM figures. Out of memory steps down a rung on
+                     PyTorch; any other failure goes to ``on_torch_failed(rung,
+                     exc)``, and ONNX Runtime's ladder runs as below.
+    ``release``      hands a failed PyTorch model's VRAM back (empty its cache).
 
     Auto picks from the VRAM free right now, on every load. Failure handling
     differs by cause, and lasts for this load only; nothing is remembered:
@@ -1091,6 +1148,13 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
 
     Returns a SamPick.
     """
+    if any(k in load_config() for k in _STALE_KEYS):
+        save_config(**{k: None for k in _STALE_KEYS})
+    if torch_backend is not None:
+        pick = _torch_pick(torch_backend, want, probe_image, on_step, on_progress,
+                           on_torch_failed or (lambda rung, exc: None), release)
+        if pick is not None:
+            return pick
     cpu_only = ["CPUExecutionProvider"]
     have_gpu = gpu and any(_provider_name(p) != "CPUExecutionProvider"
                            for p in providers)
@@ -1100,8 +1164,6 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
         vram_free = vram["free"] if vram else None
         start = rung_for_vram(vram_free or 0, have_gpu and bool(vram))
         base_mode = "auto"
-        if any(k in load_config() for k in _STALE_KEYS):
-            save_config(**{k: None for k in _STALE_KEYS})
     else:
         start = want if want in LADDER else "base_plus"
         base_mode = "manual"

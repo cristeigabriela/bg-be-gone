@@ -246,3 +246,57 @@ def test_a_loader_thread_that_cannot_start_leaves_onnx_runtime_in_charge(monkeyp
     engine.start()
     assert engine.wait(timeout=5) is torch_birefnet.EngineState.FAILED, "nothing waits forever"
     assert "can't start new thread" in engine.reason, "the reason reaches the user's notice"
+
+
+class Fails(enum.Enum):
+    """The model whose device check the stand-in GPU fails."""
+
+    BIREFNET = "birefnet"
+    SAM = "sam"
+
+
+@pytest.fixture
+def checks_worker(start_worker, torch_env, tmp_path):
+    """The worker on the stand-in torch with an AMD GPU, `fails` failing its check."""
+    def start(fails):
+        env = dict(torch_env, BGBG_TEST_TORCH_GPU="1", BGBG_TEST_TORCH_FAILS=fails.value)
+        command = [sys.executable, str(TESTDATA / "torch_checks_worker.py"), str(WORKER.parent)]
+        w = start_worker(env, command=command)
+        status, _ = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
+        return w, status
+    return start
+
+
+def birefnet_job(w, tmp_path):
+    """A u2netp job, which asks PyTorch first as a BiRefNet one does; its notices."""
+    reply, seen = w.ask({"op": "single", "model": "u2netp", "input": str(TESTDATA / "subject.png"),
+                         "output": str(tmp_path / "cutout.png")},
+                        until={"done_single", "error"})
+    assert reply["type"] == "done_single", reply.get("message")
+    return [r["message"] for r in seen if r.get("type") == "notice"]
+
+
+def sam_offered_pytorch(w):
+    reply, _ = w.ask({"op": "seg_load", "input": str(TESTDATA / "subject.png")},
+                     until={"seg_ready", "error"})
+    assert reply["type"] == "seg_ready", reply.get("message")
+    return w.ask({"op": "probe"}, until={"probe"})[0]["offered"] == [True]
+
+
+def test_birefnet_without_its_kernels_leaves_sam_on_pytorch(checks_worker, tmp_path):
+    """A torchvision without deform_conv2d's GPU kernels: SAM needs none of it."""
+    w, status = checks_worker(Fails.BIREFNET)
+    assert status["state"] == "ready", "PyTorch started: SAM can run on it"
+    assert list(status["failed"]) == ["birefnet"], "BiRefNet alone failed its check"
+    assert sam_offered_pytorch(w), "SAM loads on PyTorch"
+    notices = birefnet_job(w, tmp_path)
+    assert any("no birefnet kernels" in m and "ONNX Runtime" in m for m in notices), \
+        "BiRefNet runs on ONNX Runtime, and the user hears why"
+
+
+def test_sam_without_its_kernels_leaves_birefnet_on_pytorch(checks_worker):
+    w, status = checks_worker(Fails.SAM)
+    assert status["state"] == "ready", "PyTorch started: BiRefNet can run on it"
+    assert list(status["failed"]) == ["sam"], "SAM alone failed its check"
+    assert not sam_offered_pytorch(w), "SAM loads on ONNX Runtime"
+    assert "no sam kernels" in w.log_text(), "and the user hears why"
