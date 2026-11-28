@@ -18,8 +18,8 @@
   - New folders get a name no one else has (worker.new-<random>), so a build
     never collides with a folder it didn't create.
 
-  Used by install.ps1, uninstall.ps1, build-windows-worker.ps1 and the
-  release packaging.
+  Used by install.ps1, uninstall.ps1, build-windows-worker.ps1,
+  Enable-PyTorch.ps1, Setup and the release packaging.
 #>
 
 # The CPython the worker runs on. 3.12 has wheels for onnxruntime, numba,
@@ -305,7 +305,7 @@ function Remove-Inventory {
       hold them.
 
       A listed folder with an inventory of its own goes by that one first:
-      the release's runtime lists its worker, and Enable-AmdRocm.ps1 adds
+      the release's runtime lists its worker, and Enable-PyTorch.ps1 adds
       files only the worker's inventory knows.
 
     .OUTPUTS
@@ -818,22 +818,27 @@ function Write-WorkerRecord {
       Write profile.json and versions.json into a worker folder.
 
     .DESCRIPTION
-      profile.json tells the worker which engine runs BiRefNet. It sits in the
-      interpreter's sys.prefix: {"engine": "ort"|"torch", "variant": ...,
-      "gfx": ...}, gfx only for torch on AMD. No file means ort.
+      profile.json records which engines this worker has installed, not a
+      preference; engines/selection.py decides from it. It sits in the
+      interpreter's sys.prefix:
+
+        {"engines": ["torch", "ort"], "variant": "directml",
+         "torch": {"vendor": "amd", "gfx": "gfx1031"}}
+
+      "torch" is there only with PyTorch: {"vendor": "nvidia", "cuda": "13.2"}
+      on NVIDIA. Workers from before this shape wrote {"engine": "ort"|"torch",
+      "variant": ..., "gfx": ...}; selection.py still reads that one.
 
       versions.json records what this worker was built from, so a bug report
       or a release asset says which onnxruntime, torch and Python it ran.
     #>
     param(
         [Parameter(Mandatory)][string]$WorkerDir,
-        [Parameter(Mandatory)][ValidateSet('ort', 'torch')][string]$Engine,
         [Parameter(Mandatory)][string]$Variant,
-        [string]$GfxArch
+        # What Get-PyTorchBuild found, once PyTorch is installed; none for ONNX Runtime alone.
+        [pscustomobject]$Torch
     )
-    $engineProfile = [ordered]@{ engine = $Engine; variant = $Variant }
-    if ($GfxArch) { $engineProfile.gfx = $GfxArch }
-    Write-Utf8File (Join-Path $WorkerDir 'profile.json') ($engineProfile | ConvertTo-Json)
+    Write-Utf8File (Join-Path $WorkerDir 'profile.json') (ConvertTo-WorkerProfile -Variant $Variant -Torch $Torch)
 
     # importlib.metadata reads the installed dist-infos, so this is what is
     # there, not what a lock asked for. Single quotes only: PowerShell 5.1

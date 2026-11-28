@@ -60,7 +60,7 @@ try {
     if (-not (Test-Path -LiteralPath $msvcp)) { throw "$msvcp is missing; install the VC++ 2015-2022 redistributable" }
     Copy-Item -LiteralPath $msvcp $staged -ErrorAction Stop
 
-    Write-WorkerRecord -WorkerDir $staged -Engine ort -Variant $Variant
+    Write-WorkerRecord -WorkerDir $staged -Variant $Variant
 
     Write-Host "==> Starting the new worker once"
     $ready = Test-Worker -WorkerDir $staged -AppDir $AppDir

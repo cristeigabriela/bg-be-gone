@@ -20,12 +20,20 @@
 
 .PARAMETER Variant
   Worker ML stack: directml (default; any DirectX 12 GPU, with the CPU to
-  fall back on), rocm (directml plus AMD's PyTorch for BiRefNet, on an RX
-  6700/6750 XT; about 4 GB more), cpu, cuda (NVIDIA before the RTX 50
-  series), or seg (Segment Anything only).
+  fall back on), cpu, cuda (NVIDIA before the RTX 50 series), or seg
+  (Segment Anything only). rocm, the name earlier versions gave directml with
+  AMD's PyTorch, means directml.
+
+  On directml, PyTorch for the GPU goes on top when bg-be-gone has a build
+  for it: TheRock's ROCm wheels on an AMD Radeon RX 5000 to 9000, PyTorch's
+  CUDA ones on an NVIDIA RTX 20 or newer. BiRefNet then runs on PyTorch, and
+  DirectML stays underneath as the fallback.
+
+.PARAMETER NoPyTorch
+  Don't add PyTorch; BiRefNet runs on DirectML.
 
 .PARAMETER GfxArch
-  rocm only: the AMD GPU's gfx target (e.g. gfx1031), instead of detecting it.
+  The AMD GPU's gfx target (e.g. gfx1031), instead of detecting the GPU.
 
 .PARAMETER SegmentOnly
   Shortcut for -Variant seg.
@@ -58,6 +66,7 @@
 param(
     [ValidateSet('directml', 'rocm', 'cpu', 'cuda', 'seg')]
     [string]$Variant = 'directml',
+    [switch]$NoPyTorch,
     [ValidatePattern('^gfx[0-9a-f]+$')]
     [string]$GfxArch,
     [switch]$SegmentOnly,
@@ -76,6 +85,9 @@ param(
 # checked; the few steps allowed to fail say so where they are.
 $ErrorActionPreference = 'Stop'
 if ($SegmentOnly) { $Variant = 'seg' }
+# rocm is what earlier versions called directml with AMD's PyTorch on top;
+# directml adds PyTorch for every GPU it has a build for.
+if ($Variant -eq 'rocm') { $Variant = 'directml' }
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Packaging = Join-Path $Root 'packaging'
@@ -99,6 +111,25 @@ try {
 }
 
 function Msg  { param($m) Write-Host "==> $m" -ForegroundColor Cyan }
+
+# --- Which PyTorch, said before anything downloads ------------------------------
+# Every run builds a new worker, so PyTorch goes in on every run that wants it.
+$torchBuild = $null
+if ($Variant -eq 'directml' -and -not $NoPyTorch) {
+    try {
+        $torchBuild = Find-PyTorchBuild -LockDir (Join-Path $Packaging 'locks') -GfxArch $GfxArch
+    } catch {
+        # Tolerated: without PyTorch the install is the DirectML one, which runs anyway.
+        Write-Warning "Couldn't tell which GPU this is, so PyTorch is left out: $_"
+    }
+    if ($torchBuild -and $torchBuild.Status -eq 'Supported') {
+        Msg ("PyTorch for $($torchBuild.Name) goes on top of DirectML: $(Format-DownloadSize $torchBuild.DownloadBytes) " +
+             "from $(([Uri]$torchBuild.IndexUrl).Host). -NoPyTorch skips it.")
+    } elseif ($torchBuild) {
+        Msg "No PyTorch for $(if ($torchBuild.Name) { $torchBuild.Name } else { 'this PC' }): $($torchBuild.Reason). BiRefNet runs on DirectML."
+        $torchBuild = $null
+    }
+}
 
 # --- 0. What this install may write ---------------------------------------------
 $previous = $null
@@ -207,20 +238,20 @@ $GtkRoot = Join-Path $Msys2Root 'ucrt64'
 Add-Owned 'worker'
 Save-Manifest $gtk
 # A failed build throws here, and the previous worker (if any) stays in place.
-# rocm is the directml worker with AMD's PyTorch on top.
-$workerVariant = if ($Variant -eq 'rocm') { 'directml' } else { $Variant }
-& (Join-Path $Packaging 'build-windows-worker.ps1') -Variant $workerVariant -Dest $WorkerDir
-if ($Variant -eq 'rocm') {
-    $rocmArgs = @{ WorkerDir = $WorkerDir }
-    if ($GfxArch) { $rocmArgs.GfxArch = $GfxArch }
+& (Join-Path $Packaging 'build-windows-worker.ps1') -Variant $Variant -Dest $WorkerDir
+$withTorch = $false
+if ($torchBuild) {
+    $torchArgs = @{ WorkerDir = $WorkerDir }
+    if ($GfxArch) { $torchArgs.GfxArch = $GfxArch }
     try {
-        & (Join-Path $Packaging 'Enable-AmdRocm.ps1') @rocmArgs
+        & (Join-Path $Packaging 'Enable-PyTorch.ps1') @torchArgs
+        $withTorch = $true
     } catch {
-        Write-Warning "ROCm could not be enabled: $_"
-        Write-Warning "The directml worker is installed and uses the GPU through DirectML."
-        $Variant = 'directml'
+        Write-Warning "PyTorch could not be added: $_"
+        Write-Warning "The directml worker is installed and runs BiRefNet through DirectML."
     }
 }
+$installed = if ($withTorch) { "$Variant, with PyTorch" } else { $Variant }
 
 # --- 3. Icon and shortcut -------------------------------------------------------
 # The app icon goes in a hicolor theme dir, as install.sh does on Linux; the
@@ -261,9 +292,9 @@ if ($legacy) {
 }
 Save-Manifest $gtk
 if ($lnkPath) {
-    Msg "Installed ($Variant). Launch $ShortcutName from the Start Menu."
+    Msg "Installed ($installed). Launch $ShortcutName from the Start Menu."
 } else {
-    Msg "Installed ($Variant). Start it with: `"$($launch.Program)`" $(ConvertTo-CommandLine $launch.Arguments)"
+    Msg "Installed ($installed). Start it with: `"$($launch.Program)`" $(ConvertTo-CommandLine $launch.Arguments)"
 }
 
 # --- 4. Default model (optional) ------------------------------------------------
@@ -276,7 +307,7 @@ if ($Variant -eq 'seg') {
 } else {
     Msg "Downloading the default model, BiRefNet General (about 1 GB). Ctrl+C skips it; the app fetches it on first use."
     # The PyTorch engine loads BiRefNet's own checkpoint, not rembg's ONNX file.
-    $fetch = if ($Variant -eq 'rocm') {
+    $fetch = if ($withTorch) {
         @((Join-Path $AppDir 'prefetch.py'), 'torch', 'birefnet-general', (Join-Path $ModelData 'models\birefnet'))
     } else {
         @((Join-Path $AppDir 'prefetch.py'), 'onnx', 'birefnet-general', (Join-Path $ModelData 'u2net'))

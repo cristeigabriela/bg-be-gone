@@ -10,7 +10,7 @@
     Python, onnxruntime and torch versions inside, so every artifact says
     what it was built from;
   - the launch module the shortcuts run (-m bg_be_gone_launch);
-  - tools\: the scripts Setup runs, and on directml the ROCm add-on;
+  - tools\: the scripts Setup runs, and on directml the PyTorch add-on;
   - bytecode for the app from the worker's Python too;
   - last, its inventory, so Setup and uninstall know every file it holds.
 
@@ -87,12 +87,14 @@ if (Test-Path -LiteralPath $tools) { Remove-Item -LiteralPath $tools -Recurse -F
 New-Item -ItemType Directory -Force $tools -ErrorAction Stop | Out-Null
 Copy-Item -LiteralPath (Join-Path $Here 'setup-runtime.ps1'), (Join-Path $Here 'BgBeGone.Windows.psm1'),
     (Join-Path $Here 'ShellLink.cs') -Destination $tools -ErrorAction Stop
-# The directml build carries the script and the pinned lists that turn it into
-# a ROCm build on the user's PC, so no 4 GB variant has to ship.
+# The directml build carries the script and the pinned lists that add PyTorch
+# for the user's GPU on their PC, so no multi-GB variant has to ship.
 if ($Variant -eq 'directml') {
     New-Item -ItemType Directory -Force (Join-Path $tools 'locks') -ErrorAction Stop | Out-Null
-    Copy-Item -LiteralPath (Join-Path $Here 'Enable-AmdRocm.ps1') -Destination $tools -ErrorAction Stop
-    Copy-Item -Path (Join-Path $Here 'locks\windows-rocm-*.txt') -Destination (Join-Path $tools 'locks') -ErrorAction Stop
+    Copy-Item -LiteralPath (Join-Path $Here 'Enable-PyTorch.ps1'), (Join-Path $Here 'DxgiAdapters.cs') -Destination $tools -ErrorAction Stop
+    Copy-Item -Path (Join-Path $Here 'locks\windows-torch-*.txt') -Destination (Join-Path $tools 'locks') -ErrorAction Stop
+    # Setup runs it before it installs anything, to offer PyTorch.
+    Copy-Item -LiteralPath (Join-Path $Here 'Find-PyTorchGpu.ps1') -Destination $tools -ErrorAction Stop
 }
 
 $Ico = Join-Path $Bundle 'bg-be-gone.ico'

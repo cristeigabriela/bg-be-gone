@@ -68,11 +68,22 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "model"; Description: "Download the default background-removal model now (BiRefNet General, about 1 GB). Otherwise the app downloads it on first use."; GroupDescription: "Models:"
 #endif
 #if Variant == "directml"
-; Ticked by code below when an RX 6700/6750 XT (gfx1031) is present.
-Name: "rocm"; Description: "Run BiRefNet on PyTorch with AMD ROCm (RX 6700/6750 XT only; downloads about 4 GB)"; GroupDescription: "AMD GPU:"; Flags: unchecked
+; Shown, and ticked, when bg-be-gone has a PyTorch build for this PC's GPU
+; (tools\Find-PyTorchGpu.ps1). Setup always installs a new worker, so PyTorch
+; goes into it on every install and upgrade that keeps this ticked.
+Name: "pytorch"; Description: "{code:PyTorchTaskText}"; GroupDescription: "GPU:"; Check: PyTorchOffered
 #endif
 
 [Files]
+#if Variant == "directml"
+; The GPU check, run from {tmp} before anything is installed (InitializeSetup).
+; First, so with solid compression Setup reaches them without unpacking the
+; whole release.
+Source: "{#Bundle}\tools\Find-PyTorchGpu.ps1"; DestDir: "{tmp}\gpu"; Flags: dontcopy
+Source: "{#Bundle}\tools\BgBeGone.Windows.psm1"; DestDir: "{tmp}\gpu"; Flags: dontcopy
+Source: "{#Bundle}\tools\DxgiAdapters.cs"; DestDir: "{tmp}\gpu"; Flags: dontcopy
+Source: "{#Bundle}\tools\locks\windows-torch-*.txt"; DestDir: "{tmp}\gpu\locks"; Flags: dontcopy
+#endif
 ; Into a new folder of this run's own; CurStepChanged swaps it in. Setup's
 ; own uninstall leaves these alone: the files move, and setup-runtime.ps1
 ; removes the runtime by its inventory.
@@ -104,11 +115,12 @@ Root: HKCU; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string;
 
 [Run]
 #if Variant == "directml"
-; In a visible console, so the 4 GB download shows its progress. On any
-; failure the directml worker stays as it was.
-Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\Enable-AmdRocm.ps1"" -WaitOnExit"; WorkingDir: "{app}"; StatusMsg: "Enabling AMD ROCm (downloading PyTorch, about 4 GB)..."; Tasks: rocm; Check: RuntimeInstalled; Flags: waituntilterminated
-; The PyTorch engine loads BiRefNet's original checkpoint, not rembg's ONNX file.
-Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" torch birefnet-general ""{localappdata}\bg-be-gone\models\birefnet"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: rocm and model; Check: RuntimeInstalled; Flags: waituntilterminated runhidden
+; In a visible console, so the download shows its progress. On any failure
+; the directml worker stays as it was, and DirectML runs BiRefNet.
+Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1"" -WaitOnExit"; WorkingDir: "{app}"; StatusMsg: "Installing PyTorch for {code:GpuName} (downloading {code:PyTorchSize})..."; Tasks: pytorch; Check: RuntimeInstalled; Flags: waituntilterminated
+; The PyTorch engine loads BiRefNet's original checkpoint, not rembg's ONNX
+; file; only once PyTorch went in, else the app needs the ONNX one.
+Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" torch birefnet-general ""{localappdata}\bg-be-gone\models\birefnet"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: pytorch and model; Check: RuntimeInstalled and WorkerHasPyTorch; Flags: waituntilterminated runhidden
 #endif
 Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; Description: "Launch bg-be-gone"; Check: RuntimeInstalled; Flags: postinstall nowait skipifsilent
 
@@ -124,6 +136,8 @@ const
   ModelMd5 = '7a35a0141cbbc80de11d9c9a28f52697';
   ModelFile = 'birefnet-general.onnx';
   InventoryName = 'bg-be-gone-files.txt';
+  // A GB as the prompts count it (2^30 bytes), as PowerShell's 1GB does.
+  BytesPerGB = 1073741824.0;
   NotOurFolder = 'This folder is not empty and holds no bg-be-gone install. ' +
                  'Choose a new or empty folder, or the one bg-be-gone is installed in.';
 
@@ -134,9 +148,11 @@ type
 var
   DownloadPage: TDownloadWizardPage;
   ModelDownloaded: Boolean;
-  RocmPreset: Boolean;
   Staging: String;
   RuntimeState: TRuntimeState;
+  // What tools\Find-PyTorchGpu.ps1 found (CheckGpu).
+  GpuSupported: Boolean;
+  GpuNameText, GpuBytes, GpuReason: String;
 
 function IsEmptyDir(const Dir: String): Boolean;
 var
@@ -180,31 +196,88 @@ begin
   Result := RuntimeState = rsInstalled;
 end;
 
-// The RX 6700/6750 XT (Navi 22, gfx1031): the one card with a tested ROCm lock.
-function HasGfx1031: Boolean;
+#if Variant == "directml"
+// Which PyTorch build, if any, this PC's GPU runs: tools\Find-PyTorchGpu.ps1,
+// the same check install.ps1 and Enable-PyTorch.ps1 make, run from {tmp}.
+// Any failure leaves PyTorch unoffered; DirectML runs BiRefNet anyway.
+procedure CheckGpu;
 var
-  Locator, Service, Items, Item: Variant;
-  I: Integer;
-  Id: String;
+  OutFile, Params, Key, Value: String;
+  Lines: TArrayOfString;
+  I, Code, Eq: Integer;
 begin
-  Result := False;
+  GpuSupported := False;
   try
-    Locator := CreateOleObject('WbemScripting.SWbemLocator');
-    Service := Locator.ConnectServer('.', 'root\cimv2');
-    Items := Service.ExecQuery('SELECT PNPDeviceID FROM Win32_VideoController');
-    for I := 0 to Items.Count - 1 do begin
-      Item := Items.ItemIndex(I);
-      if VarIsNull(Item.PNPDeviceID) then
-        Continue;
-      Id := Item.PNPDeviceID;
-      Id := Uppercase(Id);
-      if (Pos('VEN_1002&DEV_73DF', Id) > 0) or (Pos('VEN_1002&DEV_73C3', Id) > 0) then
-        Result := True;
-    end;
+    ExtractTemporaryFiles('{tmp}\gpu\*');
+    ExtractTemporaryFiles('{tmp}\gpu\locks\*');
   except
-    Log('GPU query failed: ' + GetExceptionMessage);
+    Log('GPU check not run: ' + GetExceptionMessage);
+    Exit;
   end;
+  OutFile := ExpandConstant('{tmp}\gpu\result.txt');
+  Params := '{#PsArgs} "' + ExpandConstant('{tmp}\gpu\Find-PyTorchGpu.ps1') + '" -OutFile "' + OutFile + '"';
+  if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{tmp}'), SW_HIDE,
+              ewWaitUntilTerminated, Code) or not LoadStringsFromFile(OutFile, Lines) then begin
+    Log('GPU check failed to run');
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(Lines) - 1 do begin
+    Eq := Pos('=', Lines[I]);
+    if Eq = 0 then
+      Continue;
+    Key := Copy(Lines[I], 1, Eq - 1);
+    Value := Copy(Lines[I], Eq + 1, Length(Lines[I]));
+    if Key = 'status' then
+      GpuSupported := Value = 'Supported'
+    else if Key = 'name' then
+      GpuNameText := Value
+    else if Key = 'bytes' then
+      GpuBytes := Value
+    else if Key = 'reason' then
+      GpuReason := Value;
+  end;
+  if GpuSupported then
+    Log('GPU check: PyTorch offered for ' + GpuNameText + ', ' + GpuBytes + ' bytes')
+  else
+    Log('GPU check: no PyTorch for ' + GpuNameText + ': ' + GpuReason);
 end;
+
+function PyTorchOffered: Boolean;
+begin
+  Result := GpuSupported;
+end;
+
+function GpuName(Param: String): String;
+begin
+  Result := GpuNameText;
+end;
+
+function PyTorchSize(Param: String): String;
+var
+  Bytes: Int64;
+begin
+  Bytes := StrToInt64Def(GpuBytes, 0);
+  if Bytes <= 0 then
+    Result := 'a few GB'
+  else
+    Result := Format('about %.1f GB', [Bytes / BytesPerGB]);
+end;
+
+function PyTorchTaskText(Param: String): String;
+begin
+  Result := 'Install PyTorch for ' + GpuNameText + ' (' + PyTorchSize('') + ' download, recommended). ' +
+            'BiRefNet runs faster on it; DirectML stays as the fallback.';
+end;
+
+// Enable-PyTorch.ps1 lists torch in the worker's profile only once it runs.
+function WorkerHasPyTorch: Boolean;
+var
+  Profile: AnsiString;
+begin
+  Result := LoadStringFromFile(ExpandConstant('{app}\runtime\worker\profile.json'), Profile) and
+            (Pos('"torch"', Profile) > 0);
+end;
+#endif
 
 function ModelTarget: String;
 begin
@@ -218,7 +291,16 @@ begin
   Result := WizardIsTaskSelected('model');
 #endif
 #if Variant == "directml"
-  Result := Result and not WizardIsTaskSelected('rocm');
+  Result := Result and not WizardIsTaskSelected('pytorch');
+#endif
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := True;
+#if Variant == "directml"
+  // Before the wizard: the tasks page needs the answer, and a silent install too.
+  CheckGpu;
 #endif
 end;
 
@@ -228,16 +310,15 @@ begin
     'BiRefNet General, about 1 GB. Abort skips it; bg-be-gone then downloads it on first use.', nil);
 end;
 
+// Setup's log says what the tasks page showed, for a bug report.
 procedure CurPageChanged(CurPageID: Integer);
+var
+  I: Integer;
 begin
-#if Variant == "directml"
-  // Once, so a user who unticks it and goes back keeps their choice.
-  if (CurPageID = wpSelectTasks) and not RocmPreset then begin
-    RocmPreset := True;
-    if HasGfx1031 then
-      WizardSelectTasks('rocm');
-  end;
-#endif
+  if CurPageID = wpSelectTasks then
+    for I := 0 to WizardForm.TasksList.Items.Count - 1 do
+      Log('Task shown: ' + WizardForm.TasksList.ItemCaption[I] + ' [ticked: ' +
+          IntToStr(Ord(WizardForm.TasksList.Checked[I])) + ']');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -322,6 +403,10 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+#if Variant == "directml"
+  if CurStep = ssInstall then
+    Log('PyTorch task selected: ' + IntToStr(Ord(WizardIsTaskSelected('pytorch'))));
+#endif
   if CurStep <> ssPostInstall then
     Exit;
   SwitchRuntime;
