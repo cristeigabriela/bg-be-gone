@@ -49,6 +49,17 @@ while IFS='|' read -r what vendor arch smi status lock cuda reason; do
 # Without the CRs a checkout made on Windows ends its lines with.
 done < <(tr -d '\r' <"$HERE/testdata/torch-linux-gpus.txt")
 
+# --- Which AMD GPU, of the ones amdkfd lists ----------------------------------
+KFD="$HERE/testdata/kfd"
+check "an RX 6750 XT alone: GPUs" "$(amd_gpu_agents "$KFD/rx6750/nodes")" "0 gfx1031"
+check "an APU and an RX 6750 XT: GPUs, CPU node left out" \
+  "$(amd_gpu_agents "$KFD/apu-and-rx6750/nodes" | tr '\n' ',')" "0 gfx1036,1 gfx1031,"
+check "an APU and an RX 6750 XT: the one with a build" \
+  "$(pick_amd_agent "$(amd_gpu_agents "$KFD/apu-and-rx6750/nodes")" "$LOCKS")" "1 gfx1031"
+check "an APU alone: the first GPU, to say why there's no build" \
+  "$(pick_amd_agent "$(amd_gpu_agents "$KFD/apu-only/nodes")" "$LOCKS")" "0 gfx1036"
+check "no amdkfd: no GPUs" "$(amd_gpu_agents "$scratch/no-such-nodes")" ""
+
 # --- What a supported build carries ------------------------------------------
 pick_torch_build amd gfx1031 "$LOCKS"
 check "gfx1031: index" "$TORCH_INDEX" https://stable.repo.amd.com/rocm/whl-next/

@@ -43,6 +43,41 @@ nvidia_gpu_info() {
   printf '%s\n' "$line" | awk -F', *' 'NF == 3 && $2 ~ /^[0-9]+\.[0-9]+$/ { print $1 "|" $2 "|" $3; ok = 1 } END { exit !ok }'
 }
 
+# Where amdkfd lists its nodes: CPUs and GPUs, one folder each.
+KFD_NODES=/sys/class/kfd/kfd/topology/nodes
+
+# The AMD GPUs amdkfd lists in $1 (default $KFD_NODES), one per line as
+# "<index> <gfx target>", in node order. The index counts GPU nodes only,
+# which is how ROCm's runtime numbers them for ROCR_VISIBLE_DEVICES. The
+# target is packed as major*10000 + minor*100 + step, minor and step being
+# nibbles in the name: 100301 is gfx1031 (as install.sh's amd_gfx_archs).
+amd_gpu_agents() {
+  local nodes="${1:-$KFD_NODES}" node v i=0
+  [ -d "$nodes" ] || return 0
+  while IFS= read -r node; do
+    v="$(tr -d '\r' <"$nodes/$node/properties" 2>/dev/null | awk '$1 == "gfx_target_version" { print $2; exit }' || true)"
+    # A CPU node reports 0.
+    case "${v:-}" in ''|0|*[!0-9]*) continue ;; esac
+    printf '%d gfx%d%x%x\n' "$i" $((v / 10000)) $((v / 100 % 100)) $((v % 100))
+    i=$((i + 1))
+  done < <(find "$nodes" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -n)
+}
+
+# Of the GPUs amd_gpu_agents listed in $1, the one PyTorch runs on: the first
+# with a lock in $2. Only discrete Radeons have locks, so on a PC with an APU
+# and a Radeon this is the Radeon. Without one, the first GPU, whose target
+# then says why there is no build. Prints "<index> <gfx target>".
+pick_amd_agent() {
+  local agents="$1" locks="$2" idx arch
+  while read -r idx arch; do
+    if [ -n "$arch" ] && [ -f "$locks/linux-torch-rocm-$arch.txt" ]; then
+      echo "$idx $arch"
+      return 0
+    fi
+  done <<<"$agents"
+  head -n 1 <<<"$agents"
+}
+
 # True when version $1 (major.minor) is at least $2.
 version_at_least() {
   awk -v a="$1" -v b="$2" 'BEGIN { split(a, x, "."); split(b, y, ".");

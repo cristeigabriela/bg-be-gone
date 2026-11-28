@@ -264,9 +264,7 @@ rocm_packages_hint() {
 # Decide how the worker should talk to the AMD GPU and record it in gpu.env,
 # which worker.py sources before it imports onnxruntime.
 configure_rocm() {
-  local archs arch out
-  archs="$(amd_gfx_archs)"
-  arch="$(echo "$archs" | head -n1)"
+  local arch="$AMD_ARCH" out
 
   if [ -z "$arch" ]; then
     warn "AMD GPU detected but the kernel exposes no compute agent."
@@ -274,8 +272,8 @@ configure_rocm() {
     rm -f "$GPU_ENV"; return
   fi
   msg "AMD compute agent: $arch"
-  [ "$(echo "$archs" | wc -l)" -gt 1 ] && \
-    warn "Multiple agents ($(echo "$archs" | tr '\n' ' ')); tuning for $arch."
+  [ "$(echo "$AMD_AGENTS" | wc -l)" -gt 1 ] && \
+    warn "Multiple agents ($(echo "$AMD_AGENTS" | cut -d' ' -f2 | tr '\n' ' ')); using $arch, agent $AMD_AGENT."
 
   if [ ! -w /dev/kfd ]; then
     warn "No write access to /dev/kfd — ROCm needs it. Add yourself to the"
@@ -328,6 +326,33 @@ configure_rocm() {
 # ---------------------------------------------------------------------------
 
 VENDOR="$(detect_vendor)"
+
+# On AMD, the one GPU both engines run on (torch-linux.sh, pick_amd_agent):
+# its index among the GPUs amdkfd lists, and its gfx target.
+AMD_AGENTS="" AMD_AGENT="" AMD_ARCH=""
+if [ "$VENDOR" = amd ]; then
+  AMD_AGENTS="$(amd_gpu_agents)"
+  read -r AMD_AGENT AMD_ARCH <<<"$(pick_amd_agent "$AMD_AGENTS" "$ROOT/packaging/locks")" || true
+  # With two GPUs (an APU and a Radeon, say), every probe below and the
+  # worker (bind_amd_gpu) see only that one, so what passed is what runs.
+  if [ -n "$AMD_AGENT" ] && [ "$(echo "$AMD_AGENTS" | wc -l)" -gt 1 ]; then
+    export ROCR_VISIBLE_DEVICES="$AMD_AGENT"
+  fi
+fi
+
+# Record the GPU binding in gpu.env, which the worker reads at start-up.
+# After configure_rocm, which rewrites or removes the file.
+bind_amd_gpu() {
+  [ -n "${ROCR_VISIBLE_DEVICES:-}" ] || return 0
+  mkdir -p "$DATA"
+  if [ ! -f "$GPU_ENV" ]; then
+    echo "# Written by bg-be-gone install.sh; sourced by the worker at startup." > "$GPU_ENV"
+  fi
+  {
+    echo "# The one GPU bg-be-gone runs on: $AMD_ARCH, GPU $AMD_AGENT in amdkfd's order."
+    echo "ROCR_VISIBLE_DEVICES=$ROCR_VISIBLE_DEVICES"
+  } >> "$GPU_ENV"
+}
 
 have_module() {
   # Look up the package without importing it (importing onnxruntime needs the
@@ -531,7 +556,7 @@ install_pytorch() {
   # failed test before it, which would stop the install here.
   [ "$SEGMENT_ONLY" = 1 ] && return 0
   case "$VENDOR" in amd|nvidia) ;; *) return 0 ;; esac
-  pick_torch_build "$VENDOR" "$(amd_gfx_archs | head -n 1)" "$ROOT/packaging/locks"
+  pick_torch_build "$VENDOR" "$AMD_ARCH" "$ROOT/packaging/locks"
   if [ "$TORCH_STATUS" != supported ]; then
     msg "No PyTorch for $TORCH_GPU: $TORCH_REASON. BiRefNet runs on ONNX Runtime."
     return
@@ -584,7 +609,7 @@ check_frontend
 make_venv
 # Runs on every install, not just a fresh venv: a driver, ROCm or wheel upgrade
 # can change which arch actually works.
-if [ "$VENDOR" = amd ]; then configure_rocm; else rm -f "$GPU_ENV"; fi
+if [ "$VENDOR" = amd ]; then configure_rocm; bind_amd_gpu; else rm -f "$GPU_ENV"; fi
 install_pytorch
 # A segmentation-only build has no rembg, and no model of its to fetch.
 U2NET_DIR=""
