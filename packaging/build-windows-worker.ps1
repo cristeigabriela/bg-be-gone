@@ -17,7 +17,7 @@
   cpu      - rembg + CPU onnxruntime (+ numba/llvmlite for alpha matting)
   directml - rembg + onnxruntime-directml (any DirectX 12 GPU)
   cuda     - rembg + onnxruntime-gpu + NVIDIA's CUDA 12 runtime wheels
-  seg      - Segment Anything only (onnxruntime + numpy + pillow, no rembg)
+  seg      - Segment Anything only (onnxruntime + numpy + pillow + pymatting, no rembg)
 
 .PARAMETER Dest
   The worker folder to create or replace. An existing one must carry the

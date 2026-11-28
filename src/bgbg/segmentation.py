@@ -8,6 +8,7 @@ background-removal worker (onnxruntime + numpy + pillow, no torch). Provides:
 - ``SamSession`` — encode-once, then interactive decoding from points, a box
   and a starting mask, or a numpy "segment everything" automatic mask
   generator (grid sampling + NMS). Its encoder can be let go between images.
+- Alpha matting of a mask's edge, in a band SAM's mask holds it to.
 - Weight download-on-demand into ``~/.cache/bg-be-gone/models``. The model is
   picked anew on every load; nothing about it is remembered.
 
@@ -367,6 +368,125 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
             if len(kept) >= max_objects:
                 break
     return kept
+
+
+# ---------------------------------------------------------------------------
+# Alpha matting near SAM's edge
+# ---------------------------------------------------------------------------
+# SAM's masks are hard, so hair, fur and soft edges come out cut flat. Closed-
+# form matting (pymatting's, after Levin et al.) solves the alpha again in a
+# thin band around SAM's edge, from the picture's own colours. It works for
+# any object, not just the photo's subject.
+#
+# The crop it solves: the object's box grown by this share of its longer
+# side, and by at least _MATTE_MARGIN_MIN px.
+MATTE_MARGIN = 0.05
+_MATTE_MARGIN_MIN = 16
+# The band left for the matting to decide, inward and outward of SAM's edge:
+# this share of the object's longer side, at least _MATTE_BAND_MIN px. Deeper
+# in stays kept and further out stays cut, so it can't add far-away pixels.
+MATTE_BAND = 0.015
+_MATTE_BAND_MIN = 2
+# The crop is solved at most this many px across, then scaled back. A 4K
+# photo's cat, solved at 854x1024, took 1.3 s on the CPU; at 768 px, 0.5 s.
+MATTE_SIDE = 1024
+
+
+class MattingMissingError(SegError, ImportError):
+    """pymatting isn't installed, so the alpha matting can't run."""
+
+    def __init__(self):
+        super().__init__("alpha matting needs pymatting, which isn't installed")
+        self.user_message = ("Alpha matting needs pymatting, which this install doesn't "
+                             "have. Run the installer again to add it.")
+
+
+def matte_crop(bbox, size):
+    """The crop around an object's (x, y, w, h) box, inside the image: (x0, y0, x1, y1)."""
+    x, y, w, h = bbox
+    W, H = size
+    pad = max(_MATTE_MARGIN_MIN, round(MATTE_MARGIN * max(w, h)))
+    return max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad)
+
+
+def _window_count(mask, r):
+    """How many pixels of each (2r+1)-square window around a pixel are set.
+
+    Past the edges the mask is taken to go on as it is, so an object cut by
+    the crop's (the image's) edge isn't eaten into there.
+    """
+    # An integral image: one more leading row and column, zeroed, so each
+    # window's sum is four lookups.
+    padded = np.pad(mask.astype(np.int32), ((r + 1, r), (r + 1, r)), mode="edge")
+    padded[0, :] = 0
+    padded[:, 0] = 0
+    s = padded.cumsum(0).cumsum(1)
+    k = 2 * r + 1
+    return s[k:, k:] - s[:-k, k:] - s[k:, :-k] + s[:-k, :-k]
+
+
+def trimap_of(mask, band):
+    """A matting trimap from a hard mask: 1 kept, 0 cut, 0.5 for the matting to decide.
+
+    The undecided band runs `band` px inward and outward of the mask's edge.
+    """
+    count = _window_count(mask, band)
+    trimap = np.full(mask.shape, 0.5)
+    trimap[count == (2 * band + 1) ** 2] = 1.0     # the mask, shrunk by the band
+    trimap[count == 0] = 0.0                       # outside the mask, grown by the band
+    return trimap
+
+
+def _closed_form(image, trimap):
+    try:
+        from pymatting import estimate_alpha_cf
+    except ImportError as e:
+        raise MattingMissingError() from e
+    return estimate_alpha_cf(image, trimap)
+
+
+def refine_matte(image, alpha, solve=_closed_form):
+    """An object's mask with its edge solved again by alpha matting.
+
+    Args:
+        image: the PIL picture.
+        alpha: uint8 HxW, the object's mask as SAM found it (soft is fine).
+        solve: (image float HxWx3 in 0-1, trimap) -> alpha; closed-form
+            matting by default.
+
+    Returns:
+        uint8 HxW alpha; only the band around SAM's edge differs from SAM's.
+    """
+    sam = np.asarray(alpha) >= 128
+    layer = Layer.of(sam)
+    out = np.zeros(sam.shape, np.uint8)
+    if layer.area == 0:
+        return out
+    x0, y0, x1, y1 = matte_crop(layer.bbox, image.size)
+    crop, sam_crop = image.crop((x0, y0, x1, y1)), sam[y0:y1, x0:x1]
+    band = max(_MATTE_BAND_MIN, round(MATTE_BAND * max(layer.bbox[2:])))
+    sc = min(1.0, MATTE_SIDE / max(crop.size))
+    size = (max(1, round(crop.size[0] * sc)), max(1, round(crop.size[1] * sc)))
+    small = np.asarray(crop.convert("RGB").resize(size, Image.BILINEAR), np.float64) / 255.0
+    small_sam = np.asarray(Image.fromarray(sam_crop.astype(np.uint8) * 255, "L")
+                           .resize(size, Image.BILINEAR)) >= 128
+    trimap = trimap_of(small_sam, max(_MATTE_BAND_MIN, round(band * sc)))
+    solved = np.where(trimap == 0.5, np.clip(solve(small, trimap), 0.0, 1.0), trimap)
+    # Back to the crop's size, and held to the band there too, so scaling up
+    # can't spread the matting past it.
+    solved = np.asarray(Image.fromarray(solved.astype(np.float32), "F")
+                        .resize(crop.size, Image.BILINEAR))
+    full = trimap_of(sam_crop, band)
+    solved = np.where(full == 0.5, solved, full)
+    out[y0:y1, x0:x1] = np.round(np.clip(solved, 0.0, 1.0) * 255).astype(np.uint8)
+    return out
+
+
+def save_alpha(alpha, path):
+    """Write a uint8 mask as is; return what the window gets for it."""
+    Image.fromarray(np.ascontiguousarray(alpha, np.uint8), "L").save(path)
+    hard = alpha >= 128
+    return {"mask": path, "bbox": Layer.of(hard).bbox, "contour": contour(hard)}
 
 
 # ---------------------------------------------------------------------------
