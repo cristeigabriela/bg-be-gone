@@ -118,9 +118,12 @@ Root: HKCU; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string;
 ; In a visible console, so the download shows its progress. On any failure
 ; the directml worker stays as it was, and DirectML runs BiRefNet.
 Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1""{code:WaitOnExitArg}"; WorkingDir: "{app}"; StatusMsg: "Installing PyTorch for {code:GpuName} (downloading {code:PyTorchSize})..."; Tasks: pytorch; Check: RuntimeInstalled; Flags: waituntilterminated
-; The PyTorch engine loads BiRefNet's original checkpoint, not rembg's ONNX
-; file; only once PyTorch went in, else the app needs the ONNX one.
+; The model, decided once PyTorch's result is known: the PyTorch engine
+; loads BiRefNet's original checkpoint; if PyTorch didn't go in, DirectML
+; runs rembg's ONNX file. (With PyTorch unticked, the ONNX file downloads
+; before the install, in NextButtonClick.)
 Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" torch birefnet-general ""{localappdata}\bg-be-gone\models\birefnet"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: pytorch and model; Check: RuntimeInstalled and WorkerHasPyTorch; Flags: waituntilterminated runhidden
+Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" onnx birefnet-general ""{localappdata}\bg-be-gone\u2net"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: pytorch and model; Check: RuntimeInstalled and WorkerLacksPyTorch; Flags: waituntilterminated runhidden
 #endif
 Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; Description: "Launch bg-be-gone"; Check: RuntimeInstalled; Flags: postinstall nowait skipifsilent
 
@@ -276,6 +279,11 @@ var
 begin
   Result := LoadStringFromFile(ExpandConstant('{app}\runtime\worker\profile.json'), Profile) and
             (Pos('"torch"', Profile) > 0);
+end;
+
+function WorkerLacksPyTorch: Boolean;
+begin
+  Result := not WorkerHasPyTorch;
 end;
 
 // Enable-PyTorch.ps1's -WaitOnExit keeps its console open for the user to
