@@ -1694,6 +1694,9 @@ def handle_unload(req):
         freed.append("seg")
     if freed:
         gc.collect()
+    if "seg" in freed:
+        # On PyTorch the model's VRAM stays in its cache, out of other apps' reach.
+        _torch.release_memory()
     out({"type": "unloaded", "scope": freed, "id": rid})
 
 

@@ -8,6 +8,7 @@ import enum
 import hashlib
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -57,6 +58,7 @@ def torch_env(tmp_path):
     env["BGBG_GPU_ENV"] = str(TESTDATA / "gpu-env" / "empty.env")
     env["PYTHONPATH"] = os.pathsep.join([str(FAKE_TORCH), env.get("PYTHONPATH", "")])
     env["BGBG_TEST_TORCH_IMPORTS"] = str(tmp_path / "torch-imports.txt")
+    env["BGBG_TEST_TORCH_CALLS"] = str(tmp_path / "torch-calls.txt")
     return env
 
 
@@ -328,3 +330,16 @@ def test_automatic_names_the_switch_that_stopped_pytorch(start_worker, torch_env
     """PyTorch is installed: the Engine row must not say it isn't."""
     w = start_worker(dict(torch_env, BGBG_NO_TORCH="1"))
     assert (w.ready["engine"], w.ready["engine_why"]) == ("ort", "BGBG_NO_TORCH is set")
+
+
+def test_unloading_segment_hands_pytorchs_cache_back(checks_worker, torch_env):
+    """Another app can't use the blocks PyTorch keeps cached after the model goes."""
+    w, _ = checks_worker(Fails.BIREFNET)
+    reply, _ = w.ask({"op": "seg_load", "input": str(TESTDATA / "subject.png")},
+                     until={"seg_ready", "error"})
+    assert reply["type"] == "seg_ready", reply.get("message")
+    calls = Path(torch_env["BGBG_TEST_TORCH_CALLS"])
+    before = calls.read_text(encoding="utf-8").count("empty_cache") if calls.exists() else 0
+    w.ask({"op": "unload", "scope": "seg"}, until={"unloaded"})
+    assert calls.read_text(encoding="utf-8").count("empty_cache") > before, \
+        "PyTorch's cache is emptied once Segment's model is gone"

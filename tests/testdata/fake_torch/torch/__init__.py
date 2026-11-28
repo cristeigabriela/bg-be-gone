@@ -33,7 +33,10 @@ class cuda:  # noqa: N801
 
     @staticmethod
     def empty_cache():
-        pass
+        # A test counts these: BGBG_TEST_TORCH_CALLS names the file.
+        if os.environ.get("BGBG_TEST_TORCH_CALLS"):
+            with open(os.environ["BGBG_TEST_TORCH_CALLS"], "a", encoding="utf-8") as f:
+                f.write("empty_cache\n")
 
 
 class backends:  # noqa: N801
