@@ -54,3 +54,12 @@ def test_an_object_left_empty_is_dropped(tmp_path):
     kept = write_mask(tmp_path / "kept.png", 10, 10, 20, 20)
     _, objects = seg.rebuild_objects([(1, [empty]), (2, [kept])], SIZE, str(tmp_path), "s1", {})
     assert [o["id"] for o in objects] == [2], "an object with no pixels has nothing to show"
+
+
+def test_refining_an_object_100_times_keeps_one_cached(tmp_path):
+    """Each Done replaces the object's PNG; the replaced ones' crops must go."""
+    known = {}
+    for i in range(100):
+        mask = write_mask(tmp_path / f"refined{i}.png", 10, 10, 20 + i % 5, 20)
+        seg.rebuild_objects([(1, [mask])], SIZE, str(tmp_path), f"s{i}", known)
+    assert list(known) == [mask], "only the object as it is now stays cached"

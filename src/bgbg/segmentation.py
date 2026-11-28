@@ -1394,8 +1394,9 @@ def rebuild_objects(entries, size, out_dir, prefix, known):
             the object as it is; several are merged into one new PNG.
         size: the image's (W, H).
         out_dir, prefix: where merged PNGs and the maps go, and their names.
-        known: {PNG path: KnownObject}, read and extended, so an object
-            already seen costs no PNG read or outline.
+        known: {PNG path: KnownObject}, read and brought up to date: an
+            object already seen costs no PNG read or outline, and one no
+            longer among the objects is let go, so 100 refines keep one.
 
     Returns:
         (maps, objects), as save_objects gives them; an object whose mask is empty is left out.
@@ -1421,6 +1422,9 @@ def rebuild_objects(entries, size, out_dir, prefix, known):
         known[path] = KnownObject(record, layer)
         objs.append(record)
         layers.append((oid, layer))
+    current = {o["mask"] for o in objs}
+    for path in [p for p in known if p not in current]:
+        del known[path]
     return write_maps(layers, size, out_dir, prefix), objs
 
 
