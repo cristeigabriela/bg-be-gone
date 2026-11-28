@@ -37,7 +37,7 @@ Requests (one JSON object per line on stdin):
    "blur":int,"output":P,"id":N}             # needs no model loaded
   {"op":"seg_cancel","id":N}                 # the same as cancel
   {"op":"engine_status","id":N}              # waits for PyTorch's start-up, if any
-  {"op":"engine_status","engine":"torch","id":N}   # PyTorch's own state, whatever the settings chose
+  {"op":"engine_status","engine":"torch","id":N}   # PyTorch's own state, whatever settings say
   {"op":"shutdown"}       # stops what runs; a batch result being written gets its
                           # name first (up to 5 s), then "exiting" goes out
 
