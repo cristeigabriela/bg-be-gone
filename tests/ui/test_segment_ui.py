@@ -381,3 +381,23 @@ def test_the_docked_objects_pane_meets_the_settings_sidebar(app):
     )
     settings_end = settings[0] + settings[2]
     assert objects[0] == settings_end, f"the panes touch: {settings} then {objects}"
+
+
+def test_the_hint_pill_sits_in_the_part_of_source_the_overlaid_list_leaves(app):
+    """Over Source, the list covers its left part: the pill moves right of it, whole."""
+    seg = app(size=(1460, 845))  # her window: the list overlays Source
+    seg.open_on(Page.SEGMENT)
+    seg.session.activate({"text": "Objects list"})
+    seg.wait_for(
+        lambda: seg.session.find({"class": "overlay-pane"}), KEY_TIMEOUT_S, "the list opening"
+    )
+    seg.quiet()
+    pane = seg.widget(**{"class": "overlay-pane"})["client"]
+    pill = seg.widget(**{"class": "seg-strip"})["client"]
+    # Source's view: the overlay the pill is drawn in.
+    middle = pill[0] + pill[2] // 2
+    overlays = [found["client"] for found in seg.session.find({"type": "GtkOverlay"})]
+    source = next(r for r in overlays if r[0] <= middle < r[0] + r[2] and r[1] <= pill[1])
+    pane_end, source_end = pane[0] + pane[2], source[0] + source[2]
+    assert pill[0] >= pane_end, f"the pill starts right of the list: {pill}, list ends {pane_end}"
+    assert pill[0] + pill[2] <= source_end, f"the pill ends inside Source: {pill}, {source}"

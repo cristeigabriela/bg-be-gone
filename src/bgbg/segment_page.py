@@ -170,6 +170,9 @@ LIST_HINT = "Click an object, or drag a box around it, to add it here"
 PAGE_MARGIN_PX = 10
 """Around the page's bars and Source and Result; the Objects pane goes to the page's edge."""
 
+STRIP_SIDE_PX = 12
+"""The least gap between the hint pill and the edges of the part of Source in view."""
+
 PAUSED_OPACITY = 0.55
 """A paused cut's row is dimmed, besides its "Paused · Dog hidden" subtitle."""
 
@@ -909,7 +912,9 @@ class SegmentPage:
         self.source_overlay.add_overlay(self.placeholder)
         strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         strip.add_css_class("seg-strip")
-        strip.append(Gtk.Label(label=STRIP_TEXT))
+        # Wraps where the overlaid list leaves Source too narrow for one line.
+        strip.append(Gtk.Label(label=STRIP_TEXT, wrap=True, justify=Gtk.Justification.CENTER,
+                               natural_wrap_mode=Gtk.NaturalWrapMode.NONE))
         close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide")
         close.add_css_class("flat")
         close.add_css_class("circular")
@@ -919,6 +924,12 @@ class SegmentPage:
                                   transition_type=Gtk.RevealerTransitionType.CROSSFADE)
         self.strip.set_margin_top(10)
         self.source_overlay.add_overlay(self.strip)
+        # The pill centres in the part of Source the overlaid list leaves in view.
+        self._strip_left = 0
+        self._list_follow: tuple[Gdk.FrameClock, int] | None = None
+        self.source_overlay.connect("get-child-position", self._place_strip)
+        self.source_overlay.connect("realize", self._strip_follows_list)
+        self.source_overlay.connect("unrealize", self._strip_stops_following)
         self._badge_side = Side.RIGHT
         self.badge = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1,
                              halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
@@ -1642,6 +1653,51 @@ class SegmentPage:
         cell.get_child().set_opacity(PAUSED_OPACITY if row.cut_state is CutState.PAUSED
                                      else 1.0)
         parts["thumb"].set_from_paintable(self._thumb(row))
+
+    def _place_strip(self, overlay: Gtk.Overlay, widget: Gtk.Widget,
+                     rect: Gdk.Rectangle) -> bool:
+        """Centre the hint pill in the part of Source the overlaid list leaves in view.
+
+        Returns False for every other overlay child, which keeps its own placement.
+        """
+        if widget is not self.strip:
+            return False
+        left = self._strip_left = self._list_covers(overlay)
+        room = max(0, overlay.get_width() - left - 2 * STRIP_SIDE_PX)
+        least, most, _, _ = widget.measure(Gtk.Orientation.HORIZONTAL, -1)
+        width = max(least, min(most, room))
+        height, _, _, _ = widget.measure(Gtk.Orientation.VERTICAL, width)
+        rect.x = left + max(0, (overlay.get_width() - left - width) // 2)
+        rect.y, rect.width, rect.height = 0, width, height
+        return True
+
+    def _list_covers(self, overlay: Gtk.Overlay) -> int:
+        """How far the overlaid Objects list reaches into ``overlay``, as last laid out;
+        0 while it docks or is closed."""
+        pane = self.split.get_sidebar()
+        if pane is None or not (self.split.get_collapsed() and pane.get_mapped()):
+            return 0
+        found, bounds = pane.compute_bounds(overlay)
+        return max(0, round(bounds.get_x() + bounds.get_width())) if found else 0
+
+    def _follow_list(self, _clock: Gdk.FrameClock) -> None:
+        """Place the pill again when the list's edge moved since: it slides in and out, and
+        it can be laid out after Source in a frame. Only a move costs a layout."""
+        if self._list_covers(self.source_overlay) != self._strip_left:
+            self.source_overlay.queue_allocate()
+
+    def _strip_follows_list(self, _overlay: Gtk.Overlay) -> None:
+        """Watch the list's edge from each frame, once Source has a frame clock."""
+        clock = self.source_overlay.get_frame_clock()
+        if clock is not None:
+            self._list_follow = (clock, clock.connect("after-paint", self._follow_list))
+
+    def _strip_stops_following(self, _overlay: Gtk.Overlay) -> None:
+        """Stop watching: the frame clock goes with Source's window."""
+        if self._list_follow is not None:
+            clock, handler = self._list_follow
+            clock.disconnect(handler)
+            self._list_follow = None
 
     def _thumb(self, row: ListRow) -> Gdk.Texture | None:
         return self._thumb_of(row.ident)
