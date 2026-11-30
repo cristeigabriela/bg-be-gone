@@ -410,7 +410,7 @@ class Found:
         else:
             target = self.existing
             if self.reuse is Reuse.REPLACE_SHAPE:
-                document.replace(target, self.row.mask, self.row.alpha)
+                document.replace(target, self.row.mask, self.row.alpha, self.row.asset)
                 document.remember_draft(target, self.row.draft)
             if base is None:
                 document.set_eye(target, Eye.ON)
