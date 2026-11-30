@@ -148,8 +148,8 @@ class Escape(Enum):
 
     NOTHING = ""
     NEW_FIND = "Esc disarms New find"
-    CHOICE = "Esc drops the new find"
     COMBINE = "Esc cancels Combine"
+    CHOICE = "Esc drops the new find"
     EDIT = "Esc discards the edit"
     SCAN = "Esc cancels Find all"
     SCAN_WITH_CLICK = "Esc cancels the scan, then your click runs"
@@ -366,10 +366,10 @@ class SegmentBinding:
     def escape_meaning(self) -> Escape:
         if self.pointer.armed is Armed.NEW_FIND:
             return Escape.NEW_FIND
-        if self.choice() is not None:
-            return Escape.CHOICE
         if self.combine is not None:
             return Escape.COMBINE
+        if self.choice() is not None:
+            return Escape.CHOICE
         if self.editing is not None:
             return Escape.EDIT
         if self.scanning() is not None:
@@ -764,9 +764,10 @@ class SegmentBinding:
 
     # ---------- Combine ----------
     def start_combine(self) -> None:
+        """Combine…: start picking; chosen again while picking, it leaves Combine."""
         if self.editing is not None:
             return
-        self.combine = []
+        self.combine = [] if self.combine is None else None
         self._on_change()
 
     def toggle_operand(self, row: int) -> None:

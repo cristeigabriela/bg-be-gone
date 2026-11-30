@@ -589,11 +589,13 @@ class SegmentPage:
         self.combine_lbl = Gtk.Label()
         self.combine_lbl.add_css_class("heading")
         bar.append(self.combine_lbl)
-        hint = Gtk.Label(label="Tick kept objects in the list, or click them")
+        # The hint gives way first, so Cancel and Combine always fit.
+        hint_text = "Tick kept objects in the list, or click them"
+        hint = Gtk.Label(label=hint_text, tooltip_text=hint_text, xalign=0, hexpand=True,
+                         ellipsize=3, width_chars=6)
         hint.add_css_class("dim-label")
         bar.append(hint)
-        bar.append(Gtk.Box(hexpand=True))
-        cancel = Gtk.Button(label="Cancel", tooltip_text="Esc")
+        cancel = Gtk.Button(label="Cancel", tooltip_text="Leave Combine · Esc")
         cancel.add_css_class("pill")
         cancel.connect("clicked", lambda *_: self._bound(lambda b: b.cancel_combine()))
         self.combine_btn = Gtk.Button(label="Combine")
@@ -1739,6 +1741,8 @@ class SegmentPage:
         new = match.separate.row.id
         separate.connect("clicked", lambda *_: self._bound(lambda b: b.choose(new)))
         box.append(separate)
+        # Combine is the mode on screen: the choice waits until it's left.
+        box.set_sensitive(binding.combine is None)
         self.host.set_footer_extra(box)
 
     def _ask_switch(self, question: Question) -> None:
