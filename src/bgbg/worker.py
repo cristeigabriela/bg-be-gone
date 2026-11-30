@@ -48,6 +48,10 @@ Requests (one JSON object per line on stdin):
       # a starting mask (an object's PNG). Answers seg_mask. "draft": a quick
       # mask at most 1024 px across, while a box is dragged; send one without
       # it after.
+      # optional "after":P: the mask PNG a full decode before this one
+      #   answered with. When this one is a corrective click (its box and
+      #   clicks, and more clicks), it starts from that decode's logits,
+      #   in place of "mask"
       # optional "purpose":"find": a find for the Objects list. Answers
       #   seg_found with every mask the model gave, not seg_mask with its
       #   best; a draft still answers seg_mask.
@@ -1585,10 +1589,58 @@ _cancel = threading.Event()
 # How often Segment everything's progress goes out, at most.
 _SEG_REPORT_S = 0.1
 # {session, image, input, rung, size, maskdir, objects, known, want, mode,
-# vram_free}; an unload sets only session to None.
+# vram_free, steps}; an unload sets only session to None.
 # known: {mask PNG: seg.KnownObject} for this image, so an edit of the objects
 # reads only the PNGs it hasn't seen.
+# steps: a _Steps of this image's full decodes, for the corrective clicks after them.
 _seg = None
+# How many of the latest full decodes _Steps keeps: 256 KB of logits each.
+_SEG_STEPS_KEPT = 32
+
+
+@dataclass(frozen=True)
+class _Step:
+    """A full decode's prompts, and the logits it answered them with."""
+
+    points: tuple            # ((x, y), ...) in image px
+    labels: tuple            # one per point: 1 keeps, 0 removes
+    box: Optional[tuple]     # (x0, y0, x1, y1), clamped as decoded
+    low: object              # its Decoded's [1, 1, 256, 256] logits
+
+    def extended_by(self, points, labels, box):
+        """Whether these prompts are this step's with more clicks after: a corrective click."""
+        n = len(self.points)
+        return (box == self.box and len(points) > n
+                and tuple(points[:n]) == self.points and tuple(labels[:n]) == self.labels)
+
+
+class _Steps:
+    """One image's latest full decodes, by the mask PNG each one's reply named.
+
+    A corrective click starts from the decode before it, as Meta's
+    interactive predictor does: that step's own logits go in as the
+    starting mask, so a removing click takes its part out of the mask the
+    user saw. Without them, all the clicks decode afresh, and on SAM 2.1
+    Tiny two of six keep-then-remove prompts keep the removed pixel.
+    """
+
+    def __init__(self):
+        self._steps = {}
+
+    def add(self, mask, step):
+        self._steps.pop(mask, None)
+        self._steps[mask] = step
+        while len(self._steps) > _SEG_STEPS_KEPT:
+            del self._steps[next(iter(self._steps))]
+
+    def prior_after(self, mask, points, labels, box):
+        """The logits to start from after the decode that wrote `mask`, or None.
+
+        Only for a corrective click: the same box, the same clicks, and more.
+        Any other change (a click taken back, a new box) decodes afresh.
+        """
+        step = self._steps.get(mask)
+        return step.low if step is not None and step.extended_by(points, labels, box) else None
 # Masks already solved by alpha matting, for one image:
 # {(input, its stamp): {(mask PNG, its stamp): seg.save_alpha's dict}}.
 # Turning matting off and on again, or the preview then Save, reuses them.
@@ -1700,7 +1752,7 @@ def _encode_next_image(pil, path, maskdir):
         sys.stderr.flush()
         return False
     _seg.update({"image": pil, "input": path, "size": pil.size, "maskdir": maskdir,
-                 "objects": [], "known": {}})
+                 "objects": [], "known": {}, "steps": _Steps()})
     return True
 
 
@@ -1744,7 +1796,7 @@ def handle_seg_load(req):
     _seg = {"session": pick.session, "image": pil, "input": path, "rung": pick.rung,
             "size": pil.size, "maskdir": maskdir, "objects": [], "known": {},
             "want": want, "mode": pick.mode, "vram_free": pick.vram_free,
-            "engine": pick.engine}
+            "engine": pick.engine, "steps": _Steps()}
     _seg_ready(rid)
 
 
@@ -1877,6 +1929,10 @@ def handle_seg_refine(req):
     if prior is not None and seg.Prompt.MASK not in session.prompts:
         ignored.append(seg.Prompt.MASK.value)
         prior = None
+    if req.get("after") and seg.Prompt.MASK in session.prompts:
+        last = _seg["steps"].prior_after(req["after"], points, labels, box)
+        if last is not None:
+            prior = last                # in place of the object's PNG, when both came
     purpose = Purpose(req.get("purpose", Purpose.SELECT.value))
     if purpose is Purpose.FIND and not req.get("draft"):
         _answer_find(rid, points, labels, box, prior, ignored, clean)
@@ -1904,6 +1960,7 @@ def handle_seg_refine(req):
             out({"type": "seg_canceled", "id": rid})
             return
         reply["contour"] = seg.contour(mask)
+        _seg["steps"].add(mp, _Step(tuple(points), tuple(labels), box, decoded.low))
     if ignored:
         reply["ignored"] = ignored
     out(reply)
@@ -1946,6 +2003,8 @@ def _answer_find(rid, points, labels, box, prior, ignored, clean):
         found.append({"output": candidate.output, "score": candidate.score, "mask": path,
                       "bbox": layer.bbox, "area": layer.area,
                       **seg.publish_mask(mask, layer, path), "contour": seg.contour(mask)})
+        # Whichever one is kept, Edit shape's clicks start from its logits.
+        _seg["steps"].add(path, _Step(tuple(points), tuple(labels), box, candidate.low))
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return

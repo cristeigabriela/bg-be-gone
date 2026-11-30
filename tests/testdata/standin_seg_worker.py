@@ -119,6 +119,9 @@ def handle_probe(req):
                 "encoder_runs": counts.encoder_runs, "decodes": len(counts.decoder_calls),
                 "last_has_mask_input": float(last["has_mask_input"][0])
                 if "has_mask_input" in last else None,
+                # samstandin.ON for a decode's own logits, 10 for one rebuilt from a PNG.
+                "last_mask_input_peak": float(last["mask_input"].max())
+                if "mask_input" in last else None,
                 "encoder_loaded": session.encoder_loaded if session else None,
                 "alive_at_pick": alive_at_pick, "torch_offered": torch_offered,
                 "id": req.get("id")})

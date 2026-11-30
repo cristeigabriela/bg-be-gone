@@ -11,6 +11,7 @@ import sys
 import pytest
 from PIL import Image
 
+import samstandin
 from segment_geometry import HitMask
 from workerpipe import TESTDATA, WORKER
 
@@ -316,3 +317,71 @@ def test_a_draft_find_answers_one_quick_mask(start):
     """While a box is dragged, a find's drafts are previews, as Click to select's are."""
     reply = refine(start(), purpose="find", box=BOX, draft=True)
     assert (reply.get("type"), reply.get("draft")) == ("seg_mask", True)
+
+
+KEEP, REMOVE = [100, 100, 1], [150, 150, 0]
+
+
+class Prior(enum.Enum):
+    """What a decode started from."""
+
+    NONE = "none"
+    LOGITS = "the decode before's own logits"
+    PNG = "the object's PNG, rebuilt as logits"
+
+
+def started_from(w):
+    seen = probe(w)
+    if not seen["last_has_mask_input"]:
+        return Prior.NONE
+    return Prior.LOGITS if seen["last_mask_input_peak"] == samstandin.ON else Prior.PNG
+
+
+def test_a_corrective_click_starts_from_the_logits_of_the_decode_it_corrects(start):
+    """Meta's interactive recipe: a removing click then takes its part out of the mask shown."""
+    w = start()
+    first = refine(w, points=[KEEP])
+    refine(w, points=[KEEP, REMOVE], after=first["mask"])
+    assert started_from(w) is Prior.LOGITS
+
+
+@pytest.mark.parametrize("first, then", [
+    # A click taken back: the decode before answered more clicks than this one.
+    pytest.param({"points": [KEEP, REMOVE]}, {"points": [KEEP]}, id="click-taken-back"),
+    # Another first click: the same count, other clicks.
+    pytest.param({"points": [KEEP]}, {"points": [REMOVE, KEEP]}, id="other-clicks"),
+    # A new box: the decode before was for another one.
+    pytest.param({"box": BOX}, {"box": [60, 60, 190, 190], "points": [KEEP]}, id="new-box"),
+])
+def test_a_decode_that_isnt_a_corrective_click_starts_afresh(start, first, then):
+    w = start()
+    shown = refine(w, **first)
+    refine(w, after=shown["mask"], **then)
+    assert started_from(w) is Prior.NONE
+
+
+def test_a_refine_step_after_the_first_starts_from_the_last_steps_logits(start):
+    """Refine rebuilt its start from the object's feathered PNG every step."""
+    w = start()
+    found = refine(w, box=BOX)["mask"]
+    step = refine(w, points=[KEEP], box=BOX, mask=found)
+    assert started_from(w) is Prior.PNG, "the first step has only the object's PNG"
+    refine(w, points=[KEEP, REMOVE], box=BOX, mask=found, after=step["mask"])
+    assert started_from(w) is Prior.LOGITS, "the next starts from the step it corrects"
+
+
+def test_a_draft_leaves_no_logits_to_start_from(start):
+    """A draft's mask is smaller than the image: it's no step to correct."""
+    w = start()
+    draft = refine(w, box=BOX, draft=True)
+    refine(w, box=BOX, points=[KEEP], after=draft["mask"])
+    assert started_from(w) is Prior.NONE
+
+
+def test_the_next_image_forgets_the_last_ones_decodes(start, tmp_path):
+    w = start()
+    first = refine(w, points=[KEEP])
+    w.ask({"op": "seg_load", "input": str(IMAGE), "maskdir": str(tmp_path)},
+          until={"seg_ready", "error"})
+    refine(w, points=[KEEP, REMOVE], after=first["mask"])
+    assert started_from(w) is Prior.NONE, "its logits are another image's"

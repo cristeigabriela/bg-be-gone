@@ -2625,14 +2625,20 @@ class Window(Adw.ApplicationWindow):
         """The seg_refine request for the prompts on the page, or None without any."""
         r = self._refine
         if r is not None:
-            # Every step starts from the object as found, inside its box.
-            return {"op": "seg_refine", "points": list(r.points), "box": list(r.box or r.bbox),
-                    "mask": r.source}
-        if not self.seg_points and self._seg_box is None:
+            # Every step starts from the object as found, inside its box; a
+            # corrective click from the step shown, which the worker checks.
+            req = {"op": "seg_refine", "points": list(r.points), "box": list(r.box or r.bbox),
+                   "mask": r.source}
+            shown = r.mask if r.quality is Quality.FULL else None
+        elif not self.seg_points and self._seg_box is None:
             return None
-        req = {"op": "seg_refine", "points": list(self.seg_points)}
-        if self._seg_box is not None:
-            req["box"] = list(self._seg_box)
+        else:
+            req = {"op": "seg_refine", "points": list(self.seg_points)}
+            if self._seg_box is not None:
+                req["box"] = list(self._seg_box)
+            shown = self.seg_point_mask if self._seg_point_quality is Quality.FULL else None
+        if shown is not None:
+            req["after"] = shown
         return req
 
     def _seg_decode(self, quality):
