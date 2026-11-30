@@ -643,6 +643,13 @@ class Decoded:
     low: np.ndarray           # [1, 1, 256, 256] logits, also to start the next decode from
 
 
+@dataclass(frozen=True)
+class Candidate(Decoded):
+    """One of the masks a decoder run answers, with its place among them."""
+
+    output: int               # its index in the decoder's outputs
+
+
 class OnnxSam:
     """SAM's ONNX pair (encoder + decoder) on ONNX Runtime, for SamSession to run.
 
@@ -942,6 +949,28 @@ class SamSession:
         Raises:
             NoPromptError: no point, box or usable starting mask was given.
         """
+        logits, scores, cleanup = self._run(points, labels, box, prior, clean)
+        low, score = self._best(logits[0], scores[0])
+        return Decoded(score, self._cleaned(low, cleanup))
+
+    def decode_candidates(self, points=(), labels=(), box=None, prior=None,
+                          clean=Cleanup.ON):
+        """Every mask one decoder run answers for a prompt, as decode would clean its best.
+
+        SAM 2.1 answers 3 masks and MobileSAM 1, from the same single run.
+        The arguments and errors are decode's.
+
+        Returns:
+            A list of Candidate, in the decoder's order. The one with the
+            highest score (the first of equals) is the mask decode returns.
+        """
+        logits, scores, cleanup = self._run(points, labels, box, prior, clean)
+        return [Candidate(float(scores[0, k]), self._cleaned(logits[0, k], cleanup), k)
+                for k in range(scores.shape[1])]
+
+    def _run(self, points, labels, box, prior, clean):
+        """One decoder run for decode's prompts: (logits [1, K, 256, 256],
+        scores [1, K], clean_logits' arguments for them or None)."""
         if prior is not None and Prompt.MASK not in self.prompts:
             prior = None
         if not points and box is None and prior is None:
@@ -965,8 +994,7 @@ class SamSession:
         if clean is Cleanup.OFF:
             cleanup = None
         logits, scores = self.backend.decode(c, lab, prior)
-        low, score = self._best(logits[0], scores[0])
-        return Decoded(score, self._cleaned(low, cleanup))
+        return logits, scores, cleanup
 
     def _cleaned(self, low, cleanup):
         """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256].
