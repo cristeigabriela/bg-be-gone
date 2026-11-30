@@ -4199,6 +4199,15 @@ class App(Adw.Application):
             win._on_help()
 
     def do_activate(self):
+        # One window, and one worker, per instance: starting the app again
+        # (Open with, the shortcut) brings it forward, with the file it was handed.
+        win = next((w for w in self.get_windows() if isinstance(w, Window)), None)
+        if win is not None:
+            if self._pending_open:
+                win._load_source(self._pending_open)   # as dropping it on the window does
+                self._pending_open = None
+            win.present()
+            return
         win = Window(self)
         if self._pending_open:
             win._load_source(self._pending_open)
