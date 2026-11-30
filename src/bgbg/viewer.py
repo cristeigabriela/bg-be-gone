@@ -318,7 +318,7 @@ class ImageView(Gtk.Widget):
         self._build_menu()
 
     # ---------- public API ----------
-    def load_file(self, path, keep_transform=False):
+    def load_file(self, path, transform=Transform.RESET):
         self._load_gen += 1
         self._stop_animation()
         anim = self._open_animation(path)
@@ -332,7 +332,7 @@ class ImageView(Gtk.Widget):
                 self.pixbuf, self.orientation = _decode_upright(path)
             except GLib.Error:
                 return False
-        self._show_loaded(Transform.KEEP if keep_transform else Transform.RESET)
+        self._show_loaded(transform)
         return True
 
     def show_still(self, pixbuf):

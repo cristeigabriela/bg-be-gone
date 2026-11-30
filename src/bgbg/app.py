@@ -280,6 +280,13 @@ class Holder(enum.Enum):
     BATCH = "batch"
 
 
+class Spinner(enum.Enum):
+    """Whether a change of Window.busy starts or stops the header's spinner."""
+
+    SPINS = "spins"
+    STILL = "still"    # a batch shows its own progress on its page instead
+
+
 @dataclass
 class _PendingOpen:
     """A source the worker is decoding or probing before the app adopts it."""
@@ -2958,11 +2965,11 @@ class Window(Adw.ApplicationWindow):
 
     # ---------- the Batch page's link to the window (batchpage.BatchHost) ----------
     def run_batch(self, req):
-        self._set_busy(True, spin=False, cancel=True, holder=Holder.BATCH)
+        self._set_busy(True, spin=Spinner.STILL, cancel=Cancel.OFFERED, holder=Holder.BATCH)
         # Full precision is Model > Advanced's, which the Batch page doesn't own.
         rid = self._send_job(Job.BATCH, dict(req, precision=self._asked_precision().value))
         if rid < 0:
-            self._set_busy(False, spin=False)
+            self._set_busy(False, spin=Spinner.STILL)
         return rid
 
     def cancel_batch(self):
@@ -3540,16 +3547,17 @@ class Window(Adw.ApplicationWindow):
         self._report_saved(pending.target, pending.choices)
 
     # ---------- actions ----------
-    def _set_busy(self, busy, spin=True, cancel=False, holder=Holder.SINGLE):
+    def _set_busy(self, busy, spin=Spinner.SPINS, cancel=Cancel.NOT_OFFERED,
+                  holder=Holder.SINGLE):
         self.busy = busy
         self._holder = holder
         self.gen_btn.set_sensitive(not busy and self.src_panel.view.has_image()
                                    and self._worker_state is WorkerState.UP)
-        offered = busy and cancel
+        offered = busy and cancel is Cancel.OFFERED
         self.gen_cancel_btn.set_sensitive(offered and holder is Holder.SINGLE)
         self.batch.offer_cancel(Cancel.OFFERED if offered and holder is Holder.BATCH
                                 else Cancel.NOT_OFFERED)
-        if spin:
+        if spin is Spinner.SPINS:
             (self.spinner.start if busy else self.spinner.stop)()
         if not busy:
             self.src_panel.view.set_scanning(False)   # end the scan shimmer
@@ -3576,7 +3584,7 @@ class Window(Adw.ApplicationWindow):
             self._generate_animation(model, bg, alpha, blur)
             return
         out = os.path.join(self.tmpdir, "result.png")
-        self._set_busy(True, cancel=True)
+        self._set_busy(True, cancel=Cancel.OFFERED)
         self.src_panel.view.set_scanning(True)      # scan shimmer over the source
         self.status.set_text("Generating…")
 
@@ -3614,7 +3622,7 @@ class Window(Adw.ApplicationWindow):
         self._animations_made += 1
         out = os.path.join(self.tmpdir, "result-%d%s" % (self._animations_made, fmt.suffix))
         v = self.src_panel.view
-        self._set_busy(True, cancel=True)
+        self._set_busy(True, cancel=Cancel.OFFERED)
         self.src_panel.view.set_scanning(True)
         self.status.set_text("Removing background from %s…" % fmt.name)
         source = {"input": self.source_path, "rot": v.rot, "fh": v.fh, "fv": v.fv,
@@ -3799,7 +3807,8 @@ class Window(Adw.ApplicationWindow):
             self._recomposite_over()
             self.status.set_text("Cancelled: the result keeps its last background.")
         elif t == "canceled":
-            self._set_busy(False, spin=(msg.get("scope") != "batch"))
+            batch = msg.get("scope") == "batch"
+            self._set_busy(False, spin=Spinner.STILL if batch else Spinner.SPINS)
             if msg.get("scope") == "batch":
                 self.batch.on_canceled(msg)
                 self.batch_status.set_text(
@@ -3816,7 +3825,7 @@ class Window(Adw.ApplicationWindow):
         elif t == "batch_file":
             self.batch.on_file(msg)
         elif t == "done_batch":
-            self._set_busy(False, spin=False)
+            self._set_busy(False, spin=Spinner.STILL)
             self.batch.on_done(msg)
         elif t == "seg_ready":
             self._seg_set_busy(False)
@@ -3942,7 +3951,7 @@ class Window(Adw.ApplicationWindow):
             self.seg_status.set_text(text)
         elif job is Job.BATCH:
             self.batch_status.set_text(text)
-            self._set_busy(False, spin=False)
+            self._set_busy(False, spin=Spinner.STILL)
             self.batch.on_failed()
         elif job is Job.SINGLE:
             self.status.set_text(text)
