@@ -2322,10 +2322,9 @@ class Window(Adw.ApplicationWindow):
         """Esc: cancel what the current page is running. False when nothing
         runs, so the key goes on to whatever else wants it."""
         p = self.stack.get_visible_child_name()
-        if p == "segment" and self.seg_busy and self.seg_cancel_btn.get_sensitive():
-            self._on_seg_cancel()
-            return True
         if p == "segment":
+            # The page's own Esc, as its footer says. The old page's cancel
+            # failed every find waiting for the model with "Cancelled.".
             return self.segment.escape()
         if p in ("single", "batch") and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()

@@ -282,6 +282,9 @@ HANDLES = {
 
 Result = Union[Slot, Rejected, None]
 
+# A find Esc or Cancel can stop: one still out, or one held while Segment was left.
+_STOPPABLE = (Status.PENDING, Status.PAUSED)
+
 
 class SegmentBinding:
     """One open image's Segment page, as behaviour.
@@ -372,7 +375,7 @@ class SegmentBinding:
         if self.scanning() is not None:
             waiting = any(slot.status is Status.WAITING for slot in self.session.history.slots)
             return Escape.SCAN_WITH_CLICK if waiting else Escape.SCAN
-        if any(isinstance(slot.intent, PendingFind) and slot.status is Status.PENDING
+        if any(isinstance(slot.intent, PendingFind) and slot.status in _STOPPABLE
                for slot in self.session.history.slots):
             return Escape.FINDS
         return Escape.NOTHING
@@ -896,8 +899,10 @@ class SegmentBinding:
                 self.jobs.cancel(scan)
         elif meaning is Escape.FINDS:
             for slot in list(history.slots):
-                if isinstance(slot.intent, PendingFind) and slot.status is Status.PENDING:
+                if isinstance(slot.intent, PendingFind) and slot.status in _STOPPABLE:
                     self.jobs.cancel(slot)
+        if not any(slot.status is Status.PAUSED for slot in history.slots):
+            self.held = Held.RUNNING
         self._changed()
         return meaning
 

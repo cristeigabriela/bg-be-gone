@@ -413,3 +413,13 @@ def test_a_markers_label_stays_inside_the_canvas_at_its_right_edge(page, tmp_pat
     spin(lambda: chip.get_width() > 0)
     assert chip.get_margin_start() + chip.get_width() <= page.canvas.get_width(), \
         "the label turns to the disc's left rather than run past the edge"
+
+
+def test_coming_back_to_segment_resumes_a_find_all_left_running(page, tmp_path):
+    page, host = page
+    page.find_all()
+    assert len(host.requests("seg_everything")) == 1
+    page.page_shown(Visibility.HIDDEN)            # to Single, say, to run Generate
+    page.page_shown(Visibility.SHOWN)
+    assert len(host.requests("seg_everything")) == 2, "it goes again with no Resume to find"
+    assert not page.banner.get_revealed(), "nothing is left paused"

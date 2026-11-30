@@ -157,3 +157,13 @@ def test_a_decode_gives_the_row_its_new_asset(tmp_path):
     assert binding.editing_shape().asset.hit == new, "matting plans the new decode"
     binding.apply_edit()
     assert binding.document.rows[row].asset.hit == new
+
+
+def test_cancel_stops_a_find_left_paused_so_nothing_stays_stuck(tmp_path):
+    binding, work = bind(Document(32, 1))
+    click(binding, 5)
+    binding.leave_page()
+    assert binding.escape_meaning() is Escape.FINDS, "Cancel reaches a paused find too"
+    binding.escape()
+    assert binding.markers() == (), "no marker is left paused"
+    assert binding.held is Held.RUNNING, "nothing is held, so no Resume banner"

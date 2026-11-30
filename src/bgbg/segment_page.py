@@ -941,6 +941,10 @@ class SegmentPage:
             if self.teaching.take_toast():
                 self.host.toast(CHANGED_TOAST, CHANGED_BUTTON, self.host.open_help)
                 self._save_teaching()
+            # Back on Segment, what leaving held goes on by itself: a find left
+            # paused looked stuck, with only the banner's Resume to free it.
+            if self.binding is not None and self.binding.held is Held.PAUSED:
+                self.binding.resume()
             self._sync()
             return
         self._load = _Load.IDLE
