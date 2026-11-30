@@ -25,8 +25,12 @@ TESTDATA = Path(__file__).resolve().parents[1] / "testdata"
 SHAPES = TESTDATA / "ui-shapes.png"
 SUBJECT = TESTDATA / "subject.png"
 SIZE = (1460, 845)
-LOAD_TIMEOUT_MS = 180_000      # a first find loads the model: slow on a CPU
+LOAD_TIMEOUT_MS = 180_000      # a find, once the model is loaded, on a busy CPU
+# Loading Segment's model: seconds for a CPU worker's MobileSAM, but minutes for a
+# GPU's first load (MIOpen tunes its kernels for SAM 2.1 Large on ROCm).
+MODEL_TIMEOUT_S = 900.0
 STEP_TIMEOUT_MS = 60_000
+QUIET_MS = 300                 # no frame painted for this long: an animation is over
 
 # The shapes in ui-shapes.png (tests/testdata/make_ui_fixtures.py): a pixel inside
 # each, and a box around the blue block, in image pixels.
@@ -37,6 +41,10 @@ PURPLE = [150, 305]
 GREEN = [505, 250]
 BLUE_BOX = [[245, 65], [425, 205]]
 BACKGROUND = [560, 40]
+
+
+# The canvas class's GType name, as the server reports a press's widget.
+_CANVAS = "SegmentCanvas"
 
 
 class Page(enum.Enum):
@@ -94,21 +102,24 @@ class App:
         assert found, f"no widget on screen matches {selector}"
         return found[0]
 
-    def wait_for(self, reading: Any, timeout_s: float = 30.0) -> Any:
-        """Poll ``reading()`` until it's truthy; return it. The app's state has no events."""
+    def wait_for(self, reading: Any, timeout_s: float = 30.0, what: str = "") -> Any:
+        """Poll ``reading()`` until it's truthy; return it. The app's state has no
+        events. Fails saying ``what`` was awaited when it doesn't come in time."""
         deadline = time.monotonic() + timeout_s
         while True:
             value = reading()
             if value:
                 return value
-            assert time.monotonic() < deadline, f"{reading.__name__} didn't come in {timeout_s} s"
+            waited = f"{what or reading.__name__}: not within {timeout_s:.0f} s"
+            assert time.monotonic() < deadline, waited
             time.sleep(0.05)   # polling another process's state, with a deadline
 
     # ----- acting -----
     def open_on(self, page: Page, image: Path = SHAPES) -> None:
         self.session.goto(page.value)
         self.session.open(image)
-        self.session.idle(timeout_ms=STEP_TIMEOUT_MS)
+        # Idle includes the worker getting ready, which a busy machine slows.
+        self.session.idle(timeout_ms=LOAD_TIMEOUT_MS)
 
     def switch_to(self, page: Page) -> None:
         """Click the page's tab, as a person does."""
@@ -118,6 +129,7 @@ class App:
     def draft_at(self, pixel: list[int]) -> None:
         """A click on nothing: it opens a new object's draft, which finds nothing yet."""
         self.session.click({"image": pixel})
+        self.landed_on_canvas(f"a click at image pixel {pixel}")
 
     def keep(self) -> None:
         """Enter: the draft's find goes out, as one Undo step."""
@@ -131,6 +143,63 @@ class App:
     def draft(self) -> dict[str, Any] | None:
         """The new object waiting for Keep: its prompts, box and outline; None for none."""
         return self.segment().get("find_draft")
+
+    def drag_box(self, corners: list[list[int]], ms: int = 400) -> None:
+        """Drag a box between two pixels of the photo on Segment's Source canvas."""
+        self.session.drag([{"image": corners[0]}, {"image": corners[1]}], ms=ms)
+        self.landed_on_canvas(f"a drag from image pixel {corners[0]}")
+
+    def landed_on_canvas(self, what: str) -> None:
+        """Fail, saying where, when the last input's presses didn't reach the canvas.
+
+        Something drawn over the canvas takes them instead; at 1460x845 that
+        was the Objects list, shown as an overlay with a dim over Source.
+        """
+        presses = [e for e in self.session.seen if e["type"] == "button-press"]
+        landed = [e.get("widget") or "nothing" for e in presses]
+        assert presses, f"{what} reached no widget: GTK saw no press"
+        assert all(_CANVAS in name for name in landed), (
+            f"{what} landed on {', '.join(landed)}, not Segment's canvas: something "
+            "covers the canvas there (the Objects list as an overlay, at this size?)")
+
+    def wait_model(self) -> None:
+        """Wait while Segment's model loads for the open image, if it does."""
+        def ready() -> bool:
+            reply = self.client.request("state")
+            loading = "Segment's model is loading" in reply["busy"]
+            return reply["state"].get("seg_model_ready") or not loading
+
+        self.wait_for(ready, MODEL_TIMEOUT_S, "Segment's model loading")
+
+    def wait_rows(self, count: int, timeout_s: float = LOAD_TIMEOUT_MS / 1000) -> list[str]:
+        """Wait until the Objects list holds ``count`` objects; return their names.
+
+        Waits on the list itself: a find's reply reaches it after its crops are
+        read off the GTK thread, so being idle alone doesn't say it's there.
+        """
+        self.wait_model()
+
+        def counted() -> tuple[list[str]] | None:
+            self.watch.check(self.client)
+            rows = self.rows()
+            return (rows,) if len(rows) == count else None   # a tuple: true for no rows too
+
+        return self.wait_for(counted, timeout_s, f"the Objects list holding {count}")[0]
+
+    def quiet(self, timeout_s: float = 30.0) -> None:
+        """Wait until nothing has painted for a moment: a bar's crossfade is over, so
+        a click lands on what it shows. Unlike idle, a worker at work doesn't count."""
+        self.wait_for(lambda: self.client.request("state")["quiet_ms"] >= QUIET_MS,
+                      timeout_s, "the window to stop animating")
+
+    def on_page(self, page: Page, timeout_s: float = 30.0) -> None:
+        """Wait until ``page`` shows and nothing has painted for a moment: the tab
+        change's crossfade is over. Unlike idle, a worker still starting doesn't count."""
+        def there() -> bool:
+            reply = self.client.request("state")
+            return reply["state"]["page"] == page.value and reply["quiet_ms"] >= QUIET_MS
+
+        self.wait_for(there, timeout_s, f"{page.value} shown, its tab change over")
 
     def settle(self, timeout_ms: int = LOAD_TIMEOUT_MS) -> None:
         """Wait for idle; a GPU failure in the worker's log fails the test here."""
