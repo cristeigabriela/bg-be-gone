@@ -113,8 +113,14 @@ Responses (one JSON object per line on stdout):
       # prompts: what seg_refine can use with this model
   {"type":"seg_progress","phase":"points|layers|matte","done":i,"total":n,"id":N}
   {"type":"seg_objects","label_map":P,"count":n,"objects":[...],"id":N}
+      # an object: id, color, bbox, area, mask, contour; and hit and alpha,
+      # as on seg_mask, for one seg_everything found
   {"type":"seg_mask","mask":P,"score":f,"bbox":[x,y,w,h],"contour":[...],
-   "ignored":["mask"]?,"draft":true?,"id":N}
+   "hit":{"path":P,"box":[x,y,w,h],"stride":n,"area":n}?,
+   "alpha":{"path":P|null,"box":[x,y,w,h]}?,"ignored":["mask"]?,"draft":true?,"id":N}
+      # hit: the exact hard mask in its box, one bit a pixel, rows of stride
+      # bytes; alpha: the soft edge in its own box, one byte a pixel
+      # (seg.publish_mask); neither on a draft
       # ignored (seg_refine): prompts this model can't use, left out
       # draft: the mask PNG is smaller than the image; scale it to fit
   {"type":"seg_matte","masks":[{"source":P,"mask":P,"bbox":[x,y,w,h],
@@ -1648,15 +1654,15 @@ def handle_seg_everything(req):
         return progress
 
     t = time.time()
-    masks = session.everything(points_per_side=pps, cancel=_cancel,
-                               progress=reporter("points"))
+    total, masks = session.scan_masks(points_per_side=pps, cancel=_cancel,
+                                      progress=reporter("points"))
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return
     try:
         maps, objs, layers = seg.save_objects(
             masks, _seg["size"], _seg["maskdir"], f"e{rid}",
-            cancel=_cancel, progress=reporter("layers"))
+            cancel=_cancel, progress=reporter("layers"), total=total)
     except seg.SegCanceled:
         out({"type": "seg_canceled", "id": rid})
         return
@@ -1721,7 +1727,9 @@ def handle_seg_refine(req):
         reply["draft"] = True
     else:
         mask = session.full_mask(decoded)
-        reply["bbox"] = seg.save_mask(mask, mp)
+        layer = seg.Layer.of(mask)
+        reply["bbox"] = layer.bbox
+        reply.update(seg.publish_mask(mask, layer, mp))
         if _cancel.is_set():
             out({"type": "seg_canceled", "id": rid})
             return
