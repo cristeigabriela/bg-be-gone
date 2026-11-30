@@ -331,3 +331,114 @@ jobs:
         if: failure()
         shell: pwsh
         run: Get-Content "$env:LOCALAPPDATA\bg-be-gone\bg-be-gone-worker.log" -ErrorAction SilentlyContinue
+
+  # The UI suite (tests/ui, AGENTS.md): each test starts the app on a hidden
+  # desktop and drives it with posted input, on the pinned GTK runtime and a
+  # CPU worker. A failed run uploads every test's session folder.
+  windows-ui:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      U2NET_HOME: ${{ github.workspace }}\.u2net
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+          enable-cache: true
+          cache-dependency-glob: packaging/locks/*.txt
+
+      # As release.yml: outside the MSYS2 root, which install-windows-gtk.ps1
+      # unpacks new and copies the cached package files into.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\pacman-pkg
+          key: msys2-${{ hashFiles('packaging/locks/msys2-*.txt') }}
+
+      - name: Pinned GTK runtime
+        shell: pwsh
+        run: >-
+          ./packaging/install-windows-gtk.ps1 -Msys2Root "$env:RUNNER_TEMP\msys64" -Mode Owned
+          -PackageCache "$env:RUNNER_TEMP\pacman-pkg"
+
+      # The CPU worker runs rembg for Single and MobileSAM for Segment.
+      - name: Build the cpu worker
+        shell: pwsh
+        run: ./packaging/build-windows-worker.ps1 -Variant cpu -Dest "$env:RUNNER_TEMP\worker"
+
+      # pytest is pure Python, so its wheels go straight into the GTK Python's
+      # site-packages; pacman would resolve against the live repo, past the lock.
+      # MSYS2's own python-packaging is already there.
+      - name: pytest for the GTK Python
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
+          $site = & $py -c "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+          uv pip install --quiet --no-deps --target $site pytest==9.2.0 pluggy==1.7.0 iniconfig==2.3.1 colorama==0.4.6 pygments==2.21.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m pytest --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The suite's two models: u2netp for Single (about 5 MB) and MobileSAM
+      # for Segment (about 45 MB), which a GPU-less worker picks.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .u2net
+          key: u2net-u2netp
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\ui-models
+          key: sam-mobile-onnx
+
+      # Through the app's own downloads, which skip a file already there.
+      - name: Fetch the models
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\worker\python.exe"
+          & $py src/bgbg/prefetch.py onnx u2netp $env:U2NET_HOME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # segmentation.MODELS_DIR is %LOCALAPPDATA%\bg-be-gone\models.
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\ui-models"
+          & $py -c "import sys; sys.path.insert(0, 'src/bgbg'); import segmentation; print(segmentation.ensure_model('mobile'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # A hidden desktop needs an interactive session (window station WinSta0),
+      # and has that session's screen size, which a big window may not fit.
+      # Printed for reading a failed run.
+      - name: The runner's session and screen
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "Session $((Get-Process -Id $PID).SessionId), interactive: $([Environment]::UserInteractive), screen: $($screen.Width)x$($screen.Height)"
+
+      # Every instance links the models in from one drive: the pytest folder
+      # stays beside them, in the runner's temp folder. The suite takes about
+      # 5 minutes on a desktop CPU; --timeout ends it at 40, under the job's 45.
+      - name: UI suite
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
+          $run = "$env:RUNNER_TEMP\ui-run"
+          New-Item -ItemType Directory -Force $run | Out-Null
+          & $py -X utf8 tools/uidrive.py hidden --log "$run\ui.log" --timeout 2400 -- `
+            $py -X utf8 -m pytest tests/ui --ui -q -rfE `
+            --ui-worker-python "$env:RUNNER_TEMP\worker\python.exe" `
+            --ui-models "$env:RUNNER_TEMP\ui-models\bg-be-gone\models" `
+            --basetemp "$run\pytest"
+          exit $LASTEXITCODE
+
+      # Each test's session folder (screenshots, state dumps, recordings,
+      # protocol), its instance's app.out and worker log, and ui.log; not the
+      # models linked into each instance.
+      - name: Upload the UI sessions
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ui-sessions
+          path: |
+            ${{ runner.temp }}/ui-run
+            !${{ runner.temp }}/ui-run/**/models/**
+          if-no-files-found: ignore
