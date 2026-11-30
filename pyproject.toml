@@ -62,7 +62,8 @@ exclude = [
 ]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "B", "UP"]
+# BLE: no `except Exception` unless a noqa on that line allows it.
+select = ["E", "F", "W", "B", "UP", "BLE"]
 ignore = [
     "E402",   # imports after gi.require_version() / runtime lib setup
     "B008",   # GObject constructors as defaults are fine here

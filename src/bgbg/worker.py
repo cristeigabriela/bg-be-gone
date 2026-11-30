@@ -2887,7 +2887,8 @@ def main():
             continue
         try:
             req = json.loads(line)
-        except Exception:
+        except ValueError:
+            sys.stderr.write("a line that isn't JSON is ignored: %.200r\n" % line)
             continue
         op = req.get("op")
         if op == "shutdown":

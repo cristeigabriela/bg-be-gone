@@ -1133,7 +1133,8 @@ class Window(Adw.ApplicationWindow):
             self.footer_status.set_text(cur.get_text())
         try:
             self.footer_context.set_text(self._footer_context())
-        except Exception:
+        except AttributeError:
+            # A row it reads isn't built yet, or has nothing picked: no context to show.
             self.footer_context.set_text("")
 
     def _footer_context(self):
@@ -3136,7 +3137,7 @@ class Window(Adw.ApplicationWindow):
     def _on_drop(self, target, value, x, y):
         try:
             files = value.get_files()
-        except Exception:
+        except AttributeError:          # not the Gdk.FileList the drop target asks for
             return False
         paths = [f.get_path() for f in files if f.get_path()]
         if not paths:

@@ -196,7 +196,8 @@ def load_config():
     try:
         with open(CONFIG_PATH) as f:
             return json.load(f)
-    except Exception:
+    # No file yet, or one that isn't JSON (ValueError), or nested past the parser.
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -211,8 +212,8 @@ def save_config(**kw):
         with open(tmp, "w") as f:
             json.dump(cfg, f)
         os.replace(tmp, CONFIG_PATH)
-    except Exception:
-        pass
+    except OSError:
+        pass  # it keeps the stale keys it was to drop, which nothing reads
 
 
 def rung_for_vram(free_mb, gpu, engine=Engine.ORT, stack=TorchStack.UNKNOWN):
