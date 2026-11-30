@@ -9,7 +9,6 @@ import os
 import sys
 import enum
 import itertools
-import json
 import math
 import logging
 import secrets
@@ -41,7 +40,7 @@ from viewer import (  # noqa: E402
 )
 import background  # noqa: E402
 import formats  # noqa: E402
-from gi.repository import GObject, Graphene, Pango  # noqa: E402
+from gi.repository import GObject  # noqa: E402
 import modelinfo  # noqa: E402
 from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
@@ -50,18 +49,20 @@ from engines.describe import (  # noqa: E402  (standard library only)
     ROW_PURPOSE,
     EngineReport,
     TorchStart,
-    Vendor,
     device_vendor,
     engine_row_subtitle,
 )
 import automation  # noqa: E402
 import offmain  # noqa: E402
+import selftest  # noqa: E402
 import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
 from segment_page import SegmentPage, Visibility  # noqa: E402
 from segment_matte import Matting as SegmentMatting  # noqa: E402
+from options import BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS  # noqa: E402
+from style import CSS, VENDOR_CSS  # noqa: E402
 from widgets import (  # noqa: E402
-    ProgressMotion, action_bar, pill_button, primary_button, save_button,
+    ProgressMotion, action_bar, model_picker, pill_button, primary_button, save_button,
 )
 from worker_client import Launch, Requests, Worker, exit_code_text, reason_text  # noqa: E402
 
@@ -420,63 +421,10 @@ def _saved_notice(target, choices):
     return "Saved %s as %s: %s." % (name, target.format.name, reason)
 
 
-# Start-up check for CI: with BGBG_SELFTEST set to a file path, the app writes
-# the worker's "ready" message (or why it never came) there as JSON, then quits.
-SELFTEST = os.environ.get("BGBG_SELFTEST")
 # The app is single-instance per application id, so a test launch with the
 # real id would open its window inside a bg-be-gone the user already runs.
 # BGBG_APP_ID gives a test its own instance; the icon keeps APP_ID.
 INSTANCE_ID = os.environ.get("BGBG_APP_ID", APP_ID)
-_SELFTEST_TIMEOUT_S = 300   # generous: ready took 9 s locally; CI runners are slower
-
-
-def _finish_selftest(win, result):
-    result = dict(result, opened=win.get_application().opened)
-    # Written aside and renamed, so a watcher never reads half a file.
-    with open(SELFTEST + ".part", "w", encoding="utf-8") as f:
-        json.dump(result, f)
-    os.replace(SELFTEST + ".part", SELFTEST)
-    win.close()        # close-request shuts the worker down, then the app exits
-    return False       # one-shot when used as a GLib timeout
-
-SUBJECTS = [
-    ("General (objects, scenes)", "birefnet-general"),
-    ("Person / portrait", "birefnet-portrait"),
-    ("Anime / illustration", "isnet-anime"),
-    ("Fast (lower quality)", "u2net"),
-]
-CUSTOM_SUBJECT = "custom"      # the Subject entry that reveals the Model row
-# Model > Advanced > Engine: what runs BiRefNet. Automatic leaves it to the
-# install's profile, then ONNX Runtime (engines/selection.py).
-ENGINES = [
-    ("Automatic", selection.Engine.AUTO),
-    ("ONNX Runtime", selection.Engine.ORT),
-    ("PyTorch", selection.Engine.TORCH),
-]
-# The device dot's style for each vendor; the label beside it names the device too.
-_VENDOR_CSS = {
-    Vendor.NVIDIA: "dev-nvidia",
-    Vendor.AMD: "dev-amd",
-    Vendor.DIRECTML: "dev-dml",
-    Vendor.CPU: "dev-cpu",
-}
-# The Output button's short name for each background.
-BG_SHORT_NAMES = {
-    "transparent": "Transparent",
-    "blur": "Blur",
-    "#ffffff": "White",
-    "#000000": "Black",
-    "#00b140": "Green screen",
-    "custom": "Custom",
-}
-BGS = [
-    ("Transparent", "transparent"),
-    ("Blur background", "blur"),
-    ("White", "#ffffff"),
-    ("Black", "#000000"),
-    ("Green screen", "#00b140"),
-    ("Custom…", "custom"),
-]
 # Segment's model row: its Automatic entry, and seg_ready's mode -> how the model was picked.
 SEG_AUTO = "auto"
 SEG_PICKS = {p.value: p for p in (Pick.AUTO, Pick.MANUAL, Pick.FALLBACK)}
@@ -519,278 +467,6 @@ PROVIDER_LABELS = {
     "CPUExecutionProvider": "CPU",
 }
 
-CSS = """
-/* bg-be-gone — playful, Apple-ish polish */
-.view-frame {
-  background: #17171a;
-  border-radius: 16px;
-  box-shadow: 0 10px 30px alpha(black, 0.35);
-}
-.zoom-badge {
-  background: alpha(black, 0.5); color: white; border-radius: 999px;
-  padding: 2px 10px; margin: 10px; font-size: 0.78em;
-}
-.cursor-badge {
-  background: alpha(black, 0.72); color: white; border-radius: 999px;
-  padding: 3px 11px; font-size: 0.8em;
-  box-shadow: 0 3px 10px alpha(black, 0.35);
-}
-.canvas-hint {
-  background: alpha(black, 0.72); color: white; border-radius: 999px;
-  padding: 6px 16px; font-size: 0.92em;
-  box-shadow: 0 3px 12px alpha(black, 0.35);
-}
-.panel-title { font-weight: 700; opacity: 0.85; letter-spacing: 0.2px; }
-
-.statusbar { min-height: 26px; font-size: 0.9em; }
-.statusbar .dev-dot { min-width: 10px; min-height: 10px; }
-
-.action-bar {
-  padding: 8px;
-  border-radius: 18px;
-  background: alpha(@window_bg_color, 0.6);
-  box-shadow: 0 1px 2px alpha(black, 0.15), inset 0 1px 0 alpha(white, 0.03);
-}
-.status-label { font-size: 0.92em; }
-
-/* libadwaita's own button transition (focus ring, colour, shadow: 200 ms,
-   ease-out), plus the press. A transition list replaces libadwaita's whole,
-   so without them a pill's hover colour and focus ring would snap. */
-button.pill {
-  border-radius: 999px;
-  padding: 6px 16px;
-  transition: outline-color 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
-              outline-width 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
-              outline-offset 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
-              background 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
-              box-shadow 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
-              transform 120ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
-}
-button.pill:hover { box-shadow: 0 3px 10px alpha(black, 0.22); }
-button.pill:active { transform: scale(0.96); }
-button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.45); }
-/* A button that can't be pressed doesn't glow as if it could. */
-button.pill:disabled, button.suggested-action.pill:disabled { box-shadow: none; }
-
-.empty-title { font-size: 1.25em; font-weight: 700; }
-.empty-hint { opacity: 0.62; }
-.tip-banner { font-size: 0.94em; }
-
-/* device indicator dot — vendor coloured */
-.dev-dot {
-  min-width: 11px; min-height: 11px; border-radius: 999px;
-  background: #8a8a8a; box-shadow: 0 0 0 2px alpha(black, 0.15);
-}
-/* The dot says a GPU is working, the label names it: never red against green,
-   which reads as an error to a colourblind eye. */
-.dev-nvidia, .dev-amd, .dev-dml { background: #0a84ff; box-shadow: 0 0 8px alpha(#0a84ff, 0.6); }
-.dev-cpu    { background: #9aa0a6; }
-
-/* footer progress (ProgressMotion): a sheen sweeps the filled part while work
-   runs, when GTK draws on the GPU; with no fraction yet, a pulse sweeps the
-   whole bar. Accent only. */
-progressbar.footer-progress > trough > progress { background-repeat: no-repeat; }
-progressbar.footer-progress.running.sheen > trough > progress {
-  background-image: linear-gradient(90deg, alpha(white, 0), alpha(white, 0.45), alpha(white, 0));
-  background-size: 48px 100%;
-  animation: footer-sheen 1.6s ease-in-out infinite;
-}
-@keyframes footer-sheen {
-  from { background-position: -48px 0; }
-  to   { background-position: 200px 0; }
-}
-progressbar.footer-progress.unknown > trough > progress {
-  background-color: alpha(@accent_bg_color, 0.3);
-  background-image: linear-gradient(90deg, alpha(@accent_bg_color, 0), @accent_bg_color,
-                                    alpha(@accent_bg_color, 0));
-  background-size: 64px 100%;
-  animation: footer-pulse 1.2s ease-in-out infinite alternate;
-}
-@keyframes footer-pulse {
-  from { background-position: -24px 0; }
-  to   { background-position: 110px 0; }
-}
-
-/* Source | Result: the handle is the gap between the two cards, with no line.
-   It keeps a 12 px grab area and the resize cursor; hovering or dragging it
-   shows a short grip, a shape rather than a colour change. */
-paned.card-split > separator {
-  min-width: 12px;
-  background: none;
-  box-shadow: none;
-  border: none;
-}
-paned.card-split > separator:hover,
-paned.card-split > separator:active {
-  background-image: image(alpha(@window_fg_color, 0.35));
-  background-size: 4px 40px;
-  background-position: center;
-  background-repeat: no-repeat;
-}
-"""
-
-
-def model_picker(title, sections, describe):
-    """An Adw.ComboRow of models, in titled sections, two lines per model.
-
-    The row shows a model's short name. The open list shows its full name and
-    a dim line under it, and never ellipsizes, so it grows as wide as its
-    longest line instead of cutting names off.
-
-    Args:
-        title: the row's title.
-        sections: ``[(header or None, [key, ...]), ...]`` in picker order.
-        describe: ``key -> (short, name, subtitle)``, read each time a model is shown.
-
-    Returns:
-        ``(row, refresh)``: the row, whose selected item is a Gtk.StringObject
-        holding the key, and a function that redraws every entry, for when
-        what ``describe`` says has changed (the engine, and so the VRAM).
-    """
-    stores = Gio.ListStore(item_type=Gio.ListModel)
-    headers = {}            # first key of a section -> that section's header
-    for header, keys in sections:
-        stores.append(Gtk.StringList.new(keys))
-        if header and keys:
-            headers[keys[0]] = header
-    # A flattened list of lists is a section model: one section per list.
-    model = Gtk.FlattenListModel.new(stores)
-
-    def setup_value(_factory, item):
-        # The row may ellipsize; the open list shows the whole name.
-        item.set_child(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END))
-
-    def bind_value(_factory, item):
-        item.get_child().set_label(describe(item.get_item().get_string())[0])
-
-    def setup_entry(_factory, item):
-        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
-        text.append(Gtk.Label(xalign=0))
-        sub = Gtk.Label(xalign=0)
-        sub.add_css_class("dim-label")
-        sub.add_css_class("caption")
-        text.append(sub)
-        # A custom list factory drops libadwaita's checkmark, so draw our own.
-        check = Gtk.Image(icon_name="object-select-symbolic")
-        entry = Gtk.Box(spacing=12)
-        entry.append(text)
-        entry.append(check)
-        item.set_child(entry)
-
-    # The check marks the row's choice. Not the list item's own selected
-    # state: the open list selects whatever the pointer is over.
-    checks = {}             # each bound entry's check -> the key it shows
-
-    def show_check(check):
-        chosen = row.get_selected_item()
-        mark = chosen is not None and checks.get(check) == chosen.get_string()
-        check.set_opacity(1 if mark else 0)
-
-    def bind_entry(_factory, item):
-        key = item.get_item().get_string()
-        _short, name, subtitle = describe(key)
-        text = item.get_child().get_first_child()
-        text.get_first_child().set_label(name)
-        text.get_last_child().set_label(subtitle)
-        check = text.get_next_sibling()
-        checks[check] = key
-        show_check(check)
-
-    def unbind_entry(_factory, item):
-        checks.pop(item.get_child().get_last_child(), None)
-
-    def setup_header(_factory, header):
-        # Indented to line up with the entries' text: list headers get no row padding.
-        label = Gtk.Label(xalign=0, margin_start=16, margin_top=6, margin_bottom=2)
-        label.add_css_class("caption-heading")
-        label.add_css_class("dim-label")
-        header.set_child(label)
-
-    header_labels = set()   # every header label made, to find a section's on screen
-
-    def bind_header(_factory, header):
-        label = header.get_child()
-        label.set_label(headers.get(header.get_item().get_string(), ""))
-        header_labels.add(label)
-
-    def factory(setup, bind, unbind=None):
-        f = Gtk.SignalListItemFactory()
-        f.connect("setup", setup)
-        f.connect("bind", bind)
-        if unbind is not None:
-            f.connect("unbind", unbind)
-        return f
-
-    row = Adw.ComboRow(title=title, model=model)
-
-    def refresh():
-        # New factories rebind every entry, and the row's own value.
-        row.set_factory(factory(setup_value, bind_value))
-        row.set_list_factory(factory(setup_entry, bind_entry, unbind_entry))
-    refresh()
-    row.connect("notify::selected", lambda *_: [show_check(c) for c in list(checks)])
-    # Section headers need libadwaita 1.6; older ones list the same models unheaded.
-    if not headers or not hasattr(row, "set_header_factory"):
-        return row, refresh
-    row.set_header_factory(factory(setup_header, bind_header))
-
-    # The section each position is in: (its first position, its header).
-    section_of, at = [], 0
-    for header, keys in sections:
-        section_of += [(at, header)] * len(keys)
-        at += len(keys)
-
-    # The list opens on the selected model with its section's header above it.
-    # libadwaita keeps the list where it was, and GTK, scrolling to a row,
-    # stops with the row at the edge and its header out of sight.
-    def scroll_to_selected(listview, scrolled):
-        selected = max(row.get_selected(), 0)
-        listview.scroll_to(selected, Gtk.ListScrollFlags.NONE, None)
-        _after_next_frame(scrolled, show_header, listview, scrolled, selected, 1)
-
-    def show_header(listview, scrolled, selected, retries):
-        start, header = section_of[selected]
-        label = next((w for w in header_labels
-                      if w.get_mapped() and w.get_label() == header), None)
-        if label is None:
-            # Too far up to have a widget: bring the section's first row in, then look again.
-            if retries:
-                listview.scroll_to(start, Gtk.ListScrollFlags.NONE, None)
-                _after_next_frame(scrolled, show_header, listview, scrolled, selected,
-                                  retries - 1)
-            return
-        ok, at = label.get_parent().compute_point(scrolled, Graphene.Point())
-        if ok and at.y < 0:
-            # Sections are shorter than the list, so the selection stays in view.
-            adj = scrolled.get_vadjustment()
-            adj.set_value(0.0 if start == 0 else max(0.0, adj.get_value() + at.y))
-
-    popover = next((w for w in _descendants(row) if isinstance(w, Gtk.Popover)), None)
-    inside = list(_descendants(popover)) if popover is not None else []
-    listview = next((w for w in inside if isinstance(w, Gtk.ListView)), None)
-    scrolled = next((w for w in inside if isinstance(w, Gtk.ScrolledWindow)), None)
-    if listview is not None and scrolled is not None:
-        popover.connect("map", lambda *_: _after_next_frame(
-            scrolled, scroll_to_selected, listview, scrolled))
-    return row, refresh
-
-
-def _after_next_frame(widget, callback, *args):
-    """Call `callback(*args)` once, after `widget`'s next frame is laid out and drawn.
-
-    An idle callback can run before the frame it waits for: the frame clock
-    paces frames to the display, and idles run whenever the loop is free.
-    """
-    clock = widget.get_frame_clock()
-    if clock is None:
-        return
-    handler = None
-
-    def run(_clock):
-        clock.disconnect(handler)
-        callback(*args)
-    handler = clock.connect("after-paint", run)
-    clock.request_phase(Gdk.FrameClockPhase.AFTER_PAINT)
 
 
 def _to_main_loop(handler, msg):
@@ -799,15 +475,6 @@ def _to_main_loop(handler, msg):
     # wait for as long as the Segment outlines kept animating, which on
     # Windows starved it until the next input event.
     GLib.idle_add(handler, msg, priority=GLib.PRIORITY_DEFAULT)
-
-
-def _descendants(widget):
-    """Every widget under `widget`, depth first."""
-    child = widget.get_first_child()
-    while child is not None:
-        yield child
-        yield from _descendants(child)
-        child = child.get_next_sibling()
 
 
 class Panel:
@@ -1541,8 +1208,8 @@ class Window(Adw.ApplicationWindow):
 
     def _set_device(self, provider, label):
         self.device_lbl.set_text(label)
-        cls = _VENDOR_CSS[device_vendor(provider, label)]
-        for c in _VENDOR_CSS.values():
+        cls = VENDOR_CSS[device_vendor(provider, label)]
+        for c in VENDOR_CSS.values():
             self.device_dot.remove_css_class(c)
         self.device_dot.add_css_class(cls)
         self.device_dot.set_tooltip_text(label)
@@ -4111,8 +3778,8 @@ class Window(Adw.ApplicationWindow):
                     self.stack.set_visible_child_name("segment")
             self._sync_sidebar_page()
             self.batch.worker_ready()
-            if SELFTEST:
-                _finish_selftest(self, {"ok": True, "ready": msg})
+            if selftest.PATH:
+                selftest.finish(self, {"ok": True, "ready": msg})
         elif t == "loading":
             self._footer_loading()
             if job is Job.BATCH:
@@ -4543,7 +4210,7 @@ class Window(Adw.ApplicationWindow):
 class App(Adw.Application):
     def __init__(self):
         flags = Gio.ApplicationFlags.HANDLES_OPEN
-        if SELFTEST:
+        if selftest.PATH:
             # A self-test never registers with, or hands off to, another instance.
             flags |= Gio.ApplicationFlags.NON_UNIQUE
         super().__init__(application_id=INSTANCE_ID, flags=flags)
@@ -4586,11 +4253,11 @@ class App(Adw.Application):
         plat.frontend_window(win)
         if self._automation_port is not None:
             automation.serve(win, self._automation_port)
-        if SELFTEST:
+        if selftest.PATH:
             if not win.worker.ok:
-                _finish_selftest(win, {"ok": False, "error": win.worker.error})
+                selftest.finish(win, {"ok": False, "error": win.worker.error})
             else:
-                GLib.timeout_add_seconds(_SELFTEST_TIMEOUT_S, _finish_selftest, win,
+                GLib.timeout_add_seconds(selftest.TIMEOUT_S, selftest.finish, win,
                                          {"ok": False, "error": "no ready from the worker"})
         # Env-gated demo helper: auto-run Generate once, for screenshots/tests.
         if os.environ.get("BGBG_AUTOGEN") and win.src_panel.view.has_image():
