@@ -15,15 +15,24 @@ from segment_document import (
 )
 from segment_geometry import HitMask
 from segscene import (
+    HAT_CUT,
+    LEFT,
+    LEFT_EDGE,
+    LOGO_CUT,
     PERSON,
     POCKET,
+    RIGHT,
     SHIRT,
+    TOUCHING_SIZE,
     eyes,
+    hat_and_logo_scene,
     person_scene,
     piece,
+    result_rows,
     samples,
     soft,
     strip,
+    touching_scene,
 )
 
 
@@ -210,22 +219,9 @@ def test_cut_from_all_kept_objects_records_none_if_one_base_refuses():
     assert document.cuts == {}, "the cut from 1 is not left behind by 2's refusal"
 
 
-# The Hat and Logo scene: a kept Person, with Hat and Logo cut out of it.
-HAT, LOGO, KEPT_SHIRT = 2, 3, 4
-HAT_CUT, LOGO_CUT = 10, 11
-
-
 @pytest.fixture
 def hat_and_logo():
-    """Person over 0-3, its edge soft at 2; Hat over 0-3, soft at 2; Logo at 3; Shirt kept at 1."""
-    document = Document(4, 1)
-    document.add(Row(PERSON, "Person", strip(0, 4), Eye.ON, alpha=soft(0, (255, 255, 192, 255))))
-    document.add(Row(HAT, "Hat", strip(0, 4), alpha=soft(0, (255, 255, 128, 255))))
-    document.add(piece(LOGO, 3, 1))
-    document.add(piece(KEPT_SHIRT, 1, 1, Eye.ON))
-    document.add_cut(HAT_CUT, PERSON, HAT)
-    document.add_cut(LOGO_CUT, PERSON, LOGO)
-    return document
+    return hat_and_logo_scene()
 
 
 @pytest.mark.parametrize(("x", "result", "put_back"), [
@@ -353,3 +349,24 @@ def test_a_row_from_a_seg_mask_record_keeps_that_decode_to_matte(tmp_path):
               "alpha": {"path": str(tmp_path / "wire.alpha8"), "box": [4, 0, 5, 1]}}
     row = Row.from_record(1, "Wire", record)
     assert row.asset is not None and row.asset.record() == record
+
+
+def test_two_kept_objects_that_touch_leave_no_see_through_seam():
+    """Each edge was feathered alone, so their max dipped to 196 where they meet."""
+    width, height = TOUCHING_SIZE
+    assert result_rows(touching_scene()) == [[OPAQUE] * width] * height, (
+        "two edges that fade into each other add up to an opaque pixel, up to the frame")
+
+
+def test_a_compound_of_touching_parts_has_no_seam_either():
+    document = touching_scene()
+    document.combine(3, "Pair", (LEFT, RIGHT))
+    width, height = TOUCHING_SIZE
+    assert result_rows(document) == [[OPAQUE] * width] * height, (
+        "a compound is the union of its parts, as seamless as Result's own union")
+
+
+def test_an_object_with_nothing_touching_it_keeps_its_own_edge():
+    _, height = TOUCHING_SIZE
+    assert result_rows(touching_scene(right=Eye.OFF)) == [list(LEFT_EDGE)] * height, (
+        "the seam fill only joins kept objects; an edge alone fades as it was feathered")

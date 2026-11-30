@@ -63,6 +63,15 @@ Requests (one JSON object per line on stdin):
       # seg_matte does, with seg_progress "matte" for each one it solves; a
       # mask already solved for this image is reused. A cancel stops it
       # between objects.
+  {"op":"seg_render","recipe":R,"input":P,"output":P,"bg":BG,"blur":S,"png":"fast"?,
+   "id":N}                                   # needs no model
+      # Segment's Result from a segment_recipe recipe R (its to_json), as a
+      # PNG. Runs on a render lane of its own, so it answers while a Find all
+      # or a model load holds every other request; its cancel stops only it,
+      # between bands. output must not exist yet: each attempt has its own.
+  {"op":"seg_render","recipe":R,"proposed":R,"box":[x,y,w,h]?,"output":P,"id":N}
+      # the hatch of turning recipe into proposed, over box (the whole photo
+      # by default): one segment_document.Loss byte a pixel, row by row
   {"op":"seg_cancel","id":N}                 # the same as cancel
   {"op":"engine_status","id":N}              # waits for PyTorch's start-up, if any
   {"op":"engine_status","engine":"torch","id":N}   # PyTorch's own state, whatever settings say
@@ -139,6 +148,11 @@ Responses (one JSON object per line on stdout):
       # to an "asset" request: source, its hit's path; version, the matting's
       # (segment_matte.MATTE_VERSION); alpha, the matte as seg_mask's alpha
   {"type":"seg_extracted","output":P,"seconds":f,"id":N}
+  {"type":"seg_rendered","output":P,"digest":str,"seconds":f,"id":N}
+      # digest: the recipe's (Recipe.digest), the Result this file shows
+  {"type":"seg_effect","output":P,"box":[x,y,w,h],"removed":n,"thinned":n,
+   "kept_by":[k,...],"seconds":f,"id":N}
+      # kept_by: rows still keeping pixels the action takes from another
   {"type":"seg_canceled","id":N}
   {"type":"notice","message":str,"id":N|null}   # shown to the user; null at start-up
   {"type":"error","message":str,"id":N}
@@ -198,6 +212,9 @@ except ImportError:
 # Segmentation is optional too (needs the extra numpy dependency + weights).
 try:
     import segmentation as seg
+    import segment_recipe
+    import segment_render
+    from segment_document import Loss
     _HAVE_SEG = True
 except Exception:  # noqa: BLE001
     _HAVE_SEG = False
@@ -2060,6 +2077,106 @@ def handle_seg_extract(req):
          "seconds": round(time.time() - t, 2), "id": rid})
 
 
+# ---- Segment's render lane ----
+# seg_render runs on a thread of its own, beside the one SAM and every other
+# request share, so Result redraws after an eye toggle while a Find all or a
+# model load holds that one. It reads only its request's recipe, crop files
+# and source picture, never _seg, and checks its own cancel event, never _cancel.
+
+# Decoded crops, shared by every render: segment_render.Crops, made on first use.
+_render_crops = None
+# The render lane's one decoded source: {(path, its stamp): RGB picture}.
+_render_sources = {}
+
+
+class RenderSizeError(WorkerError, ValueError):
+    def __init__(self, path, size, recipe_size):
+        super().__init__(f"{path} is {size[0]} x {size[1]}, its recipe "
+                         f"{recipe_size[0]} x {recipe_size[1]}")
+        self.path = path
+        self.size = size
+        self.recipe_size = recipe_size
+
+
+def _render_source(path):
+    """The source picture as RGB, decoded once while the render lane keeps rendering it."""
+    key = (path, _stamp_or_none(path))
+    picture = _render_sources.get(key)
+    if picture is None:
+        _render_sources.clear()
+        picture = _render_sources[key] = open_image(path).convert("RGB")
+    return picture
+
+
+def handle_seg_render(req, cancel):
+    """Result, or an action's hatch, from segment_recipe recipes (see segment_render).
+
+    The output path is the attempt's own and is created, never rewritten,
+    so a window still reading an older render never sees it change. A
+    cancel stops it between bands, and nothing is left at the path.
+    """
+    global _render_crops
+    rid = req.get("id")
+    if _render_crops is None:
+        _render_crops = segment_render.Crops()
+    t = time.time()
+    recipe = segment_recipe.Recipe.from_json(req["recipe"])
+    try:
+        if "proposed" in req:
+            reply = _render_effect(req, recipe, cancel)
+        else:
+            reply = _render_result(req, recipe, cancel)
+    except segment_render.RenderCanceled:
+        out({"type": "seg_canceled", "id": rid})
+        return
+    out({**reply, "output": req["output"], "seconds": round(time.time() - t, 2), "id": rid})
+
+
+def _render_result(req, recipe, cancel):
+    """Result composited on its background, as a PNG: the preview, and what Save writes."""
+    picture = _render_source(req["input"])
+    if picture.size != (recipe.width, recipe.height):
+        raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
+    # Result's alpha already holds the photo's own (the recipe's source_alpha), once.
+    alpha = segment_render.render_alpha(recipe, _render_crops, cancel)
+    options = {**_PNG_OPTIONS[_png_of(req)], "format": "PNG"}
+    blur = req.get("blur", background.STRENGTH_DEFAULT)
+    bg = req.get("bg", "transparent")
+    _write_new(req["output"], lambda stream: seg.composite_extract(
+        picture, alpha, bg, stream, blur=blur, png_options=options))
+    return {"type": "seg_rendered", "digest": recipe.digest}
+
+
+def _render_effect(req, recipe, cancel):
+    """The hatch of turning ``recipe`` into ``proposed``: one Loss byte a pixel of the box."""
+    proposed = segment_recipe.Recipe.from_json(req["proposed"])
+    x, y, width, height = (int(v) for v in req.get("box") or (0, 0, recipe.width, recipe.height))
+    left, top = max(0, x), max(0, y)
+    right = max(left, min(recipe.width, x + width))
+    bottom = max(top, min(recipe.height, y + height))
+    tile = segment_render.render_effect(recipe, proposed, _render_crops,
+                                        (left, top, right, bottom), cancel)
+    _write_new(req["output"], lambda stream: stream.write(tile.loss.tobytes()))
+    return {"type": "seg_effect", "box": [left, top, right - left, bottom - top],
+            "kept_by": list(tile.kept_by),
+            "removed": int((tile.loss == Loss.REMOVED.value).sum()),
+            "thinned": int((tile.loss == Loss.THINNED.value).sum())}
+
+
+def _write_new(path, write):
+    """Write a render's output at a path no attempt has used; a failure leaves nothing there.
+
+    Opened to be created: a path some attempt already wrote raises FileExistsError.
+    """
+    with open(path, "xb") as stream:
+        try:
+            write(stream)
+        except BaseException:
+            stream.close()
+            os.remove(path)
+            raise
+
+
 def handle_unload(req):
     """Release resident models to reclaim memory (RAM/VRAM). Runs on the worker
     thread, so it only fires when no task is in flight — never freeing a model
@@ -2193,7 +2310,12 @@ _HANDLERS = {
     "engine_status": handle_engine_status,
 }
 _SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
-            "seg_matte", "seg_extract"}
+            "seg_matte", "seg_extract", "seg_render"}
+# The requests the render lane runs, never the worker thread (see _render_loop).
+# Each handler takes its request's own cancel event too.
+_RENDER_HANDLERS = {
+    "seg_render": handle_seg_render,
+}
 _BG_OPS = {"single", "batch", "gif"}
 
 
@@ -2230,7 +2352,9 @@ def _ready():
                          for r in seg.LADDER] if _HAVE_SEG else [])})
 
 
-def _dispatch(req):
+def _dispatch(req, handler=None):
+    """Run a request with its handler (_HANDLERS's, unless ``handler`` is given),
+    and turn what it raises into the window's reply."""
     op = req.get("op")
     rid = req.get("id")
     try:
@@ -2245,7 +2369,7 @@ def _dispatch(req):
             out({"type": "error", "message":
                  "Segmentation is not installed in this build.", "id": rid})
             return
-        handler = _HANDLERS.get(op)
+        handler = handler or _HANDLERS.get(op)
         if handler:
             handler(req)
     except _Canceled:
@@ -2274,16 +2398,17 @@ class CancelOutcome(enum.Enum):
 class _Cancels:
     """Which requests a cancel has reached, by request id.
 
-    The stdin thread hands requests and cancels in as they arrive; the worker
-    thread runs one request at a time. A cancel for the running request sets
-    that request's own event. One for a request still queued is kept, and the
-    request is skipped when it comes up. Any other cancel is dropped: request
-    ids only grow, so one kept for an ended request would stay for good.
+    The stdin thread hands requests and cancels in as they arrive; each lane
+    (the worker thread, the render lane) runs one request at a time. A cancel
+    for a running request sets that request's own event, and no other lane's.
+    One for a request still queued is kept, and the request is skipped when
+    it comes up. Any other cancel is dropped: request ids only grow, so one
+    kept for an ended request would stay for good.
     """
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._running = None        # (request id, its Event) while one runs
+        self._running = {}          # request id -> its Event, one a lane at most
         self._waiting = set()       # ids queued and not yet started
         self._skipped = set()       # ids cancelled before they started
 
@@ -2301,17 +2426,17 @@ class _Cancels:
                 self._skipped.discard(rid)
                 return None
             event = threading.Event()
-            self._running = (rid, event)
+            self._running[rid] = event
             return event
 
-    def finish(self):
+    def finish(self, rid):
         with self._lock:
-            self._running = None
+            self._running.pop(rid, None)
 
     def cancel(self, rid):
         with self._lock:
-            if self._running is not None and self._running[0] == rid:
-                self._running[1].set()
+            if rid in self._running:
+                self._running[rid].set()
                 return CancelOutcome.STOPPING
             if rid in self._waiting:
                 self._skipped.add(rid)
@@ -2319,14 +2444,23 @@ class _Cancels:
             return CancelOutcome.DROPPED
 
     def cancel_all(self):
-        """The worker is exiting: stop the running request, skip the queued ones."""
+        """The worker is exiting: stop the running requests, skip the queued ones."""
         with self._lock:
-            if self._running is not None:
-                self._running[1].set()
+            for event in self._running.values():
+                event.set()
             self._skipped |= self._waiting
 
 
 _cancels = _Cancels()
+
+
+def _skipped(req):
+    """Say a request cancelled while queued ended without running."""
+    rid = req.get("id")
+    if req.get("op") in _SEG_OPS:
+        out({"type": "seg_canceled", "id": rid})
+    else:
+        out({"type": "canceled", "scope": req.get("op"), "id": rid})
 
 
 def _worker_loop(q):
@@ -2339,17 +2473,36 @@ def _worker_loop(q):
         event = _cancels.start(rid)
         if event is None:
             # Cancelled while queued: it ends here, and says so.
-            if req.get("op") in _SEG_OPS:
-                out({"type": "seg_canceled", "id": rid})
-            else:
-                out({"type": "canceled", "scope": req.get("op"), "id": rid})
+            _skipped(req)
             continue
         # Handlers check the module's _cancel; for this request it is its own.
         _cancel = event
         try:
             _dispatch(req)
         finally:
-            _cancels.finish()
+            _cancels.finish(rid)
+
+
+def _render_loop(q):
+    """The render lane: seg_render requests, one at a time, beside the worker thread.
+
+    Its handler gets its request's own cancel event. It never sets or reads
+    _cancel, which belongs to the worker thread's request: a preview's cancel
+    must not stop a Find all.
+    """
+    while True:
+        req = q.get()
+        if req is None:
+            return
+        rid = req.get("id")
+        event = _cancels.start(rid)
+        if event is None:
+            _skipped(req)
+            continue
+        try:
+            _dispatch(req, functools.partial(_RENDER_HANDLERS[req.get("op")], cancel=event))
+        finally:
+            _cancels.finish(rid)
 
 
 def main():
@@ -2359,6 +2512,10 @@ def main():
     q = queue.Queue()
     worker_thread = threading.Thread(target=_worker_loop, args=(q,), daemon=True)
     worker_thread.start()
+    render_q = queue.Queue()
+    render_thread = threading.Thread(target=_render_loop, args=(render_q,), name="render",
+                                     daemon=True)
+    render_thread.start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -2382,8 +2539,8 @@ def main():
                                  "it isn't queued or running\n")
             continue
         _cancels.queue(req.get("id"))
-        q.put(req)
-    _exit_cleanly(q, worker_thread)
+        (render_q if op in _RENDER_HANDLERS else q).put(req)
+    _exit_cleanly(q, worker_thread, render_q, render_thread)
 
 
 # How long an exit gives the worker thread to end its request once no write is
@@ -2391,18 +2548,20 @@ def main():
 _EXIT_JOIN_S = 1.0
 
 
-def _exit_cleanly(q, worker_thread):
-    """Stop the worker thread, let a result being written get its name, say
-    so in an "exiting" reply, and end the process.
+def _exit_cleanly(q, worker_thread, render_q, render_thread):
+    """Stop the worker thread and the render lane, let a result being written
+    get its name, say so in an "exiting" reply, and end the process.
 
     The frontend waits for that reply before it stops waiting for the exit.
     """
     _cancels.cancel_all()
     q.put(None)                            # the thread's loop ends after its request
+    render_q.put(None)                     # a render stops at its next band
     part = _wait_for_write()
     worker_thread.join(_EXIT_JOIN_S)
+    render_thread.join(_EXIT_JOIN_S)
     out({"type": "exiting", "part_left": part is Part.LEFT})
-    if not worker_thread.is_alive():
+    if not (worker_thread.is_alive() or render_thread.is_alive()):
         return
     # TRICK: os._exit skips the interpreter's finalization. That flushes stdout,
     # which the still-running worker thread (a model can't be stopped midway)

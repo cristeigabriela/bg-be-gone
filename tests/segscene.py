@@ -1,6 +1,6 @@
-"""Small Segment scenes for the document, controller and history tests.
+"""Small Segment scenes for the document, controller, history and render tests.
 
-Every object is a strip one pixel high, so a pixel's stack reads off its x.
+Most objects are strips one pixel high, so a pixel's stack reads off its x.
 """
 from __future__ import annotations
 
@@ -32,6 +32,41 @@ def soft(x: int, values: Sequence[int]) -> Alpha:
     return Alpha(x, 0, len(values), 1, bytes(values))
 
 
+def block(x: int, y: int, width: int, height: int) -> HitMask:
+    """A filled rectangle's hard mask, for scenes taller than a strip."""
+    return HitMask.from_rows(x, y, [[True] * width] * height)
+
+
+def soft_block(x: int, y: int, row: Sequence[int], height: int) -> Alpha:
+    """A soft edge of ``height`` rows from (x, y), each row the same alpha bytes."""
+    return Alpha(x, y, len(row), height, bytes(row) * height)
+
+
+# Two objects touching at x = 3 | 4 across a 5-row photo, each feathered on its own
+# as publish_mask feathers (Pillow's GaussianBlur(0.8)): their max dips to 196 where they meet.
+LEFT_EDGE = (255, 255, 248, 196, 59, 7, 0, 0)
+RIGHT_EDGE = tuple(reversed(LEFT_EDGE))
+LEFT, RIGHT = 1, 2
+TOUCHING_SIZE = (8, 5)
+
+
+def touching_scene(left: Eye = Eye.ON, right: Eye = Eye.ON) -> Document:
+    """An 8 x 5 photo: Left's hard mask over x 0-3, Right's over 4-7, every row."""
+    width, height = TOUCHING_SIZE
+    document = Document(width, height)
+    document.add(Row(LEFT, "Left", block(0, 0, 4, height), left,
+                     alpha=soft_block(0, 0, LEFT_EDGE, height)))
+    document.add(Row(RIGHT, "Right", block(4, 0, 4, height), right,
+                     alpha=soft_block(0, 0, RIGHT_EDGE, height)))
+    return document
+
+
+def result_rows(document: Document) -> list[list[int]]:
+    """Result's alpha at every pixel, row by row."""
+    return [[document.result(x, y) for x in range(document.width)]
+            for y in range(document.height)]
+
+
 def piece(ident: int, x: int, width: int, eye: Eye = Eye.OFF,
           name: str | None = None) -> Row:
     return Row(ident, name or str(ident), strip(x, width), eye)
@@ -45,6 +80,23 @@ def person_scene() -> Document:
     document.add(piece(SHIRT, 3, 15, name="Shirt"))
     document.add(piece(POCKET, 5, 3, name="Pocket"))
     document.add(piece(BUTTON, 10, 1, name="Button"))
+    return document
+
+
+# The Hat and Logo scene: a kept Person, with Hat and Logo cut out of it.
+HAT, LOGO, KEPT_SHIRT = 2, 3, 4
+HAT_CUT, LOGO_CUT = 10, 11
+
+
+def hat_and_logo_scene() -> Document:
+    """Person over 0-3, its edge soft at 2; Hat over 0-3, soft at 2; Logo at 3; Shirt kept at 1."""
+    document = Document(4, 1)
+    document.add(Row(PERSON, "Person", strip(0, 4), Eye.ON, alpha=soft(0, (255, 255, 192, 255))))
+    document.add(Row(HAT, "Hat", strip(0, 4), alpha=soft(0, (255, 255, 128, 255))))
+    document.add(piece(LOGO, 3, 1))
+    document.add(piece(KEPT_SHIRT, 1, 1, Eye.ON))
+    document.add_cut(HAT_CUT, PERSON, HAT)
+    document.add_cut(LOGO_CUT, PERSON, LOGO)
     return document
 
 

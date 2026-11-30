@@ -12,8 +12,9 @@ What is replaced, so the worker's own code runs on something small:
 
 Switches:
 - BGBG_TEST_NO_MASK_INPUT=1: the decoder has no starting-mask input.
-- BGBG_TEST_HOLD=decode|matte: the first decode, or the matting after its
-  first object, sends {"type":"probe_hold"} and waits for its cancel.
+- BGBG_TEST_HOLD=decode|matte|render, or several joined by commas: the
+  first decode, the matting after its first object, or the first
+  seg_render, sends {"type":"probe_hold","what":...} and waits for its cancel.
 - BGBG_TEST_FAIL_REENCODE=1: a model's second encode (the next image's)
   raises, as running out of VRAM would.
 
@@ -47,8 +48,8 @@ modelinfo.BG_MODELS["u2netp"] = dataclasses.replace(
     modelinfo.BG_MODELS["birefnet-general"], key="u2netp",
     vram={Engine.ORT: int(os.environ.get("BGBG_TEST_NEED_MIB", "5326"))})
 
-hold = os.environ.get("BGBG_TEST_HOLD")
-held = []
+holds = set((os.environ.get("BGBG_TEST_HOLD") or "").split(","))
+held = set()
 counts = samstandin.Counts()
 picks = []
 models = []          # weak references to every model picked
@@ -56,15 +57,20 @@ alive_at_pick = []   # how many earlier models were still alive at each pick
 torch_offered = []   # whether each pick was offered the PyTorch engine
 
 
-def hold_once(what):
-    """Hold the request running now until its cancel arrives, the first time only."""
-    if hold != what or held:
+def hold_once(what, cancel=None):
+    """Hold the request running now until its cancel arrives, the first time only.
+
+    ``cancel`` is the request's own event: the worker thread's _cancel unless given.
+    """
+    if what not in holds or what in held:
         return
-    held.append(what)
-    worker.out({"type": "probe_hold", "id": None})
+    held.add(what)
+    worker.out({"type": "probe_hold", "what": what, "id": None})
     deadline = time.monotonic() + HOLD_S
-    while not worker._cancel.is_set() and time.monotonic() < deadline:
-        worker._cancel.wait(0.05)
+    while time.monotonic() < deadline:
+        event = cancel or worker._cancel
+        if event.wait(0.05):
+            return
 
 
 def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None,
@@ -121,7 +127,16 @@ def handle_probe(req):
                 "id": req.get("id")})
 
 
+real_render = worker._RENDER_HANDLERS["seg_render"]
+
+
+def render(req, cancel):
+    hold_once("render", cancel)
+    real_render(req, cancel)
+
+
 worker.seg.auto_select_session = pick
 worker.seg.refine_matte = refine_matte
+worker._RENDER_HANDLERS["seg_render"] = render
 worker._HANDLERS["probe"] = handle_probe
 worker.main()
