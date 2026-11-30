@@ -158,7 +158,6 @@ ignore = [
     "tests/testdata/standin_seg_worker.py",  # 1
     "tests/workerpipe.py",  # 5
     "tools/bench_worker.py",  # 6
-    "tools/uidrive.py",  # 7
 ]
 # The modules import each other by bare name, from src/bgbg (tests/conftest.py).
 extraPaths = ["src/bgbg", "tests"]
