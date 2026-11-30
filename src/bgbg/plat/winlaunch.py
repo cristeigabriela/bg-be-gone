@@ -21,6 +21,7 @@ GSETTINGS_SCHEMA_DIR under a "%TEMP%" folder would point somewhere else.
   where the worker and the app icon live; install.ps1 records the rest in
   that folder's bg-be-gone-install.json.
 """
+
 import json
 import os
 import sys
@@ -62,12 +63,12 @@ def layout(argv, script=__file__, interpreter=sys.executable):
     app_argv = [argv[0]]
     for arg in argv[1:]:
         if arg.startswith(_INSTALL_FLAG) and install is None:
-            install = arg[len(_INSTALL_FLAG):]
+            install = arg[len(_INSTALL_FLAG) :]
         else:
             app_argv.append(arg)
 
     app_id = None
-    if install is None:            # the release bundle: one folder holds it all
+    if install is None:  # the release bundle: one folder holds it all
         root = gtk_root
         version = _read_json(os.path.join(root, "versions.json")).get("app")
     else:
@@ -117,6 +118,7 @@ def main(argv=None):
     sys.path[0] = paths["app"]
     sys.argv = app_argv
     import app
+
     return app.main()
 
 

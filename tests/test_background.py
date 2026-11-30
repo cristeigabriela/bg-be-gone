@@ -1,5 +1,6 @@
 """The blurred background: the same strength blurs any picture by the same
 share of it, and the blur leaves the subject out."""
+
 from pathlib import Path
 
 import pytest
@@ -23,20 +24,23 @@ TESTDATA = Path(__file__).parent / "testdata"
     ids=["512 px square", "4000x3000", "tall strip"],
 )
 def test_the_default_strength_blurs_by_a_share_of_the_shorter_side(size, expected):
-    assert blur_radius(STRENGTH_DEFAULT, size) == pytest.approx(expected), \
+    assert blur_radius(STRENGTH_DEFAULT, size) == pytest.approx(expected), (
         "the radius is the strength's share of the picture's shorter side"
+    )
 
 
 def test_the_same_strength_gives_a_radius_in_proportion_to_the_picture():
     small = blur_radius(STRENGTH_DEFAULT, (512, 512))
     large = blur_radius(STRENGTH_DEFAULT, (4096, 4096))
-    assert large / small == pytest.approx(8), \
+    assert large / small == pytest.approx(8), (
         "a picture 8 times larger gets an 8 times larger blur, so both look alike"
+    )
 
 
 def test_the_weakest_strength_still_blurs_a_tiny_picture():
-    assert blur_radius(STRENGTH_MIN, (64, 64)) >= 1, \
+    assert blur_radius(STRENGTH_MIN, (64, 64)) >= 1, (
         "a blurred background always blurs by at least a pixel"
+    )
 
 
 @pytest.mark.parametrize(
@@ -57,8 +61,9 @@ def test_the_background_next_to_the_subject_keeps_its_own_colour(x):
     plain = picture.filter(ImageFilter.GaussianBlur(blur_radius(STRENGTH_MAX, picture.size)))
     assert min(plain.getpixel((x, 100))) < 230, "the fixture shows the halo a plain blur makes"
     behind = blur_behind(picture, alpha, STRENGTH_MAX)
-    assert min(behind.getpixel((x, 100))) >= 250, \
+    assert min(behind.getpixel((x, 100))) >= 250, (
         "the white next to the disc stays white: the disc isn't blurred into it"
+    )
 
 
 def test_a_uniform_background_blurs_to_itself_under_a_partly_transparent_subject():
@@ -68,5 +73,6 @@ def test_a_uniform_background_blurs_to_itself_under_a_partly_transparent_subject
     picture = Image.new("RGB", (64, 64), (1, 1, 1))
     alpha = Image.new("L", (64, 64), 127)
     behind = blur_behind(picture, alpha, STRENGTH_DEFAULT)
-    assert {colour for _, colour in behind.getcolors()} == {(1, 1, 1)}, \
+    assert {colour for _, colour in behind.getcolors()} == {(1, 1, 1)}, (
         "every pixel keeps the uniform colour"
+    )

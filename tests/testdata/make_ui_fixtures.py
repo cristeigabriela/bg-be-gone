@@ -9,6 +9,7 @@ box on any device. tests/ui/drive.py names where each one is.
 
 Run with `uv run tests/testdata/make_ui_fixtures.py`.
 """
+
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -23,11 +24,11 @@ def main():
         for x in range(WIDTH):
             picture.putpixel((x, y), (200 + 30 * x // WIDTH, 205 + 20 * y // HEIGHT, 190))
     draw = ImageDraw.Draw(picture)
-    draw.ellipse((60, 70, 210, 220), fill=(200, 40, 40))             # red disc
-    draw.rectangle((260, 80, 410, 190), fill=(40, 70, 190))          # blue block
-    draw.polygon([(450, 280), (560, 280), (505, 165)], fill=(30, 140, 60))   # green triangle
-    draw.ellipse((280, 235, 380, 335), fill=(240, 190, 30))          # yellow disc
-    draw.rectangle((90, 260, 210, 350), fill=(110, 60, 140))         # purple block
+    draw.ellipse((60, 70, 210, 220), fill=(200, 40, 40))  # red disc
+    draw.rectangle((260, 80, 410, 190), fill=(40, 70, 190))  # blue block
+    draw.polygon([(450, 280), (560, 280), (505, 165)], fill=(30, 140, 60))  # green triangle
+    draw.ellipse((280, 235, 380, 335), fill=(240, 190, 30))  # yellow disc
+    draw.rectangle((90, 260, 210, 350), fill=(110, 60, 140))  # purple block
     picture.save(HERE / "ui-shapes.png", optimize=True)
 
 

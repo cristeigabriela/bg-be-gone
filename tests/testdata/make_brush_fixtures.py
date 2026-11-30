@@ -11,6 +11,7 @@ hair, at x = 60 and 61, on light grey.
 
 Run with `uv run tests/testdata/make_brush_fixtures.py`.
 """
+
 from pathlib import Path
 
 from PIL import Image
@@ -18,9 +19,9 @@ from PIL import Image
 HERE = Path(__file__).parent
 WIDTH, HEIGHT = 96, 64
 EDGE_X = 48
-OBJECT = ((150, 82, 40), (128, 70, 34))     # two stripes of brown
+OBJECT = ((150, 82, 40), (128, 70, 34))  # two stripes of brown
 BACKGROUND = (230, 226, 216)
-STEP = {EDGE_X - 1: 0.33, EDGE_X: 0.67}      # how far each pixel of the step is background
+STEP = {EDGE_X - 1: 0.33, EDGE_X: 0.67}  # how far each pixel of the step is background
 STRAND_X = (60, 61)
 STRAND = (70, 48, 30)
 

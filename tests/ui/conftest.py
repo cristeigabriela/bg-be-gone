@@ -3,6 +3,7 @@
 Skipped unless pytest runs with ``--ui`` and ``--ui-worker-python``, on Windows,
 under a Python with GTK 4 (AGENTS.md, "The UI suite").
 """
+
 from __future__ import annotations
 
 import sys
@@ -33,6 +34,7 @@ def _why_not(config) -> str | None:
         return "the UI suite needs --ui-worker-python"
     try:
         import gi
+
         gi.require_version("Gtk", "4.0")
         from gi.repository import Gtk  # noqa: F401
     except (ImportError, ValueError):
@@ -59,8 +61,11 @@ def app(request, tmp_path):
         instance = drive.App.start(
             worker_python=Path(config.getoption("--ui-worker-python")),
             models=config.getoption("--ui-models"),
-            scratch=scratch / name, session=tmp_path / name, size=size,
-            settings=settings or {})
+            scratch=scratch / name,
+            session=tmp_path / name,
+            size=size,
+            settings=settings or {},
+        )
         started.append(instance)
         return instance
 

@@ -21,6 +21,7 @@ engines/torch_sam.py (SAM). The worker decides when to use this engine
 (engines/selection.py) and falls back to ONNX Runtime when it can't start
 or load.
 """
+
 from __future__ import annotations
 
 import enum
@@ -43,20 +44,41 @@ _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
 # rembg model name -> (checkpoint in BiRefNet's v1 release, backbone, sha256).
 # The checkpoint names are the stems of rembg 2.0.76's ONNX file names.
 MODELS = {
-    "birefnet-general": ("BiRefNet-general-epoch_244.pth", "swin_v1_l",
-                         "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c"),
-    "birefnet-general-lite": ("BiRefNet-general-bb_swin_v1_tiny-epoch_232.pth", "swin_v1_t",
-                              "6a1e050c6ec2697e5ed268455df544782b023acf8643ab771250979094875ab1"),
-    "birefnet-portrait": ("BiRefNet-portrait-epoch_150.pth", "swin_v1_l",
-                          "5f942b1d2196fd4c3dfd8e9335d4ea8e7d7541346450c04c0cf4405ed66adfd7"),
-    "birefnet-dis": ("BiRefNet-DIS-epoch_590.pth", "swin_v1_l",
-                     "31602ac94f0bc994b88e4226077db345a35b32890b1e0c1b9f7cfa2802c5ee13"),
-    "birefnet-hrsod": ("BiRefNet-HRSOD_DHU-epoch_115.pth", "swin_v1_l",
-                       "8e5141259a566b94ebe83e6306dd2e9ebcaa1e0c2d217311bc676b4d6ed1701d"),
-    "birefnet-cod": ("BiRefNet-COD-epoch_125.pth", "swin_v1_l",
-                     "f6feaae33dc7d8f32bcb77226547ce3ff7099b772917acebf5955b3299614bb8"),
-    "birefnet-massive": ("BiRefNet-massive-TR_DIS5K_TR_TEs-epoch_420.pth", "swin_v1_l",
-                         "36e932fb35a7b96c9dc1c5f9522b7156cdad241fb40e3a82fe8ea6b0adfbd673"),
+    "birefnet-general": (
+        "BiRefNet-general-epoch_244.pth",
+        "swin_v1_l",
+        "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c",
+    ),
+    "birefnet-general-lite": (
+        "BiRefNet-general-bb_swin_v1_tiny-epoch_232.pth",
+        "swin_v1_t",
+        "6a1e050c6ec2697e5ed268455df544782b023acf8643ab771250979094875ab1",
+    ),
+    "birefnet-portrait": (
+        "BiRefNet-portrait-epoch_150.pth",
+        "swin_v1_l",
+        "5f942b1d2196fd4c3dfd8e9335d4ea8e7d7541346450c04c0cf4405ed66adfd7",
+    ),
+    "birefnet-dis": (
+        "BiRefNet-DIS-epoch_590.pth",
+        "swin_v1_l",
+        "31602ac94f0bc994b88e4226077db345a35b32890b1e0c1b9f7cfa2802c5ee13",
+    ),
+    "birefnet-hrsod": (
+        "BiRefNet-HRSOD_DHU-epoch_115.pth",
+        "swin_v1_l",
+        "8e5141259a566b94ebe83e6306dd2e9ebcaa1e0c2d217311bc676b4d6ed1701d",
+    ),
+    "birefnet-cod": (
+        "BiRefNet-COD-epoch_125.pth",
+        "swin_v1_l",
+        "f6feaae33dc7d8f32bcb77226547ce3ff7099b772917acebf5955b3299614bb8",
+    ),
+    "birefnet-massive": (
+        "BiRefNet-massive-TR_DIS5K_TR_TEs-epoch_420.pth",
+        "swin_v1_l",
+        "36e932fb35a7b96c9dc1c5f9522b7156cdad241fb40e3a82fe8ea6b0adfbd673",
+    ),
 }
 
 # SAM's checkpoints, rung -> (URL, file name, sha256). SAM 2.1's from Meta's
@@ -64,17 +86,31 @@ MODELS = {
 # repository at the commit its code is vendored from.
 _SAM2_RELEASE = "https://dl.fbaipublicfiles.com/segment_anything_2/092824/"
 SAM_MODELS = {
-    "large": (_SAM2_RELEASE + "sam2.1_hiera_large.pt", "sam2.1_hiera_large.pt",
-              "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318"),
-    "base_plus": (_SAM2_RELEASE + "sam2.1_hiera_base_plus.pt", "sam2.1_hiera_base_plus.pt",
-                  "a2345aede8715ab1d5d31b4a509fb160c5a4af1970f199d9054ccfb746c004c5"),
-    "small": (_SAM2_RELEASE + "sam2.1_hiera_small.pt", "sam2.1_hiera_small.pt",
-              "6d1aa6f30de5c92224f8172114de081d104bbd23dd9dc5c58996f0cad5dc4d38"),
-    "tiny": (_SAM2_RELEASE + "sam2.1_hiera_tiny.pt", "sam2.1_hiera_tiny.pt",
-             "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69"),
-    "mobile": ("https://github.com/ChaoningZhang/MobileSAM/raw/f706ad9/weights/mobile_sam.pt",
-               "mobile_sam.pt",
-               "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f"),
+    "large": (
+        _SAM2_RELEASE + "sam2.1_hiera_large.pt",
+        "sam2.1_hiera_large.pt",
+        "2647878d5dfa5098f2f8649825738a9345572bae2d4350a2468587ece47dd318",
+    ),
+    "base_plus": (
+        _SAM2_RELEASE + "sam2.1_hiera_base_plus.pt",
+        "sam2.1_hiera_base_plus.pt",
+        "a2345aede8715ab1d5d31b4a509fb160c5a4af1970f199d9054ccfb746c004c5",
+    ),
+    "small": (
+        _SAM2_RELEASE + "sam2.1_hiera_small.pt",
+        "sam2.1_hiera_small.pt",
+        "6d1aa6f30de5c92224f8172114de081d104bbd23dd9dc5c58996f0cad5dc4d38",
+    ),
+    "tiny": (
+        _SAM2_RELEASE + "sam2.1_hiera_tiny.pt",
+        "sam2.1_hiera_tiny.pt",
+        "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69",
+    ),
+    "mobile": (
+        "https://github.com/ChaoningZhang/MobileSAM/raw/f706ad9/weights/mobile_sam.pt",
+        "mobile_sam.pt",
+        "6dbb90523a35330fedd7f1d3dfc66f995213d81b29a5ca8108dbcdd4e37d6c2f",
+    ),
 }
 
 # Variables that stop this engine before torch is imported: BGBG_NO_TORCH
@@ -115,10 +151,10 @@ class NonFiniteMaskError(TorchEngineError, RuntimeError):
 
 
 class EngineState(enum.Enum):
-    OFF = "off"             # not asked for, switched off, or not installed
-    STARTING = "starting"   # importing torch on its thread
-    READY = "ready"         # runs on the GPU; each model has passed its check, or not
-    FAILED = "failed"       # torch is there but can't run any model on a GPU
+    OFF = "off"  # not asked for, switched off, or not installed
+    STARTING = "starting"  # importing torch on its thread
+    READY = "ready"  # runs on the GPU; each model has passed its check, or not
+    FAILED = "failed"  # torch is there but can't run any model on a GPU
 
 
 # Each model's check that the device has the kernels it needs: the module
@@ -140,7 +176,7 @@ class TorchBuild(enum.Enum):
 
     ROCM = "rocm"
     CUDA = "cuda"
-    UNKNOWN = "unknown"     # no version that says, or no metadata at all
+    UNKNOWN = "unknown"  # no version that says, or no metadata at all
 
 
 def installed_build():
@@ -242,8 +278,9 @@ def ensure_checkpoint(model, models_dir=None, progress=None):
     (cut short, or changed on disk) is downloaded again.
     """
     fname, _, digest = MODELS[model]
-    return _ensure_verified(_RELEASE + fname, fname, digest, models_dir or checkpoint_dir(),
-                            progress)
+    return _ensure_verified(
+        _RELEASE + fname, fname, digest, models_dir or checkpoint_dir(), progress
+    )
 
 
 def ensure_sam_checkpoint(rung, models_dir=None, progress=None):
@@ -295,8 +332,8 @@ class TorchEngine:
     def __init__(self):
         self.state = EngineState.OFF
         self.reason = None
-        self.device = None          # e.g. "AMD (ROCm)" once ready
-        self.failed = {}            # TorchModel -> why it can't run here, for those that can't
+        self.device = None  # e.g. "AMD (ROCm)" once ready
+        self.failed = {}  # TorchModel -> why it can't run here, for those that can't
         # Whether BiRefNet's fp16 holds up here, and why not. Unusable lasts
         # this worker's life: a page change drops sessions, not this.
         self.half = HalfPrecision.USABLE
@@ -326,6 +363,7 @@ class TorchEngine:
     def _start_up(self):
         try:
             import torch
+
             # The GPU first: without one, nothing else here can run.
             if not torch.cuda.is_available():
                 raise TorchEngineError(f"PyTorch {torch.__version__} sees no ROCm or CUDA GPU")
@@ -388,9 +426,14 @@ class TorchEngine:
 
     def status(self):
         """The start-up's outcome, with each model's that failed its check, and fp16's."""
-        return {"state": self.state.value, "reason": self.reason, "device": self.device,
-                "failed": {model.value: why for model, why in self.failed.items()},
-                "half": self.half.value, "half_reason": self.half_reason}
+        return {
+            "state": self.state.value,
+            "reason": self.reason,
+            "device": self.device,
+            "failed": {model.value: why for model, why in self.failed.items()},
+            "half": self.half.value,
+            "half_reason": self.half_reason,
+        }
 
     def new_session(self, model, precision, progress=None):
         """A rembg-compatible session for `model` in `precision`; raises when it can't load.
@@ -401,15 +444,18 @@ class TorchEngine:
         if not self.runs(TorchModel.BIREFNET):
             raise TorchEngineError(self.why_not(TorchModel.BIREFNET))
         from engines import torch_session
+
         fname, backbone, _ = MODELS[model]
         return torch_session.TorchSession(
-            model, ensure_checkpoint(model, progress=progress), backbone, precision=precision)
+            model, ensure_checkpoint(model, progress=progress), backbone, precision=precision
+        )
 
     def new_sam(self, rung, progress=None):
         """A SamSession backend for SAM's `rung` on the GPU; raises when it can't load."""
         if not self.runs(TorchModel.SAM):
             raise TorchEngineError(self.why_not(TorchModel.SAM))
         from engines import torch_sam
+
         return torch_sam.load(rung, ensure_sam_checkpoint(rung, progress=progress))
 
     def release_memory(self):

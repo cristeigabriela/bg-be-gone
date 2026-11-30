@@ -10,13 +10,14 @@ the other way, and the tag that turns them upright again.
 
 Run with `uv run tests/testdata/make_orientation_fixtures.py`.
 """
+
 from pathlib import Path
 
 from PIL import ExifTags, Image, ImageDraw
 
 HERE = Path(__file__).parent
 SIZE = (256, 192)
-DISC = (30, 46, 130, 146)          # off-centre, so a wrong turn shows
+DISC = (30, 46, 130, 146)  # off-centre, so a wrong turn shows
 
 # EXIF orientation -> how to store the upright picture for it: the inverse of
 # the turn that ImageOps.exif_transpose applies when reading it.

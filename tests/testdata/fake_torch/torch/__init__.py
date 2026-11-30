@@ -11,6 +11,7 @@ Each import appends a line to the file BGBG_TEST_TORCH_IMPORTS names, so a
 test can prove torch was never imported. BGBG_TEST_TORCH_ALLOC names a file
 for the allocator variables a real torch would read, as they are at import.
 """
+
 import json
 import os
 
@@ -22,9 +23,18 @@ if os.environ.get("BGBG_TEST_TORCH_IMPORTS"):
 
 if os.environ.get("BGBG_TEST_TORCH_ALLOC"):
     with open(os.environ["BGBG_TEST_TORCH_ALLOC"], "w", encoding="utf-8") as _f:
-        json.dump({name: os.environ[name] for name in
-                   ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
-                   if name in os.environ}, _f)
+        json.dump(
+            {
+                name: os.environ[name]
+                for name in (
+                    "PYTORCH_CUDA_ALLOC_CONF",
+                    "PYTORCH_HIP_ALLOC_CONF",
+                    "PYTORCH_ALLOC_CONF",
+                )
+                if name in os.environ
+            },
+            _f,
+        )
 
 _GPU = bool(os.environ.get("BGBG_TEST_TORCH_GPU"))
 

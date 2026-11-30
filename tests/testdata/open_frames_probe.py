@@ -7,6 +7,7 @@ worker's own writer, and prints the most frame files that were open at the
 same moment, as {"most_open": N}. A writer that opens every frame before it
 encodes runs out of file handles on a long animation.
 """
+
 import builtins
 import json
 import os
@@ -66,7 +67,11 @@ def tracking_open(file, mode="r", *args, **kwargs):
 
 
 builtins.open = tracking_open
-worker._write_animation(worker._Frames(paths, [40] * FRAMES, 0),
-                        os.path.join(FOLDER, "out." + KIND), FORMATS[KIND], "transparent")
+worker._write_animation(
+    worker._Frames(paths, [40] * FRAMES, 0),
+    os.path.join(FOLDER, "out." + KIND),
+    FORMATS[KIND],
+    "transparent",
+)
 builtins.open = real_open
 print(json.dumps({"most_open": most_open}))

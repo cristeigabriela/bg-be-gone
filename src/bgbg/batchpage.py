@@ -8,6 +8,7 @@ Top to bottom: the folders and the rename pattern; the gallery beside the
 Output card and its live preview; the run bar. The page's output choices are
 its own, remembered apart from the Single page's.
 """
+
 import enum
 import logging
 import math
@@ -23,8 +24,7 @@ import batchnames
 import formats
 import offmain
 from batchformat import BatchFormat
-from gallery import (Conversion, Editing, Gallery, Selection, Thumbnails, TileState,
-                     WorkerQueue)
+from gallery import Conversion, Editing, Gallery, Selection, Thumbnails, TileState, WorkerQueue
 from widgets import AspectBin, action_bar, pill_button, primary_button
 
 _log = logging.getLogger("bgbg")
@@ -34,9 +34,11 @@ _log = logging.getLogger("bgbg")
 PREVIEW_ART = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "preview")
 
 DEFAULT_PATTERN = "{name}_nobg"
-_PATTERN_HINT = ("<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> its number "
-                 "in the run. A name that's taken gets a number, so nothing is "
-                 "overwritten.</small>")
+_PATTERN_HINT = (
+    "<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> its number "
+    "in the run. A name that's taken gets a number, so nothing is "
+    "overwritten.</small>"
+)
 # Failed files a summary lists by name, so the dialog fits on screen.
 _MAX_LISTED = 15
 # The Output card's width: room for [Original | PNG | WebP | JPEG] beside its row title.
@@ -91,9 +93,9 @@ class BatchHost(Protocol):
 class Background(enum.Enum):
     """What a batch puts behind each cut-out."""
 
-    REMOVE = "remove"        # nothing: transparent
-    BLUR = "blur"            # the photo itself, blurred
-    COLOUR = "colour"        # one flat colour
+    REMOVE = "remove"  # nothing: transparent
+    BLUR = "blur"  # the photo itself, blurred
+    COLOUR = "colour"  # one flat colour
 
 
 class Matting(enum.Enum):
@@ -116,8 +118,9 @@ class Cancel(enum.Enum):
     NOT_OFFERED = "not_offered"
 
 
-_ORIGINAL_TOOLTIP = ("Each image keeps its own format, or becomes PNG when that can't "
-                     "hold the result")
+_ORIGINAL_TOOLTIP = (
+    "Each image keeps its own format, or becomes PNG when that can't hold the result"
+)
 
 # Colours offered beside the custom colour button: (tooltip, "#rrggbb").
 SWATCHES = (("White", "#ffffff"), ("Black", "#000000"), ("Green screen", "#00b140"))
@@ -128,12 +131,12 @@ class _ExampleAsk:
     """What the rename example names: everything its lookup reads, so a
     lookup that finishes after any of it changed is known to be stale."""
 
-    source: str              # the run's first image, or a stand-in name
-    stem: str                # its result's name, before a number or suffix
-    choice: BatchFormat      # what a run writes stills as; an animation keeps its own
+    source: str  # the run's first image, or a stand-in name
+    stem: str  # its result's name, before a number or suffix
+    choice: BatchFormat  # what a run writes stills as; an animation keeps its own
     alpha: formats.Alpha
     outdir: str | None
-    sources: tuple           # the run's images: their names are taken too
+    sources: tuple  # the run's images: their names are taken too
 
 
 @dataclass(frozen=True)
@@ -141,9 +144,9 @@ class Output:
     """How a batch writes each image: the Output card's choices."""
 
     background: Background
-    colour: str              # "#rrggbb", for Background.COLOUR
+    colour: str  # "#rrggbb", for Background.COLOUR
     blur: int
-    chosen: BatchFormat      # the format picked; `format` is what is written
+    chosen: BatchFormat  # the format picked; `format` is what is written
 
     @property
     def bg(self):
@@ -171,20 +174,23 @@ class Output:
         return (self.bg, self.blur if self.background is Background.BLUR else 0)
 
 
-DEFAULT_OUTPUT = Output(Background.REMOVE, "#ffffff", background.STRENGTH_DEFAULT,
-                        BatchFormat.ORIGINAL)
+DEFAULT_OUTPUT = Output(
+    Background.REMOVE, "#ffffff", background.STRENGTH_DEFAULT, BatchFormat.ORIGINAL
+)
 
 
 def _hex(rgba):
-    return "#%02x%02x%02x" % (round(rgba.red * 255), round(rgba.green * 255),
-                              round(rgba.blue * 255))
+    return "#%02x%02x%02x" % (
+        round(rgba.red * 255),
+        round(rgba.green * 255),
+        round(rgba.blue * 255),
+    )
 
 
 def _restored_output(setting):
     """The remembered Output choices; each bad or missing one keeps its default."""
     d = DEFAULT_OUTPUT
-    behind = next((b for b in Background if b.value == setting("batch_background")),
-                  d.background)
+    behind = next((b for b in Background if b.value == setting("batch_background")), d.background)
     colour = d.colour
     rgba = Gdk.RGBA()
     if isinstance(setting("batch_colour"), str) and rgba.parse(setting("batch_colour")):
@@ -238,9 +244,9 @@ class BatchPreview:
     def __init__(self, host, picture):
         self._host = host
         self._picture = picture
-        self._wanted = None          # the Output to show
-        self._sent = None            # (look, png path) of the request out
-        self._shown = None           # the look on screen
+        self._wanted = None  # the Output to show
+        self._sent = None  # (look, png path) of the request out
+        self._shown = None  # the look on screen
         self._shown_file = None
         self._rid = None
         self._timer = 0
@@ -269,11 +275,17 @@ class BatchPreview:
         look = self._wanted.look()
         self._made += 1
         path = os.path.join(self._host.tmpdir, "batch-preview-%d.png" % self._made)
-        rid = self._host.send_batch_preview({
-            "op": "recomposite", "keep_dir": PREVIEW_ART, "output": path,
-            "bg": self._wanted.bg, "blur": self._wanted.blur})
+        rid = self._host.send_batch_preview(
+            {
+                "op": "recomposite",
+                "keep_dir": PREVIEW_ART,
+                "output": path,
+                "bg": self._wanted.bg,
+                "blur": self._wanted.blur,
+            }
+        )
         if rid < 0:
-            return                   # no worker: worker_ready() asks again
+            return  # no worker: worker_ready() asks again
         self._rid, self._sent = rid, (look, path)
 
     def on_reply(self, rid, msg):
@@ -303,6 +315,7 @@ class BatchPreview:
                 self._picture.set_paintable(result)
                 self._shown = look
             self._send_if_changed(look)
+
         offmain.run(decode, decoded)
 
     def _send_if_changed(self, look):
@@ -387,10 +400,12 @@ def _load_css():
     css = _CSS + "".join(
         "button.swatch-%d { background: %s; color: %s; }\n"
         % (i, colour, "white" if colour == "#000000" else "black")
-        for i, (_, colour) in enumerate(SWATCHES))
+        for i, (_, colour) in enumerate(SWATCHES)
+    )
     provider.load_from_string(css)
     Gtk.StyleContext.add_provider_for_display(
-        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
     _css_loaded = True
 
 
@@ -404,19 +419,19 @@ class BatchPage:
         self.gallery = Gallery(self._thumbs, self._on_selection_changed)
         self.input: str | None = None
         self.output: str | None = None
-        self._images = []                  # the scanned folder: [(path, Animation)]
-        self._scanned = None               # the folder the gallery shows, once read
-        self._chosen = DEFAULT_OUTPUT.chosen   # the format last picked; see _read_output
+        self._images = []  # the scanned folder: [(path, Animation)]
+        self._scanned = None  # the folder the gallery shows, once read
+        self._chosen = DEFAULT_OUTPUT.chosen  # the format last picked; see _read_output
         self._format_handler = 0
-        self._example_wanted = None        # the newest _ExampleAsk, or None
-        self._example_resolving = None     # the _ExampleAsk being looked up, if one is
+        self._example_wanted = None  # the newest _ExampleAsk, or None
+        self._example_resolving = None  # the _ExampleAsk being looked up, if one is
         self._scan_token = None
         self._run = Run.IDLE
-        self._runs = 0                     # runs so far, to name each one's thumbnail folder
-        self._last_outdir = None           # where the last run wrote
+        self._runs = 0  # runs so far, to name each one's thumbnail folder
+        self._last_outdir = None  # where the last run wrote
         # Each finished file's (source format, batchformat.Reason), this run.
         self._run_reasons = []
-        self._thumb_jobs = {}              # request id -> done(ok)
+        self._thumb_jobs = {}  # request id -> done(ok)
         self._cancel = Cancel.NOT_OFFERED
         self._out = DEFAULT_OUTPUT
         self._restoring = True
@@ -472,9 +487,11 @@ class BatchPage:
         grp.add(self.pattern_row)
         # A long folder path would otherwise ask the window for its whole
         # width, and the sidebar is what gives way.
-        narrow = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
-                                    vscrollbar_policy=Gtk.PolicyType.NEVER,
-                                    propagate_natural_height=True)
+        narrow = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+        )
         narrow.set_child(grp)
         box.append(narrow)
 
@@ -508,12 +525,15 @@ class BatchPage:
         column.append(head)
 
         # The folder's images fade in over the empty state, as a tab's page does.
-        self.gallery_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
-                                       transition_duration=_GALLERY_FADE_MS)
+        self.gallery_stack = Gtk.Stack(
+            transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=_GALLERY_FADE_MS
+        )
         self.gallery_stack.set_vexpand(True)
         self.empty = Adw.StatusPage(
-            icon_name="folder-pictures-symbolic", title="Choose or drop a folder",
-            description="Its images show up here. Untick the ones to leave out.")
+            icon_name="folder-pictures-symbolic",
+            title="Choose or drop a folder",
+            description="Its images show up here. Untick the ones to leave out.",
+        )
         self.empty.add_css_class("compact")
         self.gallery_stack.add_named(self.empty, "empty")
         scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
@@ -532,22 +552,40 @@ class BatchPage:
 
         self._preview_picture = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
         self._preview_picture.set_tooltip_text(
-            "What a batch writes, on a sample picture: only the background changes")
+            "What a batch writes, on a sample picture: only the background changes"
+        )
         # The art's 3:2 at the card's width, whatever rows sit below it: when
         # the window is short, the card scrolls instead of the picture shrinking.
-        frame = AspectBin(self._preview_picture, ratio=_PREVIEW_RATIO,
-                          min_width=_PREVIEW_MIN_WIDTH, natural_width=_PREVIEW_MIN_WIDTH)
+        frame = AspectBin(
+            self._preview_picture,
+            ratio=_PREVIEW_RATIO,
+            min_width=_PREVIEW_MIN_WIDTH,
+            natural_width=_PREVIEW_MIN_WIDTH,
+        )
         frame.add_css_class("batch-preview")
         frame.set_overflow(Gtk.Overflow.HIDDEN)
         card.append(frame)
 
         self.bg_toggle = Adw.ToggleGroup()
-        self.bg_toggle.add(Adw.Toggle(name=Background.REMOVE.value, label="Remove",
-                                      tooltip="Transparent background"))
-        self.bg_toggle.add(Adw.Toggle(name=Background.BLUR.value, label="Blur",
-                                      tooltip="Keep the photo, blur its background"))
-        self.bg_toggle.add(Adw.Toggle(name=Background.COLOUR.value, label="Colour",
-                                      tooltip="Put the subject on a flat colour"))
+        self.bg_toggle.add(
+            Adw.Toggle(
+                name=Background.REMOVE.value, label="Remove", tooltip="Transparent background"
+            )
+        )
+        self.bg_toggle.add(
+            Adw.Toggle(
+                name=Background.BLUR.value,
+                label="Blur",
+                tooltip="Keep the photo, blur its background",
+            )
+        )
+        self.bg_toggle.add(
+            Adw.Toggle(
+                name=Background.COLOUR.value,
+                label="Colour",
+                tooltip="Put the subject on a flat colour",
+            )
+        )
         self.bg_toggle.set_homogeneous(True)
         card.append(self.bg_toggle)
 
@@ -555,10 +593,14 @@ class BatchPage:
         rows.add_css_class("boxed-list")
         self.blur_row = Adw.SpinRow(
             title="Blur strength",
-            adjustment=Gtk.Adjustment(value=DEFAULT_OUTPUT.blur,
-                                      lower=background.STRENGTH_MIN,
-                                      upper=background.STRENGTH_MAX, step_increment=1,
-                                      page_increment=5))
+            adjustment=Gtk.Adjustment(
+                value=DEFAULT_OUTPUT.blur,
+                lower=background.STRENGTH_MIN,
+                upper=background.STRENGTH_MAX,
+                step_increment=1,
+                page_increment=5,
+            ),
+        )
         rows.append(self.blur_row)
 
         self.colour_row = Adw.ActionRow(title="Colour")
@@ -596,15 +638,17 @@ class BatchPage:
         card.append(self.format_hint)
 
         # An animation is written as one again, so the format above is for stills.
-        self.animation_hint = Gtk.Label(label="Animations keep their own format.",
-                                        xalign=0, wrap=True, visible=False)
+        self.animation_hint = Gtk.Label(
+            label="Animations keep their own format.", xalign=0, wrap=True, visible=False
+        )
         self.animation_hint.add_css_class("dim-label")
         self.animation_hint.add_css_class("caption")
         card.append(self.animation_hint)
 
         self.output_card = card
-        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
-                                      propagate_natural_height=True)
+        scroller = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True
+        )
         scroller.set_child(card)
         scroller.set_size_request(_OUTPUT_CARD_WIDTH, -1)
         scroller.set_valign(Gtk.Align.START)
@@ -617,13 +661,15 @@ class BatchPage:
         self.cancel_btn = pill_button("Cancel")
         self.cancel_btn.connect("clicked", lambda *_: self._host.cancel_batch())
         self.open_btn = Gtk.Button()
-        self.open_btn.set_child(Adw.ButtonContent(icon_name="folder-open-symbolic",
-                                                  label="Open output folder"))
+        self.open_btn.set_child(
+            Adw.ButtonContent(icon_name="folder-open-symbolic", label="Open output folder")
+        )
         self.open_btn.add_css_class("pill")
         self.open_btn.set_visible(False)
         self.open_btn.connect("clicked", lambda *_: self._host.open_folder(self._last_outdir))
         bar, _status, self.spinner = action_bar(
-            primary=self.run_btn, cancel=self.cancel_btn, save=self.open_btn)
+            primary=self.run_btn, cancel=self.cancel_btn, save=self.open_btn
+        )
         return bar
 
     # ---------- remembered choices ----------
@@ -637,7 +683,8 @@ class BatchPage:
         self._show_output(_restored_output(self._host.setting))
         self.bg_toggle.connect("notify::active-name", lambda *_: self._on_output_changed())
         self._format_handler = self.format_toggle.connect(
-            "notify::active-name", lambda *_: self._on_format_picked())
+            "notify::active-name", lambda *_: self._on_format_picked()
+        )
         self.blur_row.connect("notify::value", lambda *_: self._on_output_changed())
         self.colour_btn.connect("notify::rgba", lambda *_: self._on_output_changed())
         self._restoring = False
@@ -657,8 +704,7 @@ class BatchPage:
     def _on_format_picked(self):
         """The person picked a format: the one kept, whatever the background."""
         picked = self.format_toggle.get_active_name()
-        self._chosen = next((c for c in BatchFormat if c.value == picked),
-                            DEFAULT_OUTPUT.chosen)
+        self._chosen = next((c for c in BatchFormat if c.value == picked), DEFAULT_OUTPUT.chosen)
         self._on_output_changed()
 
     def _read_output(self):
@@ -669,8 +715,9 @@ class BatchPage:
         with a flat background after a turn through Remove.
         """
         behind = Background(self.bg_toggle.get_active_name() or Background.REMOVE.value)
-        return Output(behind, _hex(self.colour_btn.get_rgba()),
-                      int(self.blur_row.get_value()), self._chosen)
+        return Output(
+            behind, _hex(self.colour_btn.get_rgba()), int(self.blur_row.get_value()), self._chosen
+        )
 
     def _on_output_changed(self):
         if self._restoring:
@@ -696,9 +743,12 @@ class BatchPage:
                 self.format_toggle.set_active_name(shown)
         if not flat:
             jpeg.set_enabled(False)
-        self._host.remember(batch_background=out.background.value, batch_colour=out.colour,
-                            batch_blur_strength=out.blur,
-                            **batchformat.format_settings(out.chosen))
+        self._host.remember(
+            batch_background=out.background.value,
+            batch_colour=out.colour,
+            batch_blur_strength=out.blur,
+            **batchformat.format_settings(out.chosen),
+        )
         self.preview.show(out)
         self._update_format_hint()
         self._update_example()
@@ -708,12 +758,16 @@ class BatchPage:
         is transparent, or, with Original, the selected stills that become PNG."""
         out = self._out
         if out.format is not out.chosen:
-            hint = ("JPEG can't keep a transparent background, so this writes PNG. "
-                    "Pick Blur or Colour to write JPEG.")
+            hint = (
+                "JPEG can't keep a transparent background, so this writes PNG. "
+                "Pick Blur or Colour to write JPEG."
+            )
         elif out.chosen is BatchFormat.ORIGINAL:
-            targets = (batchformat.still_target(item.path, out.chosen, out.alpha)
-                       for item in self.gallery.selected()
-                       if item.animation is formats.Animation.STILL)
+            targets = (
+                batchformat.still_target(item.path, out.chosen, out.alpha)
+                for item in self.gallery.selected()
+                if item.animation is formats.Animation.STILL
+            )
             hint = batchformat.changes_note((t.source, t.reason) for t in targets)
         else:
             hint = ""
@@ -744,6 +798,7 @@ class BatchPage:
             except GLib.Error:
                 return
             self._set_folder(key, f.get_path())
+
         dlg.select_folder(self.widget.get_root(), None, done)
 
     def set_input(self, folder):
@@ -776,13 +831,12 @@ class BatchPage:
 
         def scanned(result):
             if self._scan_token is not token:
-                return               # another folder was picked meanwhile
+                return  # another folder was picked meanwhile
             images = [] if isinstance(result, Exception) else result
             self._images = images
             self._scanned = folder
             self.count_label.set_text(_count_text(images))
-            self.animation_hint.set_visible(
-                any(a is formats.Animation.ANIMATED for _, a in images))
+            self.animation_hint.set_visible(any(a is formats.Animation.ANIMATED for _, a in images))
             self.gallery.set_images(images)
             if images:
                 self.gallery_stack.set_visible_child_name("grid")
@@ -795,9 +849,11 @@ class BatchPage:
                 self.status.set_text("Can't read %s: %s." % (folder, reason))
             else:
                 self.empty.set_title("No images here")
-                self.empty.set_description("bg-be-gone reads PNG, JPEG, WebP, AVIF, HEIC, "
-                                           "TIFF, BMP and GIF.")
+                self.empty.set_description(
+                    "bg-be-gone reads PNG, JPEG, WebP, AVIF, HEIC, TIFF, BMP and GIF."
+                )
             self.gallery_stack.set_visible_child_name("empty")
+
         offmain.run(lambda: scan_folder(folder), scanned)
 
     # ---------- the rename pattern ----------
@@ -839,9 +895,13 @@ class BatchPage:
         selected = self.gallery.selected()
         source = selected[0].path if selected else "photo.jpg"
         self._example_wanted = _ExampleAsk(
-            source, batchnames.stem_for(self._pattern(), source, 1),
-            self._out.format, self._out.alpha, self.output,
-            tuple(item.path for item in selected))
+            source,
+            batchnames.stem_for(self._pattern(), source, 1),
+            self._out.format,
+            self._out.alpha,
+            self.output,
+            tuple(item.path for item in selected),
+        )
         if self._example_resolving is None:
             self._resolve_example()
 
@@ -857,12 +917,15 @@ class BatchPage:
             if not ask.outdir:
                 return target, plain, plain
             taken = batchnames.taken_by(ask.sources)
-            return target, plain, os.path.basename(
-                batchnames.first_free(ask.outdir, ask.stem, target.suffix, taken))
+            return (
+                target,
+                plain,
+                os.path.basename(batchnames.first_free(ask.outdir, ask.stem, target.suffix, taken)),
+            )
 
         def resolved(result):
             if self._example_wanted is not ask:
-                self._resolve_example()       # stale: the newest ask goes next
+                self._resolve_example()  # stale: the newest ask goes next
                 return
             self._example_resolving = None
             if isinstance(result, Exception):
@@ -876,27 +939,36 @@ class BatchPage:
                 text += " (%s)" % target.note
             self.example.set_text(text)
             self.example.set_tooltip_text(
-                None if name == plain else "%s is taken, so the result gets a number." % plain)
+                None if name == plain else "%s is taken, so the result gets a number." % plain
+            )
+
         offmain.run(resolve, resolved)
 
     # ---------- selection ----------
     def _on_selection_changed(self):
         total = len(self.gallery.items)
         selected = len(self.gallery.selected())
-        self.selected_label.set_text("%d of %d selected" % (selected, total)
-                                     if self.gallery.items else "")
+        self.selected_label.set_text(
+            "%d of %d selected" % (selected, total) if self.gallery.items else ""
+        )
         self.run_btn.get_child().set_label(
-            "Run batch on %d of %d" % (selected, total) if self.gallery.items
-            else "Run batch")
+            "Run batch on %d of %d" % (selected, total) if self.gallery.items else "Run batch"
+        )
         self._update_format_hint()
         self._update_example()
         self._sync()
 
     # ---------- running ----------
     def can_run(self):
-        return (self._run is Run.IDLE and not self._host.is_busy()
-                and self._host.worker_is_up() and self._scanned and self.output
-                and self.gallery.selected() and self._pattern_problem() is None)
+        return (
+            self._run is Run.IDLE
+            and not self._host.is_busy()
+            and self._host.worker_is_up()
+            and self._scanned
+            and self.output
+            and self.gallery.selected()
+            and self._pattern_problem() is None
+        )
 
     def run(self):
         """Run the batch on the selected images, as the Output card says."""
@@ -906,15 +978,21 @@ class BatchPage:
         selected = self.gallery.selected()
         self._runs += 1
         req = {
-            "op": "batch", "input_dir": self._scanned, "output_dir": self.output,
-            "files": [item.path for item in selected], "model": self._host.batch_model(),
-            "alpha": self._host.batch_matting() is Matting.ON, "bg": out.bg, "blur": out.blur,
-            "format": out.format.value, "pattern": self._pattern(),
-            "thumbs": os.path.join(self._host.tmpdir, "batch-run-%d" % self._runs)}
+            "op": "batch",
+            "input_dir": self._scanned,
+            "output_dir": self.output,
+            "files": [item.path for item in selected],
+            "model": self._host.batch_model(),
+            "alpha": self._host.batch_matting() is Matting.ON,
+            "bg": out.bg,
+            "blur": out.blur,
+            "format": out.format.value,
+            "pattern": self._pattern(),
+            "thumbs": os.path.join(self._host.tmpdir, "batch-run-%d" % self._runs),
+        }
         self._run_reasons = []
         for item in self.gallery.items:
-            item.state = TileState.QUEUED if item.selection is Selection.KEPT \
-                else TileState.IDLE
+            item.state = TileState.QUEUED if item.selection is Selection.KEPT else TileState.IDLE
             item.message = item.output = item.result_thumb = None
             item.reset_result()
             item.changed()
@@ -985,8 +1063,7 @@ class BatchPage:
         self.all_btn.set_sensitive(choosing)
         self.none_btn.set_sensitive(choosing)
         self.run_btn.set_sensitive(bool(self.can_run()))
-        self.cancel_btn.set_sensitive(self._run is Run.RUNNING
-                                      and self._cancel is Cancel.OFFERED)
+        self.cancel_btn.set_sensitive(self._run is Run.RUNNING and self._cancel is Cancel.OFFERED)
 
     def _summarise(self, msg):
         """Say how the run went, and which results became PNG; list what failed."""
@@ -1017,15 +1094,17 @@ class BatchPage:
         dlg.add_response("close", "Close")
         dlg.add_response("open", "Open folder")
         dlg.set_default_response("close")
-        dlg.connect("response", lambda d, r: self._host.open_folder(msg["outdir"])
-                    if r == "open" else None)
+        dlg.connect(
+            "response", lambda d, r: self._host.open_folder(msg["outdir"]) if r == "open" else None
+        )
         dlg.present(self.widget)
 
     # ---------- the worker ----------
     def _convert_for_thumbnail(self, path, out_png, side, done):
         """Ask the worker for a thumbnail GdkPixbuf can't decode itself."""
         rid = self._host.send_batch_thumb(
-            {"op": "convert", "input": path, "output": out_png, "max_size": side})
+            {"op": "convert", "input": path, "output": out_png, "max_size": side}
+        )
         if rid < 0:
             # No worker to ask: hold the rest until one is ready again.
             self._thumbs.set_worker_queue(WorkerQueue.PAUSED)

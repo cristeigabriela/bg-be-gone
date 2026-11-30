@@ -11,6 +11,7 @@ BiRefNet's original checkpoint, which the PyTorch engine loads. Both verify
 the file's hash and print progress. Exit status 0 means the model is in
 place; anything else is safe to ignore, since the app downloads on first use.
 """
+
 import enum
 import os
 import sys
@@ -33,7 +34,7 @@ def _fetch_onnx(model, dest):
 
 
 def _fetch_torch(model, dest):
-    from engines import torch_birefnet   # needs no torch to download
+    from engines import torch_birefnet  # needs no torch to download
 
     def progress(done, total):
         if total:

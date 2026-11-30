@@ -1,4 +1,5 @@
 """Which AMD GPU's target the Linux worker checks ROCm's device code against."""
+
 from pathlib import Path
 
 import pytest

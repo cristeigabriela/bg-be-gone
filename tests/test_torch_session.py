@@ -3,6 +3,7 @@
 Needs PyTorch, not a GPU: the net is the boundary replaced here, on the CPU.
 Skipped where PyTorch isn't installed, as on the CI's ONNX Runtime worker.
 """
+
 import math
 
 import pytest
@@ -29,8 +30,12 @@ class FixedNet(torch.nn.Module):
 def session(logit):
     """A TorchSession on the CPU around FixedNet, in fp16, with no checkpoint to load."""
     s = torch_session.TorchSession.__new__(torch_session.TorchSession)
-    s.model_name, s.device, s.precision, s.dtype = ("birefnet-test", torch.device("cpu"),
-                                                    Precision.HALF, torch.float16)
+    s.model_name, s.device, s.precision, s.dtype = (
+        "birefnet-test",
+        torch.device("cpu"),
+        Precision.HALF,
+        torch.float16,
+    )
     s.net = FixedNet(logit)
     s._mean = torch.tensor(torch_session._MEAN).view(1, 3, 1, 1)
     s._std = torch.tensor(torch_session._STD).view(1, 3, 1, 1)

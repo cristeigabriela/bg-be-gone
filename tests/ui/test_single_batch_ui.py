@@ -4,14 +4,15 @@ Single runs u2netp, rembg's smallest model (about 5 MB, as the worker tests
 use), picked through the Custom subject so no 1 GB download starts. Each
 step waits for the state it leads to, not for a fixed time.
 """
+
 from __future__ import annotations
 
 import pytest
 from drive import SUBJECT, Page
 
 SMALL_MODEL = {"subject": "custom", "model": "u2netp"}
-GENERATE_TIMEOUT_MS = 300_000   # downloads u2netp on a first run
-KEY_TIMEOUT_S = 10.0            # how long a click's effect may take to show
+GENERATE_TIMEOUT_MS = 300_000  # downloads u2netp on a first run
+KEY_TIMEOUT_S = 10.0  # how long a click's effect may take to show
 
 
 def test_generate_puts_a_cutout_in_result(app):
@@ -20,8 +21,9 @@ def test_generate_puts_a_cutout_in_result(app):
 
     single.session.click({"widget": {"type": "AdwButtonContent", "text": "Generate"}})
 
-    single.wait_for(lambda: single.state()["result"], GENERATE_TIMEOUT_MS / 1000,
-                    "Generate making a cutout")
+    single.wait_for(
+        lambda: single.state()["result"], GENERATE_TIMEOUT_MS / 1000, "Generate making a cutout"
+    )
     single.settle()
     save = single.widget(type="AdwButtonContent", contains="Save result")
     assert save["sensitive"], "the cutout can be saved"
@@ -32,8 +34,9 @@ def flat_background(batch):
     batch.session.goto(Page.BATCH.value)
     batch.on_page(Page.BATCH)
     batch.session.click({"widget": {"text": "Blur"}})
-    batch.wait_for(lambda: batch.widget(text="JPEG")["sensitive"], KEY_TIMEOUT_S,
-                   "Blur offering JPEG")
+    batch.wait_for(
+        lambda: batch.widget(text="JPEG")["sensitive"], KEY_TIMEOUT_S, "Blur offering JPEG"
+    )
 
 
 def shows(batch, key):
@@ -41,12 +44,16 @@ def shows(batch, key):
     return batch.session.find({"type": "AdwToggleGroup", "active_name": key})
 
 
-@pytest.mark.parametrize("label, key", [
-    ("Original", "original"),   # each image's own format, where it can hold the result
-    ("PNG", "png"),       # always on offer
-    ("WebP", "webp"),     # keeps transparency, like PNG
-    ("JPEG", "jpeg"),     # offered here because Blur leaves no transparency
-], ids=["original", "png", "webp", "jpeg"])
+@pytest.mark.parametrize(
+    "label, key",
+    [
+        ("Original", "original"),  # each image's own format, where it can hold the result
+        ("PNG", "png"),  # always on offer
+        ("WebP", "webp"),  # keeps transparency, like PNG
+        ("JPEG", "jpeg"),  # offered here because Blur leaves no transparency
+    ],
+    ids=["original", "png", "webp", "jpeg"],
+)
 def test_each_format_can_be_picked_on_a_flat_background(app, label, key):
     batch = app()
     flat_background(batch)
@@ -54,8 +61,9 @@ def test_each_format_can_be_picked_on_a_flat_background(app, label, key):
     batch.session.click({"widget": {"text": label}})
 
     batch.wait_for(lambda: shows(batch, key), KEY_TIMEOUT_S, f"the Format row showing {label}")
-    assert not batch.session.find({"contains": "can't keep a transparent background"}), \
+    assert not batch.session.find({"contains": "can't keep a transparent background"}), (
         "no warning when the format can be written"
+    )
 
 
 def test_jpeg_on_a_transparent_background_writes_png_and_says_why(app):
@@ -66,9 +74,13 @@ def test_jpeg_on_a_transparent_background_writes_png_and_says_why(app):
 
     batch.session.click({"widget": {"text": "Remove"}})
 
-    batch.wait_for(lambda: shows(batch, "png"), KEY_TIMEOUT_S,
-                   "a transparent background switching the Format row to PNG")
-    assert batch.session.find({"contains": "can't keep a transparent background"}), \
+    batch.wait_for(
+        lambda: shows(batch, "png"),
+        KEY_TIMEOUT_S,
+        "a transparent background switching the Format row to PNG",
+    )
+    assert batch.session.find({"contains": "can't keep a transparent background"}), (
         "the card says why JPEG isn't used"
+    )
     jpeg = batch.widget(text="JPEG")
     assert not jpeg["sensitive"], "JPEG can't be picked while the background is removed"

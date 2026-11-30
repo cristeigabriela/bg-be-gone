@@ -24,7 +24,7 @@ BACKBONES = {
 
 
 def _up(x, size):
-    return F.interpolate(x, size=size, mode='bilinear', align_corners=True)
+    return F.interpolate(x, size=size, mode="bilinear", align_corners=True)
 
 
 class BiRefNet(nn.Module):
@@ -32,8 +32,8 @@ class BiRefNet(nn.Module):
         super().__init__()
         build, lateral = BACKBONES[bb]
         self.bb = build()
-        channels = [c * 2 for c in lateral]            # mul_scl_ipt == 'cat'
-        self.cxt = channels[1:][::-1][-3:]              # cxt_num == 3
+        channels = [c * 2 for c in lateral]  # mul_scl_ipt == 'cat'
+        self.cxt = channels[1:][::-1][-3:]  # cxt_num == 3
         self.squeeze_module = nn.Sequential(BasicDecBlk(channels[0] + sum(self.cxt), channels[0]))
         self.decoder = Decoder(channels)
 
@@ -45,8 +45,15 @@ class BiRefNet(nn.Module):
         x2 = torch.cat([x2, _up(x2_, x2.shape[2:])], dim=1)
         x3 = torch.cat([x3, _up(x3_, x3.shape[2:])], dim=1)
         x4 = torch.cat([x4, _up(x4_, x4.shape[2:])], dim=1)
-        x4 = torch.cat((*[_up(x1, x4.shape[2:]), _up(x2, x4.shape[2:]),
-                          _up(x3, x4.shape[2:])][-len(self.cxt):], x4), dim=1)
+        x4 = torch.cat(
+            (
+                *[_up(x1, x4.shape[2:]), _up(x2, x4.shape[2:]), _up(x3, x4.shape[2:])][
+                    -len(self.cxt) :
+                ],
+                x4,
+            ),
+            dim=1,
+        )
         return x1, x2, x3, x4
 
     def forward(self, x):
@@ -83,8 +90,9 @@ class Decoder(nn.Module):
         _N = 16
 
         def gdt_convs(c):
-            return nn.Sequential(nn.Conv2d(c, _N, 3, 1, 1), nn.BatchNorm2d(_N),
-                                 nn.ReLU(inplace=True))
+            return nn.Sequential(
+                nn.Conv2d(c, _N, 3, 1, 1), nn.BatchNorm2d(_N), nn.ReLU(inplace=True)
+            )
 
         self.gdt_convs_4 = gdt_convs(channels[1])
         self.gdt_convs_3 = gdt_convs(channels[2])

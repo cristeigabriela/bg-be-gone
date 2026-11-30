@@ -1,4 +1,5 @@
 """settings.json is shared, so a write must keep the keys it wasn't given."""
+
 import json
 import shutil
 import threading
@@ -22,8 +23,9 @@ def test_an_update_keeps_the_engine_choice_the_worker_reads(tmp_path):
     assert saved["subject"] == "isnet-anime", "a named key is replaced"
     assert saved["open_folder"] == "/photos", "a new key is added"
     choice = resolve(settings_path=str(path), environ={}, profile_path=str(tmp_path / "none"))
-    assert (choice.engine, choice.source) == (Engine.TORCH, Source.SETTING), \
+    assert (choice.engine, choice.source) == (Engine.TORCH, Source.SETTING), (
         "engine selection still finds the engine key the update didn't name"
+    )
 
 
 def test_an_unreadable_file_is_left_alone(tmp_path):
@@ -50,6 +52,7 @@ def test_concurrent_updates_keep_every_key(tmp_path):
                 settings.update(path, **{key: i})
             except settings.SettingsError as e:
                 errors.append(e)
+
     threads = [threading.Thread(target=writer, args=(k,)) for k in ("width", "height")]
     for t in threads:
         t.start()
@@ -69,6 +72,7 @@ def writes(monkeypatch):
     def spy(path=None, **values):
         made.append((threading.current_thread(), values))
         real(path, **values)
+
     monkeypatch.setattr(settings, "update", spy)
     return made
 
@@ -114,7 +118,8 @@ def test_a_failed_write_reaches_on_error_and_leaves_the_file_alone(tmp_path):
     writer.set(open_folder="/photos")
     writer.flush()
     writer.close()
-    assert len(errors) == 1 and isinstance(errors[0], settings.UnreadableSettingsError), \
+    assert len(errors) == 1 and isinstance(errors[0], settings.UnreadableSettingsError), (
         "the unreadable file's error is handed to on_error"
+    )
     assert path.read_bytes() == (FIXTURES / "broken.json").read_bytes(), "the file is untouched"
     assert [p.name for p in tmp_path.iterdir()] == ["settings.json"], "no temp file is left"

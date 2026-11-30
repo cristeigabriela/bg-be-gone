@@ -5,6 +5,7 @@ Enable-PyTorch.ps1 and install.sh install from packaging/locks with
 lock records. These checks keep a regenerated or hand-edited lock from
 breaking that on a user's PC, which no CI runner can try (none has the GPU).
 """
+
 import re
 from pathlib import Path
 
@@ -58,8 +59,9 @@ def test_every_pin_has_a_sha256_hash(lock):
 @pytest.mark.parametrize("lock", TORCH_LOCKS, ids=lambda p: p.name)
 def test_every_lock_names_its_index_and_size(lock):
     index = header(lock, "Index-Url")
-    assert index and index.startswith("https://") and index.endswith("/"), \
+    assert index and index.startswith("https://") and index.endswith("/"), (
         "the installers download from the index the lock names"
+    )
     size = header(lock, "Download-Bytes")
     assert size and int(size) > 100 * 2**20, "the prompts quote the lock's download size"
 
@@ -69,13 +71,16 @@ def test_the_build_matches_the_index(lock):
     torch = torch_pin(lock)
     if "-torch-rocm-" in lock.name:
         gfx = lock.stem.rsplit("-", 1)[1]
-        assert "+rocm" in torch and "repo.amd.com" in header(lock, "Index-Url"), \
+        assert "+rocm" in torch and "repo.amd.com" in header(lock, "Index-Url"), (
             "AMD's PyTorch comes from AMD's index"
-        assert f"amd-torch-device-{gfx}" in entries(lock), \
+        )
+        assert f"amd-torch-device-{gfx}" in entries(lock), (
             "the lock carries device code for its own gfx target, and no other's"
+        )
     else:
-        assert "+cu" in torch and "download.pytorch.org" in header(lock, "Index-Url"), \
+        assert "+cu" in torch and "download.pytorch.org" in header(lock, "Index-Url"), (
             "the CUDA build comes from PyTorch's index"
+        )
 
 
 def gfx_targets(prefix):
@@ -85,8 +90,9 @@ def gfx_targets(prefix):
 def test_windows_detects_exactly_the_targets_it_has_locks_for():
     """The device table in the module and the locks list the same AMD targets."""
     table = set(re.findall(r"Gfx = '(gfx[0-9a-f]+)'", MODULE.read_text(encoding="ascii")))
-    assert table == gfx_targets("windows"), \
+    assert table == gfx_targets("windows"), (
         "a detected target without a lock is never offered; a lock no GPU maps to is dead weight"
+    )
 
 
 def test_linux_and_windows_lock_the_same_targets():

@@ -3,6 +3,7 @@
 The oracle test_seg_masks.py checks the row-run version against. Slow (0.16 s
 on a 480 px mask), and simple enough to be plainly right.
 """
+
 from collections import deque
 
 import numpy as np

@@ -9,9 +9,9 @@ The range, the default and ``blur_radius`` are standard library only, so
 the frontend can read them; ``blur_behind`` imports numpy and Pillow itself.
 """
 
-STRENGTH_MIN = 1        # the least blur; 0 isn't offered, a "blur" that doesn't blur
+STRENGTH_MIN = 1  # the least blur; 0 isn't offered, a "blur" that doesn't blur
 STRENGTH_MAX = 100
-STRENGTH_DEFAULT = 20   # ~10 px on a 512 px photo, ~80 px on a 4000 px one
+STRENGTH_DEFAULT = 20  # ~10 px on a 512 px photo, ~80 px on a 4000 px one
 
 # Strength is in thousandths of the picture's shorter side: 20 blurs by 2% of it.
 _PER_STRENGTH = 1 / 1000
@@ -118,8 +118,10 @@ def _box_widths(sigma, passes):
     if lower % 2 == 0:
         lower -= 1
     upper = lower + 2
-    n_lower = round((12 * sigma * sigma - passes * lower * lower - 4 * passes * lower
-                     - 3 * passes) / (-4 * lower - 4))
+    n_lower = round(
+        (12 * sigma * sigma - passes * lower * lower - 4 * passes * lower - 3 * passes)
+        / (-4 * lower - 4)
+    )
     return [lower if i < n_lower else upper for i in range(passes)]
 
 
@@ -128,7 +130,7 @@ def _box(np, plane, r, axis):
     if r <= 0:
         return plane
     pad = [(0, 0), (0, 0)]
-    pad[axis] = (r + 1, r)                 # one extra in front: the running sum's zero
+    pad[axis] = (r + 1, r)  # one extra in front: the running sum's zero
     padded = np.pad(plane, pad, mode="edge")
     sums = np.cumsum(padded, axis=axis, dtype=np.float64)
     n = plane.shape[axis]

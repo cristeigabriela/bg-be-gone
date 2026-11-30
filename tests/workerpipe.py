@@ -3,6 +3,7 @@
 Shared by every test that drives the worker. Runs it on the interpreter running
 pytest, which needs the worker's CPU stack (rembg, onnxruntime, Pillow).
 """
+
 import enum
 import json
 import queue
@@ -35,8 +36,14 @@ class Worker:
         self.log_path = log_path
         self._log = open(log_path, "w")
         self.proc = subprocess.Popen(
-            command or [sys.executable, str(WORKER)], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=self._log, text=True, bufsize=1, env=env)
+            command or [sys.executable, str(WORKER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._log,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
         # A reader thread, so a worker that stalls fails the test at the
         # deadline instead of blocking readline() forever.
         self._replies = queue.Queue()

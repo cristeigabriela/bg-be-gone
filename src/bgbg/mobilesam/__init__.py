@@ -10,6 +10,7 @@ The masks are the ONNX decoder's (sam_mask_decoder_single.onnx, exported by
 MobileSAM's utils/onnx.py), so both engines answer a prompt alike: four masks
 come out of the decoder and the export's rule picks one (see decode).
 """
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -37,19 +38,34 @@ class MobileSam(nn.Module):
         side = _IMAGE_SIZE // 16
         # build_sam_vit_t's arguments.
         self.image_encoder = TinyViT(
-            img_size=_IMAGE_SIZE, in_chans=3, num_classes=1000,
-            embed_dims=[64, 128, 160, 320], depths=[2, 2, 6, 2], num_heads=[2, 4, 5, 10],
-            window_sizes=[7, 7, 14, 7], mlp_ratio=4., drop_rate=0., drop_path_rate=0.0,
-            use_checkpoint=False, mbconv_expand_ratio=4.0, local_conv_size=3,
-            layer_lr_decay=0.8)
+            img_size=_IMAGE_SIZE,
+            in_chans=3,
+            num_classes=1000,
+            embed_dims=[64, 128, 160, 320],
+            depths=[2, 2, 6, 2],
+            num_heads=[2, 4, 5, 10],
+            window_sizes=[7, 7, 14, 7],
+            mlp_ratio=4.0,
+            drop_rate=0.0,
+            drop_path_rate=0.0,
+            use_checkpoint=False,
+            mbconv_expand_ratio=4.0,
+            local_conv_size=3,
+            layer_lr_decay=0.8,
+        )
         self.prompt_encoder = PromptEncoder(
-            embed_dim=_EMBED, image_embedding_size=(side, side),
-            input_image_size=(_IMAGE_SIZE, _IMAGE_SIZE), mask_in_chans=16)
+            embed_dim=_EMBED,
+            image_embedding_size=(side, side),
+            input_image_size=(_IMAGE_SIZE, _IMAGE_SIZE),
+            mask_in_chans=16,
+        )
         self.mask_decoder = MaskDecoder(
             num_multimask_outputs=3,
-            transformer=TwoWayTransformer(depth=2, embedding_dim=_EMBED, mlp_dim=2048,
-                                          num_heads=8),
-            transformer_dim=_EMBED, iou_head_depth=3, iou_head_hidden_dim=256)
+            transformer=TwoWayTransformer(depth=2, embedding_dim=_EMBED, mlp_dim=2048, num_heads=8),
+            transformer_dim=_EMBED,
+            iou_head_depth=3,
+            iou_head_hidden_dim=256,
+        )
         self.register_buffer("pixel_mean", torch.tensor(_MEAN).view(-1, 1, 1), False)
         self.register_buffer("pixel_std", torch.tensor(_STD).view(-1, 1, 1), False)
 
@@ -75,11 +91,13 @@ class MobileSam(nn.Module):
             box: [B, 4] (x0, y0, x1, y1) in the same pixels, or None.
             mask_input: [B, 1, 256, 256] starting-mask logits, or None.
         """
-        sparse, dense = self.prompt_encoder(points=(coords, labels), boxes=box,
-                                            masks=mask_input)
+        sparse, dense = self.prompt_encoder(points=(coords, labels), boxes=box, masks=mask_input)
         logits, scores = self.mask_decoder.predict_masks(
-            image_embeddings=embedding, image_pe=self.prompt_encoder.get_dense_pe(),
-            sparse_prompt_embeddings=sparse, dense_prompt_embeddings=dense)
+            image_embeddings=embedding,
+            image_pe=self.prompt_encoder.get_dense_pe(),
+            sparse_prompt_embeddings=sparse,
+            dense_prompt_embeddings=dense,
+        )
         # The ONNX export's single-mask rule (utils/onnx.py, select_masks): with
         # more than two prompt tokens, the one mask token made for many
         # prompts; with one or two, the likeliest of the three for one click.
@@ -95,6 +113,5 @@ def load(checkpoint):
     """MobileSam with MobileSAM's weights from `checkpoint` (mobile_sam.pt), strictly."""
     model = MobileSam()
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    model.load_state_dict({k: v for k, v in state.items() if k.startswith(IMAGE_PATH)},
-                          strict=True)
+    model.load_state_dict({k: v for k, v in state.items() if k.startswith(IMAGE_PATH)}, strict=True)
     return model.eval()

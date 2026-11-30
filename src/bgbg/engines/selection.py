@@ -23,6 +23,7 @@ read; the choice keeps its error for the worker to log.
 
 Standard library only, so the frontend can import it to offer the setting.
 """
+
 from __future__ import annotations
 
 import enum
@@ -43,16 +44,16 @@ _ENGINES_KEY = "engines"
 
 
 class Engine(enum.Enum):
-    AUTO = "auto"      # no opinion: the next layer decides
-    ORT = "ort"        # ONNX Runtime, through rembg
-    TORCH = "torch"    # PyTorch, for BiRefNet and SAM
+    AUTO = "auto"  # no opinion: the next layer decides
+    ORT = "ort"  # ONNX Runtime, through rembg
+    TORCH = "torch"  # PyTorch, for BiRefNet and SAM
 
 
 class PyTorch(enum.Enum):
     """Whether PyTorch is there for Automatic to prefer, as the worker judges it."""
 
-    USABLE = "usable"       # installed, and no kill switch set
-    MISSING = "missing"     # not installed, or switched off
+    USABLE = "usable"  # installed, and no kill switch set
+    MISSING = "missing"  # not installed, or switched off
 
 
 class Source(enum.Enum):
@@ -82,8 +83,10 @@ class EngineSettingError(EngineError):
 
 class UnknownEngineError(EngineSettingError):
     def __init__(self, source: Source, value: object):
-        super().__init__(source, f"{source.value} names an unknown engine {value!r} "
-                                 "(expected auto, ort or torch)")
+        super().__init__(
+            source,
+            f"{source.value} names an unknown engine {value!r} (expected auto, ort or torch)",
+        )
         self.value = value
 
 
@@ -96,9 +99,9 @@ class UnreadableSettingError(EngineSettingError):
 
 @dataclass(frozen=True)
 class Choice:
-    engine: Engine                # ORT or TORCH, never AUTO
-    source: Source                # the layer that decided
-    problems: tuple[EngineSettingError, ...] = ()   # layers skipped on the way
+    engine: Engine  # ORT or TORCH, never AUTO
+    source: Source  # the layer that decided
+    problems: tuple[EngineSettingError, ...] = ()  # layers skipped on the way
 
 
 def _parse(source: Source, value: object) -> Engine:
@@ -188,8 +191,12 @@ def save_setting(engine: Engine, settings_path: str | None = None) -> None:
     settings.update(settings_path or default_settings_path(), **{_ENGINE_KEY: engine.value})
 
 
-def resolve(settings_path: str | None = None, environ=os.environ,
-            profile_path: str | None = None, pytorch: PyTorch = PyTorch.MISSING) -> Choice:
+def resolve(
+    settings_path: str | None = None,
+    environ=os.environ,
+    profile_path: str | None = None,
+    pytorch: PyTorch = PyTorch.MISSING,
+) -> Choice:
     """The engine the settings ask for, and which layer asked.
 
     Args:
@@ -220,5 +227,6 @@ def resolve(settings_path: str | None = None, environ=os.environ,
             continue
         if engine is not Engine.AUTO:
             return Choice(engine, source, tuple(problems))
-    return Choice(Engine.TORCH if pytorch is PyTorch.USABLE else Engine.ORT, Source.DEFAULT,
-                  tuple(problems))
+    return Choice(
+        Engine.TORCH if pytorch is PyTorch.USABLE else Engine.ORT, Source.DEFAULT, tuple(problems)
+    )

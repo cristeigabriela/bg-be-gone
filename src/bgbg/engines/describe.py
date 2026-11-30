@@ -3,6 +3,7 @@
 Standard library only: the frontend imports it, and the worker's PyTorch
 engine names its device with the labels here, so the two always agree.
 """
+
 from __future__ import annotations
 
 import enum
@@ -23,7 +24,7 @@ class Vendor(enum.Enum):
 
     NVIDIA = "nvidia"
     AMD = "amd"
-    DIRECTML = "directml"   # DirectML, whichever GPU is under it
+    DIRECTML = "directml"  # DirectML, whichever GPU is under it
     CPU = "cpu"
 
 
@@ -62,7 +63,7 @@ _MODEL_USES = {TorchModel.BIREFNET: "background removal", TorchModel.SAM: "Segme
 class TorchStart(enum.Enum):
     """How the worker's PyTorch start-up went, from its engine_started reply."""
 
-    PENDING = "pending"      # not over yet, or PyTorch isn't the engine
+    PENDING = "pending"  # not over yet, or PyTorch isn't the engine
     READY = "ready"
     FAILED = "failed"
 
@@ -71,12 +72,12 @@ class TorchStart(enum.Enum):
 class EngineReport:
     """What the window knows about the engine that runs, for the Engine row."""
 
-    setting: Engine                    # the row's own choice: AUTO, ORT or TORCH
-    picked: Engine                     # what the worker settled on at start-up
-    why: str | None = None             # Automatic's reason, from "ready"
+    setting: Engine  # the row's own choice: AUTO, ORT or TORCH
+    picked: Engine  # what the worker settled on at start-up
+    why: str | None = None  # Automatic's reason, from "ready"
     start: TorchStart = TorchStart.PENDING
-    detail: str | None = None          # PyTorch's device when READY; why, when FAILED
-    failed: dict = field(default_factory=dict)   # TorchModel -> why PyTorch can't run it
+    detail: str | None = None  # PyTorch's device when READY; why, when FAILED
+    failed: dict = field(default_factory=dict)  # TorchModel -> why PyTorch can't run it
 
 
 def engine_row_subtitle(report: EngineReport) -> str:
@@ -95,10 +96,13 @@ def engine_row_subtitle(report: EngineReport) -> str:
     if report.start is TorchStart.READY and report.failed:
         on_torch = [_MODEL_USES[m] for m in TorchModel if m not in report.failed]
         on_ort = [_MODEL_USES[m] for m in TorchModel if m in report.failed]
-        reasons = "; ".join(f"{_MODEL_NAMES[m]} failed PyTorch's check: {why}"
-                            for m, why in report.failed.items())
-        return (f"{lead}PyTorch on {report.detail} for {', '.join(on_torch)}, "
-                f"ONNX Runtime for {', '.join(on_ort)} ({reasons})")
+        reasons = "; ".join(
+            f"{_MODEL_NAMES[m]} failed PyTorch's check: {why}" for m, why in report.failed.items()
+        )
+        return (
+            f"{lead}PyTorch on {report.detail} for {', '.join(on_torch)}, "
+            f"ONNX Runtime for {', '.join(on_ort)} ({reasons})"
+        )
     if not lead:
         return ROW_PURPOSE
     name = ENGINE_NAMES[report.picked]

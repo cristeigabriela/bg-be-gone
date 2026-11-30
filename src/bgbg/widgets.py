@@ -3,6 +3,7 @@
 Each page builds its own with these, wherever its module lives. The
 buttons' look is in app.py's CSS (`.pill`, `.action-bar`).
 """
+
 import enum
 
 from gi.repository import Adw, GLib, Gsk, Gtk
@@ -116,9 +117,9 @@ def action_bar(primary=None, secondary=(), cancel=None, save=None, status_text="
         bar.append(b)
     spinner = BusySpinner()
     bar.append(spinner)
-    status = Gtk.Label(xalign=0, label=status_text)   # detached: footer shows it
+    status = Gtk.Label(xalign=0, label=status_text)  # detached: footer shows it
     spacer = Gtk.Box()
-    spacer.set_hexpand(True)           # keep Save pinned far-right
+    spacer.set_hexpand(True)  # keep Save pinned far-right
     bar.append(spacer)
     if cancel is not None:
         bar.append(cancel)
@@ -130,8 +131,8 @@ def action_bar(primary=None, secondary=(), cancel=None, save=None, status_text="
 class Motion(enum.Enum):
     """What a progress bar's motion says; each is a CSS class with its own animation."""
 
-    RUNNING = "running"        # a known fraction: a sheen sweeps the filled part, on the GPU
-    UNKNOWN = "unknown"        # no fraction yet: a pulse sweeps the whole bar
+    RUNNING = "running"  # a known fraction: a sheen sweeps the filled part, on the GPU
+    UNKNOWN = "unknown"  # no fraction yet: a pulse sweeps the whole bar
 
 
 class ProgressMotion:
@@ -145,19 +146,24 @@ class ProgressMotion:
 
     EASE_MS = 250
     FADE_MS = 300
-    SHEEN = "sheen"                 # the CSS class that adds the sweep to RUNNING
+    SHEEN = "sheen"  # the CSS class that adds the sweep to RUNNING
 
     def __init__(self, bar):
         self._bar = bar
-        self._mode = None               # the Motion shown, or None while hidden
-        self._target = 0.0              # the fraction the bar shows or eases to
-        self._last_step_us = 0          # when move_to last ran, monotonic microseconds
+        self._mode = None  # the Motion shown, or None while hidden
+        self._target = 0.0  # the fraction the bar shows or eases to
+        self._last_step_us = 0  # when move_to last ran, monotonic microseconds
         self._ease = Adw.TimedAnimation.new(
-            bar, 0.0, 0.0, self.EASE_MS,
-            Adw.CallbackAnimationTarget.new(lambda value: bar.set_fraction(value)))
+            bar,
+            0.0,
+            0.0,
+            self.EASE_MS,
+            Adw.CallbackAnimationTarget.new(lambda value: bar.set_fraction(value)),
+        )
         self._ease.set_easing(Adw.Easing.EASE_OUT_CUBIC)
         self._fade = Adw.TimedAnimation.new(
-            bar, 1.0, 0.0, self.FADE_MS, Adw.PropertyAnimationTarget.new(bar, "opacity"))
+            bar, 1.0, 0.0, self.FADE_MS, Adw.PropertyAnimationTarget.new(bar, "opacity")
+        )
         self._fade.connect("done", self._on_faded)
 
     def move_to(self, fraction):
@@ -194,7 +200,7 @@ class ProgressMotion:
         self._fade.play()
 
     def _show(self, mode):
-        self._fade.reset()              # a run that starts while the last one fades out
+        self._fade.reset()  # a run that starts while the last one fades out
         self._bar.set_opacity(1.0)
         for motion in Motion:
             self._bar.remove_css_class(motion.value)

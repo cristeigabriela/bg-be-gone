@@ -5,13 +5,14 @@ ROCm device-code check, the loader re-exec), where models and config live, and
 how much VRAM the card has. Importing this module does none of that work;
 :func:`prepare_process` does.
 """
+
 import os
 import sys
 import glob
 import subprocess
 
 
-_rocm_unsafe = False       # provider has no code for this card — skip ROCm
+_rocm_unsafe = False  # provider has no code for this card — skip ROCm
 
 
 # Where amdkfd lists its nodes: CPUs and GPUs, one folder each.
@@ -26,6 +27,7 @@ def _kfd_gpus(nodes=KFD_NODES):
     step as nibbles in the name, so 100301 is gfx1031 and 90010 is gfx90a. A
     CPU node reports target 0.
     """
+
     def node_number(path):
         name = os.path.basename(os.path.dirname(path))
         return int(name) if name.isdigit() else -1
@@ -44,10 +46,14 @@ def _kfd_gpus(nodes=KFD_NODES):
         except (OSError, ValueError):
             continue
         if v:
-            gpus.append({"gfx": "gfx%d%x%x" % (v // 10000, v // 100 % 100, v % 100),
-                         "simds": simds,
-                         # ROCm's name for it in ROCR_VISIBLE_DEVICES: GPU-<unique_id in hex>.
-                         "uuid": "GPU-%016x" % unique if unique else None})
+            gpus.append(
+                {
+                    "gfx": "gfx%d%x%x" % (v // 10000, v // 100 % 100, v % 100),
+                    "simds": simds,
+                    # ROCm's name for it in ROCR_VISIBLE_DEVICES: GPU-<unique_id in hex>.
+                    "uuid": "GPU-%016x" % unique if unique else None,
+                }
+            )
     return gpus
 
 
@@ -80,9 +86,17 @@ def _rocm_ep_path():
     because this has to run before onnxruntime is imported.
     """
     venv = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
-    found = glob.glob(os.path.join(
-        venv, "lib", "python*", "site-packages", "onnxruntime", "capi",
-        "libonnxruntime_providers_rocm.so"))
+    found = glob.glob(
+        os.path.join(
+            venv,
+            "lib",
+            "python*",
+            "site-packages",
+            "onnxruntime",
+            "capi",
+            "libonnxruntime_providers_rocm.so",
+        )
+    )
     return found[0] if found else None
 
 
@@ -111,7 +125,7 @@ def _rocm_ep_has_arch(arch):
                     return False
                 if needle in overlap + block:
                     return True
-                overlap = block[-len(needle):]
+                overlap = block[-len(needle) :]
     except OSError:
         return False
 
@@ -167,11 +181,15 @@ def _load_gpu_env():
     wins, so it stays overridable per-launch.
     """
     venv = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
-    for path in (os.environ.get("BGBG_GPU_ENV"),
-                 os.path.join(os.path.dirname(venv), "gpu.env"),
-                 os.path.join(os.environ.get("XDG_DATA_HOME",
-                                             os.path.expanduser("~/.local/share")),
-                              "bg-be-gone", "gpu.env")):
+    for path in (
+        os.environ.get("BGBG_GPU_ENV"),
+        os.path.join(os.path.dirname(venv), "gpu.env"),
+        os.path.join(
+            os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
+            "bg-be-gone",
+            "gpu.env",
+        ),
+    ):
         if not path:
             continue
         try:
@@ -197,8 +215,7 @@ def _ensure_gpu_libs():
     so nothing to do there.
     """
     venv = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
-    libdirs = glob.glob(os.path.join(
-        venv, "lib", "python*", "site-packages", "nvidia", "*", "lib"))
+    libdirs = glob.glob(os.path.join(venv, "lib", "python*", "site-packages", "nvidia", "*", "lib"))
     if not libdirs:
         return
     cur = os.environ.get("LD_LIBRARY_PATH", "")
@@ -274,17 +291,23 @@ def probe_vram():
     """
     try:
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total,memory.free",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=6)
+            ["nvidia-smi", "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
         if r.returncode == 0 and r.stdout.strip():
             total, free = (int(x) for x in r.stdout.strip().splitlines()[0].split(","))
             return {"total": total, "free": free, "gpu": True}
     except Exception:
         pass
     try:
-        r = subprocess.run(["rocm-smi", "--showmeminfo", "vram", "--csv"],
-                           capture_output=True, text=True, timeout=6)
+        r = subprocess.run(
+            ["rocm-smi", "--showmeminfo", "vram", "--csv"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
         if r.returncode == 0:
             total = used = None
             for line in r.stdout.splitlines():
@@ -302,6 +325,7 @@ def probe_vram():
     # DRM sysfs (AMD)
     try:
         import glob as _glob
+
         for base in _glob.glob("/sys/class/drm/card*/device"):
             tot = os.path.join(base, "mem_info_vram_total")
             usd = os.path.join(base, "mem_info_vram_used")
@@ -328,7 +352,8 @@ def default_worker_python():
 
 def worker_log_path():
     """Where the worker's stderr goes: GLib's user cache folder."""
-    from gi.repository import GLib   # the frontend's; the worker never asks
+    from gi.repository import GLib  # the frontend's; the worker never asks
+
     return os.path.join(GLib.get_user_cache_dir(), "bg-be-gone-worker.log")
 
 

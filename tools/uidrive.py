@@ -23,6 +23,7 @@ and many run at once. Input comes in one of two ways:
   real session at a time (a system-wide mutex); the instance is brought to the
   front first; moving the mouse yourself, or into a screen corner, stops it.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -47,22 +48,22 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src" / "bgbg"))
 import rawpng  # noqa: E402
 
-REAL_APP_ID = "io.github.cristeigabriela.BgBeGone"   # the user's own app: never driven
+REAL_APP_ID = "io.github.cristeigabriela.BgBeGone"  # the user's own app: never driven
 ROOT = Path(tempfile.gettempdir()) / "uidrive"
-FRAME_MS = 16.7          # one frame at 60 Hz
-LATE_MS = 33.3           # two frames: one was dropped
-IDLE_GAP_MS = 250.0      # a longer gap is the app resting, not a slow frame
+FRAME_MS = 16.7  # one frame at 60 Hz
+LATE_MS = 33.3  # two frames: one was dropped
+IDLE_GAP_MS = 250.0  # a longer gap is the app resting, not a slow frame
 CONNECT_TIMEOUT_S = 90.0
 
 
 class Desktop(enum.Enum):
-    HIDDEN = "hidden"    # a desktop of its own: never on screen, never takes focus
-    REAL = "real"        # the user's desktop
+    HIDDEN = "hidden"  # a desktop of its own: never on screen, never takes focus
+    REAL = "real"  # the user's desktop
 
 
 class Renderer(enum.Enum):
-    CAIRO = "cairo"      # software: no GPU in a driver session
-    APP = "app"          # whatever the app picks for itself (its GPU path on Windows)
+    CAIRO = "cairo"  # software: no GPU in a driver session
+    APP = "app"  # whatever the app picks for itself (its GPU path on Windows)
 
 
 class InputWay(enum.Enum):
@@ -73,8 +74,8 @@ class InputWay(enum.Enum):
 class Failure(enum.Enum):
     """What a request does when the app answers that it failed."""
 
-    RAISE = "raise"     # raise UidriveError with the app's reason
-    REPORT = "report"   # return the reply, "ok": false and all
+    RAISE = "raise"  # raise UidriveError with the app's reason
+    REPORT = "report"  # return the reply, "ok": false and all
 
 
 class Stroke(enum.Enum):
@@ -90,22 +91,23 @@ class UidriveError(Exception):
 
 # ---------- Win32 ----------
 
+
 class W:
     """Win32 calls. Python ships no binding for these constants, so each is named
     as in its header, which is cited beside it."""
 
     # winuser.h / winbase.h
-    GENERIC_ALL = 0x10000000                   # winnt.h
-    CREATE_UNICODE_ENVIRONMENT = 0x00000400    # winbase.h, process creation flags
-    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # Windows only
-    STARTF_USESTDHANDLES = 0x00000100          # winbase.h, STARTUPINFO.dwFlags
+    GENERIC_ALL = 0x10000000  # winnt.h
+    CREATE_UNICODE_ENVIRONMENT = 0x00000400  # winbase.h, process creation flags
+    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # Windows only
+    STARTF_USESTDHANDLES = 0x00000100  # winbase.h, STARTUPINFO.dwFlags
     EXTENDED_STARTUPINFO_PRESENT = 0x00080000  # winbase.h, process creation flags
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002   # winbase.h
-    PROCESS_TERMINATE = 0x0001                 # winnt.h, process access rights
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002  # winbase.h
+    PROCESS_TERMINATE = 0x0001  # winnt.h, process access rights
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     SYNCHRONIZE = 0x00100000
-    TH32CS_SNAPPROCESS = 0x00000002            # tlhelp32.h
-    WAIT_OBJECT_0 = 0x00000000                 # winbase.h, WaitForSingleObject's results
+    TH32CS_SNAPPROCESS = 0x00000002  # tlhelp32.h
+    WAIT_OBJECT_0 = 0x00000000  # winbase.h, WaitForSingleObject's results
     WAIT_ABANDONED = 0x00000080
     WAIT_TIMEOUT = 0x00000102
     # winuser.h, SendInput: INPUT.type, MOUSEINPUT.dwFlags, KEYBDINPUT.dwFlags
@@ -149,13 +151,26 @@ if sys.platform == "win32":
 
 
 class STARTUPINFOW(ctypes.Structure):
-    _fields_ = [("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
-                ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
-                ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
-                ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD),
-                ("dwFlags", wt.DWORD), ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD),
-                ("lpReserved2", ctypes.c_void_p), ("hStdInput", wt.HANDLE),
-                ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE)]
+    _fields_ = [
+        ("cb", wt.DWORD),
+        ("lpReserved", wt.LPWSTR),
+        ("lpDesktop", wt.LPWSTR),
+        ("lpTitle", wt.LPWSTR),
+        ("dwX", wt.DWORD),
+        ("dwY", wt.DWORD),
+        ("dwXSize", wt.DWORD),
+        ("dwYSize", wt.DWORD),
+        ("dwXCountChars", wt.DWORD),
+        ("dwYCountChars", wt.DWORD),
+        ("dwFillAttribute", wt.DWORD),
+        ("dwFlags", wt.DWORD),
+        ("wShowWindow", wt.WORD),
+        ("cbReserved2", wt.WORD),
+        ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", wt.HANDLE),
+        ("hStdOutput", wt.HANDLE),
+        ("hStdError", wt.HANDLE),
+    ]
 
 
 class STARTUPINFOEXW(ctypes.Structure):
@@ -163,31 +178,56 @@ class STARTUPINFOEXW(ctypes.Structure):
 
 
 class PROCESS_INFORMATION(ctypes.Structure):
-    _fields_ = [("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
-                ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD)]
+    _fields_ = [
+        ("hProcess", wt.HANDLE),
+        ("hThread", wt.HANDLE),
+        ("dwProcessId", wt.DWORD),
+        ("dwThreadId", wt.DWORD),
+    ]
 
 
 class PROCESSENTRY32W(ctypes.Structure):
-    _fields_ = [("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
-                ("th32DefaultHeapID", ctypes.c_void_p), ("th32ModuleID", wt.DWORD),
-                ("cntThreads", wt.DWORD), ("th32ParentProcessID", wt.DWORD),
-                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
-                ("szExeFile", ctypes.c_wchar * 260)]
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
 
 
 class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", wt.LONG), ("dy", wt.LONG), ("mouseData", wt.DWORD),
-                ("dwFlags", wt.DWORD), ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+    _fields_ = [
+        ("dx", wt.LONG),
+        ("dy", wt.LONG),
+        ("mouseData", wt.DWORD),
+        ("dwFlags", wt.DWORD),
+        ("time", wt.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
 
 
 class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD),
-                ("time", wt.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+    _fields_ = [
+        ("wVk", wt.WORD),
+        ("wScan", wt.WORD),
+        ("dwFlags", wt.DWORD),
+        ("time", wt.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
 
 
 class _INPUTUNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT),
-                ("_pad", ctypes.c_byte * 32)]   # HARDWAREINPUT's room; never used
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT),
+        ("_pad", ctypes.c_byte * 32),
+    ]  # HARDWAREINPUT's room; never used
 
 
 class INPUT(ctypes.Structure):
@@ -233,19 +273,20 @@ def _terminate(pid: int) -> None:
 
 # ---------- launching ----------
 
+
 @dataclass
 class LaunchConfig:
-    tree: Path                       # the checkout whose src/bgbg/app.py runs
-    python: Path                     # a Python with GTK 4, libadwaita and PyGObject
-    worker_python: Path              # a Python with the worker's packages
+    tree: Path  # the checkout whose src/bgbg/app.py runs
+    python: Path  # a Python with GTK 4, libadwaita and PyGObject
+    worker_python: Path  # a Python with the worker's packages
     desktop: Desktop = Desktop.HIDDEN
     renderer: Renderer = Renderer.CAIRO
     size: tuple[int, int] = (1300, 820)
-    models: Path | None = None       # a models folder to hard-link in: no downloads
+    models: Path | None = None  # a models folder to hard-link in: no downloads
     image: Path | None = None
     scratch: Path | None = None
     settings: dict[str, Any] = field(default_factory=dict)
-    env: dict[str, str] = field(default_factory=dict)   # extra variables, e.g. GDK_DEBUG
+    env: dict[str, str] = field(default_factory=dict)  # extra variables, e.g. GDK_DEBUG
 
 
 @dataclass
@@ -260,8 +301,12 @@ class Instance:
     def save(self) -> Path:
         (ROOT / "instances").mkdir(parents=True, exist_ok=True)
         path = ROOT / "instances" / f"{self.port}.json"
-        path.write_text(json.dumps({**self.__dict__, "scratch": str(self.scratch),
-                                    "log": str(self.log)}, indent=1), encoding="utf-8")
+        path.write_text(
+            json.dumps(
+                {**self.__dict__, "scratch": str(self.scratch), "log": str(self.log)}, indent=1
+            ),
+            encoding="utf-8",
+        )
         return path
 
     @classmethod
@@ -270,8 +315,14 @@ class Instance:
         if not path.exists():
             return None
         data = json.loads(path.read_text(encoding="utf-8"))
-        return cls(data["pid"], data["port"], data["app_id"], Path(data["scratch"]),
-                   data["desktop"], Path(data["log"]))
+        return cls(
+            data["pid"],
+            data["port"],
+            data["app_id"],
+            Path(data["scratch"]),
+            data["desktop"],
+            Path(data["log"]),
+        )
 
 
 def _free_port() -> int:
@@ -294,14 +345,22 @@ def _link_tree(source: Path, target: Path) -> None:
             os.link(path, dest)
         except OSError as e:
             # Models run to gigabytes: copying them silently would fill the disk.
-            raise UidriveError(f"can't hard-link {path} into {target} ({e.strerror}); "
-                               "put --scratch on the models' drive") from e
+            raise UidriveError(
+                f"can't hard-link {path} into {target} ({e.strerror}); "
+                "put --scratch on the models' drive"
+            ) from e
 
 
 def _environment(cfg: LaunchConfig, scratch: Path, app_id: str) -> dict[str, str]:
     env = dict(os.environ)
-    for name in ("BGBG_SELFTEST", "BGBG_AUTOGEN", "BGBG_WORKER", "BGBG_START_PAGE",
-                 "GSK_RENDERER", "GDK_DEBUG"):
+    for name in (
+        "BGBG_SELFTEST",
+        "BGBG_AUTOGEN",
+        "BGBG_WORKER",
+        "BGBG_START_PAGE",
+        "GSK_RENDERER",
+        "GDK_DEBUG",
+    ):
         env.pop(name, None)
     local = scratch / "localappdata"
     # Set, never defaulted: the user's own folders must never be the ones used.
@@ -330,12 +389,13 @@ class _Started:
     dwProcessId: int
 
 
-def _spawn(command: list[str], env: dict[str, str], cwd: Path, log: Path,
-           desktop_name: str | None) -> tuple[_Started, int | None]:
+def _spawn(
+    command: list[str], env: dict[str, str], cwd: Path, log: Path, desktop_name: str | None
+) -> tuple[_Started, int | None]:
     """Start ``command`` with its output in ``log``, on desktop ``desktop_name`` (made
     here) or the user's. Returns its handles, and the desktop's handle to close."""
     desktop = None
-    import msvcrt   # Windows only
+    import msvcrt  # Windows only
 
     with open(log, "wb") as out:
         handle = msvcrt.get_osfhandle(out.fileno())
@@ -352,13 +412,19 @@ def _spawn(command: list[str], env: dict[str, str], cwd: Path, log: Path,
         W.kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(size))
         attributes = ctypes.create_string_buffer(size.value)
         if not W.kernel32.InitializeProcThreadAttributeList(attributes, 1, 0, ctypes.byref(size)):
-            raise UidriveError(f"InitializeProcThreadAttributeList: Win32 error "
-                               f"{ctypes.get_last_error()}")
+            raise UidriveError(
+                f"InitializeProcThreadAttributeList: Win32 error {ctypes.get_last_error()}"
+            )
         if not W.kernel32.UpdateProcThreadAttribute(
-                attributes, 0, ctypes.c_size_t(W.PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
-                inherit, ctypes.sizeof(inherit), None, None):
-            raise UidriveError(f"UpdateProcThreadAttribute: Win32 error "
-                               f"{ctypes.get_last_error()}")
+            attributes,
+            0,
+            ctypes.c_size_t(W.PROC_THREAD_ATTRIBUTE_HANDLE_LIST),
+            inherit,
+            ctypes.sizeof(inherit),
+            None,
+            None,
+        ):
+            raise UidriveError(f"UpdateProcThreadAttribute: Win32 error {ctypes.get_last_error()}")
         six.lpAttributeList = ctypes.cast(attributes, ctypes.c_void_p)
         if desktop_name is not None:
             desktop = W.user32.CreateDesktopW(desktop_name, None, None, 0, W.GENERIC_ALL, None)
@@ -368,10 +434,17 @@ def _spawn(command: list[str], env: dict[str, str], cwd: Path, log: Path,
         pi = PROCESS_INFORMATION()
         try:
             ok = W.kernel32.CreateProcessW(
-                None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)), None,
-                None, True, W.CREATE_UNICODE_ENVIRONMENT | W.CREATE_NO_WINDOW
-                | W.EXTENDED_STARTUPINFO_PRESENT, _env_block(env), str(cwd),
-                ctypes.byref(six), ctypes.byref(pi))
+                None,
+                ctypes.create_unicode_buffer(subprocess.list2cmdline(command)),
+                None,
+                None,
+                True,
+                W.CREATE_UNICODE_ENVIRONMENT | W.CREATE_NO_WINDOW | W.EXTENDED_STARTUPINFO_PRESENT,
+                _env_block(env),
+                str(cwd),
+                ctypes.byref(six),
+                ctypes.byref(pi),
+            )
         finally:
             W.kernel32.DeleteProcThreadAttributeList(attributes)
         if not ok:
@@ -416,14 +489,23 @@ def launch(cfg: LaunchConfig) -> Instance:
     data = scratch / "localappdata" / "bg-be-gone"
     (data / "config").mkdir(parents=True)
     (scratch / "apptmp").mkdir()
-    settings = {"window_width": cfg.size[0], "window_height": cfg.size[1],
-                "window_maximized": False, **cfg.settings}
+    settings = {
+        "window_width": cfg.size[0],
+        "window_height": cfg.size[1],
+        "window_maximized": False,
+        **cfg.settings,
+    }
     (data / "config" / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     if cfg.models:
         _link_tree(cfg.models, data / "models")
     log = scratch / "app.out"
-    command = [str(cfg.python), "-X", "utf8", str(cfg.tree / "src" / "bgbg" / "app.py"),
-               f"--automation-port={port}"]
+    command = [
+        str(cfg.python),
+        "-X",
+        "utf8",
+        str(cfg.tree / "src" / "bgbg" / "app.py"),
+        f"--automation-port={port}",
+    ]
     if cfg.image:
         command.append(str(cfg.image.resolve()))
     env = _environment(cfg, scratch, app_id)
@@ -445,9 +527,10 @@ def launch(cfg: LaunchConfig) -> Instance:
                     raise UidriveError(f"the app exited at start; its output: {log}") from None
                 if time.monotonic() > deadline:
                     stop(instance)
-                    raise UidriveError(f"no automation server in {CONNECT_TIMEOUT_S:.0f} s; "
-                                       f"its output: {log}") from None
-                time.sleep(0.25)   # polling a port another process opens
+                    raise UidriveError(
+                        f"no automation server in {CONNECT_TIMEOUT_S:.0f} s; its output: {log}"
+                    ) from None
+                time.sleep(0.25)  # polling a port another process opens
     finally:
         W.kernel32.CloseHandle(pi.hProcess)
         if desktop:
@@ -464,7 +547,7 @@ def stop(instance: Instance, wait_s: float = 30.0) -> None:
         pass
     deadline = time.monotonic() + wait_s
     while _alive(instance.pid) and time.monotonic() < deadline:
-        time.sleep(0.2)   # polling another process's exit
+        time.sleep(0.2)  # polling another process's exit
     if _alive(instance.pid):
         for pid in [instance.pid, *_children_of(instance.pid)]:
             _terminate(pid)
@@ -484,8 +567,13 @@ class GpuError(UidriveError):
 # What PyTorch and HIP print when a GPU can't run a model at all: a build for
 # another card ("device kernel image is invalid", hipErrorNoBinaryForGpu) or no
 # device. A find that fails this way fails the same way every time after.
-GPU_FATAL = ("kernel image is invalid", "hipErrorNoBinaryForGpu", "no kernel image",
-             "CUDA error: invalid device function", "HIP error: invalid device function")
+GPU_FATAL = (
+    "kernel image is invalid",
+    "hipErrorNoBinaryForGpu",
+    "no kernel image",
+    "CUDA error: invalid device function",
+    "HIP error: invalid device function",
+)
 
 
 class WorkerLogWatch:
@@ -516,6 +604,7 @@ class WorkerLogWatch:
 
 # ---------- the protocol ----------
 
+
 class Client:
     """One connection to an instance's automation server."""
 
@@ -537,8 +626,7 @@ class Client:
         self._stream.close()
         self._sock.close()
 
-    def request(self, op: str, failure: Failure = Failure.RAISE,
-                **params: Any) -> dict[str, Any]:
+    def request(self, op: str, failure: Failure = Failure.RAISE, **params: Any) -> dict[str, Any]:
         message = {"op": op, "id": self._next, **params}
         self._next += 1
         sent = time.perf_counter()
@@ -548,8 +636,13 @@ class Client:
         if not line:
             raise UidriveError("the app closed the connection")
         reply = json.loads(line)
-        self.trace.append({"request": message, "reply": reply,
-                           "ms": round((time.perf_counter() - sent) * 1000, 1)})
+        self.trace.append(
+            {
+                "request": message,
+                "reply": reply,
+                "ms": round((time.perf_counter() - sent) * 1000, 1),
+            }
+        )
         if failure is Failure.RAISE and not reply.get("ok"):
             raise UidriveError(f"{op}: {reply.get('error')}")
         return reply
@@ -557,28 +650,32 @@ class Client:
 
 # ---------- real input ----------
 
+
 class RealInput:
     """SendInput on the real desktop, for one instance, while holding the system-wide lock."""
 
     MUTEX = "Global\\bgbg-uidrive-real-input"
     CORNER_PX = 4
-    YOURS_PX = 40     # the cursor this far from where it was put: the user took it back
+    YOURS_PX = 40  # the cursor this far from where it was put: the user took it back
 
     def __init__(self, client: Client, pid: int, hwnd: int, lock_timeout_s: float) -> None:
         self.client, self.pid, self.hwnd = client, pid, hwnd
         self.buttons: set[str] = set()
         self.keys: list[int] = []
         self._placed: tuple[int, int] | None = None
-        W.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(
-            W.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+        W.user32.SetThreadDpiAwarenessContext(
+            ctypes.c_void_p(W.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        )
         self._mutex = W.kernel32.CreateMutexW(None, False, self.MUTEX)
         if not self._mutex:
             raise UidriveError(f"CreateMutexW: Win32 error {ctypes.get_last_error()}")
         result = W.kernel32.WaitForSingleObject(self._mutex, int(lock_timeout_s * 1000))
         if result not in (W.WAIT_OBJECT_0, W.WAIT_ABANDONED):
             W.kernel32.CloseHandle(self._mutex)
-            raise UidriveError(f"another real-input session held the mouse for "
-                               f"{lock_timeout_s:.0f} s; try again, or use --input posted")
+            raise UidriveError(
+                f"another real-input session held the mouse for "
+                f"{lock_timeout_s:.0f} s; try again, or use --input posted"
+            )
         # In front and not minimized from the start: a minimized window paints no
         # frames, so screenshots taken before the first input would wait for one.
         client.request("present", failure=Failure.REPORT)
@@ -599,8 +696,10 @@ class RealInput:
         right = left + W.user32.GetSystemMetrics(W.SM_CXVIRTUALSCREEN) - 1
         bottom = top + W.user32.GetSystemMetrics(W.SM_CYVIRTUALSCREEN) - 1
         near = self.CORNER_PX
-        if (min(abs(pos.x - left), abs(pos.x - right)) <= near
-                and min(abs(pos.y - top), abs(pos.y - bottom)) <= near):
+        if (
+            min(abs(pos.x - left), abs(pos.x - right)) <= near
+            and min(abs(pos.y - top), abs(pos.y - bottom)) <= near
+        ):
             raise UidriveError("stopped: the mouse is in a screen corner (the fail-safe)")
         if self._placed and math.dist(self._placed, (pos.x, pos.y)) > self.YOURS_PX:
             raise UidriveError("stopped: the mouse moved by itself (the user took it back)")
@@ -609,9 +708,11 @@ class RealInput:
                 return
             self.client.request("present", failure=Failure.REPORT)
             W.user32.SetForegroundWindow(self.hwnd)
-            time.sleep(0.15)   # the window manager activates asynchronously
-        raise UidriveError(f"the test window isn't in front (pid {self._foreground_pid()} is); "
-                           "not sending input to another window")
+            time.sleep(0.15)  # the window manager activates asynchronously
+        raise UidriveError(
+            f"the test window isn't in front (pid {self._foreground_pid()} is); "
+            "not sending input to another window"
+        )
 
     def _foreground_pid(self) -> int:
         pid = wt.DWORD()
@@ -623,8 +724,9 @@ class RealInput:
         if W.user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT)) != len(inputs):
             raise UidriveError(f"SendInput: Win32 error {ctypes.get_last_error()}")
 
-    def _mouse(self, flags: int, x: int | None = None, y: int | None = None,
-               data: int = 0) -> INPUT:
+    def _mouse(
+        self, flags: int, x: int | None = None, y: int | None = None, data: int = 0
+    ) -> INPUT:
         dx = dy = 0
         if x is not None and y is not None:
             left = W.user32.GetSystemMetrics(W.SM_XVIRTUALSCREEN)
@@ -644,10 +746,16 @@ class RealInput:
         item.u.ki = KEYBDINPUT(vk, 0, W.KEYEVENTF_KEYUP if stroke is Stroke.UP else 0, 0, 0)
         return item
 
-    _DOWN = {"left": W.MOUSEEVENTF_LEFTDOWN, "right": W.MOUSEEVENTF_RIGHTDOWN,
-             "middle": W.MOUSEEVENTF_MIDDLEDOWN}
-    _UP = {"left": W.MOUSEEVENTF_LEFTUP, "right": W.MOUSEEVENTF_RIGHTUP,
-           "middle": W.MOUSEEVENTF_MIDDLEUP}
+    _DOWN = {
+        "left": W.MOUSEEVENTF_LEFTDOWN,
+        "right": W.MOUSEEVENTF_RIGHTDOWN,
+        "middle": W.MOUSEEVENTF_MIDDLEDOWN,
+    }
+    _UP = {
+        "left": W.MOUSEEVENTF_LEFTUP,
+        "right": W.MOUSEEVENTF_RIGHTUP,
+        "middle": W.MOUSEEVENTF_MIDDLEUP,
+    }
 
     def run(self, events: list[dict[str, Any]], to_screen: Any) -> list[dict[str, Any]]:
         """The same events ``input`` takes, sent for real. ``to_screen`` maps client px."""
@@ -697,10 +805,16 @@ class RealInput:
                 if action in ("press", "up"):
                     self._send(self._keyinput(vk, Stroke.UP))
             elif kind == "text":
-                raise UidriveError("typing text is posted-input only: it would need the "
-                                   "clipboard or a keyboard layout map")
-            entry = {"index": index, "t_us": _app_us(self.client), "event": event,
-                     "client": event.get("at")}
+                raise UidriveError(
+                    "typing text is posted-input only: it would need the "
+                    "clipboard or a keyboard layout map"
+                )
+            entry = {
+                "index": index,
+                "t_us": _app_us(self.client),
+                "event": event,
+                "client": event.get("at"),
+            }
             if kind in ("move", "down", "up", "wheel") and event.get("at"):
                 # For input-to-paint: where this event should change a frame.
                 entry["region"] = self.client.request("region", at=event["at"])["region"]
@@ -719,11 +833,25 @@ class RealInput:
 
 
 # winuser.h virtual keys, as automation.py names them.
-_MOD_VK = {"shift": 0x10, "ctrl": 0x11, "alt": 0x12}   # VK_SHIFT, VK_CONTROL, VK_MENU
-_NAMED_VK = {"BackSpace": 0x08, "Tab": 0x09, "Return": 0x0D, "Enter": 0x0D, "Escape": 0x1B,
-             "space": 0x20, "Page_Up": 0x21, "Page_Down": 0x22, "End": 0x23, "Home": 0x24,
-             "Left": 0x25, "Up": 0x26, "Right": 0x27, "Down": 0x28, "Delete": 0x2E,
-             **{f"F{n}": 0x70 + n - 1 for n in range(1, 13)}}   # VK_F1 is 0x70
+_MOD_VK = {"shift": 0x10, "ctrl": 0x11, "alt": 0x12}  # VK_SHIFT, VK_CONTROL, VK_MENU
+_NAMED_VK = {
+    "BackSpace": 0x08,
+    "Tab": 0x09,
+    "Return": 0x0D,
+    "Enter": 0x0D,
+    "Escape": 0x1B,
+    "space": 0x20,
+    "Page_Up": 0x21,
+    "Page_Down": 0x22,
+    "End": 0x23,
+    "Home": 0x24,
+    "Left": 0x25,
+    "Up": 0x26,
+    "Right": 0x27,
+    "Down": 0x28,
+    "Delete": 0x2E,
+    **{f"F{n}": 0x70 + n - 1 for n in range(1, 13)},
+}  # VK_F1 is 0x70
 
 
 def _vk(name: str) -> int:
@@ -749,6 +877,7 @@ def _app_us(client: Client) -> int:
 
 # ---------- a session ----------
 
+
 def _slug(text: str) -> str:
     return "".join(c if c.isalnum() or c in "-_" else "-" for c in text)[:48].strip("-")
 
@@ -756,8 +885,13 @@ def _slug(text: str) -> str:
 class Session:
     """A driven run: every step, screenshot, state and recording lands in ``folder``."""
 
-    def __init__(self, client: Client, folder: Path, way: InputWay = InputWay.POSTED,
-                 lock_timeout_s: float = 300.0) -> None:
+    def __init__(
+        self,
+        client: Client,
+        folder: Path,
+        way: InputWay = InputWay.POSTED,
+        lock_timeout_s: float = 300.0,
+    ) -> None:
         self.client = client
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True)
@@ -785,12 +919,22 @@ class Session:
                 self.real.close()
             self._steps.close()
             (self.folder / "protocol.jsonl").write_text(
-                "".join(json.dumps(t) + "\n" for t in self.client.trace), encoding="utf-8")
+                "".join(json.dumps(t) + "\n" for t in self.client.trace), encoding="utf-8"
+            )
 
     def _log(self, step: Any, result: Any, started: float) -> None:
-        self._steps.write(json.dumps({"n": self.n, "step": step, "result": result,
-                                      "ms": round((time.perf_counter() - started) * 1000, 1),
-                                      "app_us": _app_us(self.client)}) + "\n")
+        self._steps.write(
+            json.dumps(
+                {
+                    "n": self.n,
+                    "step": step,
+                    "result": result,
+                    "ms": round((time.perf_counter() - started) * 1000, 1),
+                    "app_us": _app_us(self.client),
+                }
+            )
+            + "\n"
+        )
         self._steps.flush()
 
     def _name(self, name: str, suffix: str) -> Path:
@@ -818,15 +962,16 @@ class Session:
 
     def tree(self, name: str = "tree") -> dict[str, Any]:
         reply = self.client.request("tree")
-        self._name(name, ".json").write_text(json.dumps(reply["tree"], indent=1),
-                                             encoding="utf-8")
+        self._name(name, ".json").write_text(json.dumps(reply["tree"], indent=1), encoding="utf-8")
         return reply["tree"]
 
-    def idle(self, timeout_ms: int = 60_000, quiet_ms: int = 300,
-             failure: Failure = Failure.RAISE) -> dict[str, Any]:
+    def idle(
+        self, timeout_ms: int = 60_000, quiet_ms: int = 300, failure: Failure = Failure.RAISE
+    ) -> dict[str, Any]:
         started = time.perf_counter()
-        reply = self.client.request("idle", failure=failure, timeout_ms=timeout_ms,
-                                    quiet_ms=quiet_ms)
+        reply = self.client.request(
+            "idle", failure=failure, timeout_ms=timeout_ms, quiet_ms=quiet_ms
+        )
         self._log({"idle": {"timeout_ms": timeout_ms, "quiet_ms": quiet_ms}}, reply, started)
         return reply
 
@@ -846,8 +991,9 @@ class Session:
         self._log({"activate": selector, **params}, reply, started)
         return reply
 
-    def zoom(self, zoom: float, at: list[float] | None = None,
-             view: str = "segment") -> dict[str, Any]:
+    def zoom(
+        self, zoom: float, at: list[float] | None = None, view: str = "segment"
+    ) -> dict[str, Any]:
         """Set a canvas's zoom (1.0 fits the image), centred on image pixel ``at``."""
         started = time.perf_counter()
         params: dict[str, Any] = {"zoom": zoom, "view": view}
@@ -870,8 +1016,9 @@ class Session:
         if "client" in where:
             return float(where["client"][0]), float(where["client"][1])
         if "image" in where:
-            reply = self.client.request("map", view=where.get("view", "segment"),
-                                        points=[where["image"]])
+            reply = self.client.request(
+                "map", view=where.get("view", "segment"), points=[where["image"]]
+            )
             return tuple(reply["points"][0]["client"])  # type: ignore[return-value]
         if "widget" in where:
             widgets = self.find(where["widget"])
@@ -907,63 +1054,95 @@ class Session:
         self._log({"input": label, "events": len(events)}, {"posted": len(log)}, started)
         return log
 
-    def click(self, where: Any, button: str = "left", mods: list[str] | None = None,
-              count: int = 1, hold_ms: int = 60) -> None:
+    def click(
+        self,
+        where: Any,
+        button: str = "left",
+        mods: list[str] | None = None,
+        count: int = 1,
+        hold_ms: int = 60,
+    ) -> None:
         x, y = self.point(where)
-        events: list[dict[str, Any]] = [{"kind": "mods", "held": mods or []},
-                                        {"kind": "move", "at": [x, y], "after_ms": 30}]
+        events: list[dict[str, Any]] = [
+            {"kind": "mods", "held": mods or []},
+            {"kind": "move", "at": [x, y], "after_ms": 30},
+        ]
         for _ in range(count):
-            events += [{"kind": "down", "button": button, "at": [x, y], "after_ms": hold_ms},
-                       {"kind": "up", "button": button, "at": [x, y], "after_ms": 40}]
+            events += [
+                {"kind": "down", "button": button, "at": [x, y], "after_ms": hold_ms},
+                {"kind": "up", "button": button, "at": [x, y], "after_ms": 40},
+            ]
         events.append({"kind": "mods", "held": []})
         self.input(events, f"click {json.dumps(where)}")
 
-    def drag(self, points: list[Any], ms: int = 400, button: str = "left",
-             mods: list[str] | None = None) -> None:
+    def drag(
+        self, points: list[Any], ms: int = 400, button: str = "left", mods: list[str] | None = None
+    ) -> None:
         """Press at the first place, move through the rest in ``ms``, release at the last."""
         path = [self.point(p) for p in points]
-        events: list[dict[str, Any]] = [{"kind": "mods", "held": mods or []},
-                                        {"kind": "move", "at": list(path[0]), "after_ms": 30},
-                                        {"kind": "down", "button": button, "at": list(path[0]),
-                                         "after_ms": 30}]
-        events += [{"kind": "move", "at": list(p), "after_ms": round(FRAME_MS)}
-                   for p in _along(path, ms)]
-        events += [{"kind": "up", "button": button, "at": list(path[-1]), "after_ms": 30},
-                   {"kind": "mods", "held": []}]
+        events: list[dict[str, Any]] = [
+            {"kind": "mods", "held": mods or []},
+            {"kind": "move", "at": list(path[0]), "after_ms": 30},
+            {"kind": "down", "button": button, "at": list(path[0]), "after_ms": 30},
+        ]
+        events += [
+            {"kind": "move", "at": list(p), "after_ms": round(FRAME_MS)} for p in _along(path, ms)
+        ]
+        events += [
+            {"kind": "up", "button": button, "at": list(path[-1]), "after_ms": 30},
+            {"kind": "mods", "held": []},
+        ]
         self.input(events, f"drag {json.dumps(points)}")
 
     def hover(self, points: list[Any], ms: int = 400) -> None:
         path = [self.point(p) for p in points]
         events = [{"kind": "move", "at": list(path[0]), "after_ms": round(FRAME_MS)}]
-        events += [{"kind": "move", "at": list(p), "after_ms": round(FRAME_MS)}
-                   for p in _along(path, ms)]
+        events += [
+            {"kind": "move", "at": list(p), "after_ms": round(FRAME_MS)} for p in _along(path, ms)
+        ]
         self.input(events, f"hover {json.dumps(points)}")
 
     def key(self, key: str, mods: list[str] | None = None) -> None:
-        self.input([{"kind": "mods", "held": mods or []},
-                    {"kind": "key", "key": key, "after_ms": 30},
-                    {"kind": "mods", "held": []}], f"key {'+'.join((mods or []) + [key])}")
+        self.input(
+            [
+                {"kind": "mods", "held": mods or []},
+                {"kind": "key", "key": key, "after_ms": 30},
+                {"kind": "mods", "held": []},
+            ],
+            f"key {'+'.join((mods or []) + [key])}",
+        )
 
     def text(self, text: str) -> None:
         self.input([{"kind": "text", "text": text}], "text")
 
     def wheel(self, where: Any, notches: float, mods: list[str] | None = None) -> None:
         x, y = self.point(where)
-        self.input([{"kind": "mods", "held": mods or []},
-                    {"kind": "move", "at": [x, y], "after_ms": 30},
-                    {"kind": "wheel", "at": [x, y], "notches": notches, "after_ms": 30},
-                    {"kind": "mods", "held": []}], f"wheel {notches}")
+        self.input(
+            [
+                {"kind": "mods", "held": mods or []},
+                {"kind": "move", "at": [x, y], "after_ms": 30},
+                {"kind": "wheel", "at": [x, y], "notches": notches, "after_ms": 30},
+                {"kind": "mods", "held": []},
+            ],
+            f"wheel {notches}",
+        )
 
     # ----- recording -----
-    def record_start(self, name: str = "recording", capture: str = "pixels", every: int = 1,
-                     shrink: float = 0.5) -> Path:
+    def record_start(
+        self, name: str = "recording", capture: str = "pixels", every: int = 1, shrink: float = 0.5
+    ) -> Path:
         """Record every painted frame into a folder of its own; ``shrink`` sizes the
         frames (smaller costs the app less), ``capture="times"`` keeps no pixels."""
         if self._recording is not None:
             raise UidriveError("already recording")
         folder = self._name(name, "")
-        self.client.request("record_start", folder=str(folder / "frames"), capture=capture,
-                            every=every, shrink=shrink)
+        self.client.request(
+            "record_start",
+            folder=str(folder / "frames"),
+            capture=capture,
+            every=every,
+            shrink=shrink,
+        )
         self._recording = folder
         self._record_from = len(self.inputs)
         self._log({"record": "start"}, {"folder": folder.name}, time.perf_counter())
@@ -975,13 +1154,14 @@ class Session:
             raise UidriveError("not recording")
         folder, self._recording = self._recording, None
         meta = self.client.request("record_stop")
-        meta["inputs"] = self.inputs[self._record_from:]
+        meta["inputs"] = self.inputs[self._record_from :]
         meta["origin_client"] = [round(v * self.hello["scale"]) for v in self.hello["origin"]]
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "recording.json").write_text(json.dumps(meta), encoding="utf-8")
         report = analyze(folder)
-        self._log({"record": "stop"}, {"folder": folder.name, **report["summary"]},
-                  time.perf_counter())
+        self._log(
+            {"record": "stop"}, {"folder": folder.name, **report["summary"]}, time.perf_counter()
+        )
         return report
 
 
@@ -1001,6 +1181,7 @@ def _along(path: list[tuple[float, float]], ms: int) -> Iterator[tuple[float, fl
 
 
 # ---------- analysis ----------
+
 
 def _region_changed(a: rawpng.Image, b: rawpng.Image, region: list[int]) -> bool:
     x, y, w, h = region
@@ -1042,15 +1223,28 @@ def analyze(folder: Path) -> dict[str, Any]:
         gap = (cur["frame_us"] - prev["frame_us"]) / 1000
         # The capture ran in the previous frame's after-paint: the app's own share is the rest.
         own = gap - prev.get("capture_us", 0) / 1000
-        verdict = ("ok" if own <= FRAME_MS * 1.1 else "late" if own <= LATE_MS * 1.1
-                   else "janky" if own < IDLE_GAP_MS else "rest")
+        verdict = (
+            "ok"
+            if own <= FRAME_MS * 1.1
+            else "late"
+            if own <= LATE_MS * 1.1
+            else "janky"
+            if own < IDLE_GAP_MS
+            else "rest"
+        )
         counts[verdict] += 1
         cur["gap_ms"] = round(gap, 2)
         cur["gap_less_capture_ms"] = round(own, 2)
         cur["verdict"] = verdict
         if verdict in ("late", "janky"):
-            gaps.append({"frame": cur["index"], "gap_ms": round(gap, 2),
-                         "gap_less_capture_ms": round(own, 2), "verdict": verdict})
+            gaps.append(
+                {
+                    "frame": cur["index"],
+                    "gap_ms": round(gap, 2),
+                    "gap_less_capture_ms": round(own, 2),
+                    "verdict": verdict,
+                }
+            )
     origin = meta.get("origin_client", [0, 0])
     shrink = float(meta.get("shrink", 1.0))
     store = _Frames(folder)
@@ -1060,12 +1254,20 @@ def analyze(folder: Path) -> dict[str, Any]:
         region = event.get("region")
         if not region or not with_files:
             continue
-        local = [round((region[0] - origin[0]) * shrink), round((region[1] - origin[1]) * shrink),
-                 max(1, round(region[2] * shrink)), max(1, round(region[3] * shrink))]
+        local = [
+            round((region[0] - origin[0]) * shrink),
+            round((region[1] - origin[1]) * shrink),
+            max(1, round(region[2] * shrink)),
+            max(1, round(region[3] * shrink)),
+        ]
         before = [f for f in with_files if f["painted_us"] <= event["t_us"]]
         after = [f for f in with_files if f["painted_us"] > event["t_us"]]
-        entry = {"input": event["index"], "label": event.get("label"),
-                 "kind": event["event"].get("kind"), "t_us": event["t_us"]}
+        entry = {
+            "input": event["index"],
+            "label": event.get("label"),
+            "kind": event["event"].get("kind"),
+            "t_us": event["t_us"],
+        }
         if not before or not after:
             entry["latency_ms"] = None
             latencies.append(entry)
@@ -1086,23 +1288,25 @@ def analyze(folder: Path) -> dict[str, Any]:
         "seconds": round((meta["stopped_us"] - meta["started_us"]) / 1e6, 2),
         "renderer": meta.get("renderer"),
         "gaps": counts,
-        "refresh_interval_ms": (meta["refresh_interval_us"] / 1000
-                                if meta.get("refresh_interval_us") else None),
+        "refresh_interval_ms": (
+            meta["refresh_interval_us"] / 1000 if meta.get("refresh_interval_us") else None
+        ),
         "input_to_paint_ms": _spread(measured),
         "inputs_without_change": sum(1 for e in latencies if e["latency_ms"] is None),
         "input_delivery": delivery,
         "inputs_delivered_late": sum(1 for d in delivery if d["late"]),
         "capture_ms": _spread(capture),
-        "note": ("Frame times are the frame clock's, under the renderer named here. "
-                 "Capturing a frame delays the next by capture_ms: verdicts take it off, "
-                 "but input-to-paint includes it; record with capture=times for timing "
-                 "alone. A gap of 250 ms or more counts as the app resting; a shorter one "
-                 "can't be told from an intended pause. input_delivery compares the time "
-                 "each gesture asked for with the time its events took to post: a late "
-                 "one is the driver lagging, and its numbers say nothing about the app."),
+        "note": (
+            "Frame times are the frame clock's, under the renderer named here. "
+            "Capturing a frame delays the next by capture_ms: verdicts take it off, "
+            "but input-to-paint includes it; record with capture=times for timing "
+            "alone. A gap of 250 ms or more counts as the app resting; a shorter one "
+            "can't be told from an intended pause. input_delivery compares the time "
+            "each gesture asked for with the time its events took to post: a late "
+            "one is the driver lagging, and its numbers say nothing about the app."
+        ),
     }
-    report = {"summary": summary, "slow_gaps": gaps, "input_to_paint": latencies,
-              "frames": frames}
+    report = {"summary": summary, "slow_gaps": gaps, "input_to_paint": latencies, "frames": frames}
     (folder / "frames.json").write_text(json.dumps(report, indent=1), encoding="utf-8")
     if with_files:
         contact_sheet(folder, with_files, meta["started_us"])
@@ -1128,9 +1332,15 @@ def _delivery(inputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         asked = sum(e["event"].get("after_ms", 0) for e in events[:-1])
         delivered = (events[-1]["t_us"] - events[0]["t_us"]) / 1000
-        out.append({"label": label, "events": len(events), "asked_ms": asked,
-                    "delivered_ms": round(delivered, 1),
-                    "late": delivered > asked * DELIVERY_SLACK + DELIVERY_SLACK_MS})
+        out.append(
+            {
+                "label": label,
+                "events": len(events),
+                "asked_ms": asked,
+                "delivered_ms": round(delivered, 1),
+                "late": delivered > asked * DELIVERY_SLACK + DELIVERY_SLACK_MS,
+            }
+        )
     return out
 
 
@@ -1138,24 +1348,38 @@ def _spread(values: list[float]) -> dict[str, float] | None:
     if not values:
         return None
     pick = lambda q: values[min(len(values) - 1, int(q * len(values)))]  # noqa: E731
-    return {"min": round(values[0], 1), "median": round(pick(0.5), 1),
-            "p90": round(pick(0.9), 1), "max": round(values[-1], 1)}
+    return {
+        "min": round(values[0], 1),
+        "median": round(pick(0.5), 1),
+        "p90": round(pick(0.9), 1),
+        "max": round(values[-1], 1),
+    }
 
 
 # A 3x5 pixel font for the contact sheet's labels: each glyph's rows, top first.
 _GLYPHS = {
-    "0": ("111", "101", "101", "101", "111"), "1": ("010", "110", "010", "010", "111"),
-    "2": ("111", "001", "111", "100", "111"), "3": ("111", "001", "111", "001", "111"),
-    "4": ("101", "101", "111", "001", "001"), "5": ("111", "100", "111", "001", "111"),
-    "6": ("111", "100", "111", "101", "111"), "7": ("111", "001", "001", "001", "001"),
-    "8": ("111", "101", "111", "101", "111"), "9": ("111", "101", "111", "001", "111"),
-    ".": ("000", "000", "000", "000", "010"), "s": ("000", "011", "010", "001", "110"),
+    "0": ("111", "101", "101", "101", "111"),
+    "1": ("010", "110", "010", "010", "111"),
+    "2": ("111", "001", "111", "100", "111"),
+    "3": ("111", "001", "111", "001", "111"),
+    "4": ("101", "101", "111", "001", "001"),
+    "5": ("111", "100", "111", "001", "111"),
+    "6": ("111", "100", "111", "101", "111"),
+    "7": ("111", "001", "001", "001", "001"),
+    "8": ("111", "101", "111", "101", "111"),
+    "9": ("111", "101", "111", "001", "111"),
+    ".": ("000", "000", "000", "000", "010"),
+    "s": ("000", "011", "010", "001", "110"),
     " ": ("000", "000", "000", "000", "000"),
-    "m": ("000", "000", "111", "111", "101"), "+": ("000", "010", "111", "010", "000"),
+    "m": ("000", "000", "111", "111", "101"),
+    "+": ("000", "010", "111", "010", "000"),
     "f": ("011", "010", "111", "010", "010"),
-    "a": ("000", "011", "101", "101", "011"), "b": ("100", "110", "101", "101", "110"),
-    "e": ("000", "111", "111", "100", "011"), "o": ("000", "010", "101", "101", "010"),
-    "r": ("000", "101", "110", "100", "100"), "t": ("010", "111", "010", "010", "001"),
+    "a": ("000", "011", "101", "101", "011"),
+    "b": ("100", "110", "101", "101", "110"),
+    "e": ("000", "111", "111", "100", "011"),
+    "o": ("000", "010", "101", "101", "010"),
+    "r": ("000", "101", "110", "100", "100"),
+    "t": ("010", "111", "010", "010", "001"),
 }
 
 
@@ -1165,7 +1389,7 @@ def _label(canvas: bytearray, width: int, x: int, y: int, text: str, size: int =
     h = 7 * size
     for yy in range(y, y + h):
         start = (yy * width + x) * 3
-        canvas[start:start + w * 3] = bytes(w * 3)
+        canvas[start : start + w * 3] = bytes(w * 3)
     for i, ch in enumerate(text):
         for row, bits in enumerate(_GLYPHS.get(ch, _GLYPHS[" "])):
             for col, bit in enumerate(bits):
@@ -1175,7 +1399,7 @@ def _label(canvas: bytearray, width: int, x: int, y: int, text: str, size: int =
                     py = y + (row + 1) * size + dy
                     px = x + (i * 4 + col + 1) * size
                     start = (py * width + px) * 3
-                    canvas[start:start + size * 3] = b"\xff" * (size * 3)
+                    canvas[start : start + size * 3] = b"\xff" * (size * 3)
 
 
 def _shrink(image: rawpng.Image, width: int) -> rawpng.Image:
@@ -1188,14 +1412,20 @@ def _shrink(image: rawpng.Image, width: int) -> rawpng.Image:
     for y in range(height):
         row = image.row(min(image.height - 1, int(y * step)))
         if c == 3:
-            out += b"".join(row[i:i + 3] for i in cols)
+            out += b"".join(row[i : i + 3] for i in cols)
         else:
-            out += b"".join(row[i:i + 3] for i in cols)
+            out += b"".join(row[i : i + 3] for i in cols)
     return rawpng.Image(width, height, rawpng.Layout.RGB, bytes(out))
 
 
-def contact_sheet(folder: Path, frames: list[dict[str, Any]], started_us: int,
-                  count: int = 16, columns: int = 4, tile: int = 420) -> Path:
+def contact_sheet(
+    folder: Path,
+    frames: list[dict[str, Any]],
+    started_us: int,
+    count: int = 16,
+    columns: int = 4,
+    tile: int = 420,
+) -> Path:
     """``count`` evenly spaced frames in a grid, each labelled with its number and time."""
     if len(frames) <= count:
         chosen = frames
@@ -1213,12 +1443,13 @@ def contact_sheet(folder: Path, frames: list[dict[str, Any]], started_us: int,
         oy = gap + (i // columns) * (tile_h + gap)
         for y in range(t.height):
             start = ((oy + y) * width + ox) * 3
-            canvas[start:start + t.width * 3] = t.row(y)
+            canvas[start : start + t.width * 3] = t.row(y)
         ms = (f["painted_us"] - started_us) / 1000
         _label(canvas, width, ox + 2, oy + 2, f"f{f['index']} +{ms:.0f}ms")
     path = folder / "contact.png"
-    rawpng.write(path, rawpng.Image(width, height, rawpng.Layout.RGB, bytes(canvas)),
-                 rawpng.Speed.SMALL)
+    rawpng.write(
+        path, rawpng.Image(width, height, rawpng.Layout.RGB, bytes(canvas)), rawpng.Speed.SMALL
+    )
     return path
 
 
@@ -1236,11 +1467,30 @@ def _video(folder: Path, frames: list[dict[str, Any]]) -> Path | None:
     listing = folder / "frames.ffconcat"
     listing.write_text("ffconcat version 1.0\n" + "\n".join(lines) + "\n", encoding="utf-8")
     out = folder / "video.mp4"
-    result = subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
-                             "-i", str(listing), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                             "-fps_mode", "vfr", "-pix_fmt", "yuv420p", str(out)],
-                            capture_output=True, text=True,
-                            creationflags=W.CREATE_NO_WINDOW)
+    result = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(listing),
+            "-vf",
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            "-fps_mode",
+            "vfr",
+            "-pix_fmt",
+            "yuv420p",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=W.CREATE_NO_WINDOW,
+    )
     if result.returncode != 0:
         (folder / "video.err").write_text(result.stderr, encoding="utf-8")
         return None
@@ -1249,6 +1499,7 @@ def _video(folder: Path, frames: list[dict[str, Any]]) -> Path | None:
 
 def diff(a: Path, b: Path, out: Path | None = None) -> list[dict[str, Any]]:
     """Compare the screenshots two sessions took at steps of the same name."""
+
     def shots(folder: Path) -> dict[str, Path]:
         return {p.stem.split("-", 1)[1]: p for p in sorted(folder.glob("[0-9][0-9][0-9]-*.png"))}
 
@@ -1270,14 +1521,21 @@ def diff(a: Path, b: Path, out: Path | None = None) -> list[dict[str, Any]]:
         for row in range(x.height):
             ra, rb = x.row(row), y.row(row)
             for col in range(x.width):
-                pa = ra[col * cx:col * cx + 3]
-                pb = rb[col * cy:col * cy + 3]
+                pa = ra[col * cx : col * cx + 3]
+                pb = rb[col * cy : col * cy + 3]
                 if pa != pb:
                     changed += 1
-                    box = ([col, row, col, row] if box is None else
-                           [min(box[0], col), min(box[1], row), max(box[2], col),
-                            max(box[3], row)])
-                    canvas += b"\xff\x00\xff"   # magenta: no red/green pair to tell apart
+                    box = (
+                        [col, row, col, row]
+                        if box is None
+                        else [
+                            min(box[0], col),
+                            min(box[1], row),
+                            max(box[2], col),
+                            max(box[3], row),
+                        ]
+                    )
+                    canvas += b"\xff\x00\xff"  # magenta: no red/green pair to tell apart
                 else:
                     canvas += bytes(v // 3 for v in pb)
         entry = {"step": name, "changed_pixels": changed, "box": box}
@@ -1292,7 +1550,7 @@ def diff(a: Path, b: Path, out: Path | None = None) -> list[dict[str, Any]]:
 
 # ---------- before and after ----------
 
-GIF_LIMIT_BYTES = 8 * 1024 * 1024   # GitHub shows a GIF this size inline in a PR body
+GIF_LIMIT_BYTES = 8 * 1024 * 1024  # GitHub shows a GIF this size inline in a PR body
 _COMPARE_GAP = 8
 
 
@@ -1303,7 +1561,7 @@ def _crop(image: rawpng.Image, box: tuple[int, int, int, int] | None) -> rawpng.
     x, y = max(0, x), max(0, y)
     w, h = min(w, image.width - x), min(h, image.height - y)
     c = image.layout.channels
-    rows = b"".join(image.row(y + r)[x * c:(x + w) * c] for r in range(h))
+    rows = b"".join(image.row(y + r)[x * c : (x + w) * c] for r in range(h))
     return rawpng.Image(w, h, image.layout, rows)
 
 
@@ -1313,7 +1571,7 @@ def _rgb(image: rawpng.Image) -> rawpng.Image:
     out = bytearray()
     for y in range(image.height):
         row = image.row(y)
-        out += b"".join(row[i:i + 3] for i in range(0, len(row), 4))
+        out += b"".join(row[i : i + 3] for i in range(0, len(row), 4))
     return rawpng.Image(image.width, image.height, rawpng.Layout.RGB, bytes(out))
 
 
@@ -1329,33 +1587,39 @@ def side_by_side(before: rawpng.Image, after: rawpng.Image) -> rawpng.Image:
         _label(canvas, width, x, _COMPARE_GAP, name)
         for row in range(image.height):
             start = ((header + row) * width + x) * 3
-            canvas[start:start + image.width * 3] = image.row(row)
+            canvas[start : start + image.width * 3] = image.row(row)
         x += image.width + _COMPARE_GAP
     return rawpng.Image(width, height, rawpng.Layout.RGB, bytes(canvas))
 
 
 def _recordings(session: Path) -> dict[str, Path]:
-    return {p.name.split("-", 1)[1]: p for p in sorted(session.glob("[0-9][0-9][0-9]-*"))
-            if (p / "recording.json").exists()}
+    return {
+        p.name.split("-", 1)[1]: p
+        for p in sorted(session.glob("[0-9][0-9][0-9]-*"))
+        if (p / "recording.json").exists()
+    }
 
 
 def _ffmpeg_ok(command: list[str], log: Path) -> bool:
-    result = subprocess.run(command, capture_output=True, text=True,
-                            creationflags=W.CREATE_NO_WINDOW)
+    result = subprocess.run(
+        command, capture_output=True, text=True, creationflags=W.CREATE_NO_WINDOW
+    )
     if result.returncode != 0:
         log.write_text(result.stderr, encoding="utf-8")
     return result.returncode == 0
 
 
-def _compare_video(before: Path, after: Path, out: Path,
-                   crop: tuple[int, int, int, int] | None, ffmpeg: str) -> dict[str, Any]:
+def _compare_video(
+    before: Path, after: Path, out: Path, crop: tuple[int, int, int, int] | None, ffmpeg: str
+) -> dict[str, Any]:
     """An MP4 and a GIF of two recordings side by side, each at its own real timing,
     under a "before | after" header."""
     for folder in (before, after):
         if not (folder / "frames.ffconcat").exists():
             analyze(folder)
-    shrink = float(json.loads((before / "recording.json").read_text(encoding="utf-8"))
-                   .get("shrink", 1.0))
+    shrink = float(
+        json.loads((before / "recording.json").read_text(encoding="utf-8")).get("shrink", 1.0)
+    )
     box = None if crop is None else tuple(round(v * shrink) for v in crop)
     chain = "" if box is None else f"crop={box[2]}:{box[3]}:{box[0]}:{box[1]},"
     first = _crop(rawpng.read(next((before / "frames").glob("*.png"))), box)
@@ -1365,28 +1629,79 @@ def _compare_video(before: Path, after: Path, out: Path,
     header = out.with_name(out.name + "-header.png")
     rawpng.write(header, _crop(full, (0, 0, full.width, header_rows)))
     # Each side starts at its own first frame; the shorter one holds its last.
-    graph = (f"[0:v]{chain}setpts=PTS-STARTPTS[a];[1:v]{chain}setpts=PTS-STARTPTS[b];"
-             f"[a][b]hstack=inputs=2:shortest=0[s];"
-             f"[s]pad=iw+{3 * _COMPARE_GAP}:ih+{_COMPARE_GAP}:{_COMPARE_GAP}:0:0x404040[p];"
-             f"[2:v][p]vstack=inputs=2:shortest=1[v]")
-    inputs = ["-f", "concat", "-safe", "0", "-i", str(before / "frames.ffconcat"),
-              "-f", "concat", "-safe", "0", "-i", str(after / "frames.ffconcat"),
-              "-loop", "1", "-i", str(header)]
+    graph = (
+        f"[0:v]{chain}setpts=PTS-STARTPTS[a];[1:v]{chain}setpts=PTS-STARTPTS[b];"
+        f"[a][b]hstack=inputs=2:shortest=0[s];"
+        f"[s]pad=iw+{3 * _COMPARE_GAP}:ih+{_COMPARE_GAP}:{_COMPARE_GAP}:0:0x404040[p];"
+        f"[2:v][p]vstack=inputs=2:shortest=1[v]"
+    )
+    inputs = [
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(before / "frames.ffconcat"),
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(after / "frames.ffconcat"),
+        "-loop",
+        "1",
+        "-i",
+        str(header),
+    ]
     log = out.with_name(out.name + "-ffmpeg.log")
     made: dict[str, Any] = {}
     mp4 = out.with_name(out.name + ".mp4")
-    if _ffmpeg_ok([ffmpeg, "-y", "-loglevel", "error", *inputs, "-filter_complex",
-                   graph + ";[v]pad=ceil(iw/2)*2:ceil(ih/2)*2[o]", "-map", "[o]",
-                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "28",
-                   "-fps_mode", "vfr", str(mp4)], log):
+    if _ffmpeg_ok(
+        [
+            ffmpeg,
+            "-y",
+            "-loglevel",
+            "error",
+            *inputs,
+            "-filter_complex",
+            graph + ";[v]pad=ceil(iw/2)*2:ceil(ih/2)*2[o]",
+            "-map",
+            "[o]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "28",
+            "-fps_mode",
+            "vfr",
+            str(mp4),
+        ],
+        log,
+    ):
         made["mp4"] = str(mp4)
     gif = out.with_name(out.name + ".gif")
     # Smaller and slower until it fits: GitHub won't show a bigger one inline.
     for width, fps in ((960, 15), (720, 12), (560, 10), (420, 8)):
-        palette = (f";[v]fps={fps},scale={width}:-1:flags=lanczos,split[p1][p2];"
-                   "[p1]palettegen=stats_mode=diff[pal];[p2][pal]paletteuse=dither=bayer[o]")
-        if not _ffmpeg_ok([ffmpeg, "-y", "-loglevel", "error", *inputs, "-filter_complex",
-                           graph + palette, "-map", "[o]", str(gif)], log):
+        palette = (
+            f";[v]fps={fps},scale={width}:-1:flags=lanczos,split[p1][p2];"
+            "[p1]palettegen=stats_mode=diff[pal];[p2][pal]paletteuse=dither=bayer[o]"
+        )
+        if not _ffmpeg_ok(
+            [
+                ffmpeg,
+                "-y",
+                "-loglevel",
+                "error",
+                *inputs,
+                "-filter_complex",
+                graph + palette,
+                "-map",
+                "[o]",
+                str(gif),
+            ],
+            log,
+        ):
             break
         if gif.stat().st_size <= GIF_LIMIT_BYTES:
             made["gif"] = str(gif)
@@ -1405,28 +1720,41 @@ def _frame_stats(recording: Path) -> dict[str, Any]:
     if not (recording / "frames.json").exists():
         analyze(recording)
     summary = json.loads((recording / "frames.json").read_text(encoding="utf-8"))["summary"]
-    return {key: summary.get(key) for key in (
-        "frames", "seconds", "renderer", "gaps", "input_to_paint_ms", "inputs_delivered_late")}
+    return {
+        key: summary.get(key)
+        for key in (
+            "frames",
+            "seconds",
+            "renderer",
+            "gaps",
+            "input_to_paint_ms",
+            "inputs_delivered_late",
+        )
+    }
 
 
-def compare(before: Path, after: Path, out: Path,
-            crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+def compare(
+    before: Path, after: Path, out: Path, crop: tuple[int, int, int, int] | None = None
+) -> list[dict[str, Any]]:
     """Before | after pictures for the screenshots two sessions took at steps of the
     same name, and videos (MP4 and GIF, with ffmpeg) for their recordings of the same
     name. ``crop`` is x, y, w, h in screenshot pixels."""
     out.mkdir(parents=True, exist_ok=True)
 
     def shots(folder: Path) -> dict[str, Path]:
-        return {p.stem.split("-", 1)[1]: p
-                for p in sorted(folder.glob("[0-9][0-9][0-9]-*.png"))}
+        return {p.stem.split("-", 1)[1]: p for p in sorted(folder.glob("[0-9][0-9][0-9]-*.png"))}
 
     results: list[dict[str, Any]] = []
     left, right = shots(before), shots(after)
     for name in [n for n in left if n in right]:
         path = out / f"{name}.png"
-        rawpng.write(path, side_by_side(_crop(rawpng.read(left[name]), crop),
-                                        _crop(rawpng.read(right[name]), crop)),
-                     rawpng.Speed.SMALL)
+        rawpng.write(
+            path,
+            side_by_side(
+                _crop(rawpng.read(left[name]), crop), _crop(rawpng.read(right[name]), crop)
+            ),
+            rawpng.Speed.SMALL,
+        )
         results.append({"step": name, "image": str(path)})
     ffmpeg = shutil.which("ffmpeg")
     left_rec, right_rec = _recordings(before), _recordings(after)
@@ -1435,20 +1763,21 @@ def compare(before: Path, after: Path, out: Path,
         a, b = left_rec[name] / "contact.png", right_rec[name] / "contact.png"
         if a.exists() and b.exists():
             sheet = out / f"{name}-contact.png"
-            rawpng.write(sheet, side_by_side(rawpng.read(a), rawpng.read(b)),
-                         rawpng.Speed.SMALL)
+            rawpng.write(sheet, side_by_side(rawpng.read(a), rawpng.read(b)), rawpng.Speed.SMALL)
             entry["contact"] = str(sheet)
-        entry["stats"] = {"before": _frame_stats(left_rec[name]),
-                          "after": _frame_stats(right_rec[name])}
-        pictures = all(any((folder / "frames").glob("*.png"))
-                       for folder in (left_rec[name], right_rec[name]))
+        entry["stats"] = {
+            "before": _frame_stats(left_rec[name]),
+            "after": _frame_stats(right_rec[name]),
+        }
+        pictures = all(
+            any((folder / "frames").glob("*.png")) for folder in (left_rec[name], right_rec[name])
+        )
         if not pictures:
             entry["video"] = "recorded with capture=times: frame stats only"
         elif ffmpeg is None:
             entry["video"] = "ffmpeg isn't on PATH: contact sheets only"
         else:
-            entry.update(_compare_video(left_rec[name], right_rec[name], out / name, crop,
-                                        ffmpeg))
+            entry.update(_compare_video(left_rec[name], right_rec[name], out / name, crop, ffmpeg))
         results.append(entry)
     (out / "compare.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
     return results
@@ -1457,33 +1786,45 @@ def compare(before: Path, after: Path, out: Path,
 # Where app.py starts the automation server, for a baseline that predates it:
 # each line that's there already -> it with the server's lines added.
 _HOOK = {
-    "import offmain  # noqa: E402\n":
-        "import automation  # noqa: E402\nimport offmain  # noqa: E402\n",
-    "        super().__init__(application_id=INSTANCE_ID, flags=flags)\n":
+    "import offmain  # noqa: E402\n": (
+        "import automation  # noqa: E402\nimport offmain  # noqa: E402\n"
+    ),
+    "        super().__init__(application_id=INSTANCE_ID, flags=flags)\n": (
         "        super().__init__(application_id=INSTANCE_ID, flags=flags)\n"
         "        automation.add_option(self)\n"
-        "        self._automation_port = None\n",
-    "    def do_startup(self):\n":
+        "        self._automation_port = None\n"
+    ),
+    "    def do_startup(self):\n": (
         "    def do_handle_local_options(self, options):\n"
         "        self._automation_port = automation.port_of(options)\n"
         "        return -1\n\n"
-        "    def do_startup(self):\n",
-    "        plat.frontend_window(win)\n":
+        "    def do_startup(self):\n"
+    ),
+    "        plat.frontend_window(win)\n": (
         "        plat.frontend_window(win)\n"
         "        if self._automation_port is not None:\n"
-        "            automation.serve(win, self._automation_port)\n",
+        "            automation.serve(win, self._automation_port)\n"
+    ),
 }
 
 
 def baseline_tree(ref: str) -> Path:
     """A checkout of ``ref`` to run as "before": a git worktree in uidrive's temp
     folder, with the automation server added when ``ref`` predates it."""
-    sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", ref],
-                         capture_output=True, text=True, check=True).stdout.strip()
+    sha = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--short", ref],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
     tree = ROOT / "baselines" / sha
     if not tree.exists():
-        subprocess.run(["git", "-C", str(REPO), "worktree", "add", "--detach", str(tree), sha],
-                       capture_output=True, text=True, check=True)
+        subprocess.run(
+            ["git", "-C", str(REPO), "worktree", "add", "--detach", str(tree), sha],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
     bgbg = tree / "src" / "bgbg"
     if (bgbg / "automation.py").exists():
         return tree
@@ -1495,8 +1836,9 @@ def baseline_tree(ref: str) -> Path:
     for line, hooked in _HOOK.items():
         line, hooked = line.replace("\n", newline), hooked.replace("\n", newline)
         if app.count(line) != 1:
-            raise UidriveError(f"{ref}'s app.py changed where the server hooks in: "
-                               f"add it by hand in {tree}")
+            raise UidriveError(
+                f"{ref}'s app.py changed where the server hooks in: add it by hand in {tree}"
+            )
         app = app.replace(line, hooked)
     with open(bgbg / "app.py", "w", encoding="utf-8", newline="") as f:
         f.write(app)
@@ -1505,8 +1847,10 @@ def baseline_tree(ref: str) -> Path:
 
 # ---------- scripts ----------
 
-def run_script(session: Session, steps: list[dict[str, Any]],
-               watch: WorkerLogWatch | None = None) -> None:
+
+def run_script(
+    session: Session, steps: list[dict[str, Any]], watch: WorkerLogWatch | None = None
+) -> None:
     """Run a JSON step list; each step is one key (see tools/uidrive.md). With
     ``watch``, a GPU failure in the worker's log stops the run at that step."""
     for step in steps:
@@ -1564,23 +1908,40 @@ def run_script(session: Session, steps: list[dict[str, Any]],
 
 
 def _launch_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--tree", type=Path, default=REPO,
-                        help="the checkout to run (default: this one)")
-    parser.add_argument("--python", type=Path, default=None,
-                        help="the GTK Python (default: this one, when it has PyGObject)")
+    parser.add_argument(
+        "--tree", type=Path, default=REPO, help="the checkout to run (default: this one)"
+    )
+    parser.add_argument(
+        "--python",
+        type=Path,
+        default=None,
+        help="the GTK Python (default: this one, when it has PyGObject)",
+    )
     parser.add_argument("--worker-python", type=Path, help="the worker venv's Python")
-    parser.add_argument("--desktop", choices=[d.value for d in Desktop],
-                        default=Desktop.HIDDEN.value)
-    parser.add_argument("--renderer", choices=[r.value for r in Renderer],
-                        default=Renderer.CAIRO.value)
+    parser.add_argument(
+        "--desktop", choices=[d.value for d in Desktop], default=Desktop.HIDDEN.value
+    )
+    parser.add_argument(
+        "--renderer", choices=[r.value for r in Renderer], default=Renderer.CAIRO.value
+    )
     parser.add_argument("--size", default="1300x820", help="window size, WxH")
     parser.add_argument("--models", type=Path, help="a models folder to link in")
     parser.add_argument("--image", type=Path, help="an image to open at start")
     parser.add_argument("--scratch", type=Path, help="the instance's own folder")
-    parser.add_argument("--setting", action="append", default=[], metavar="KEY=JSON",
-                        help="a settings.json value for the instance, e.g. seg_matting=true")
-    parser.add_argument("--env", action="append", default=[], metavar="NAME=VALUE",
-                        help="an environment variable for the instance, e.g. GDK_DEBUG=events")
+    parser.add_argument(
+        "--setting",
+        action="append",
+        default=[],
+        metavar="KEY=JSON",
+        help="a settings.json value for the instance, e.g. seg_matting=true",
+    )
+    parser.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="an environment variable for the instance, e.g. GDK_DEBUG=events",
+    )
 
 
 def _config(args: argparse.Namespace) -> LaunchConfig:
@@ -1588,6 +1949,7 @@ def _config(args: argparse.Namespace) -> LaunchConfig:
     if python is None:
         try:
             import gi  # noqa: F401
+
             python = Path(sys.executable)
         except ImportError:
             raise UidriveError("--python: this Python has no PyGObject") from None
@@ -1599,9 +1961,19 @@ def _config(args: argparse.Namespace) -> LaunchConfig:
         key, _, value = item.partition("=")
         settings[key] = json.loads(value)
     env = dict(item.split("=", 1) for item in args.env)
-    return LaunchConfig(args.tree.resolve(), python, args.worker_python,
-                        Desktop(args.desktop), Renderer(args.renderer), (width, height),
-                        args.models, args.image, args.scratch, settings, env)
+    return LaunchConfig(
+        args.tree.resolve(),
+        python,
+        args.worker_python,
+        Desktop(args.desktop),
+        Renderer(args.renderer),
+        (width, height),
+        args.models,
+        args.image,
+        args.scratch,
+        settings,
+        env,
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -1615,10 +1987,17 @@ def main(argv: list[str]) -> int:
     p.add_argument("--keep", action="store_true", help="leave a launched instance running")
     p.add_argument("--out", type=Path, help="the session folder")
     p.add_argument("--input", choices=[w.value for w in InputWay], default=InputWay.POSTED.value)
-    p.add_argument("--lock-timeout", type=float, default=300.0,
-                   help="seconds to wait for another real-input session")
-    p.add_argument("--baseline", metavar="REF",
-                   help="run the script on REF too (e.g. main) and compare: before | after")
+    p.add_argument(
+        "--lock-timeout",
+        type=float,
+        default=300.0,
+        help="seconds to wait for another real-input session",
+    )
+    p.add_argument(
+        "--baseline",
+        metavar="REF",
+        help="run the script on REF too (e.g. main) and compare: before | after",
+    )
     _launch_args(p)
     p = sub.add_parser("call")
     p.add_argument("port", type=int)
@@ -1644,8 +2023,16 @@ def main(argv: list[str]) -> int:
 
     if args.command == "launch":
         instance = launch(_config(args))
-        print(json.dumps({"port": instance.port, "pid": instance.pid,
-                          "scratch": str(instance.scratch), "desktop": instance.desktop}))
+        print(
+            json.dumps(
+                {
+                    "port": instance.port,
+                    "pid": instance.pid,
+                    "scratch": str(instance.scratch),
+                    "desktop": instance.desktop,
+                }
+            )
+        )
         return 0
     if args.command == "call":
         with Client(args.port) as client:
@@ -1699,8 +2086,11 @@ def _run_with_baseline(args: argparse.Namespace) -> int:
 
 def _run(args: argparse.Namespace, out: Path | None) -> int:
     steps = json.loads(args.script.read_text(encoding="utf-8"))
-    if (InputWay(args.input) is InputWay.REAL and args.attach is None
-            and Desktop(args.desktop) is Desktop.HIDDEN):
+    if (
+        InputWay(args.input) is InputWay.REAL
+        and args.attach is None
+        and Desktop(args.desktop) is Desktop.HIDDEN
+    ):
         raise UidriveError("--input real moves the real mouse: it needs --desktop real")
     instance = None
     if args.attach is None:
@@ -1712,8 +2102,9 @@ def _run(args: argparse.Namespace, out: Path | None) -> int:
         with Client(port) as client:
             session = Session(client, folder, InputWay(args.input), args.lock_timeout)
             try:
-                run_script(session, steps,
-                           WorkerLogWatch(instance) if instance is not None else None)
+                run_script(
+                    session, steps, WorkerLogWatch(instance) if instance is not None else None
+                )
             finally:
                 session.close()
     finally:

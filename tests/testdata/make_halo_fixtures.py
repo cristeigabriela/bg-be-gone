@@ -9,13 +9,14 @@ the background darkens the white just outside the disc.
 
 Run with `uv run tests/testdata/make_halo_fixtures.py`.
 """
+
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
 HERE = Path(__file__).parent
 SIZE = 200
-DISC = (60, 60, 140, 140)        # a disc of radius 40 around the centre
+DISC = (60, 60, 140, 140)  # a disc of radius 40 around the centre
 
 
 def main():

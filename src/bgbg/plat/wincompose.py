@@ -22,6 +22,7 @@ painted frame (or a handoff to a bg-be-gone already running) clears the
 mark. A start that finds a mark whose process has exited starts once with
 Cairo, says why in the log, and the next one tries the GPU again.
 """
+
 import ctypes
 import ctypes.wintypes as wt
 import enum
@@ -48,13 +49,13 @@ _GL_WINDOW_CLASS = "GdkWin32GL"
 
 
 class Renderer(enum.Enum):
-    DCOMP = "dcomp"   # GTK's GL renderer through Direct Composition
-    CAIRO = "cairo"   # GTK's software renderer, its default on Windows
+    DCOMP = "dcomp"  # GTK's GL renderer through Direct Composition
+    CAIRO = "cairo"  # GTK's software renderer, its default on Windows
 
 
 class Choice(NamedTuple):
     renderer: Renderer
-    reason: str | None   # why Cairo was chosen, for the log
+    reason: str | None  # why Cairo was chosen, for the log
 
 
 # winnt.h's access right for GetProcessTimes on another process:
@@ -72,8 +73,13 @@ def _started_at(pid):
         return None
     try:
         created, exited, kernel, user = (wt.FILETIME() for _ in range(4))
-        if not kernel32.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
-                                        ctypes.byref(kernel), ctypes.byref(user)):
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(created),
+            ctypes.byref(exited),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
             return None
         return (created.dwHighDateTime << 32) | created.dwLowDateTime
     finally:
@@ -138,8 +144,11 @@ def choose_renderer(marker):
         except OSError:
             pass
         _use_cairo()
-        return Choice(Renderer.CAIRO, "the last start with Direct Composition (GDK_DEBUG=dcomp) "
-                                      "never showed its window, so this one uses Cairo")
+        return Choice(
+            Renderer.CAIRO,
+            "the last start with Direct Composition (GDK_DEBUG=dcomp) "
+            "never showed its window, so this one uses Cairo",
+        )
     os.makedirs(os.path.dirname(marker), exist_ok=True)
     with open(marker, "w", encoding="utf-8") as f:
         f.write(_this_start())
@@ -155,6 +164,7 @@ def _request_dcomp():
 
 def confirm_on_first_frame(window, marker):
     """Clear the mark once `window` has painted its first frame."""
+
     def on_map(widget):
         clock = widget.get_frame_clock()
         handler = None
@@ -172,8 +182,12 @@ def confirm_on_first_frame(window, marker):
 
 
 class _DwmBlurBehind(ctypes.Structure):
-    _fields_ = [("dwFlags", wt.DWORD), ("fEnable", wt.BOOL), ("hRgnBlur", wt.HANDLE),
-                ("fTransitionOnMaximized", wt.BOOL)]
+    _fields_ = [
+        ("dwFlags", wt.DWORD),
+        ("fEnable", wt.BOOL),
+        ("hRgnBlur", wt.HANDLE),
+        ("fTransitionOnMaximized", wt.BOOL),
+    ]
 
 
 def _gl_windows():
@@ -203,14 +217,17 @@ def enable_alpha(hwnd):
     blur = _DwmBlurBehind(_DWM_BB_ENABLE | _DWM_BB_BLURREGION, True, empty, False)
     hr = dwmapi.DwmEnableBlurBehindWindow(wt.HWND(hwnd), ctypes.byref(blur))
     gdi32.DeleteObject(wt.HANDLE(empty))
-    if hr != 0:   # an HRESULT; 0 is S_OK
-        logging.warning("DwmEnableBlurBehindWindow failed (0x%08x): a GL window keeps "
-                        "black corners", hr & 0xFFFFFFFF)
+    if hr != 0:  # an HRESULT; 0 is S_OK
+        logging.warning(
+            "DwmEnableBlurBehindWindow failed (0x%08x): a GL window keeps black corners",
+            hr & 0xFFFFFFFF,
+        )
 
 
-_WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG,
-                                   wt.DWORD, wt.DWORD)
-_hook = None        # (hook handle, callback): kept alive for the process's lifetime
+_WINEVENTPROC = ctypes.WINFUNCTYPE(
+    None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD
+)
+_hook = None  # (hook handle, callback): kept alive for the process's lifetime
 
 
 def watch_gl_windows():
@@ -236,13 +253,21 @@ def watch_gl_windows():
             enable_alpha(hwnd)
 
     callback = _WINEVENTPROC(on_create)
-    handle = user32.SetWinEventHook(_EVENT_OBJECT_CREATE, _EVENT_OBJECT_CREATE, None,
-                                    callback, os.getpid(), 0, _WINEVENT_OUTOFCONTEXT)
+    handle = user32.SetWinEventHook(
+        _EVENT_OBJECT_CREATE,
+        _EVENT_OBJECT_CREATE,
+        None,
+        callback,
+        os.getpid(),
+        0,
+        _WINEVENT_OUTOFCONTEXT,
+    )
     if handle:
         _hook = (handle, callback)
     else:
         # Left unset, so the next call tries again.
-        logging.warning("SetWinEventHook failed: menus and popovers opened later keep "
-                        "black corners")
+        logging.warning(
+            "SetWinEventHook failed: menus and popovers opened later keep black corners"
+        )
     for hwnd in _gl_windows():
         enable_alpha(hwnd)

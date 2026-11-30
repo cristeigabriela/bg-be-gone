@@ -12,6 +12,7 @@ library, so the worker, the frontend and the install scripts can all use it.
 Run as a script, it starts another script with :func:`worker_env` (see
 :func:`main`), which is how the install scripts probe a worker.
 """
+
 import glob
 import logging
 import os
@@ -36,9 +37,9 @@ _INTERPRETER_VARS = (
 # tools. Their zlib, libstdc++ and friends must not shadow the DLLs the
 # worker's MSVC packages load by name.
 _POSIX_RUNTIME_DLLS = (
-    "msys-2.0.dll",          # MSYS2's usr\bin
-    "cygwin1.dll",           # Cygwin
-    "libwinpthread-1.dll",   # mingw-w64 builds: ucrt64\bin, mingw64\bin
+    "msys-2.0.dll",  # MSYS2's usr\bin
+    "cygwin1.dll",  # Cygwin
+    "libwinpthread-1.dll",  # mingw-w64 builds: ucrt64\bin, mingw64\bin
 )
 
 
@@ -113,6 +114,7 @@ def provider_options():
     """
     try:
         from . import winvram
+
         adapter = winvram.main_adapter()
     except Exception:  # noqa: BLE001
         adapter = None
@@ -131,6 +133,7 @@ def probe_vram():
     """
     try:
         from . import winvram
+
         info = winvram.probe()
         if info:
             return {k: info[k] for k in ("total", "free", "gpu")}
@@ -140,13 +143,21 @@ def probe_vram():
     # by name; an AMD main adapter, or two NVIDIA cards of one name, is unknown.
     try:
         from . import winvram
+
         adapter = winvram.main_adapter()
         if adapter is None:
             return None
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.free",
-             "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=6, creationflags=subprocess_flags())
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            creationflags=subprocess_flags(),
+        )
         if r.returncode != 0:
             return None
         rows = [line.rsplit(",", 2) for line in r.stdout.strip().splitlines()]
@@ -219,17 +230,21 @@ def worker_env(environ=None):
     env["PYTHONNOUSERSITE"] = "1"
 
     frontend_bin = os.path.dirname(os.path.abspath(sys.executable))
-    kept = [p for p in env.get("PATH", "").split(os.pathsep)
-            if p and not _same_dir(p, frontend_bin) and not _runs_on_posix_runtime(p)]
+    kept = [
+        p
+        for p in env.get("PATH", "").split(os.pathsep)
+        if p and not _same_dir(p, frontend_bin) and not _runs_on_posix_runtime(p)
+    ]
     env["PATH"] = os.pathsep.join(kept)
     return env
 
 
-_render_choice = None   # wincompose.Choice, from frontend_starting()
+_render_choice = None  # wincompose.Choice, from frontend_starting()
 
 
 def _start_marker():
     from . import wincompose
+
     return os.path.join(data_dir(), wincompose.START_MARKER)
 
 
@@ -238,6 +253,7 @@ def frontend_starting():
     Composition, unless the last such start never showed its window."""
     global _render_choice
     from . import wincompose
+
     _render_choice = wincompose.choose_renderer(_start_marker())
 
 
@@ -250,6 +266,7 @@ def frontend_started(app_id):
     would read with %VAR% expanded.
     """
     from gi.repository import Gdk, Gtk
+
     icons = os.environ.get("BGBG_ICON_DIR")
     if icons and os.path.isdir(icons):
         Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(icons)
@@ -257,8 +274,9 @@ def frontend_started(app_id):
     if _render_choice is None:
         return
     from . import wincompose
+
     if _render_choice.renderer is wincompose.Renderer.DCOMP:
-        wincompose.watch_gl_windows()   # transparent corners on every surface
+        wincompose.watch_gl_windows()  # transparent corners on every surface
     else:
         logging.warning("rendering with Cairo: %s", _render_choice.reason)
 
@@ -267,6 +285,7 @@ def frontend_handed_off():
     """Called when this start passed its files to a running bg-be-gone: it
     ends without a window, and that's a start that went fine."""
     from . import wincompose
+
     if _render_choice is not None and _render_choice.renderer is wincompose.Renderer.DCOMP:
         wincompose.start_confirmed(_start_marker())
 
@@ -275,6 +294,7 @@ def frontend_window(window):
     """Called with the main window once presented: its first frame shows the
     Direct Composition start went fine."""
     from . import wincompose
+
     if _render_choice is not None and _render_choice.renderer is wincompose.Renderer.DCOMP:
         wincompose.confirm_on_first_frame(window, _start_marker())
 

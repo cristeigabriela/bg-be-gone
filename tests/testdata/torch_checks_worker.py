@@ -12,6 +12,7 @@ or "sam"), the other passes.
 - SAM: every load is a stand-in on ONNX Runtime (tests/samstandin.py). A
   {"op":"probe"} request answers whether each load was offered PyTorch.
 """
+
 import os
 import sys
 
@@ -39,11 +40,10 @@ torch_birefnet.TorchEngine._check = staticmethod(check)
 torch_birefnet.MODELS["u2netp"] = torch_birefnet.MODELS["birefnet-general-lite"]
 onnxruntime.get_available_providers = lambda: ["CPUExecutionProvider"]
 
-offered = []   # per SAM load: whether it was offered PyTorch
+offered = []  # per SAM load: whether it was offered PyTorch
 
 
-def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None,
-         **on_torch):
+def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None, **on_torch):
     offered.append("torch_backend" in on_torch)
     session, _ = samstandin.session()
     if probe_image is not None:

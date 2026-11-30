@@ -47,6 +47,20 @@ extend-exclude = [
     "src/bgbg/mobilesam/transformer.py",
 ]
 
+[tool.ruff.format]
+# Each file keeps the line endings it has: a Windows checkout with
+# core.autocrlf has CRLF, Linux and the index LF.
+line-ending = "auto"
+# NOTE: the files the Segment redesign and the performance work are changing
+# now, as in [tool.ruff.lint.per-file-ignores]. They are formatted once that
+# work lands, in one commit, so it merges without conflicts.
+exclude = [
+    "src/bgbg/{app,viewer,worker,segmentation,segment_*,gesture}.py",
+    "tests/{test_seg_*,test_segment_*,test_recomposite,test_worker_cancel,test_gesture,samstandin,segscene,segbinding}.py",
+    "tests/testdata/standin_seg_worker.py",
+    "tools/bench_worker.py",
+]
+
 [tool.ruff.lint]
 select = ["E", "F", "W", "B", "UP"]
 ignore = [
