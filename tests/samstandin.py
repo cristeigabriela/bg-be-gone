@@ -11,8 +11,11 @@ answer with masks a test can predict:
 - SAM 2.1's decoder answers three candidates, as the real one does: that
   mask (the best-scored, and the smallest) and two grown versions of it.
   MobileSAM's answers one.
+- Given an `unsure` box, every candidate's logits there alternate cell by
+  cell around 0, as SAM's do where it can't tell object from background.
 
 Shared by the in-process tests and testdata/standin_seg_worker.py.
+samstandin_torch.py puts the same decoder behind the PyTorch engine.
 """
 from dataclasses import dataclass, field
 
@@ -29,6 +32,9 @@ ON, OFF = 8.0, -8.0
 # first, so a test can tell ranking by score, by area and by place apart.
 SAM2_GROWTH = (2, 0, 4)
 SAM2_SCORES = (0.80, 0.95, 0.90)
+# Where SAM is unsure, its logits alternate in a checker, about 2 either side
+# of 0: SAM 2.1 Large's did, on a box over a cat's head.
+UNSURE = 2.0
 SAM2_INPUTS = ("image_embed", "high_res_feats_0", "high_res_feats_1", "point_coords",
                "point_labels", "mask_input", "has_mask_input")
 SAM1_INPUTS = ("image_embeddings", "point_coords", "point_labels", "mask_input",
@@ -69,11 +75,12 @@ class FakeEncoder:
 
 
 class FakeDecoder:
-    def __init__(self, counts, family="sam2", inputs=None, on_run=None):
+    def __init__(self, counts, family="sam2", inputs=None, on_run=None, unsure=None):
         self.counts = counts
         self.family = family
         self.inputs = inputs or (SAM2_INPUTS if family == "sam2" else SAM1_INPUTS)
         self.on_run = on_run          # called before each answer (a test's hold)
+        self.unsure = unsure          # (x0, y0, x1, y1) in 256-space, or None
 
     def get_inputs(self):
         return [Named(n) for n in self.inputs]
@@ -89,7 +96,8 @@ class FakeDecoder:
             self.on_run()
         low = self._mask(feeds)
         if self.family == "sam2":
-            logits = np.stack([grown(low, by) for by in SAM2_GROWTH])[None]
+            logits = np.stack([with_unsure(grown(low, by), self.unsure)
+                               for by in SAM2_GROWTH])[None]
             return logits, np.array([SAM2_SCORES], np.float32)
         H, W = (int(v) for v in feeds["orig_im_size"])
         return (np.zeros((1, 1, H, W), np.float32), np.array([[0.95]], np.float32),
@@ -126,14 +134,29 @@ def grown(low, by):
     return np.where(out, ON, OFF).astype(np.float32)
 
 
-def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None):
-    """A SamSession on the fakes; returns (session, Counts). Encode before decoding."""
+def with_unsure(low, box):
+    """`low` with SAM's unsure checker over `box` (x0, y0, x1, y1): +UNSURE and
+    -UNSURE by turns, so its negative cells touch only corner to corner."""
+    if box is None:
+        return low
+    x0, y0, x1, y1 = box
+    rows, cols = np.indices((y1 - y0, x1 - x0))
+    low = low.copy()
+    low[y0:y1, x0:x1] = np.where((rows + cols) % 2 == 0, -UNSURE, UNSURE)
+    return low
+
+
+def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None, unsure=None):
+    """A SamSession on the fakes; returns (session, Counts). Encode before decoding.
+
+    `unsure` is the FakeDecoder's: a box in 256-space where SAM is unsure, or None.
+    """
     counts = counts or Counts()
 
     def load_encoder():
         counts.encoder_loads += 1
         return FakeEncoder(counts)
 
-    decoder = FakeDecoder(counts, family, decoder_inputs, on_decode)
+    decoder = FakeDecoder(counts, family, decoder_inputs, on_decode, unsure)
     backend = seg.OnnxSam(family, load_encoder(), decoder, load_encoder)
     return seg.SamSession("tiny", family, backend), counts

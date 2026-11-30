@@ -2,7 +2,11 @@
 
 samstandin.py's decoder records what it is fed; its masks are the box,
 squares around clicks, and the starting mask, so results can be predicted.
+The candidate tests run it on both engines: ONNX Runtime's, and PyTorch's
+through samstandin_torch.py.
 """
+import enum
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -16,8 +20,33 @@ SIZE = (400, 300)
 SCALE = 1024 / 400
 
 
+class Engine(enum.Enum):
+    """Which engine runs the stand-in decoder."""
+
+    ORT = "ort"
+    TORCH = "torch"
+
+
+# Every SAM 2.1 candidate test runs on both; PyTorch's is skipped where it isn't installed.
+ENGINES = pytest.mark.parametrize("engine", [
+    pytest.param(Engine.ORT, id="ort"),
+    pytest.param(Engine.TORCH, id="torch"),
+])
+
+
 def encoded(family="sam2", **kw):
     session, counts = samstandin.session(family, **kw)
+    session.encode(Image.new("RGB", SIZE))
+    return session, counts
+
+
+def encoded_on(engine, **kw):
+    """A SAM 2.1 stand-in session on `engine`, encoded; returns (session, Counts)."""
+    if engine is Engine.ORT:
+        return encoded(**kw)
+    pytest.importorskip("torch")
+    import samstandin_torch
+    session, counts = samstandin_torch.session(**kw)
     session.encode(Image.new("RGB", SIZE))
     return session, counts
 
@@ -170,9 +199,10 @@ def areas(session, candidates):
     return [int(session.full_mask(c).sum()) for c in candidates]
 
 
-def test_a_find_keeps_every_candidate_from_one_decoder_run():
+@ENGINES
+def test_a_find_keeps_every_candidate_from_one_decoder_run(engine):
     """Objects here lists SAM's alternates: they come from the run that found the best one."""
-    session, counts = encoded()
+    session, counts = encoded_on(engine)
     candidates = session.decode_candidates(box=(100, 50, 300, 250))
     assert len(counts.decoder_calls) == 1, "the alternates cost no second decoder run"
     assert [c.output for c in candidates] == [0, 1, 2], "SAM 2.1's three, in its order"
@@ -181,8 +211,9 @@ def test_a_find_keeps_every_candidate_from_one_decoder_run():
     assert len(set(areas(session, candidates))) == 3, "and its own mask"
 
 
-def test_the_best_candidate_is_the_best_scored_not_the_largest():
-    session, _ = encoded()
+@ENGINES
+def test_the_best_candidate_is_the_best_scored_not_the_largest(engine):
+    session, _ = encoded_on(engine)
     candidates = session.decode_candidates(box=(100, 50, 300, 250))
     best = max(candidates, key=lambda c: c.score)
     assert best.output == 1, "the stand-in scores its second mask highest"
@@ -200,8 +231,9 @@ def test_mobilesam_answers_one_candidate():
     assert len(counts.decoder_calls) == 1, "one run, as for decode"
 
 
-def test_each_candidate_loses_its_specks_as_decode_cleans_its_best():
-    session, _ = encoded()
+@ENGINES
+def test_each_candidate_loses_its_specks_as_decode_cleans_its_best(engine):
+    session, _ = encoded_on(engine)
     alpha = np.zeros((SIZE[1], SIZE[0]), np.uint8)
     alpha[50:200, 100:300] = 255           # the object
     alpha[10:18, 370:378] = 255            # an 8 px speck, which the stand-in keeps
@@ -209,3 +241,18 @@ def test_each_candidate_loses_its_specks_as_decode_cleans_its_best():
     assert all(not session.full_mask(c)[14, 374] for c in candidates), \
         "the speck is cleaned out of every candidate, grown or not"
     assert all(session.full_mask(c)[120, 200] for c in candidates), "the object stays"
+
+
+@ENGINES
+def test_a_box_over_an_unsure_patch_finds_candidates_without_holes(engine):
+    """A box over a drawing once found an object full of see-through dots.
+
+    The box is (64, 32)-(192, 160) in 256-space. SAM is unsure over
+    (100, 60)-(140, 100) inside it: x 156-219 and y 94-156 in image px,
+    and the test checks just inside that.
+    """
+    session, _ = encoded_on(engine, unsure=(100, 60, 140, 100))
+    candidates = session.decode_candidates(box=(100, 50, 300, 250))
+    for candidate in candidates:
+        assert session.full_mask(candidate)[94:156, 157:218].all(), \
+            f"candidate {candidate.output}: an unsure patch inside the object leaves no hole"

@@ -149,11 +149,36 @@ def test_a_diagonal_strand_stays_with_the_object_it_leaves():
     assert all(out[110 + i, 160 + i] > 0 for i in range(29)), "all 29 cells of the strand stay"
 
 
-def test_a_diagonal_crack_reaching_the_edge_is_the_outside_not_a_pinhole():
-    """An opening that meets the outside only corner to corner is still open."""
+class Crack(enum.Enum):
+    """How a crack one cell wide runs from an opening to the outside."""
+
+    STRAIGHT = "straight"      # cell after cell side by side
+    DIAGONAL = "diagonal"      # cell after cell corner to corner
+
+
+class Opening(enum.Enum):
+    """What the cleanup leaves of the opening."""
+
+    OPEN = "open"
+    FILLED = "filled"
+
+
+@pytest.mark.parametrize("crack, opening", [
+    # Joined side by side, the opening reaches the outside: it stays open.
+    pytest.param(Crack.STRAIGHT, Opening.OPEN, id="straight"),
+    # Joined only at corners, scaling up closes each corner the object
+    # outweighs: the opening is a pinhole. SAM's unsure checker is this,
+    # and kept open it was dots of see-through all over the object.
+    pytest.param(Crack.DIAGONAL, Opening.FILLED, id="diagonal"),
+])
+def test_an_opening_is_open_only_when_joined_to_the_outside_side_by_side(crack, opening):
     low = np.full(SHAPE, OFF, np.float32)
     low[40:110, 60:160] = ON
     low[60:64, 100:104] = OFF              # a 16-cell opening, under the pinhole floor
-    diagonal(low, 104, 64, 46, OFF)        # a crack from its corner to the body's edge
+    if crack is Crack.STRAIGHT:
+        low[64:110, 101] = OFF             # down from its bottom edge to the body's
+    else:
+        diagonal(low, 104, 64, 46, OFF)    # from its corner to the body's edge
     out = seg.clean_logits(low)
-    assert out[62, 102] < 0, "the opening the crack joins to the outside isn't filled"
+    assert (Opening.OPEN if out[62, 102] < 0 else Opening.FILLED) is opening, \
+        "an opening is the outside only where the scaled-up mask keeps it joined to it"
