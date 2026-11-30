@@ -222,6 +222,9 @@ class WorkerState(enum.Enum):
 SIDEBAR_MIN_PX = 360
 """The settings sidebar's least width: room for the Subject row's value and its cost."""
 
+PAGE_TRANSITION_MS = 200
+"""A tab change's crossfade, the page's and its sidebar rows': libadwaita's own duration."""
+
 
 class SegSupport(enum.Enum):
     """Whether this install can segment, as the worker's "ready" says."""
@@ -1233,7 +1236,10 @@ class Window(Adw.ApplicationWindow):
         self.toasts.set_child(tv)
 
         header = Adw.HeaderBar()
-        self.stack = Adw.ViewStack()
+        # A tab change crossfades, as libadwaita's own transition does, so the
+        # page doesn't cut; the sidebar's rows fade with it (_build_sidebar).
+        self.stack = Adw.ViewStack(enable_transitions=True,
+                                   transition_duration=PAGE_TRANSITION_MS)
         switcher = Adw.ViewSwitcher(stack=self.stack,
                                     policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
@@ -1489,8 +1495,18 @@ class Window(Adw.ApplicationWindow):
         self.model_adv.set_visible(False)
         model_grp.add(self.model_adv)
         self.model_grp = model_grp
-        box.append(model_grp)
-        box.append(self._build_seg_group())
+        # Single and Batch share the Model rows, Segment has its own: a stack
+        # crossfades them with the tab's page, in step. Segment's page is a box
+        # so it can stay empty when this install can't segment.
+        # An AdwViewStack too, so its crossfade has the page's own curve.
+        self.sidebar_pages = Adw.ViewStack(enable_transitions=True,
+                                           transition_duration=PAGE_TRANSITION_MS,
+                                           hhomogeneous=False, vhomogeneous=False)
+        self.sidebar_pages.add_named(model_grp, "model")
+        seg_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        seg_page.append(self._build_seg_group())
+        self.sidebar_pages.add_named(seg_page, "segment")
+        box.append(self.sidebar_pages)
 
         self._build_output_rows()
         return scroller
@@ -2308,12 +2324,12 @@ class Window(Adw.ApplicationWindow):
 
     def _sync_sidebar_page(self):
         page = self.stack.get_visible_child_name()
-        if self.model_grp.get_visible():
+        if self.sidebar_pages.get_visible_child_name() == "model":
             # The width Single's and Batch's rows want, measured while they show.
             box = self.sidebar_box
             _m, natural, _b, _c = self.model_grp.measure(Gtk.Orientation.HORIZONTAL, -1)
             self._sidebar_width = natural + box.get_margin_start() + box.get_margin_end()
-        self.model_grp.set_visible(page != "segment")
+        self.sidebar_pages.set_visible_child_name("segment" if page == "segment" else "model")
         self.seg_grp.set_visible(seg_settings_visible(page, self._seg_support))
         # Segment's rows wrap to that width, so the sidebar doesn't jump between tabs.
         # (A max-content-width doesn't cap a natural width the window propagates.)
