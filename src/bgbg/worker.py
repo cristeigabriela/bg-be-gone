@@ -1974,7 +1974,8 @@ def handle_seg_everything(req):
     if not _require_seg(rid):
         return
     session = _seg["session"]
-    pps = int(req.get("points_per_side") or seg.POINTS_PER_SIDE)
+    auto = seg.POINTS_PER_SIDE if _on_gpu(session) else seg.POINTS_PER_SIDE_CPU
+    pps = int(req.get("points_per_side") or auto)
 
     def reporter(phase):
         """progress(done, total) for `phase`, sent at most every _SEG_REPORT_S and

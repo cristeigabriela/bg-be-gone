@@ -19,6 +19,8 @@ Switches:
   seg_render, sends {"type":"probe_hold","what":...} and waits for its cancel.
 - BGBG_TEST_FAIL_REENCODE=1: a model's second encode (the next image's)
   raises, as running out of VRAM would.
+- BGBG_TEST_DEVICE=cpu: the CPU stays a CPU, so SAM runs as on a machine
+  without a GPU.
 
 A {"op":"probe"} request answers {"type":"probe"} with what was loaded and run.
 """
@@ -42,7 +44,8 @@ from engines.selection import Engine  # noqa: E402
 HOLD_S = 10.0
 
 onnxruntime.get_available_providers = lambda: ["CPUExecutionProvider"]
-ort_engine.GPU_PROVIDERS.add("CPUExecutionProvider")
+if os.environ.get("BGBG_TEST_DEVICE") != "cpu":
+    ort_engine.GPU_PROVIDERS.add("CPUExecutionProvider")
 free = int(os.environ.get("BGBG_TEST_FREE_MIB", "10000"))
 worker.plat.probe_vram = lambda: {"total": 12288, "free": free, "gpu": True}
 
