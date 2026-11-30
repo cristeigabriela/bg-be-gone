@@ -3,7 +3,8 @@
 The first layer with an opinion wins:
 
 1. the in-app setting: ``engine`` in ``settings.json`` in the config folder
-2. the ``BGBG_ENGINE`` environment variable
+2. the ``BGBG_ENGINE`` environment variable: for the installers' probes,
+   benchmarks and tests. Users have the setting.
 3. the installer's profile: ``profile.json`` in the worker interpreter's
    ``sys.prefix`` (the venv on Linux). It lists the engines the installer
    put in (``"engines": ["torch", "ort"]``), and PyTorch is its choice when

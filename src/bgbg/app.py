@@ -1115,6 +1115,7 @@ class Window(Adw.ApplicationWindow):
         self.set_title("bg-be-gone")
         self.set_default_size(1300, 820)
 
+        # BGBG_TMPDIR: for development only, to keep a run's temp files where they can be read.
         self.tmpdir = os.environ.get("BGBG_TMPDIR") or tempfile.mkdtemp(
             prefix="bg-be-gone-")
         os.makedirs(self.tmpdir, exist_ok=True)
@@ -1261,6 +1262,7 @@ class Window(Adw.ApplicationWindow):
         self._mirror_status(self.status, "single")
         self._mirror_status(self.seg_status, "segment")
         self._mirror_status(self.batch_status, "batch")
+        # BGBG_START_PAGE: for development and screenshots only (single, batch or segment).
         if os.environ.get("BGBG_START_PAGE"):
             self.stack.set_visible_child_name(os.environ["BGBG_START_PAGE"])
         self._sync_sidebar_page()
