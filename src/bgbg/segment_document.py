@@ -31,6 +31,8 @@ NEAR_MATCH_PERCENT = 85
 # A source pixel as (x, y), and a box as (left, top, right, bottom).
 Point = tuple[int, int]
 Bounds = tuple[int, int, int, int]
+# A box as the worker writes one: (x, y, width, height).
+Box = tuple[int, int, int, int]
 
 
 class Eye(Enum):
@@ -197,6 +199,41 @@ class Draft:
     box: Bounds | None = None
 
 
+def _box(values: Sequence[int]) -> Box:
+    x, y, width, height = (int(value) for value in values)
+    return x, y, width, height
+
+
+@dataclass(frozen=True)
+class MaskAsset:
+    """One decode's files, as the worker's publish_mask wrote them.
+
+    The files are never rewritten, so an asset names its pixels for good:
+    alpha matting keys its solves by it. ``hit`` is the packed hard mask in
+    ``hit_box``, ``stride`` bytes a row; ``alpha`` the soft edge in its own
+    ``alpha_box``, or None when it has no pixels.
+    """
+
+    hit: str
+    hit_box: Box
+    stride: int
+    area: int
+    alpha: str | None
+    alpha_box: Box
+
+    @classmethod
+    def from_record(cls, record: Mapping[str, Any]) -> MaskAsset:
+        hit, alpha = record["hit"], record["alpha"]
+        return cls(hit["path"], _box(hit["box"]), int(hit["stride"]), int(hit["area"]),
+                   alpha["path"], _box(alpha["box"]))
+
+    def record(self) -> dict[str, Any]:
+        """The publish_mask record again, for a request that sends the asset back."""
+        return {"hit": {"path": self.hit, "box": list(self.hit_box), "stride": self.stride,
+                        "area": self.area},
+                "alpha": {"path": self.alpha, "box": list(self.alpha_box)}}
+
+
 @dataclass(frozen=True)
 class Row:
     """One object in the Objects list.
@@ -204,6 +241,10 @@ class Row:
     ``mask`` is its hard pixels, for picking and nesting; ``alpha`` its soft
     edge, for Result, or None to use the hard mask. ``original`` is the mask
     it was found with, before any edit.
+
+    ``asset`` is the decode its shape came from, before brush strokes, or
+    None for a shape no decode made. Alpha matting solves the asset, and the
+    strokes in ``draft`` replay on the matte, so a stroke never solves again.
     """
 
     id: int
@@ -214,15 +255,15 @@ class Row:
     touched: Touched = Touched.UNTOUCHED
     draft: Draft = Draft()
     original: HitMask | None = None
+    asset: MaskAsset | None = None
 
     @classmethod
     def from_record(cls, row_id: int, name: str, record: Mapping[str, Any]) -> Row:
         """A row from the worker's publish_mask record: its hit and alpha crops."""
         hard = HitMask.read(record["hit"])
-        asset = record["alpha"]
-        pixels = Path(asset["path"]).read_bytes() if asset["path"] else b""
-        x, y, width, height = asset["box"]
-        return cls(row_id, name, hard, alpha=Alpha(x, y, width, height, pixels))
+        asset = MaskAsset.from_record(record)
+        pixels = Path(asset.alpha).read_bytes() if asset.alpha else b""
+        return cls(row_id, name, hard, alpha=Alpha(*asset.alpha_box, pixels), asset=asset)
 
 
 @dataclass(frozen=True)
@@ -563,8 +604,12 @@ class Document:
     def rename(self, ident: int, name: str) -> None:
         self._touch(ident, name=name)
 
-    def replace(self, ident: int, mask: HitMask, alpha: Alpha | None = None) -> None:
-        """Give a row a new shape. A compound keeps following its parts outside the change."""
+    def replace(self, ident: int, mask: HitMask, alpha: Alpha | None = None,
+                asset: MaskAsset | None = None) -> None:
+        """Give a row a new shape, decoded as ``asset`` (Row.asset).
+
+        A compound keeps following its parts outside the change.
+        """
         self._check_box(mask, alpha)
         if ident in self.groups:
             left, top, right, bottom = self._bounds(ident)
@@ -575,7 +620,7 @@ class Document:
             before = Alpha(left, top, right - left, bottom - top, pixels)
             self.override(ident, Override.between(self.hard(ident), before, mask, alpha))
             return
-        self._touch(ident, mask=mask, alpha=alpha)
+        self._touch(ident, mask=mask, alpha=alpha, asset=asset)
         self._invalidate()
 
     def override(self, ident: int, edit: Override) -> None:
@@ -760,6 +805,10 @@ class Document:
                     yield ident
         if self.photo is Eye.ON:
             yield WHOLE_PHOTO
+
+    def contributors(self) -> tuple[int, ...]:
+        """The rows Result is the union of, in list order, Whole photo last when it's kept."""
+        return tuple(self._contributors())
 
     def _scale(self, x: int, y: int) -> int:
         return self.source_alpha.at(x, y) if self.source_alpha is not None else OPAQUE

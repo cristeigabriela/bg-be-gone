@@ -52,6 +52,10 @@ Requests (one JSON object per line on stdin):
   {"op":"seg_matte","masks":[P,...],"input":P?,"id":N}
       # alpha matting solves each object's edge again, in a band around it.
       # Answers seg_matte; needs no SAM model loaded.
+  {"op":"seg_matte","asset":{"hit":{...},"alpha":{...}},"input":P?,"id":N}
+      # the redesigned page's form: one object, its decode's asset as
+      # seg_mask's hit and alpha name it. SAM's hard mask is matted, into a
+      # new crop file; nothing is kept here (the window keys it).
   {"op":"seg_extract","masks":[P,...]|"mask":P|"ids":[...],"input":P,"bg":BG,
    "blur":int,"output":P,"matte":bool?,"png":"fast"?,"id":N}   # needs no model
       # png: as for "single", for the live preview; Save selection leaves it out
@@ -130,6 +134,10 @@ Responses (one JSON object per line on stdout):
       # draft: the mask PNG is smaller than the image; scale it to fit
   {"type":"seg_matte","masks":[{"source":P,"mask":P,"bbox":[x,y,w,h],
    "contour":[...]}],"seconds":f,"id":N}
+  {"type":"seg_matte","source":P,"version":n,"alpha":{"path":P|null,"box":[x,y,w,h]},
+   "seconds":f,"id":N}
+      # to an "asset" request: source, its hit's path; version, the matting's
+      # (segment_matte.MATTE_VERSION); alpha, the matte as seg_mask's alpha
   {"type":"seg_extracted","output":P,"seconds":f,"id":N}
   {"type":"seg_canceled","id":N}
   {"type":"notice","message":str,"id":N|null}   # shown to the user; null at start-up
@@ -159,6 +167,7 @@ import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
+import uuid  # noqa: E402
 import traceback  # noqa: E402
 import warnings  # noqa: E402
 import urllib.error  # noqa: E402
@@ -176,6 +185,7 @@ import background  # noqa: E402
 import batchnames  # noqa: E402
 import formats  # noqa: E402
 import modelinfo  # noqa: E402
+from segment_matte import MATTE_VERSION  # noqa: E402
 
 # HEIC/HEIF (phone photos) needs libheif; pi-heif is its decode-only build.
 try:
@@ -1898,6 +1908,9 @@ def handle_seg_matte(req):
     objects.
     """
     rid = req.get("id")
+    if "asset" in req:
+        _matte_asset(req)
+        return
     paths = list(req["masks"])
     picture = _seg_picture(req.get("input"), paths, rid)
     if picture is None:
@@ -1908,6 +1921,33 @@ def handle_seg_matte(req):
         out({"type": "seg_canceled", "id": rid})
         return
     out({"type": "seg_matte", "masks": results, "seconds": round(time.time() - t, 2),
+         "id": rid})
+
+
+def _matte_asset(req):
+    """One object's matte for the redesigned page (segment_matte), from its decode's asset.
+
+    It mattes SAM's hard mask itself, not its feather, into a new crop file.
+    The window keeps the answer under the asset it names; this keeps nothing.
+    A cancel is seen before the solve, which can't stop midway; once solved,
+    the matte goes out, as it stays valid.
+    """
+    rid = req.get("id")
+    asset = req["asset"]
+    hit = asset["hit"]
+    picture = _seg_picture(req.get("input"), [hit["path"]], rid)
+    if picture is None:
+        return
+    if _cancel.is_set():
+        out({"type": "seg_canceled", "id": rid})
+        return
+    t = time.time()
+    size = picture.image.size
+    alpha = seg.matte_edge(picture.image, seg.read_hit(hit, size),
+                           seg.read_alpha(asset["alpha"], size))
+    path = os.path.join(picture.maskdir, uuid.uuid4().hex + ".matte8")
+    out({"type": "seg_matte", "source": hit["path"], "version": MATTE_VERSION,
+         "alpha": seg.save_alpha_crop(alpha, path), "seconds": round(time.time() - t, 2),
          "id": rid})
 
 

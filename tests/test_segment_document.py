@@ -342,3 +342,14 @@ def test_separating_an_inner_compound_returns_its_parts_to_the_outer_one():
         "the inner compound stays as its cut's shape")
     document.separate(5)
     assert document.order == [1, 2, 3] and eyes(document) == (1, 2, 3)
+
+
+def test_a_row_from_a_seg_mask_record_keeps_that_decode_to_matte(tmp_path):
+    """The asset a row sends back to the worker for its matte is the record seg_mask gave."""
+    (tmp_path / "wire.bits").write_bytes(bytes((0b111,)))
+    (tmp_path / "wire.alpha8").write_bytes(bytes((60, 255, 255, 255, 60)))
+    record = {"hit": {"path": str(tmp_path / "wire.bits"), "box": [5, 0, 3, 1], "stride": 1,
+                      "area": 3},
+              "alpha": {"path": str(tmp_path / "wire.alpha8"), "box": [4, 0, 5, 1]}}
+    row = Row.from_record(1, "Wire", record)
+    assert row.asset is not None and row.asset.record() == record

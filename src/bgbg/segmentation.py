@@ -578,11 +578,20 @@ def refine_matte(image, alpha, solve=_closed_form):
     Returns:
         uint8 HxW alpha; only the band around SAM's edge differs from SAM's.
     """
-    sam = np.asarray(alpha) >= 128
+    return matte_edge(image, np.asarray(alpha) >= 128, alpha, solve)
+
+
+def matte_edge(image, sam, alpha, solve=_closed_form):
+    """refine_matte, given SAM's hard mask ``sam`` (bool HxW) and its soft ``alpha``.
+
+    Where the matting has nothing to learn from, the soft mask comes back as
+    it is. That includes a one-pixel wire the feather left under 128 when
+    ``sam`` was thresholded from it: its matte is its feather, never empty.
+    """
     layer = Layer.of(sam)
-    out = np.zeros(sam.shape, np.uint8)
     if layer.area == 0:
-        return out
+        return np.array(alpha, np.uint8)
+    out = np.zeros(sam.shape, np.uint8)
     x0, y0, x1, y1 = matte_crop(layer.bbox, image.size)
     crop, sam_crop = image.crop((x0, y0, x1, y1)), sam[y0:y1, x0:x1]
     band = max(_MATTE_BAND_MIN, round(MATTE_BAND * max(layer.bbox[2:])))
@@ -1565,6 +1574,44 @@ def publish_mask(mask, layer, path, feather=0.8):
                 "area": layer.area},
         "alpha": _save_soft(mask, path, feather, asset + ".alpha8"),
     }
+
+
+def read_hit(hit, size):
+    """A publish_mask ``hit`` crop as the bool mask of the whole (W, H) image."""
+    W, H = size
+    x, y, w, h = hit["box"]
+    mask = np.zeros((H, W), bool)
+    if w and h:
+        packed = np.fromfile(hit["path"], np.uint8).reshape(h, hit["stride"])
+        mask[y:y + h, x:x + w] = np.unpackbits(packed, axis=1, count=w,
+                                               bitorder="little").astype(bool)
+    return mask
+
+
+def read_alpha(alpha, size):
+    """A publish_mask ``alpha`` crop as the uint8 alpha of the whole (W, H) image."""
+    W, H = size
+    x, y, w, h = alpha["box"]
+    out = np.zeros((H, W), np.uint8)
+    if alpha["path"]:
+        out[y:y + h, x:x + w] = np.fromfile(alpha["path"], np.uint8).reshape(h, w)
+    return out
+
+
+def save_alpha_crop(alpha, path):
+    """Write a uint8 HxW alpha's nonzero box, one byte a pixel, as publish_mask's ``alpha``.
+
+    The file is opened to be created, never rewritten. Returns ``{"path",
+    "box"}``; the path is None and the box all 0 when no pixel is set.
+    """
+    rows = np.flatnonzero(alpha.any(axis=1))
+    if rows.size == 0:
+        return {"path": None, "box": [0, 0, 0, 0]}
+    cols = np.flatnonzero(alpha.any(axis=0))
+    y0, y1, x0, x1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+    with open(path, "xb") as stream:
+        stream.write(np.ascontiguousarray(alpha[y0:y1, x0:x1], np.uint8).tobytes())
+    return {"path": path, "box": [x0, y0, x1 - x0, y1 - y0]}
 
 
 def _centre(layer):

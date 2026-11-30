@@ -5,10 +5,14 @@ alpha matting included.
 """
 import io
 import shutil
+from uuid import uuid4
 
+import numpy as np
 import pytest
 from PIL import Image, ImageChops
 
+import segmentation as seg
+from segment_matte import MATTE_VERSION
 from workerpipe import BACKGROUND_PIXEL, SUBJECT_PIXEL, TESTDATA, Matting
 
 SUBJECT = TESTDATA / "subject.png"
@@ -93,6 +97,43 @@ def test_a_mask_written_again_is_matted_again(worker, tmp_path, mask):
     ImageChops.offset(Image.open(TESTDATA / "subject-mask.png"), 16, 0).save(mask)
     seen = extract(worker, tmp_path / "after.png", mask, Matting.ON)
     assert [r for r in seen if r["type"] == "seg_progress"], "the new mask is matted"
+
+
+def published(hard, folder):
+    """A decode's asset, as seg_mask's hit and alpha name it (seg.publish_mask)."""
+    folder.mkdir(exist_ok=True)
+    return seg.publish_mask(hard, seg.Layer.of(hard), str(folder / f"{uuid4().hex}.png"))
+
+
+def matte(worker, asset):
+    """The redesigned page's matte of one asset of subject.png."""
+    reply, _ = worker.ask({"op": "seg_matte", "input": str(SUBJECT), "asset": asset},
+                          until={"seg_matte", "error"})
+    assert reply["type"] == "seg_matte", reply.get("message")
+    return reply
+
+
+def test_an_assets_matte_is_sams_hard_mask_matted_into_a_crop_of_its_own(worker, tmp_path):
+    hard = np.asarray(Image.open(TESTDATA / "subject-mask.png").convert("L")) >= 128
+    asset = published(hard, tmp_path / "masks")
+    reply = matte(worker, asset)
+    assert (reply["source"], reply["version"]) == (asset["hit"]["path"], MATTE_VERSION), (
+        "the window keeps the matte under the decode and the version it was solved for")
+    picture = Image.open(SUBJECT).convert("RGB")
+    feather = seg.read_alpha(asset["alpha"], picture.size)
+    expected = seg.matte_edge(picture, seg.read_hit(asset["hit"], picture.size), feather)
+    assert not np.array_equal(expected, feather), "the case: matting changes the edge"
+    assert np.array_equal(seg.read_alpha(reply["alpha"], picture.size), expected), (
+        "the crop holds the whole matte")
+
+
+def test_a_one_pixel_wires_matte_is_never_empty(worker, tmp_path):
+    """SAM quality #9, through the worker: a cable SAM found survives matting."""
+    hard = np.zeros(Image.open(SUBJECT).size[::-1], bool)
+    for i in range(40):
+        hard[60 + i, 80 + i] = True
+    reply = matte(worker, published(hard, tmp_path / "masks"))
+    assert reply["alpha"]["path"] is not None, "the wire's matte is its feather"
 
 
 def extract_to(worker, out, png_field):

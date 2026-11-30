@@ -1,5 +1,7 @@
 """What a Segment press does: decided at the pointer, and kept through release."""
 
+from dataclasses import replace
+
 import pytest
 
 from segment_controller import (
@@ -21,6 +23,7 @@ from segment_document import (
     Chosen,
     Document,
     Eye,
+    MaskAsset,
     PointSign,
     Prompt,
     Refusal,
@@ -202,6 +205,15 @@ def test_a_near_refind_asks_and_replace_keeps_the_row(person):
         "14 of Shirt's 15 px is a near match both ways")
     choice.replace(SHIRT).apply(person)
     assert person.hard(SHIRT).area == 14 and 9 not in person.rows
+
+
+def test_replace_takes_the_new_finds_decode_with_its_shape(person):
+    """Alpha matting solves a row's decode: Replace must not leave the old one behind."""
+    decode = MaskAsset("refind.bits", (3, 0, 14, 1), 2, 14, "refind.alpha8", (2, 0, 16, 1))
+    choice = found(person, Find((5, 0)), replace(piece(9, 3, 14), asset=decode))
+    assert isinstance(choice, ChooseMatch)
+    choice.replace(SHIRT).apply(person)
+    assert person.rows[SHIRT].asset == decode
 
 
 def test_a_find_that_misses_its_click_found_nothing(person):
