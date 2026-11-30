@@ -12,23 +12,30 @@ possibly fractional, floored to a pixel here.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import (
+    Callable,
     Mapping,
     Sequence,
 )
+from contextlib import suppress
 from dataclasses import (
     dataclass,
     replace,
 )
 from enum import Enum
+from hashlib import sha256
 from math import dist, floor
+from pathlib import Path
 from typing import (
     Any,
     Union,
 )
+from uuid import uuid4
 
 from segment_document import (
     WHOLE_PHOTO,
+    Alpha,
     Chosen,
     CutRefusedError,
     Document,
@@ -54,6 +61,11 @@ from segment_history import (
     Slot,
     Status,
     Ticket,
+)
+from segment_recipe import (
+    AssetStore,
+    compile_recipe,
+    own_alpha,
 )
 
 WALK_RADIUS_PX = 6
@@ -633,3 +645,202 @@ class SegmentSession:
         slot = self.history.redo()
         self.publish()
         return slot
+
+
+PREVIEW_PNG = "fast"
+"""seg_render's "png" for a file only the window reads: compressed less (worker.Png.FAST)."""
+
+ATTEMPT_TAG_LENGTH = 8
+"""Hex digits of a random tag in each attempt's file name, so no two attempts share one."""
+
+
+class ImageState(Enum):
+    """Whether the image a Renders draws is still open."""
+
+    OPEN = "open"
+    # Closed: its files are gone, and late replies only delete theirs.
+    CLOSED = "closed"
+
+
+class Purpose(Enum):
+    """What a render is for. Each keeps its own newest attempt and its own shown file."""
+
+    # Result, as Save would write it.
+    RESULT = "result"
+    # The hatch of the action under the pointer.
+    HATCH = "hatch"
+
+
+class Rendered(Enum):
+    """What a render's reply did."""
+
+    # It is the newest attempt: show it.
+    SHOWN = "shown"
+    # A newer change superseded it, or the image closed: its file is gone.
+    STALE = "stale"
+    # The newest attempt failed or was canceled; asking again sends it again.
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class Output:
+    """How Result is composited: ``background`` as seg_render's "bg", and its blur strength."""
+
+    background: str = "transparent"
+    blur: int | None = None
+
+
+@dataclass(frozen=True)
+class RenderTicket:
+    """One render attempt: its revision, the key of what it shows, and its own file."""
+
+    image: object
+    purpose: Purpose
+    revision: int
+    key: str
+    output: str
+
+
+@dataclass(frozen=True)
+class RenderJob:
+    """A seg_render request to send, without its id, and the ticket its reply must carry."""
+
+    ticket: RenderTicket
+    request: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class RenderChange:
+    """What a change means for the worker: an attempt to send, and an older one to cancel."""
+
+    send: RenderJob | None = None
+    cancel: RenderTicket | None = None
+
+
+@dataclass
+class _Lane:
+    """One purpose's attempts: the key wanted now, the attempt in flight, the one shown."""
+
+    wanted: str | None = None
+    pending: RenderTicket | None = None
+    shown: RenderTicket | None = None
+
+
+class Renders:
+    """One open image's renders: a revision per change, and only the newest is shown.
+
+    A render's key names everything it shows: the recipe's digest (its
+    crops, so a new matte too) and its output settings. A change asks for a
+    new attempt only when the key changed, and supersedes the one in flight.
+
+    Each attempt writes a file of its own, created by the worker and never
+    rewritten, so a texture still loading from an older one never sees it change.
+
+    A reply counts only for the newest attempt of its purpose. Any other's
+    file is deleted when its reply comes, and a shown file when a newer one
+    replaces it, or on close.
+    """
+
+    def __init__(self, folder: Path, source: str, assets: AssetStore) -> None:
+        self.folder = Path(folder)
+        self.source = source
+        self.assets = assets
+        # Tickets from another image's renders never match this one's.
+        self._image = object()
+        self._revision = 0
+        self._lanes = {purpose: _Lane() for purpose in Purpose}
+        self._state = ImageState.OPEN
+
+    def _ask(self, purpose: Purpose, key: str, suffix: str,
+             request: Mapping[str, Any]) -> RenderChange:
+        lane = self._lanes[purpose]
+        if self._state is ImageState.CLOSED or key == lane.wanted:
+            return RenderChange()
+        superseded, lane.wanted, lane.pending = lane.pending, key, None
+        if lane.shown is not None and key == lane.shown.key:
+            # Back to what is shown, as after an eye toggled twice.
+            return RenderChange(cancel=superseded)
+        self._revision += 1
+        tag = uuid4().hex[:ATTEMPT_TAG_LENGTH]
+        output = self.folder / f"{purpose.value}-{self._revision}-{tag}{suffix}"
+        ticket = RenderTicket(self._image, purpose, self._revision, key, str(output))
+        lane.pending = ticket
+        job = RenderJob(ticket, {**request, "output": str(output)})
+        return RenderChange(job, superseded)
+
+    def result(self, document: Document, output: Output = Output(),
+               alpha_of: Callable[[Row], Alpha | None] = own_alpha) -> RenderChange:
+        """Ask for Result as ``document`` now shows it. ``alpha_of`` as compile_recipe's."""
+        recipe = compile_recipe(document, self.assets, alpha_of)
+        settings: dict[str, Any] = {"bg": output.background, "png": PREVIEW_PNG}
+        if output.blur is not None:
+            settings["blur"] = output.blur
+        key = _key(recipe.digest, sorted(settings.items()))
+        request = {"op": "seg_render", "recipe": recipe.to_json(), "input": self.source,
+                   **settings}
+        return self._ask(Purpose.RESULT, key, ".png", request)
+
+    def hatch(self, document: Document, after: Document,
+              box: tuple[int, int, int, int] | None = None) -> RenderChange:
+        """Ask for the hatch of turning ``document`` into ``after``, over ``box`` (x, y, w, h)."""
+        now, then = compile_recipe(document, self.assets), compile_recipe(after, self.assets)
+        request: dict[str, Any] = {"op": "seg_render", "recipe": now.to_json(),
+                                   "proposed": then.to_json()}
+        if box is not None:
+            request["box"] = list(box)
+        key = _key(now.digest, then.digest, box)
+        return self._ask(Purpose.HATCH, key, ".effect8", request)
+
+    def finish(self, ticket: RenderTicket, reply: Mapping[str, Any]) -> Rendered:
+        """Take a render's last reply: seg_rendered or seg_effect, seg_canceled, or error."""
+        lane = self._lanes[ticket.purpose]
+        if (self._state is ImageState.CLOSED or ticket.image is not self._image
+                or ticket != lane.pending):
+            if lane.shown != ticket:
+                _release(ticket.output)
+            return Rendered.STALE
+        lane.pending = None
+        if reply.get("type") not in ("seg_rendered", "seg_effect"):
+            # Nothing shows this key, so the same change asks again.
+            lane.wanted = lane.shown.key if lane.shown is not None else None
+            _release(ticket.output)
+            return Rendered.FAILED
+        if lane.shown is not None:
+            _release(lane.shown.output)
+        lane.shown = ticket
+        return Rendered.SHOWN
+
+    def current(self, ticket: RenderTicket) -> bool:
+        """Whether a shown render is still the newest, as after its texture loaded."""
+        lane = self._lanes[ticket.purpose]
+        return (self._state is ImageState.OPEN and lane.shown == ticket
+                and lane.wanted == ticket.key)
+
+    def shown(self, purpose: Purpose) -> RenderTicket | None:
+        return self._lanes[purpose].shown
+
+    def close(self) -> tuple[RenderTicket, ...]:
+        """The image closed: delete shown files; returns the attempts still in flight, to cancel.
+
+        Their replies, if they still come, are STALE and delete their files.
+        """
+        self._state = ImageState.CLOSED
+        pending = []
+        for lane in self._lanes.values():
+            if lane.shown is not None:
+                _release(lane.shown.output)
+                lane.shown = None
+            if lane.pending is not None:
+                pending.append(lane.pending)
+        return tuple(pending)
+
+
+def _key(*parts: object) -> str:
+    """A render key: what a render shows, as one string."""
+    return sha256(repr(parts).encode()).hexdigest()
+
+
+def _release(path: str) -> None:
+    """Delete a render's file that nothing shows any more."""
+    with suppress(FileNotFoundError):
+        os.remove(path)
