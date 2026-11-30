@@ -1855,6 +1855,7 @@ class Window(Adw.ApplicationWindow):
             req["output"] = os.path.join(self.tmpdir, "live-%d.png" % self._live_made)
             # The result panel draws its own checkerboard behind a still.
             req["preview"] = False
+            req["png"] = "fast"              # as for Generate
         else:
             self._animations_made += 1
             req["output"] = os.path.join(
@@ -3049,8 +3050,11 @@ class Window(Adw.ApplicationWindow):
     def _do_seg_prerender(self):
         self._seg_preview_timer = None
         if self._seg_has_selection():
-            self._send_job(Job.SEG_PREVIEW, self._seg_extract_req(
-                os.path.join(self.tmpdir, "seg_preview.png")))
+            req = self._seg_extract_req(os.path.join(self.tmpdir, "seg_preview.png"))
+            # Only the window reads it. Save selection's own extract, which may
+            # be copied to the user's file as it is, keeps the usual compression.
+            req["png"] = "fast"
+            self._send_job(Job.SEG_PREVIEW, req)
         return False
 
     def _seg_preview_after_decode(self):
@@ -3758,7 +3762,9 @@ class Window(Adw.ApplicationWindow):
                 "model": model, "alpha": alpha, "bg": bg, "blur": blur,
                 "keep_dir": kept.folder,
                 # The result panel draws its own checkerboard behind a still.
-                "preview": False},
+                "preview": False,
+                # Only the window reads these PNGs: Save encodes the result again.
+                "png": "fast"},
                 alpha=_alpha_of(bg), input=inp, kept=kept)
 
         def failed(e):

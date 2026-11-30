@@ -267,13 +267,13 @@ def bench_single(w, res, args, out):
     for model in args.model:
         for i in range(args.repeats + 1):
             # As the window sends it: a keep_dir, for changing the background
-            # later, and no checkered preview, which it doesn't show. A worker
-            # from before "preview" ignores it.
+            # later, no checkered preview, which it doesn't show, and PNGs only
+            # it reads. A worker from before "preview" or "png" ignores them.
             dst = os.path.join(out, f"single-{model}-{i}.png")
             kept = os.path.join(out, f"kept-{model}-{i}")
             s, msg, _ = w.request("single", {"done_single"}, input=args.image, output=dst,
                                   model=model, alpha=False, bg="transparent",
-                                  keep_dir=kept, preview=False,
+                                  keep_dir=kept, preview=False, png="fast",
                                   watch=_stay_on_torch(model, args))
             if first:
                 res.add("start: launch to the first Generate's result",
@@ -286,7 +286,7 @@ def bench_single(w, res, args, out):
                 name = "white" if bg != "transparent" else "transparent"
                 s, _, _ = w.request("recomposite", {"recomposited"}, keep_dir=kept, bg=bg,
                                     output=os.path.join(out, f"live-{model}-{i}-{name}.png"),
-                                    preview=False)
+                                    preview=False, png="fast")
                 res.add(f"single {model}: background to {name}", s, cold=(i == 0))
 
 
@@ -349,11 +349,15 @@ def bench_seg(w, res, args, out):
                 s, msg, _ = w.request("seg_set_objects", {"seg_objects"}, objects=keep)
                 res.add(f"seg {rung}: set objects (one removed)", s, cold=(i == 0))
             masks = [o["mask"] for o in objects[:3]]
-            for i in range(args.repeats + 1):
-                dst = os.path.join(out, f"extract-{rung}-{i}.png")
-                s, msg, _ = w.request("seg_extract", {"seg_extracted"}, masks=masks,
-                                      input=args.image, bg="transparent", output=dst)
-                res.add(f"seg {rung}: extract 3 objects", s, cold=(i == 0))
+            # Save selection's extract, then the live preview's, which is only
+            # for the window to read.
+            for kind, fields in (("extract", {}), ("preview", {"png": "fast"})):
+                for i in range(args.repeats + 1):
+                    dst = os.path.join(out, f"{kind}-{rung}-{i}.png")
+                    s, msg, _ = w.request("seg_extract", {"seg_extracted"}, masks=masks,
+                                          input=args.image, bg="transparent", output=dst,
+                                          **fields)
+                    res.add(f"seg {rung}: {kind} 3 objects", s, cold=(i == 0))
 
 
 def _image_size(path):

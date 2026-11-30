@@ -1771,21 +1771,24 @@ def _hex_to_rgb(s):
     return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def composite_extract(src_pil, alpha, bg, dst, blur=background.STRENGTH_DEFAULT):
+def composite_extract(src_pil, alpha, bg, dst, blur=background.STRENGTH_DEFAULT,
+                      png_options=None):
     """Composite the ``alpha`` (uint8 HxW) cutout of ``src_pil`` over ``bg`` and
     save to ``dst``. ``bg`` is "transparent" / "blur" / "#rrggbb"; ``blur`` is
-    the blur strength (background.py)."""
+    the blur strength (background.py). ``png_options`` go to Pillow's PNG
+    encoder; none gives its defaults."""
     src = src_pil.convert("RGB")
     cutout = src.convert("RGBA")
     cutout.putalpha(Image.fromarray(alpha.astype(np.uint8), "L"))
+    options = png_options or {}
     if bg == "transparent":
-        cutout.save(dst)
+        cutout.save(dst, **options)
     elif bg == "blur":
         base = background.blur_behind(src, cutout.getchannel("A"), blur).convert("RGBA")
         base.alpha_composite(cutout)
-        base.convert("RGB").save(dst)
+        base.convert("RGB").save(dst, **options)
     else:
         flat = Image.new("RGBA", cutout.size, _hex_to_rgb(bg) + (255,))
         flat.alpha_composite(cutout)
-        flat.convert("RGB").save(dst)
+        flat.convert("RGB").save(dst, **options)
     return dst

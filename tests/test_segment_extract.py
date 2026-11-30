@@ -3,6 +3,7 @@
 Its live preview is the same request, so what it shows is the file saved,
 alpha matting included.
 """
+import io
 import shutil
 
 import pytest
@@ -92,3 +93,27 @@ def test_a_mask_written_again_is_matted_again(worker, tmp_path, mask):
     ImageChops.offset(Image.open(TESTDATA / "subject-mask.png"), 16, 0).save(mask)
     seen = extract(worker, tmp_path / "after.png", mask, Matting.ON)
     assert [r for r in seen if r["type"] == "seg_progress"], "the new mask is matted"
+
+
+def extract_to(worker, out, png_field):
+    """Extract subject.png's mask into `out`, the request with `png_field` added."""
+    reply, _ = worker.ask(
+        {"op": "seg_extract", "input": str(SUBJECT), "masks": [str(TESTDATA / "subject-mask.png")],
+         "bg": "transparent", "output": str(out), **png_field},
+        until={"seg_extracted", "error"})
+    assert reply["type"] == "seg_extracted", reply.get("message")
+    with Image.open(out) as im:
+        return im.mode, im.tobytes()
+
+
+def test_save_selection_keeps_the_default_compression_the_preview_doesnt(worker, tmp_path):
+    """Save selection's file may be copied to the user's as it is; the preview only shows."""
+    saved, preview = tmp_path / "saved.png", tmp_path / "preview.png"
+    pixels = extract_to(worker, saved, {})
+    assert extract_to(worker, preview, {"png": "fast"}) == pixels, \
+        "the preview shows the same pixels"
+    with Image.open(saved) as im:
+        again = io.BytesIO()
+        im.save(again, "PNG")
+    assert saved.read_bytes() == again.getvalue(), "Save's file has Pillow's default compression"
+    assert preview.read_bytes() != saved.read_bytes(), "the preview is compressed less"
