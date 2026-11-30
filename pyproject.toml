@@ -113,7 +113,6 @@ ignore = [
     "src/bgbg/formats.py",  # 1
     "src/bgbg/gallery.py",  # 4
     "src/bgbg/modelinfo.py",  # 2
-    "src/bgbg/plat/windows.py",  # 1
     "src/bgbg/segment_canvas.py",  # 5
     "src/bgbg/segment_geometry.py",  # 1
     "src/bgbg/segment_jobs.py",  # 1
