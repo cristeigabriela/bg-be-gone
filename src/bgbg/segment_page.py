@@ -483,8 +483,10 @@ class SegmentPage:
                                           max_sidebar_width=LIST_WIDTH + 60)
         self.split.set_sidebar(self._build_list())
         self.split.set_content(self._build_views())
-        # The list opens on first launch where it fits; after that it remembers you.
-        self.split.set_show_sidebar(True)
+        # Closed until an image opens where it docks (_show_list), or it's asked for: one
+        # shown before the first layout collapsed the view slid out over Source.
+        self.split.set_show_sidebar(False)
+        self._list_waits_for_layout = 0     # the tick that decides it after the first layout
         self.list_btn.bind_property("active", self.split, "show-sidebar",
                                     GObject.BindingFlags.BIDIRECTIONAL
                                     | GObject.BindingFlags.SYNC_CREATE)
@@ -859,8 +861,8 @@ class SegmentPage:
     def restore(self) -> None:
         """Put back what was remembered; then remember each change."""
         self.teaching = Teaching.load(self.host.setting(SETTINGS_KEY))
-        self.split.set_show_sidebar(self.host.setting("segment_list_shown") is not False)
         self.split.connect("notify::show-sidebar", lambda *_: self._list_shown())
+        self.split.connect("notify::collapsed", lambda *_: self._list_collapsed())
         peek = self.host.setting("segment_peek")
         self._peek_index = next((i for i, d in enumerate(PEEK_DELAYS) if d[1] == peek), 1)
         labels = self.host.setting("segment_labels")
@@ -899,8 +901,35 @@ class SegmentPage:
         Where it would slide over Source instead of docking, it waits to be asked.
         """
         self.list_btn.set_sensitive(image is Image.OPEN)
+        if image is Image.OPEN and self.split.get_width() == 0:
+            # Not laid out yet: it reads "not collapsed" until its breakpoint is weighed,
+            # and a list shown now slid out over Source once it was. Decide after layout.
+            self.split.set_show_sidebar(False)
+            if not self._list_waits_for_layout:
+                self._list_waits_for_layout = self.split.add_tick_callback(self._laid_out)
+            return
         self.split.set_show_sidebar(image is Image.OPEN and not self.split.get_collapsed()
                                     and self.host.setting("segment_list_shown") is not False)
+
+    def _laid_out(self, split: Gtk.Widget, _clock: Gdk.FrameClock) -> bool:
+        """The split view's first frame with a size: now the list can know if it docks."""
+        if split.get_width() == 0:
+            return GLib.SOURCE_CONTINUE
+        self._list_waits_for_layout = 0
+        self._show_list(Image.OPEN if self.binding is not None else Image.NONE)
+        return GLib.SOURCE_REMOVE
+
+    def _list_collapsed(self) -> None:
+        """The window crossed the breakpoint: an overlay list never opens unasked.
+
+        The list can be shown before the window's first layout collapses the
+        split view (an image opened at start, the remembered choice), which
+        left it covering Source, so a click there only closed it.
+        """
+        if self.split.get_collapsed():
+            self.split.set_show_sidebar(False)
+        else:
+            self._show_list(Image.OPEN if self.binding is not None else Image.NONE)
 
     def _list_shown(self) -> None:
         """Remember the list open or closed, but not when a narrow window or no image closes it."""
