@@ -8,6 +8,9 @@ answer with masks a test can predict:
   starting mask when one is given (has_mask_input 1), fills a box (labels
   2 and 3), adds a square around each click that keeps (1) and clears one
   around each click that removes (0).
+- SAM 2.1's decoder answers three candidates, as the real one does: that
+  mask (the best-scored, and the smallest) and two grown versions of it.
+  MobileSAM's answers one.
 
 Shared by the in-process tests and testdata/standin_seg_worker.py.
 """
@@ -21,6 +24,11 @@ import segmentation as seg
 CLICK_HALF = 4
 # The logits the fake decoder gives inside and outside its mask.
 ON, OFF = 8.0, -8.0
+# SAM 2.1's three candidates: how far each grows the mask, in the decoder's
+# 256-space, and its score. The best-scored is neither the largest nor the
+# first, so a test can tell ranking by score, by area and by place apart.
+SAM2_GROWTH = (2, 0, 4)
+SAM2_SCORES = (0.80, 0.95, 0.90)
 SAM2_INPUTS = ("image_embed", "high_res_feats_0", "high_res_feats_1", "point_coords",
                "point_labels", "mask_input", "has_mask_input")
 SAM1_INPUTS = ("image_embeddings", "point_coords", "point_labels", "mask_input",
@@ -81,8 +89,8 @@ class FakeDecoder:
             self.on_run()
         low = self._mask(feeds)
         if self.family == "sam2":
-            logits = np.stack([low, low, low])[None]
-            return logits, np.array([[0.80, 0.95, 0.90]], np.float32)
+            logits = np.stack([grown(low, by) for by in SAM2_GROWTH])[None]
+            return logits, np.array([SAM2_SCORES], np.float32)
         H, W = (int(v) for v in feeds["orig_im_size"])
         return (np.zeros((1, 1, H, W), np.float32), np.array([[0.95]], np.float32),
                 low[None, None])
@@ -104,6 +112,18 @@ class FakeDecoder:
                 low[max(0, yi - CLICK_HALF):yi + CLICK_HALF,
                     max(0, xi - CLICK_HALF):xi + CLICK_HALF] = ON if v == 1.0 else OFF
         return low
+
+
+def grown(low, by):
+    """`low`'s mask grown by `by` cells each way, squarely, as ON and OFF logits."""
+    inside = low > 0
+    h, w = inside.shape
+    padded = np.pad(inside, by)
+    out = np.zeros_like(inside)
+    for dy in range(2 * by + 1):
+        for dx in range(2 * by + 1):
+            out |= padded[dy:dy + h, dx:dx + w]
+    return np.where(out, ON, OFF).astype(np.float32)
 
 
 def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None):

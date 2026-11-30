@@ -164,3 +164,48 @@ def test_a_head_click_with_a_removing_body_click_reaches_sam2_unpadded():
     assert fed["point_labels"][0].tolist() == [1.0, 0.0], \
         "the two clicks and nothing else; the graph adds the one padding point"
     assert fed["point_coords"].shape == (1, 2, 2), "no padding coordinate either"
+
+
+def areas(session, candidates):
+    return [int(session.full_mask(c).sum()) for c in candidates]
+
+
+def test_a_find_keeps_every_candidate_from_one_decoder_run():
+    """Objects here lists SAM's alternates: they come from the run that found the best one."""
+    session, counts = encoded()
+    candidates = session.decode_candidates(box=(100, 50, 300, 250))
+    assert len(counts.decoder_calls) == 1, "the alternates cost no second decoder run"
+    assert [c.output for c in candidates] == [0, 1, 2], "SAM 2.1's three, in its order"
+    assert [c.score for c in candidates] == pytest.approx(list(samstandin.SAM2_SCORES)), \
+        "each keeps the decoder's own score, unrounded"
+    assert len(set(areas(session, candidates))) == 3, "and its own mask"
+
+
+def test_the_best_candidate_is_the_best_scored_not_the_largest():
+    session, _ = encoded()
+    candidates = session.decode_candidates(box=(100, 50, 300, 250))
+    best = max(candidates, key=lambda c: c.score)
+    assert best.output == 1, "the stand-in scores its second mask highest"
+    assert areas(session, [best])[0] < max(areas(session, candidates)), \
+        "a larger alternate doesn't win on size"
+    assert np.array_equal(best.low, session.decode(box=(100, 50, 300, 250)).low), \
+        "it is exactly what decode answers, so a click keeps the same mask as before"
+
+
+def test_mobilesam_answers_one_candidate():
+    """Its decoder answers one mask; none is made up to fill a menu."""
+    session, counts = encoded("sam1")
+    candidates = session.decode_candidates([(200, 150)], [1])
+    assert [c.output for c in candidates] == [0], "MobileSAM's one mask"
+    assert len(counts.decoder_calls) == 1, "one run, as for decode"
+
+
+def test_each_candidate_loses_its_specks_as_decode_cleans_its_best():
+    session, _ = encoded()
+    alpha = np.zeros((SIZE[1], SIZE[0]), np.uint8)
+    alpha[50:200, 100:300] = 255           # the object
+    alpha[10:18, 370:378] = 255            # an 8 px speck, which the stand-in keeps
+    candidates = session.decode_candidates(prior=session.prior_from_mask(alpha))
+    assert all(not session.full_mask(c)[14, 374] for c in candidates), \
+        "the speck is cleaned out of every candidate, grown or not"
+    assert all(session.full_mask(c)[120, 200] for c in candidates), "the object stays"

@@ -11,6 +11,8 @@ What is replaced, so the worker's own code runs on something small:
   BGBG_TEST_NEED_MIB of VRAM (5326 by default, BiRefNet's on PyTorch).
 
 Switches:
+- BGBG_TEST_FAMILY=sam1: the stand-in is MobileSAM's, one mask a decode;
+  SAM 2.1's (three) otherwise.
 - BGBG_TEST_NO_MASK_INPUT=1: the decoder has no starting-mask input.
 - BGBG_TEST_HOLD=decode|matte|render, or several joined by commas: the
   first decode, the matting after its first object, or the first
@@ -84,7 +86,8 @@ def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progres
                        if n not in ("mask_input", "has_mask_input"))
     gc.collect()
     alive_at_pick.append(sum(1 for ref in models if ref() is not None))
-    session, _ = samstandin.session(decoder_inputs=inputs, counts=counts,
+    family = os.environ.get("BGBG_TEST_FAMILY", "sam2")
+    session, _ = samstandin.session(family, decoder_inputs=inputs, counts=counts,
                                     on_decode=lambda: hold_once("decode"))
     models.append(weakref.ref(session))
     if os.environ.get("BGBG_TEST_FAIL_REENCODE"):
@@ -122,6 +125,9 @@ def handle_probe(req):
                 "encoder_runs": counts.encoder_runs, "decodes": len(counts.decoder_calls),
                 "last_has_mask_input": float(last["has_mask_input"][0])
                 if "has_mask_input" in last else None,
+                # samstandin.ON for a decode's own logits, 10 for one rebuilt from a PNG.
+                "last_mask_input_peak": float(last["mask_input"].max())
+                if "mask_input" in last else None,
                 "encoder_loaded": session.encoder_loaded if session else None,
                 "alive_at_pick": alive_at_pick, "torch_offered": torch_offered,
                 "id": req.get("id")})

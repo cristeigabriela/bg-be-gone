@@ -391,7 +391,8 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
 #
 # All three are 0 (off) by default there, and count pixels; SAM 2's video
 # predictor fills holes up to 8 low-res px. Here the cleanup is on, and sized
-# to the image and the object instead.
+# to the image and the object instead. Parts and holes are 8-connected, as
+# Meta's.
 #
 # A part is a speck below the larger of these two shares:
 SPECK_SHARE_OF_OBJECT = 0.02     # of the object's largest part
@@ -404,47 +405,31 @@ PINHOLE_SHARE_OF_IMAGE = 0.0005
 _CLEAN_LOGIT = 10.0
 
 
-def _components(mask):
-    """The 4-connected parts of a bool array: (labels, sizes), label 0 outside.
+class Cleanup(enum.Enum):
+    """Whether a decode's specks and pinholes are cleaned out (clean_logits).
 
-    Union-find over row runs: a run joins every run it overlaps in the row
-    below. A 256x192 mask with specks has a few thousand runs, so this takes
-    milliseconds where a flood fill per pixel took a third of a second.
+    On by default. Off keeps tiny parts and real openings that the floors
+    below can't tell from specks and pinholes: on a 4K photo a pinhole is
+    up to about 64 px square.
     """
-    h, w = mask.shape
-    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
-    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
-    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
-    parent = list(range(len(run_x0)))
 
-    def root(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
+    ON = "on"
+    OFF = "off"
 
-    row_start = np.searchsorted(run_y, np.arange(h + 1))
-    for y in range(h - 1):
-        below0, below1 = row_start[y + 1], row_start[y + 2]
-        if row_start[y] == below0 or below0 == below1:
-            continue
-        below_x0, below_x1 = run_x0[below0:below1], run_x1[below0:below1]
-        for i in range(row_start[y], below0):
-            # The runs below that overlap this one: they end after it starts
-            # and start before it ends.
-            lo = np.searchsorted(below_x1, run_x0[i], side="right")
-            hi = np.searchsorted(below_x0, run_x1[i], side="left")
-            for j in range(lo, hi):
-                parent[root(below0 + j)] = root(i)
-    roots = np.array([root(i) for i in range(len(run_x0))], np.int64)
-    ids = np.unique(roots, return_inverse=True)[1].reshape(-1).astype(np.int32) + 1
-    lengths = run_x1 - run_x0
-    labels = np.zeros(h * w, np.int32)
-    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
-    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
-    labels[np.arange(lengths.sum()) + firsts] = np.repeat(ids, lengths)
-    sizes = np.bincount(ids, weights=lengths, minlength=int(ids.max()) + 1 if ids.size else 1)
-    return labels.reshape(h, w), sizes.astype(np.int64)
+
+def _components(mask):
+    """The 8-connected parts of a bool array: (labels, sizes), label 0 outside.
+
+    8-connected, as Meta's SAM labels them (utils/amg.py's
+    remove_small_regions), for parts and holes alike. 4-connected, a strand
+    one pixel wide running diagonally (a cable, a strap, a whisker) falls
+    apart at every step, and its pieces go as specks: all 29 cells of one
+    such strand on a 256x144 frame.
+    """
+    labels, count = _label(mask, connectivity=8)
+    sizes = np.bincount(labels.reshape(-1), minlength=count + 1).astype(np.int64)
+    sizes[0] = 0                                 # the outside is no part
+    return labels, sizes
 
 
 def clean_logits(low, keep=(), cut=(), box=None):
@@ -658,6 +643,13 @@ class Decoded:
     low: np.ndarray           # [1, 1, 256, 256] logits, also to start the next decode from
 
 
+@dataclass(frozen=True)
+class Candidate(Decoded):
+    """One of the masks a decoder run answers, with its place among them."""
+
+    output: int               # its index in the decoder's outputs
+
+
 class OnnxSam:
     """SAM's ONNX pair (encoder + decoder) on ONNX Runtime, for SamSession to run.
 
@@ -834,6 +826,15 @@ class OnnxSam:
         return out[0], out[1]
 
 
+# Find all's grid: 32 points per side, as Meta's generator has, on the CPU
+# and the GPU alike unless Detail asks for another. So a fallback to the
+# CPU changes how fast a scan is, not what it finds.
+POINTS_PER_SIDE = 32
+# Find all's smallest object, in grid cells: half of one. Below that, a
+# grid point lands on it by chance, so it's more likely a scrap.
+MIN_AREA_CELLS = 0.5
+
+
 class SamSession:
     """A SAM model for one rung, on either engine: one image at a time.
 
@@ -939,7 +940,7 @@ class SamSession:
         logits[:vh, :vw] = small * (2 * _PRIOR_LOGIT) - _PRIOR_LOGIT
         return logits[None, None]
 
-    def decode(self, points=(), labels=(), box=None, prior=None):
+    def decode(self, points=(), labels=(), box=None, prior=None, clean=Cleanup.ON):
         """Decode one object from any mix of clicks, a box and a starting mask.
 
         Args:
@@ -949,6 +950,7 @@ class SamSession:
             prior: [1, 1, 256, 256] starting-mask logits (a previous Decoded's
                 `low`, or prior_from_mask), or None. Dropped on a decoder
                 without Prompt.MASK.
+            clean: whether clean_logits takes out specks and pinholes.
 
         Returns:
             A Decoded.
@@ -956,6 +958,28 @@ class SamSession:
         Raises:
             NoPromptError: no point, box or usable starting mask was given.
         """
+        logits, scores, cleanup = self._run(points, labels, box, prior, clean)
+        low, score = self._best(logits[0], scores[0])
+        return Decoded(score, self._cleaned(low, cleanup))
+
+    def decode_candidates(self, points=(), labels=(), box=None, prior=None,
+                          clean=Cleanup.ON):
+        """Every mask one decoder run answers for a prompt, as decode would clean its best.
+
+        SAM 2.1 answers 3 masks and MobileSAM 1, from the same single run.
+        The arguments and errors are decode's.
+
+        Returns:
+            A list of Candidate, in the decoder's order. The one with the
+            highest score (the first of equals) is the mask decode returns.
+        """
+        logits, scores, cleanup = self._run(points, labels, box, prior, clean)
+        return [Candidate(float(scores[0, k]), self._cleaned(logits[0, k], cleanup), k)
+                for k in range(scores.shape[1])]
+
+    def _run(self, points, labels, box, prior, clean):
+        """One decoder run for decode's prompts: (logits [1, K, 256, 256],
+        scores [1, K], clean_logits' arguments for them or None)."""
         if prior is not None and Prompt.MASK not in self.prompts:
             prior = None
         if not points and box is None and prior is None:
@@ -976,12 +1000,18 @@ class SamSession:
         cleanup = {"keep": [p for p, v in clicks if v == 1],
                    "cut": [p for p, v in clicks if v == 0],
                    "box": None if box is None else tuple(v * low_px for v in box)}
+        if clean is Cleanup.OFF:
+            cleanup = None
         logits, scores = self.backend.decode(c, lab, prior)
-        low, score = self._best(logits[0], scores[0])
-        return Decoded(score, self._cleaned(low, cleanup))
+        return logits, scores, cleanup
 
     def _cleaned(self, low, cleanup):
-        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256]."""
+        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256].
+
+        With cleanup None, the logits as the decoder gave them.
+        """
+        if cleanup is None:
+            return np.array(low, np.float32)[None, None]
         part = clean_logits(self._crop(low), **cleanup)
         vh, vw = part.shape
         low = np.array(low, np.float32)
@@ -1015,9 +1045,9 @@ class SamSession:
         except SegCanceled:
             return []
 
-    def scan_masks(self, points_per_side=32, pred_iou_thresh=0.86,
+    def scan_masks(self, points_per_side=POINTS_PER_SIDE, pred_iou_thresh=0.86,
                    stability_thresh=0.90, min_area_frac=0.0008,
-                   cancel=None, progress=None):
+                   cancel=None, progress=None, clean=Cleanup.ON):
         """Grid-sampled automatic mask generation. Returns ``(count,
         masks)``: how many objects survived, and an iterator that scales each
         up to a bool mask (HxW) only when asked for it, best-scored first.
@@ -1027,18 +1057,26 @@ class SamSession:
         scaled up makes the iterator raise SegCanceled. ``progress(done,
         total)`` is called after every
         batch of grid points (the backend's ``batch``), whether or not one
-        found an object.
+        found an object. ``clean`` is decode's.
 
         Candidates are filtered and de-duplicated on their low-resolution masks
         (at most 256x256), and only the survivors are scaled to full size: at
         4K a full-size candidate took 8.3 MB and one overlap test 11 ms.
         """
         W, H = self._size
-        xs = np.linspace(0, self._nw, points_per_side + 2)[1:-1]
-        ys = np.linspace(0, self._nh, points_per_side + 2)[1:-1]
+        n = points_per_side
+        # Each point in the middle of its cell, as Meta's build_point_grid
+        # puts it: half a cell from the edge. Spread over n + 2 points with
+        # the ends dropped, 16 per side would leave 60 px of a 1024 input
+        # unseeded at each edge.
+        xs = (np.arange(n) + 0.5) * (self._nw / n)
+        ys = (np.arange(n) + 0.5) * (self._nh / n)
         grid = np.array([(float(x), float(y)) for y in ys for x in xs], np.float32)
         total = len(grid)
-        min_area = max(64, int(min_area_frac * W * H))
+        # A finer grid seeds smaller objects, so the floor goes down with its
+        # cells, to half of one. A fixed 0.08% would hold on Maximum too:
+        # about 81 px square at 4K, where 44 per side seeds a third of that area.
+        min_area = max(64, int(min(min_area_frac, MIN_AREA_CELLS / n**2) * W * H))
         records = []          # (score, low-res bool mask, low-res logits)
         step = max(1, self.backend.batch)
         try:
@@ -1047,8 +1085,11 @@ class SamSession:
                     break
                 points = grid[i:i + step, None, :]
                 logits, scores = self.backend.decode(points, np.ones((len(points), 1), np.float32))
-                for k in range(len(points)):
-                    lg, score = self._best(logits[k], scores[k])
+                # Every candidate of every point faces the gates on its own, as
+                # in Meta's generator: where the best-scored fails, another
+                # can pass (413 of 1,024 points on the coffee photo, Tiny).
+                for lg, score in zip(logits.reshape(-1, *logits.shape[2:]),
+                                     scores.reshape(-1).tolist()):
                     if score >= pred_iou_thresh and _stability(lg) >= stability_thresh:
                         crop = self._crop(lg)
                         low = crop > 0.0
@@ -1074,7 +1115,7 @@ class SamSession:
             for _, _, crop in kept:
                 if canceled():
                     raise SegCanceled("upscaling masks")
-                yield self._upscale(clean_logits(crop))
+                yield self._upscale(clean_logits(crop) if clean is Cleanup.ON else crop)
 
         return len(kept), survivors()
 
@@ -1395,7 +1436,7 @@ def _label(mask, connectivity=8):
     from 1 in the order their first pixel comes in row-major order, as a
     flood fill from each unlabelled pixel in turn would number them.
 
-    Union-find over row runs, as _components does: a run joins every run it
+    Union-find over row runs: a run joins every run it
     touches in the row below. A 480 px outline mask has a few thousand runs,
     so this takes about 3 ms where a flood fill per pixel takes 0.16 s.
     """
