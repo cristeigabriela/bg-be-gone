@@ -4254,8 +4254,15 @@ def main():
     logging.basicConfig(filename=LOG, level=logging.INFO,
                         format="%(asctime)s frontend %(levelname)s: %(message)s")
     app = App()
+    # Whether a running bg-be-gone takes this start can only be asked while
+    # registered, and run() unregisters before it returns: register first.
+    try:
+        app.register(None)
+        handed_off = app.get_is_remote()
+    except GLib.Error:
+        handed_off = False      # run() tries again, and reports why it can't
     status = app.run(sys.argv)
-    if app.get_is_remote():
+    if handed_off:
         plat.frontend_handed_off()
     return status
 
