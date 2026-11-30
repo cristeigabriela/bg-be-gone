@@ -5,16 +5,22 @@ from segment_document import (
     Chosen,
     CutRefusedError,
     Document,
+    Draft,
     Eye,
+    PointSign,
+    Prompt,
     Refusal,
 )
 from segment_history import (
     Command,
+    Edit,
     Empty,
     Failure,
+    FindAll,
     History,
     Outcome,
     PendingFind,
+    Scan,
     Status,
 )
 from segscene import (
@@ -130,3 +136,104 @@ def test_a_gesture_a_late_answer_made_impossible_fails_with_why():
     assert isinstance(cut.answer.cause, CutRefusedError)
     assert cut.answer.cause.refusal is Refusal.NO_OVERLAP
     assert history.document.cuts == {}
+
+
+def test_a_scan_keeps_rows_edited_or_deleted_while_it_ran():
+    old = piece(CAT, 0, 1, name="Cat")
+    deleted = piece(DOG, 1, 1, name="Dog")
+    history = scene()
+    initial = history.reserve(FindAll("initial"))
+    history.finish(history.ticket(initial), Scan((old, deleted, piece(BIRD, 2, 1, name="Bird"))))
+    rescan = history.reserve(FindAll("next"))
+    history.record(Command(lambda d: d.rename(CAT, "My cat"), (CAT,)))
+    history.record(Command(lambda d: d.delete(DOG), (DOG,)))
+    # Same pixels as Cat and as the deleted Dog, and a new Fox.
+    answer = Scan((piece(4, 0, 1, name="Alias"), piece(5, 1, 1, name="Copy"),
+                   piece(6, 3, 1, name="Fox")))
+    assert history.finish(history.ticket(rescan), answer) is Outcome.APPLIED
+    assert set(history.document.rows) == {CAT, 6}, (
+        "renamed Cat stays, deleted Dog isn't brought back, untouched Bird is replaced")
+    assert history.document.rows[CAT].name == "My cat"
+    history.undo()
+    assert history.document.rows[DOG].name == "Dog"
+    history.redo()
+    assert DOG not in history.document.rows
+
+
+def test_a_rerun_keeps_the_rows_a_return_mark_links():
+    person, pocket, cup = 1, 2, 3
+    history = scene()
+    first = history.reserve(FindAll("first"))
+    history.finish(history.ticket(first), Scan((piece(person, 0, 6), piece(pocket, 1, 2),
+                                                piece(cup, 8, 2))))
+    history.record(Command(lambda d: d.set_eye(person, Eye.ON), (person,)))
+    history.record(Command(lambda d: d.set_eye(pocket, Eye.ON), (pocket,)))
+    history.record(Command(lambda d: d.set_eye(person, Eye.OFF), (person,)))
+    rerun = history.reserve(FindAll("again"))
+    history.finish(history.ticket(rerun), Scan((piece(7, 8, 2), piece(8, 10, 1))))
+    document = history.document
+    assert document.returns == {pocket: person}, "the link survives the rerun"
+    assert set(document.rows) == {person, pocket, 7, 8}, "only the untouched Cup was replaced"
+
+
+def test_cancelling_a_scan_resolves_the_queued_pick_against_the_retained_scene():
+    history = scene(piece(CAT, 0, 1, name="Cat"))
+    rescan = history.reserve(FindAll("scan"))
+    history.record(Command(lambda d: d.rename(CAT, "My cat"), (CAT,)))
+    picked = history.pick_after(rescan, (0, 0), lambda d, point: Command(
+        lambda document: document.set_eye(CAT, Eye.ON), (CAT,)))
+    assert picked.status is Status.WAITING
+    assert history.cancel(rescan) is Outcome.APPLIED
+    assert history.finish(history.ticket(rescan), Scan(())) is Outcome.IGNORED
+    cat = history.document.rows[CAT]
+    assert (cat.name, cat.eye) == ("My cat", Eye.ON)
+
+
+def test_a_queued_pick_resolves_from_its_own_prefix_after_the_scan_lands():
+    history = scene()
+    rescan = history.reserve(FindAll("scan"))
+
+    def pick(document, point):
+        target, = [row.id for row in document.rows.values() if row.mask.covers(*point)]
+        return Command(lambda d: d.set_eye(target, Eye.ON), (target,))
+
+    picked = history.pick_after(rescan, (3, 0), pick)
+    history.record(Command(Document.keep_none))
+    history.finish(history.ticket(rescan), Scan((piece(1, 3, 1, name="Fox"),)))
+    assert picked.status is Status.DONE
+    assert history.document.rows[1].eye is Eye.OFF, "the pick resolved before Keep none's slot"
+    history.undo()
+    assert history.document.rows[1].eye is Eye.ON
+
+
+def test_edit_undo_is_local_and_only_the_current_full_revision_applies():
+    history = scene(piece(CAT, 0, 1))
+    edit = Edit(history, CAT)
+    point = (Prompt(PointSign.PLUS, 0, 0),)
+    first = edit.change(Draft(point))
+    second = edit.change(Draft(point, ("stroke",)))
+    reverted = edit.undo()
+    assert reverted.draft == first.draft and reverted.revision != first.revision
+    assert edit.show_preview(first, "late") is Outcome.IGNORED, "an older revision's preview"
+    assert edit.show_preview(reverted, "current") is Outcome.APPLIED
+    assert edit.apply() is Outcome.IGNORED, "no full decode for this revision yet"
+    current = edit.redo()
+    changed = piece(CAT, 5, 1).mask
+    reshape = Command(lambda d: d.replace(CAT, changed), (CAT,))
+    assert current.draft == second.draft
+    assert edit.full(second, reshape) is Outcome.IGNORED, "same draft, older revision"
+    assert edit.full(current, reshape) is Outcome.APPLIED
+    assert edit.apply() is Outcome.APPLIED
+    assert history.document.rows[CAT].mask == changed
+    history.undo()
+    assert history.document.rows[CAT].mask == first.start.mask, "applying was one page step"
+
+
+def test_discard_rejects_late_edit_results_and_leaves_page_undo_alone():
+    history = scene(piece(CAT, 0, 1))
+    edit = Edit(history, CAT)
+    first = edit.change(Draft((Prompt(PointSign.PLUS, 0, 0),)))
+    edit.discard()
+    assert edit.show_preview(first, "late") is Outcome.IGNORED
+    assert edit.full(first, Command(Document.keep_none)) is Outcome.IGNORED
+    assert history.undo() is None, "the edit never reached page history"

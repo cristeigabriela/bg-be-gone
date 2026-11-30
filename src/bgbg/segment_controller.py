@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import (
     Mapping,
+    Sequence,
 )
 from dataclasses import (
     dataclass,
@@ -44,10 +45,12 @@ from segment_document import (
 from segment_history import (
     Command,
     Empty,
+    FindAll,
     History,
     Outcome,
     PendingFind,
     Rejected,
+    Scan,
     Slot,
     Status,
     Ticket,
@@ -518,6 +521,28 @@ class SegmentSession:
         slot = self.history.record(command)
         self.publish()
         return slot
+
+    def wait_for_scan(self, scan: Slot, widget: Widget, source: Source,
+                      keys: Keys = Keys.PLAIN, armed: Armed = Armed.NOTHING) -> Slot:
+        """Hold a click made while ``scan`` runs, to resolve against the scene it leaves."""
+        def resolve(document: Document, point: Source) -> PendingFind | Command | Rejected:
+            cursor = Controller(document)
+            cursor.armed = armed
+            return self._intent(cursor.target(widget, point, keys))
+        return self.history.pick_after(scan, source, resolve)
+
+    def scan(self, request: object) -> Slot:
+        return self.history.reserve(FindAll(request))
+
+    def finish_scan(self, ticket: Ticket, records: Sequence[Mapping[str, Any]]) -> Outcome:
+        """Adopt a Find all's objects, from the worker's publish_mask records."""
+        slot = self.history.active(ticket)
+        if slot is None or not isinstance(slot.intent, FindAll):
+            return Outcome.IGNORED
+        candidates = tuple(self._row(record) for record in records)
+        done = self.history.finish(ticket, Scan(candidates))
+        self.publish()
+        return done
 
     def _row(self, record: Mapping[str, Any]) -> Row:
         ident = self.history.allocate_id()

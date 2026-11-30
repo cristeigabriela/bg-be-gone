@@ -888,6 +888,26 @@ class Document:
             return None
         return Refusal.WOULD_ERASE_REMAINDER
 
+    def scan(self, candidates: Iterable[Row], protected: Iterable[int] = (),
+             removed: Iterable[HitMask] = ()) -> None:
+        """Adopt a Find all's objects, replacing only the untouched suggestions.
+
+        Rows that are kept, worked on, ``protected`` or part of a "returns
+        with" link stay. A candidate with the same pixels as one of them, or
+        as a row deleted while the scan ran (``removed``), is dropped.
+        """
+        links = set(self.returns) | set(self.returns.values())
+        keep = set(protected) | links
+        retained = [ident for ident, row in self.rows.items()
+                    if row.touched is Touched.WORKED_ON or row.eye is Eye.ON or ident in keep]
+        excluded = [self.hard(ident) for ident in retained] + list(removed)
+        for ident in tuple(self.order):
+            if ident not in retained:
+                self.delete(ident)
+        for row in candidates:
+            if row.mask.area and not any(same_support(row.mask, mask) for mask in excluded):
+                self.add(replace(row, eye=Eye.OFF, touched=Touched.UNTOUCHED))
+
     def matches(self, mask: HitMask, seed: Point | None = None) -> tuple[int, ...]:
         """Rows with exactly ``mask``'s pixels; none if the mask misses its seed point."""
         if not mask.area or (seed is not None and not mask.covers(*seed)):

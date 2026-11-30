@@ -6,21 +6,29 @@ gesture, pending or done, and a late answer for an undone one is ignored.
 
 The document after each slot comes from replaying every slot in order,
 into copies of the one before.
+
+A Find all is a transaction of its own, and Edit shape is a nested one,
+with its own undo steps.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import (
     dataclass,
+    field,
+    replace,
 )
 from enum import Enum
 from typing import Union
 
 from segment_document import (
     Document,
+    Draft,
     Refusal,
+    Row,
     SegmentDocumentError,
 )
+from segment_geometry import HitMask
 
 
 @dataclass(frozen=True)
@@ -28,6 +36,7 @@ class Command:
     """A gesture's change to the document, written as an intention so it replays the same way.
 
     ``targets`` are the rows it acts on, cut ends and Combine's parts included.
+    A Find all running meanwhile keeps them.
     """
 
     apply: Callable[[Document], None]
@@ -44,6 +53,20 @@ class PendingFind:
 
     request: object
     targets: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class FindAll:
+    """A Find all objects scan, waiting for its objects."""
+
+    request: object
+
+
+@dataclass(frozen=True)
+class Scan:
+    """A Find all's answer: its objects, as rows with fresh ids."""
+
+    rows: tuple[Row, ...]
 
 
 class Empty(Enum):
@@ -66,16 +89,33 @@ class Rejected:
     reason: Refusal
 
 
+@dataclass(frozen=True)
+class AfterScan:
+    """A click made while a Find all runs: resolved against the scene the scan leaves.
+
+    ``scan`` is the scan's slot number; ``resolve`` turns the click at
+    ``point`` into what it does, given the document before its own slot.
+    """
+
+    scan: int
+    point: tuple[float, float]
+    resolve: Callable[[Document, tuple[float, float]], Command | PendingFind | Rejected]
+
+
 # What a slot holds, and the work in it that the worker answers.
 Intent = Union[
     Command,
     PendingFind,
+    FindAll,
+    AfterScan,
 ]
 WorkerJob = Union[
     PendingFind,
+    FindAll,
 ]
 _WORKER_JOBS = (
     PendingFind,
+    FindAll,
 )
 
 
@@ -84,6 +124,8 @@ class Status(Enum):
 
     # Sent to the worker.
     PENDING = "pending"
+    # A click behind a running Find all, not yet resolved.
+    WAITING = "waiting"
     # A re-find whose answer needs Replace or Keep separate.
     CHOOSING = "choosing"
     # Held while Segment is left; Resume sends it again.
@@ -122,12 +164,18 @@ class Slot:
     status: Status
     attempt: int = 1
     answer: object = None
+    # A Find all's: rows acted on while it ran, which its answer must keep.
+    protected: set[int] = field(default_factory=set)
+    # A Find all's: pixels of rows deleted while it ran, which it must not bring back.
+    removed: list[HitMask] = field(default_factory=list)
 
 
 def _answers(intent: Intent, answer: object) -> bool:
     """Whether ``answer`` is a kind of reply ``intent`` can get."""
     if isinstance(answer, Failure):
         return True
+    if isinstance(intent, FindAll):
+        return isinstance(answer, Scan)
     return isinstance(intent, PendingFind) and isinstance(answer, (Command, Empty, Rejected))
 
 
@@ -145,6 +193,8 @@ class History:
         self._next_id = max([0, *initial.rows, *initial.groups, *initial.cuts]) + 1
         # The status work gets when it's sent: PAUSED while Segment is left.
         self._start_as = Status.PENDING
+        # Open Edit shape sessions -> the row each edits.
+        self._edits: dict[object, int] = {}
 
     @property
     def document(self) -> Document:
@@ -177,6 +227,7 @@ class History:
         before = self.document
         after = before.clone()
         command.apply(after)
+        self._observe(self.slots, command, before, after)
         slot = self._append(command, Status.DONE, command)
         self._states[-1] = after
         return slot
@@ -184,7 +235,59 @@ class History:
     def reserve(self, intent: WorkerJob) -> Slot:
         """Take the newest slot for work the worker will answer."""
         slot = self._append(intent, self._start_as)
+        if isinstance(intent, PendingFind):
+            for target in intent.targets:
+                self.protect(target)
+        if isinstance(intent, FindAll):
+            slot.protected.update(self._edits.values())
         return slot
+
+    def pick_after(self, scan: Slot, point: tuple[float, float],
+                   resolve: Callable[[Document, tuple[float, float]],
+                                     Command | PendingFind | Rejected]) -> Slot:
+        """Take the newest slot for a click made while ``scan`` runs."""
+        slot = self._append(AfterScan(scan.seq, point, resolve), Status.WAITING)
+        self._replay(len(self.slots) - 1)
+        return slot
+
+    def _observe(self, earlier: list[Slot], command: Command,
+                 before: Document, after: Document) -> None:
+        """Tell the Find alls still running before ``command`` what it touched."""
+        changed = {ident for ident, row in before.rows.items() if row != after.rows.get(ident)}
+        removed = [before.hard(ident) for ident in before.rows if ident not in after.rows]
+        for scan in earlier:
+            if isinstance(scan.intent, FindAll) and scan.status is not Status.DONE:
+                scan.protected.update(command.targets)
+                scan.protected.update(changed)
+                for mask in removed:
+                    if mask not in scan.removed:
+                        scan.removed.append(mask)
+
+    def protect(self, ident: int) -> None:
+        """Keep a row through every Find all still running."""
+        for slot in self.slots:
+            if isinstance(slot.intent, FindAll) and slot.status is not Status.DONE:
+                slot.protected.add(ident)
+
+    def _resolve_waiting(self, pos: int, before: Document) -> None:
+        """Resolve a click behind a Find all, once that scan is done or gone."""
+        slot = self.slots[pos]
+        intent = slot.intent
+        if not isinstance(intent, AfterScan):
+            return
+        earlier_slots = self.slots[:pos]
+        scan = next((s for s in earlier_slots if s.seq == intent.scan), None)
+        if scan is not None and scan.status is not Status.DONE:
+            return
+        action = intent.resolve(before, intent.point)
+        if isinstance(action, (Command, Rejected)):
+            slot.answer, slot.status = action, Status.DONE
+            return
+        slot.intent = action
+        for earlier in earlier_slots:
+            if earlier.status is not Status.DONE and isinstance(earlier.intent, FindAll):
+                earlier.protected.update(action.targets)
+        slot.status = self._start_as
 
     def _replay(self, index: int) -> None:
         """Rebuild the documents from slot ``index`` on, replaying each slot's answer."""
@@ -192,6 +295,8 @@ class History:
         for pos in range(index, len(self.slots)):
             slot = self.slots[pos]
             before = self.document
+            if slot.status is Status.WAITING:
+                self._resolve_waiting(pos, before)
             after = before
             if isinstance(slot.answer, Command):
                 after = before.clone()
@@ -202,6 +307,10 @@ class History:
                     slot.status, slot.answer = Status.FAILED, Failure(error)
                     self._states.append(before)
                     continue
+                self._observe(self.slots[:pos], slot.answer, before, after)
+            elif isinstance(slot.answer, Scan):
+                after = before.clone()
+                after.scan(slot.answer.rows, slot.protected, slot.removed)
             self._states.append(after)
 
     def active(self, ticket: Ticket) -> Slot | None:
@@ -298,3 +407,128 @@ class History:
                 slot.status = Status.PENDING
                 resumed.append(self.ticket(slot))
         return tuple(resumed)
+
+    def open_edit(self, token: object, target: int) -> None:
+        """Note an Edit shape session, so Find alls keep its row."""
+        self._edits[token] = target
+        self.protect(target)
+
+    def close_edit(self, token: object) -> None:
+        self._edits.pop(token, None)
+
+
+@dataclass(frozen=True)
+class EditRequest:
+    """One revision of an edit, as sent to the worker and named in its reply."""
+
+    edit: object
+    revision: int
+    target: int
+    start: Row
+    draft: Draft
+
+
+class EditState(Enum):
+    OPEN = "open"
+    # Applied or discarded: late replies are ignored.
+    CLOSED = "closed"
+
+
+class Edit:
+    """An Edit shape session on one row: its own undo steps, one page step when applied.
+
+    Each change is a new revision, decoded from the row's starting mask
+    with the complete draft. Only the current revision's full answer can be
+    applied, and only while the row's shape is still the one it started from.
+    """
+
+    def __init__(self, history: History, target: int) -> None:
+        self.history = history
+        document = history.document
+        self.start = replace(document.row(target), mask=document.hard(target))
+        self._token = object()
+        self._drafts = [self.start.draft]
+        self._at = 0
+        self.revision = 0
+        self.preview: object = None
+        self._full: Command | None = None
+        self.state = EditState.OPEN
+        self.shape_key = document.shape_key(target)
+        history.open_edit(self._token, target)
+
+    @property
+    def dirty(self) -> bool:
+        """Whether applying would change anything, so switching rows must ask first."""
+        return self.state is EditState.OPEN and self._at != 0
+
+    def request(self) -> EditRequest:
+        return EditRequest(edit=self._token, revision=self.revision, target=self.start.id,
+                           start=self.start, draft=self._drafts[self._at])
+
+    def _changed(self) -> EditRequest:
+        self.revision += 1
+        self.preview = self._full = None
+        return self.request()
+
+    def change(self, draft: Draft) -> EditRequest | None:
+        """One edit step: a point, a box drag or a stroke. Returns what to decode."""
+        if self.state is EditState.CLOSED or self._drafts[self._at] == draft:
+            return None
+        del self._drafts[self._at + 1:]
+        self._drafts.append(draft)
+        self._at += 1
+        return self._changed()
+
+    def undo(self) -> EditRequest | None:
+        if self.state is EditState.CLOSED or self._at == 0:
+            return None
+        self._at -= 1
+        return self._changed()
+
+    def redo(self) -> EditRequest | None:
+        if self.state is EditState.CLOSED or self._at + 1 >= len(self._drafts):
+            return None
+        self._at += 1
+        return self._changed()
+
+    def _current(self, request: EditRequest) -> bool:
+        """Whether a reply is for this revision, and the row hasn't changed under it."""
+        document = self.history.document
+        return (self.state is EditState.OPEN and request == self.request()
+                and self.start.id in document.rows
+                and document.shape_key(self.start.id) == self.shape_key)
+
+    def show_preview(self, request: EditRequest, preview: object) -> Outcome:
+        """Take a draft decode for Result's "Preview edit"."""
+        if self._full is not None or not self._current(request):
+            return Outcome.IGNORED
+        self.preview = preview
+        return Outcome.APPLIED
+
+    def full(self, request: EditRequest, command: Command) -> Outcome:
+        """Take the full decode that Apply would record."""
+        if self._full is not None or not self._current(request):
+            return Outcome.IGNORED
+        self._full = command
+        return Outcome.APPLIED
+
+    def apply(self) -> Outcome:
+        """Record the edit as one page history step, and close it."""
+        if not self.dirty or self._full is None or not self._current(self.request()):
+            return Outcome.IGNORED
+        command = self._full
+        draft = self._drafts[self._at]
+        row = self.start.id
+
+        def commit(document: Document) -> None:
+            command.apply(document)
+            document.remember_draft(row, draft)
+
+        self.history.record(Command(commit, (row, *command.targets)))
+        self.discard()
+        return Outcome.APPLIED
+
+    def discard(self) -> None:
+        self.state = EditState.CLOSED
+        self.history.close_edit(self._token)
+        self.preview = self._full = None

@@ -29,6 +29,7 @@ from segment_history import (
     Command,
     History,
     Outcome,
+    Rejected,
 )
 from segscene import (
     PERSON,
@@ -260,3 +261,12 @@ def test_a_changed_refinds_choice_stays_in_its_original_slot(person):
     assert session.pointer.doc.eye(SHIRT) is Eye.OFF, "the choice replays before Keep none"
     session.undo()
     assert session.pointer.doc.eye(SHIRT) is Eye.ON
+
+
+def test_cancelling_a_scan_releases_a_waiting_ctrl_pick_with_no_base(person):
+    session = SegmentSession(person)
+    scan = session.scan("rescan")
+    wait = session.wait_for_scan(scan, (0, 0), (0, 0), Keys.CTRL)
+    assert session.cancel(scan) is Outcome.APPLIED
+    assert wait.answer == Rejected(Refusal.NOTHING_TO_CUT)
+    assert session.pointer.doc.order == [1, 2, 3, 4], "the cancelled scan left the list alone"
