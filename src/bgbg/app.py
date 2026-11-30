@@ -1753,6 +1753,11 @@ class Window(Adw.ApplicationWindow):
         self._abandoned.clear()
         self._start_worker(first_id=old.next_id)
         threading.Thread(target=old.shutdown, daemon=True).start()
+        if not self.worker.ok:
+            # As a failed first start or Restart: every action would wait on nothing.
+            self._show_worker_down("Could not start the background process (%s)."
+                                   % self.worker.error)
+            return
         self._toast("Engine: %s." % label)
 
     def _on_subject_changed(self, *_):
