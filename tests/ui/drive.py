@@ -10,7 +10,7 @@ import enum
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,8 @@ class App:
     client: uidrive.Client
     session: uidrive.Session
     watch: uidrive.WorkerLogWatch
+    # When goto() or switch_to() last changed the page, on the app's clock.
+    _switched_us: int | None = field(default=None, init=False)
 
     @classmethod
     def start(
@@ -145,11 +147,19 @@ class App:
         # Idle includes the worker getting ready, which a busy machine slows.
         self.session.idle(timeout_ms=LOAD_TIMEOUT_MS)
 
+    def goto(self, page: Page) -> None:
+        """Show ``page`` without input; on_page() waits until it is laid out."""
+        self._switched_us = self.session.goto(page.value)["clock_us"]
+
     def switch_to(self, page: Page) -> None:
-        """Click the page's tab, as a person does."""
+        """Click the page's tab, as a person does; on_page() waits until it is laid out."""
         self.session.click(
             {"widget": {"type": "AdwViewSwitcherButton", "text": page.value.capitalize()}}
         )
+        seen = self.session.seen
+        assert seen, f"the click on the {page.value} tab reached no widget"
+        # The tab switches the page while GTK handles the click, before any frame.
+        self._switched_us = max(event["t_us"] for event in seen)
 
     def draft_at(self, pixel: list[int]) -> None:
         """A click on nothing: it opens a new object's draft, which finds nothing yet."""
@@ -223,14 +233,26 @@ class App:
         )
 
     def on_page(self, page: Page, timeout_s: float = 30.0) -> None:
-        """Wait until ``page`` shows and nothing has painted for a moment: the tab
-        change's crossfade is over. Unlike idle, a worker still starting doesn't count."""
+        """Wait until ``page`` shows, a frame has painted since goto() or switch_to()
+        showed it, and nothing has painted for a moment: the tab change's crossfade
+        is over. Unlike idle, a worker still starting doesn't count.
+
+        Quiet alone isn't enough: a window quiet before the change reads quiet
+        right after it, before the frame that lays the page out. Its widgets
+        then have no size yet, and a click aims at a guess.
+        """
+        switched = self._switched_us
+        assert switched is not None, "on_page() waits after goto() or switch_to()"
 
         def there() -> bool:
             reply = self.client.request("state")
-            return reply["state"]["page"] == page.value and reply["quiet_ms"] >= QUIET_MS
+            return (
+                reply["state"]["page"] == page.value
+                and reply["frame_us"] > switched
+                and reply["quiet_ms"] >= QUIET_MS
+            )
 
-        self.wait_for(there, timeout_s, f"{page.value} shown, its tab change over")
+        self.wait_for(there, timeout_s, f"{page.value} shown and laid out, its tab change over")
 
     def settle(self, timeout_ms: int = LOAD_TIMEOUT_MS) -> None:
         """Wait for idle; a GPU failure in the worker's log fails the test here."""
