@@ -414,9 +414,23 @@ class SegmentBinding:
             text = ""
             if isinstance(slot.answer, Failure):
                 text = words.find_failed(str(slot.answer.cause))
-            out.append(Marker(slot.seq, number, request.point, mark, text))
+            # A box find's number sits in its box, not at the corner the drag began.
+            box = request.box
+            at = request.point if box is None else ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+            out.append(Marker(slot.seq, number, at, mark, text))
         out.extend(Marker(seq, 0, point, Mark.NOTE, text)
                    for seq, (point, text) in self._notes.items())
+        return tuple(out)
+
+    def pending_boxes(self) -> tuple[tuple[tuple[int, int, int, int], Mark], ...]:
+        """Box finds not answered yet, and their state: drawn until their object lands."""
+        out = []
+        for slot in self.session.history.slots:
+            intent = slot.intent
+            mark = {Status.PENDING: Mark.PENDING, Status.PAUSED: Mark.PAUSED}.get(slot.status)
+            if mark is not None and isinstance(intent, PendingFind) and \
+                    isinstance(intent.request, Find) and intent.request.box is not None:
+                out.append((intent.request.box, mark))
         return tuple(out)
 
     def dismiss(self, seq: int) -> None:

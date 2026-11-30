@@ -242,3 +242,14 @@ def test_sams_other_shapes_stay_for_objects_here_and_one_can_replace_the_row(tmp
     assert binding.undo_label() == f"Use another shape for {name}"
     binding.undo()
     assert binding.document.hard(row).area == 3, "the other shape was one undo step"
+
+
+def test_a_box_find_still_out_keeps_its_box_on_screen_with_its_number_inside():
+    binding, _ = bind(Document(400, 40))
+    binding.press((10.0, 10.0), (10.0, 10.0))
+    binding.drag((170.0, 30.0), (170.0, 30.0))
+    binding.release((170.0, 30.0), (170.0, 30.0))
+    assert binding.pending_boxes() == (((10, 10, 170, 30), Mark.PENDING),), \
+        "the box stays drawn while its object is found"
+    (marker,) = binding.markers()
+    assert marker.point == (90, 20), "its number sits in the box, not at the drag's first corner"
