@@ -826,6 +826,15 @@ class OnnxSam:
         return out[0], out[1]
 
 
+# Find all's grid: 32 points per side, as Meta's generator has, on the CPU
+# and the GPU alike unless Detail asks for another. So a fallback to the
+# CPU changes how fast a scan is, not what it finds.
+POINTS_PER_SIDE = 32
+# Find all's smallest object, in grid cells: half of one. Below that, a
+# grid point lands on it by chance, so it's more likely a scrap.
+MIN_AREA_CELLS = 0.5
+
+
 class SamSession:
     """A SAM model for one rung, on either engine: one image at a time.
 
@@ -1036,7 +1045,7 @@ class SamSession:
         except SegCanceled:
             return []
 
-    def scan_masks(self, points_per_side=32, pred_iou_thresh=0.86,
+    def scan_masks(self, points_per_side=POINTS_PER_SIDE, pred_iou_thresh=0.86,
                    stability_thresh=0.90, min_area_frac=0.0008,
                    cancel=None, progress=None, clean=Cleanup.ON):
         """Grid-sampled automatic mask generation. Returns ``(count,
@@ -1055,11 +1064,19 @@ class SamSession:
         4K a full-size candidate took 8.3 MB and one overlap test 11 ms.
         """
         W, H = self._size
-        xs = np.linspace(0, self._nw, points_per_side + 2)[1:-1]
-        ys = np.linspace(0, self._nh, points_per_side + 2)[1:-1]
+        n = points_per_side
+        # Each point in the middle of its cell, as Meta's build_point_grid
+        # puts it: half a cell from the edge. Spread over n + 2 points with
+        # the ends dropped, 16 per side would leave 60 px of a 1024 input
+        # unseeded at each edge.
+        xs = (np.arange(n) + 0.5) * (self._nw / n)
+        ys = (np.arange(n) + 0.5) * (self._nh / n)
         grid = np.array([(float(x), float(y)) for y in ys for x in xs], np.float32)
         total = len(grid)
-        min_area = max(64, int(min_area_frac * W * H))
+        # A finer grid seeds smaller objects, so the floor goes down with its
+        # cells, to half of one. A fixed 0.08% would hold on Maximum too:
+        # about 81 px square at 4K, where 44 per side seeds a third of that area.
+        min_area = max(64, int(min(min_area_frac, MIN_AREA_CELLS / n**2) * W * H))
         records = []          # (score, low-res bool mask, low-res logits)
         step = max(1, self.backend.batch)
         try:

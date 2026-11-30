@@ -3,6 +3,7 @@
 The real models are hundreds of MB; the stand-in answers each grid point with
 logits that cover one of two boxes, which is all `everything` needs.
 """
+import enum
 import gc
 import threading
 import weakref
@@ -238,3 +239,30 @@ def test_a_candidate_that_passes_is_kept_when_the_best_scored_one_fails():
     masks = session.everything(points_per_side=2)
     assert len(masks) == 1, "the steady candidate is found, though it scored second"
     assert masks[0][150, 300], "and it is the steady one's object"
+
+
+def test_the_grid_puts_each_point_in_the_middle_of_its_cell():
+    """As Meta's build_point_grid: 2 per side over 1024 px are at 256 and 768, not 341 and 683."""
+    backend = Answers((box_logits(0, 1, 0, 1, inside=-8.0), 0.5))
+    scan_session(backend, (1024, 1024)).everything(points_per_side=2)
+    assert sorted({x for x, _ in backend.points}) == [256.0, 768.0]
+    assert sorted({y for _, y in backend.points}) == [256.0, 768.0]
+
+
+class Found(enum.Enum):
+    FOUND = "found"
+    DROPPED = "dropped"
+
+
+@pytest.mark.parametrize("points_per_side, found", [
+    # Fast: half a 16-grid cell is more than 0.08% of the photo, which stays the floor.
+    pytest.param(16, Found.DROPPED, id="fast"),
+    # Maximum: half a 44-grid cell is 0.026%, so a 0.04% object is in.
+    pytest.param(44, Found.FOUND, id="maximum"),
+])
+def test_a_finer_grid_keeps_smaller_objects(points_per_side, found):
+    # A 5x4-cell object on a 4000x3000 photo: about 4,900 px, 0.04% of it.
+    small = box_logits(100, 104, 100, 105)
+    session = scan_session(Answers((small, 0.95)), (4000, 3000))
+    masks = session.everything(points_per_side=points_per_side)
+    assert (Found.FOUND if masks else Found.DROPPED) is found
