@@ -34,6 +34,27 @@ class Loaded(enum.Enum):
     DROPPED = "dropped"  # failed, or a newer load or clear replaced it
 
 
+class Orientation(enum.Enum):
+    """How a still's pixels relate to the file they were decoded from."""
+
+    AS_STORED = "as_stored"  # no EXIF Orientation to apply: the file's own pixels
+    TURNED = "turned"        # turned and flipped upright, as its EXIF Orientation says
+
+
+def _decode_upright(path):
+    """A still at `path`, upright as its EXIF Orientation says, and whether it was turned.
+
+    The worker (Pillow's exif_transpose) and the Batch gallery show a phone's
+    portrait upright, so the view must too, or Single's source sits sideways
+    beside an upright result.
+    """
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+    # GdkPixbuf reads the tag into this option; "1" is the identity.
+    if pixbuf.get_option("orientation") in (None, "1"):
+        return pixbuf, Orientation.AS_STORED
+    return pixbuf.apply_embedded_orientation(), Orientation.TURNED
+
+
 class BoxChange(enum.Enum):
     """Why on_box_changed fires."""
 
@@ -134,6 +155,7 @@ class ImageView(Gtk.Widget):
         self.set_size_request(160, 160)
 
         self.pixbuf = None
+        self.orientation = Orientation.AS_STORED   # of the still loaded last
         self._texture = None
         # Bumped by every load/clear (and every seg-layer load/clear), so a
         # background decode that finishes after a newer one started is dropped.
@@ -304,9 +326,10 @@ class ImageView(Gtk.Widget):
             self._anim = anim
             self._anim_iter = anim.get_iter(None)
             self.pixbuf = self._anim_iter.get_pixbuf()
+            self.orientation = Orientation.AS_STORED
         else:
             try:
-                self.pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+                self.pixbuf, self.orientation = _decode_upright(path)
             except GLib.Error:
                 return False
         self._show_loaded(Transform.KEEP if keep_transform else Transform.RESET)
@@ -334,16 +357,16 @@ class ImageView(Gtk.Widget):
         self._load_gen += 1
         gen = self._load_gen
 
-        def show(pixbuf):
-            shown = gen == self._load_gen and not isinstance(pixbuf, Exception)
+        def show(decoded):
+            shown = gen == self._load_gen and not isinstance(decoded, Exception)
             if shown:
                 self._stop_animation()
-                self.pixbuf = pixbuf
+                self.pixbuf, self.orientation = decoded
                 self._show_loaded(transform)
             if done is not None:
                 done(Loaded.SHOWN if shown else Loaded.DROPPED)
 
-        offmain.run(lambda: GdkPixbuf.Pixbuf.new_from_file(path), show)
+        offmain.run(lambda: _decode_upright(path), show)
 
     def _show_loaded(self, transform):
         self._texture = None
@@ -419,6 +442,7 @@ class ImageView(Gtk.Widget):
         self._load_gen += 1
         self._stop_animation()
         self.pixbuf = None
+        self.orientation = Orientation.AS_STORED
         self._texture = None
         self._clip_active = False
         self._clip_masks = []
