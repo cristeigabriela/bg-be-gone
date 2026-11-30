@@ -8,6 +8,7 @@ import enum
 import os
 import sys
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -245,6 +246,34 @@ def test_a_decode_keeps_its_specks_only_when_cleanup_is_off(start, tmp_path, fie
     mask = Image.open(reply["mask"])
     assert (Speck.KEPT if mask.getpixel((12, 12)) else Speck.DROPPED) is speck
     assert mask.getpixel((128, 128)) == 255, "the object stays either way"
+
+
+class Edge(enum.Enum):
+    """What an unsure edge looks like in the mask the worker wrote."""
+
+    STRAIGHT = "straight"    # every row goes from in to out once
+    DOTTED = "dotted"        # some row goes in and out again: the checker's dots
+
+
+# BOX's object ends at x 192, in image px and in 256-space alike (the image
+# is 256 px). SAM is unsure of that edge over FRINGE, and the test looks at
+# FRINGE_BAND, the part of it clear of its sides.
+FRINGE = "180,80,204,180"
+FRINGE_BAND = (slice(90, 170), slice(182, 202))
+
+
+@pytest.mark.parametrize("fields, edge", [
+    # Left out: smoothing is on.
+    pytest.param({}, Edge.STRAIGHT, id="default"),
+    # The settings row off.
+    pytest.param({"smooth": False}, Edge.DOTTED, id="off"),
+])
+def test_a_decode_keeps_its_dotted_edge_only_when_smoothing_is_off(start, fields, edge):
+    reply = refine(start(BGBG_TEST_FRINGE=FRINGE), box=BOX, **fields)
+    mask = np.asarray(Image.open(reply["mask"])) >= 128
+    band = mask[FRINGE_BAND]
+    crossings = np.count_nonzero(band[:, 1:] != band[:, :-1], axis=1)
+    assert (Edge.STRAIGHT if (crossings == 1).all() else Edge.DOTTED) is edge
 
 
 def find(w, **req):

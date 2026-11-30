@@ -47,9 +47,10 @@ Requests (one JSON object per line on stdin):
   {"op":"models"}
   {"op":"seg_load","input":P,"model":"auto|large|base_plus|small|tiny|mobile",
    "maskdir":D,"id":N}
-  {"op":"seg_everything","points_per_side":int?,"cleanup":false?,"id":N}
+  {"op":"seg_everything","points_per_side":int?,"cleanup":false?,"smooth":false?,"id":N}
       # cleanup false: each mask keeps its specks and pinholes (seg.Cleanup);
-      #   seg_refine takes it too
+      #   smooth false: its edge keeps SAM's checker (seg.Smoothing);
+      #   seg_refine takes both too
   {"op":"seg_refine","points":[[x,y,label],...]?,"box":[x0,y0,x1,y1]?,
    "mask":P?,"draft":bool?,"id":N}
       # one decode from any mix: clicks (label 1 keeps, 0 removes), a box, and
@@ -2041,7 +2042,8 @@ def handle_seg_everything(req):
 
     t = time.time()
     total, masks = session.scan_masks(points_per_side=pps, cancel=_cancel,
-                                      progress=reporter("points"), clean=_cleanup_of(req))
+                                      progress=reporter("points"), clean=_cleanup_of(req),
+                                      smooth=_smoothing_of(req))
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return
@@ -2067,6 +2069,11 @@ def handle_seg_everything(req):
 def _cleanup_of(req):
     """A seg_refine's or seg_everything's "cleanup": on unless it says false."""
     return seg.Cleanup.OFF if req.get("cleanup") is False else seg.Cleanup.ON
+
+
+def _smoothing_of(req):
+    """A seg_refine's or seg_everything's "smooth": on unless it says false."""
+    return seg.Smoothing.OFF if req.get("smooth") is False else seg.Smoothing.ON
 
 
 def _clamped_box(box, size):
@@ -2095,7 +2102,7 @@ def handle_seg_refine(req):
     points = [(float(p[0]), float(p[1])) for p in pts]
     labels = [int(p[2]) for p in pts]
     box = _clamped_box(req.get("box"), _seg["size"])
-    clean = _cleanup_of(req)
+    clean, smooth = _cleanup_of(req), _smoothing_of(req)
     prior = None
     if req.get("mask"):
         prior = session.prior_from_mask(seg.load_union([req["mask"]]))
@@ -2109,10 +2116,11 @@ def handle_seg_refine(req):
             prior = last                # in place of the object's PNG, when both came
     purpose = Purpose(req.get("purpose", Purpose.SELECT.value))
     if purpose is Purpose.FIND and not req.get("draft"):
-        _answer_find(rid, points, labels, box, prior, ignored, clean)
+        _answer_find(rid, points, labels, box, prior, ignored, clean, smooth)
         return
     try:
-        decoded = session.decode(points, labels, box=box, prior=prior, clean=clean)
+        decoded = session.decode(points, labels, box=box, prior=prior, clean=clean,
+                                 smooth=smooth)
     except seg.NoPromptError as e:
         out({"type": "error", "message": e.user_message, "id": rid})
         return
@@ -2149,7 +2157,7 @@ class Purpose(enum.Enum):
     FIND = "find"
 
 
-def _answer_find(rid, points, labels, box, prior, ignored, clean):
+def _answer_find(rid, points, labels, box, prior, ignored, clean, smooth):
     """Answer a find with seg_found: each candidate's mask, largest first.
 
     The best is picked by the model's score before the sort, so a click
@@ -2160,7 +2168,7 @@ def _answer_find(rid, points, labels, box, prior, ignored, clean):
     session = _seg["session"]
     try:
         candidates = session.decode_candidates(points, labels, box=box, prior=prior,
-                                               clean=clean)
+                                               clean=clean, smooth=smooth)
     except seg.NoPromptError as e:
         out({"type": "error", "message": e.user_message, "id": rid})
         return

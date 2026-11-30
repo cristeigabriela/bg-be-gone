@@ -276,7 +276,8 @@ class SegmentHost(Protocol):
         """Turn the sidebar's Alpha matting switch on or off."""
 
     def seg_cleanup(self) -> Mapping[str, Any]:
-        """The fields every find, scan and decode carries for Clean up specks and holes."""
+        """The fields every find, scan and decode carries for Clean up specks and holes
+        and for Smooth edges."""
 
 
 class Image(Enum):
