@@ -463,13 +463,16 @@ class PageTarget(Target):
         return self.page.canvas
 
 
-def test_clicks_in_a_row_on_segment_each_ask_for_a_find(tmp_path):
+def test_clicks_in_a_row_on_segment_each_land_as_a_point_of_the_draft(tmp_path):
     target = PageTarget(tmp_path)
     spin(lambda: target.page.canvas.get_width() > 0)
     run_main_loop(0.3)
     server = automation.Server(target, 0)
+
+    def points():
+        draft = target.page.binding.find_draft
+        return len(draft.prompts) if draft is not None else 0
     try:
-        before = len(target.host.sent)
         for x in (8, 40, 24):
             (mapped,) = ask(server, {"op": "map", "points": [[x, 16]]})
             at = mapped["points"][0]["client"]
@@ -477,7 +480,8 @@ def test_clicks_in_a_row_on_segment_each_ask_for_a_find(tmp_path):
                 {"kind": "move", "at": at, "after_ms": 20},
                 {"kind": "down", "at": at, "after_ms": 60},
                 {"kind": "up", "at": at, "after_ms": 300}]})
-        spin(lambda: len(target.host.sent) >= before + 3, deadline=5)
+        # The first click opens a new object's draft; each one after adds a point to it.
+        spin(lambda: points() == 3, deadline=5)
     finally:
         server.close()
         target.window.destroy()

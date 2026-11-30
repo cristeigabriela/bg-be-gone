@@ -1363,6 +1363,7 @@ class Window(Adw.ApplicationWindow):
                 ("KP_Enter", self._accel_confirm),
                 ("<Control>z", self._accel_undo),
                 ("<Control><Shift>z", self._accel_redo),
+                ("<Control>y", self._accel_redo),
                 ("<Control><Shift>a", self._accel_keep_none),
                 ("<Control>q", lambda: self.close()),
                 ("<Control>w", lambda: self.close())):

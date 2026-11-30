@@ -115,8 +115,22 @@ class App:
         self.session.click({"widget": {"type": "AdwViewSwitcherButton",
                                        "text": page.value.capitalize()}})
 
-    def find_at(self, pixel: list[int]) -> None:
+    def draft_at(self, pixel: list[int]) -> None:
+        """A click on nothing: it opens a new object's draft, which finds nothing yet."""
         self.session.click({"image": pixel})
+
+    def keep(self) -> None:
+        """Enter: the draft's find goes out, as one Undo step."""
+        self.session.key("Return")
+
+    def find_at(self, pixel: list[int]) -> None:
+        """A click on nothing, then Keep: the find goes out."""
+        self.draft_at(pixel)
+        self.keep()
+
+    def draft(self) -> dict[str, Any] | None:
+        """The new object waiting for Keep: its prompts, box and outline; None for none."""
+        return self.segment().get("find_draft")
 
     def settle(self, timeout_ms: int = LOAD_TIMEOUT_MS) -> None:
         """Wait for idle; a GPU failure in the worker's log fails the test here."""

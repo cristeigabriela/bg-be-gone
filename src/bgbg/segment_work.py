@@ -1,4 +1,4 @@
-"""Edit shape's and a dragged box's worker requests, which the Segment page sends itself.
+"""Edit shape's worker requests, which the Segment page sends itself.
 
 Edit shape's brush strokes ask for their coverage here too (seg_snap, whose
 format segment_brush owns). The rest of the page's model work has an owner
@@ -50,11 +50,6 @@ class Work(Protocol):
         Sent once the worker can take it: right after a restart, the next one.
         One that can't be sent answers with SegmentBinding.snap_failed.
         """
-
-
-def draft_request(box: Sequence[float]) -> dict[str, Any]:
-    """A quick seg_refine while a box is dragged: the outline labelled Draft."""
-    return {"op": "seg_refine", "box": list(box), "draft": True}
 
 
 def edit_request(request: EditRequest, start: str | None, after: str | None) -> dict[str, Any]:
