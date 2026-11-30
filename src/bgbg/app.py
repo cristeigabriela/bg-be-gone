@@ -54,6 +54,7 @@ from engines.describe import (  # noqa: E402  (standard library only)
     device_vendor,
     engine_row_subtitle,
 )
+import automation  # noqa: E402
 import offmain  # noqa: E402
 import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
@@ -4708,8 +4709,14 @@ class App(Adw.Application):
             # A self-test never registers with, or hands off to, another instance.
             flags |= Gio.ApplicationFlags.NON_UNIQUE
         super().__init__(application_id=INSTANCE_ID, flags=flags)
+        automation.add_option(self)    # --automation-port: for tools/uidrive.py only
+        self._automation_port = None
         self._pending_open = None
         self.opened = None             # the last file handed in to open; the self-test reports it
+
+    def do_handle_local_options(self, options):
+        self._automation_port = automation.port_of(options)
+        return -1                      # go on starting as usual
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -4739,6 +4746,8 @@ class App(Adw.Application):
             self._pending_open = None
         win.present()
         plat.frontend_window(win)
+        if self._automation_port is not None:
+            automation.serve(win, self._automation_port)
         if SELFTEST:
             if not win.worker.ok:
                 _finish_selftest(win, {"ok": False, "error": win.worker.error})
