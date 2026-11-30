@@ -77,7 +77,7 @@ from segment_hints import (
     STRIP_TEXT,
     Teaching,
 )
-from segment_history import EditRequest
+from segment_history import EditRequest, Status
 from segment_jobs import NO_WORKER, draft_request
 from segment_matte import (
     Edges,
@@ -286,6 +286,12 @@ class Image(Enum):
     NONE = "none"
     OPEN = "open"
 
+    def progress(self, done: int, total: int) -> None:
+        """Show Find all's progress in the window footer's bar, which moves as the old page's."""
+
+    def progress_done(self) -> None:
+        """Fade the footer's progress bar out."""
+
 
 class Visibility(Enum):
     """Whether the Segment page is the one shown."""
@@ -307,6 +313,13 @@ class _Load(Enum):
 
     IDLE = "idle"
     LOADING = "loading"
+
+
+class _Footer(Enum):
+    """Whether the window footer's progress bar shows this page's Find all."""
+
+    IDLE = "idle"
+    PROGRESS = "progress"
 
 
 class _Input(Enum):
@@ -437,6 +450,7 @@ class SegmentPage:
         self._model_text = ""
         self._hover: Hover | None = None
         self._scan_progress = (0, 0)
+        self._footer = _Footer.IDLE
         self._teach_timer = 0
         self._collapsed: set[tuple[str, int]] = set()
         self._rebuild = _Rebuild.IDLE
@@ -1796,6 +1810,7 @@ class SegmentPage:
             return
         scanning = binding.scanning() is not None
         self.find_all_btn.add_css_class("suggested-action")
+        self._end_footer(binding)
         self.find_all_btn.set_sensitive(not scanning and editing is None)
         self.find_all_content.set_label(words.finding(*self._scan_progress) if scanning
                                         else "Find all objects")
@@ -1826,6 +1841,13 @@ class SegmentPage:
         self._sync_choice()
         self._sync_status()
         self.canvas.rehover()
+
+    def _end_footer(self, binding: SegmentBinding) -> None:
+        """Fade the footer's bar out once Find all stops running, however it ended."""
+        slot = binding.scanning()
+        if self._footer is _Footer.PROGRESS and (slot is None or slot.status is not Status.PENDING):
+            self.host.progress_done()
+            self._footer = _Footer.IDLE
 
     def _sync_bar(self) -> None:
         """The action bar: Edit shape's, Combine's, the find draft's, or the page's own."""
@@ -2200,6 +2222,8 @@ class SegmentPage:
             if reply.get("phase") == "points":
                 self._scan_progress = (int(reply.get("done", 0)), int(reply.get("total", 0)))
                 self.find_all_content.set_label(words.finding(*self._scan_progress))
+                self.host.progress(*self._scan_progress)
+                self._footer = _Footer.PROGRESS
             return
         if kind not in _ENDS:
             return
@@ -2553,6 +2577,8 @@ class SegmentPage:
                 edges, "Cancel"), "seg.edges")
             menu.append("Turn off matting", "seg.matting-off")
             self.edges_menu.set_menu_model(menu)
+        # As the old page did: Result shimmers while its edges are matted.
+        self.result.view.set_scanning(edges is Edges.FINISHING)
         self.result_toggle.set_label("Result • Preview edit" if binding is not None
                                      and binding.editing is not None else "Result")
 

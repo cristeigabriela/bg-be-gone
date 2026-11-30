@@ -14,7 +14,9 @@ What a client can ask (``{"op": NAME, ...}``; tools/uidrive.md has examples):
 - ``state``: the page, the busy flags, the worker, and Segment's rows,
   finds, mode and markers.
 - ``idle``: wait until no request or job is out and nothing has painted for
-  a while.
+  a while. Paints of a steady loop (Segment's marching ants, a breathing
+  glow) don't count, here or in ``state``'s ``quiet_ms``: the canvas keeps
+  them up for as long as a target is hovered or a draft is open.
 - ``screenshot``: the window rendered from its own snapshot by its own
   renderer, so it works where a desktop capture sees black (the GPU path).
 - ``activate``, ``action``, ``open``, ``goto``, ``close``: act without input
@@ -122,6 +124,10 @@ class Target(Protocol):
 
     def busy(self) -> list[str]:
         """Why the app isn't idle yet, in words; empty when it is."""
+        ...
+
+    def steady(self) -> bool:
+        """Whether the window's only motion is a steady loop, whose paints never stop."""
         ...
 
     def open(self, path: str) -> None: ...
@@ -1158,13 +1164,17 @@ class Server:
             return {"ok": False, "error": "the main loop didn't answer in time"}
 
     def _watch_paints(self) -> None:
-        """Remember when the window last painted: ``idle`` waits for a quiet spell."""
+        """Remember when the window last painted: ``idle`` and ``state``'s ``quiet_ms``
+        wait for a quiet spell. A steady loop's paints (Segment's marching ants) don't
+        count: they go on for as long as a target is hovered or a draft is open."""
         clock = self.target.window.get_frame_clock()
         if clock is None or (self._paint_handler and self._paint_handler[0] is clock):
             return
+        steady = getattr(self.target, "steady", None)
 
         def painted(_clock: Gdk.FrameClock) -> None:
-            self._last_paint_us = GLib.get_monotonic_time()
+            if steady is None or not steady():
+                self._last_paint_us = GLib.get_monotonic_time()
 
         self._paint_handler = (clock, clock.connect("after-paint", painted))
 
@@ -1462,6 +1472,13 @@ class WindowTarget:
                 if pending:
                     reasons.append(f"{len(pending)} find(s) pending")
         return reasons
+
+    def steady(self) -> bool:
+        page = self._segment()
+        canvas = getattr(page, "canvas", None)
+        movement = getattr(canvas, "movement", None)
+        # Segment's canvas is the only widget with loops that never end on their own.
+        return movement is not None and movement().value == "steady"
 
     def open(self, path: str) -> None:
         self._win._load_source(path)

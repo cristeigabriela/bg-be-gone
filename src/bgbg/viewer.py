@@ -6,7 +6,6 @@ transform is exportable via :meth:`export_pixbuf` so it can be baked into what
 gets processed or saved. Zoom and pan are view-only and never exported.
 """
 import enum
-import math
 import os
 import gi
 gi.require_version("Gtk", "4.0")
@@ -19,6 +18,7 @@ from gi.repository import Gtk, Gdk, Gsk, Graphene, GdkPixbuf, Gio, GLib  # noqa:
 import formats  # noqa: E402
 import offmain  # noqa: E402
 from gesture import Press  # noqa: E402
+import segment_motion as motion  # noqa: E402
 
 class Transform(enum.Enum):
     """What a new image does to the view's rotate/flip and zoom."""
@@ -63,113 +63,18 @@ _HANDLES = {
 }
 _HANDLE_PX = 9.0        # a handle's side on screen
 _HANDLE_GRAB_PX = 10.0  # how near a press must be to take a handle
-_ANT_SPEED = 24.0       # marching-ants dash travel, screen px/s
 
 
 MIN_ZOOM = 0.05
 MAX_ZOOM = 40.0
 _CELL = 16
-_REVEAL_MS = 300.0
-_POP_MS = 300.0
 _DWELL_MS = 1600.0      # default: hover this long to drill general -> specific
-# press-and-hold "swizzle": a wave spawns every _SPAWN ms while held, each wave
-# lives _WAVE ms; on release the object springs back and the glow decays.
-_PRESS_WAVE_MS = 720.0
-_PRESS_SPAWN_MS = 450.0
-_PRESS_DECAY_MS = 460.0
-_PRESS_SPRING_MS = 360.0
-_MORPH_MS = 240.0       # outline tween when the focused object changes
-_MORPH_N = 64           # resampled outline vertices (correspondence for the lerp)
-
-
-def _polygon_area_abs(poly):
-    """Absolute shoelace area of a closed polygon (list of (x, y))."""
-    n = len(poly)
-    if n < 3:
-        return 0.0
-    s = 0.0
-    for i in range(n):
-        x0, y0 = poly[i]
-        x1, y1 = poly[(i + 1) % n]
-        s += x0 * y1 - x1 * y0
-    return abs(s) * 0.5
-
-
-def _resample_closed(poly, n):
-    """Resample a closed polygon to `n` points spaced uniformly by arc length."""
-    m = len(poly)
-    if m == 0:
-        return [(0.0, 0.0)] * n
-    pts = [(float(x), float(y)) for x, y in poly]
-    if m < 2:
-        return [pts[0]] * n
-    seglen = []
-    total = 0.0
-    for i in range(m):
-        x0, y0 = pts[i]
-        x1, y1 = pts[(i + 1) % m]
-        d = math.hypot(x1 - x0, y1 - y0)
-        seglen.append(d)
-        total += d
-    if total <= 0.0:
-        return [pts[0]] * n
-    out = []
-    step = total / n
-    i = 0
-    acc = 0.0
-    for k in range(n):
-        target = k * step
-        while i < m and acc + seglen[i] < target:
-            acc += seglen[i]
-            i += 1
-        if i >= m:
-            out.append(pts[0])
-            continue
-        x0, y0 = pts[i]
-        x1, y1 = pts[(i + 1) % m]
-        f = (target - acc) / seglen[i] if seglen[i] > 0 else 0.0
-        out.append((x0 + (x1 - x0) * f, y0 + (y1 - y0) * f))
-    return out
-
-
-def _align_ring(ring):
-    """Rotate the ring so index 0 is the topmost-then-leftmost point — a stable
-    starting correspondence so two rings tween without gratuitous twisting."""
-    if not ring:
-        return ring
-    best = min(range(len(ring)), key=lambda i: (ring[i][1], ring[i][0]))
-    return ring[best:] + ring[:best]
 
 
 def _rgba(r, g, b):
     c = Gdk.RGBA()
     c.red, c.green, c.blue, c.alpha = r, g, b, 1.0
     return c
-
-
-def _ease_out(p):
-    return 1.0 - (1.0 - p) ** 3
-
-
-def _ease_out_back(p):
-    """Ease-out with a slight overshoot past 1.0 near the end (iOS spring feel)."""
-    c = 1.70158
-    p -= 1.0
-    return 1.0 + (c + 1.0) * p ** 3 + c * p ** 2
-
-
-def _animations_on():
-    """Whether the user lets GTK animate (Settings › Accessibility, or GTK's own)."""
-    settings = Gtk.Settings.get_default()
-    return settings is None or settings.props.gtk_enable_animations
-
-
-def _ring_of(contour):
-    """An outline's largest polygon as the morph's ring, or None without one."""
-    if not contour:
-        return None
-    largest = max(contour, key=_polygon_area_abs)
-    return _align_ring(_resample_closed(largest, _MORPH_N))
 
 
 def _append_union(snapshot, textures, rect):
@@ -352,11 +257,11 @@ class ImageView(Gtk.Widget):
         self._reveal_t0 = None           # µs
         self._pop = {}                   # id -> select "pop" start time (µs)
 
-        motion = Gtk.EventControllerMotion()
-        motion.connect("motion", self._on_motion)
-        motion.connect("enter", self._on_enter)
-        motion.connect("leave", self._on_leave)
-        self.add_controller(motion)
+        pointer = Gtk.EventControllerMotion()
+        pointer.connect("motion", self._on_motion)
+        pointer.connect("enter", self._on_enter)
+        pointer.connect("leave", self._on_leave)
+        self.add_controller(pointer)
 
         scroll = Gtk.EventControllerScroll(
             flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
@@ -611,8 +516,8 @@ class ImageView(Gtk.Widget):
                 # canonical outline ring (largest polygon) for the focus morph; the
                 # remaining polygons (holes / extra parts) crossfade during a switch.
                 if contours:
-                    layers["morph"][oid] = _ring_of(contours)
-                    largest = max(contours, key=_polygon_area_abs)
+                    layers["morph"][oid] = motion.ring_of(contours)
+                    largest = max(contours, key=motion.polygon_area_abs)
                     rest = [poly for poly in contours if poly is not largest]
                     layers["sec_paths"][oid] = (
                         self._path_from_contours(rest) if rest else None)
@@ -688,7 +593,7 @@ class ImageView(Gtk.Widget):
                 self._begin_reveal()
             self._seg_point_tex = tex
             self._point_path = self._path_from_contours(contour)
-            ring = _ring_of(contour)
+            ring = motion.ring_of(contour)
             self._sweep_outline(self._point_ring, ring)
             self._point_ring = ring
             self._start_anim()
@@ -708,7 +613,7 @@ class ImageView(Gtk.Widget):
     def _sweep_outline(self, old, new):
         """The found outline's swoosh: from `old` to `new` ring, or out of
         `new`'s centre when there was none. Still when animations are off."""
-        if new is None or not _animations_on():
+        if new is None or not motion.animations_on():
             self._morph_t0 = None
             return
         self._morph_from, self._morph_to = old, new
@@ -748,7 +653,7 @@ class ImageView(Gtk.Widget):
     def _box_marching(self):
         return (self._box is not None and (self._box_decode is BoxDecode.RUNNING
                                       or self._box_handle is not None)
-                and _animations_on())
+                and motion.animations_on())
 
     # ---- refining one found object ----
     def set_refine(self, oid, label="", anchor=(0.0, 0.0)):
@@ -885,19 +790,7 @@ class ImageView(Gtk.Widget):
         return fc.get_frame_time() if fc is not None else 0
 
     def _path_from_contours(self, contours):
-        if not contours:
-            return None
-        pb = Gsk.PathBuilder()
-        added = False
-        for poly in contours:
-            if len(poly) < 2:
-                continue
-            pb.move_to(poly[0][0], poly[0][1])
-            for x, y in poly[1:]:
-                pb.line_to(x, y)
-            pb.close()
-            added = True
-        return pb.to_path() if added else None
+        return motion.path_from_contours(contours)
 
     def _begin_reveal(self):
         self._reveal = 0.0
@@ -919,22 +812,20 @@ class ImageView(Gtk.Widget):
             self._t0 = t
             self._tick_last = t
         el = (t - self._t0) / 1_000_000.0
-        self._pulse = 0.5 * (1.0 + math.sin(el * 2.0 * math.pi * 1.1))
-        self._ant = el * _ANT_SPEED                # dash travel, px/s
+        self._pulse = motion.pulse(el)
+        self._ant = el * motion.ANT_SPEED_PX       # dash travel, px/s
         if self._box_marching():
             # Its own phase, so the box's ants pick up where they stopped.
-            self._box_ant += (t - self._tick_last) / 1_000_000.0 * _ANT_SPEED
+            self._box_ant += (t - self._tick_last) / 1_000_000.0 * motion.ANT_SPEED_PX
         self._tick_last = t
         if self._scanning:
-            self._scan_phase = (el / 1.2) % 1.0    # sweep loop, ~1.2 s
+            self._scan_phase = motion.scan_phase(el)
         if self._reveal_t0 is not None:
-            p = (t - self._reveal_t0) / 1000.0 / _REVEAL_MS
-            if p >= 1.0:
-                self._reveal, self._reveal_t0 = 1.0, None
-            else:
-                self._reveal = 1.0 - (1.0 - p) ** 3   # ease-out cubic
+            self._reveal = motion.reveal_level((t - self._reveal_t0) / 1000.0)
+            if self._reveal >= 1.0:
+                self._reveal_t0 = None
         for oid in [k for k, t0 in self._pop.items()
-                    if (t - t0) / 1000.0 > _POP_MS]:
+                    if (t - t0) / 1000.0 > motion.POP_MS]:
             del self._pop[oid]
         # hover-dwell: after dwelling on a general object, drill to the specific
         if (self._hover_gen and not self._hover_drilled
@@ -948,14 +839,14 @@ class ImageView(Gtk.Widget):
                 self.on_seg_hover(self._hover_depth, True, self._px, self._py)
         # retire the press animation once it has fully decayed after release
         if (self._press_obj and self._release_t0 is not None
-                and (t - self._release_t0) / 1000.0 > _PRESS_WAVE_MS):
+                and (t - self._release_t0) / 1000.0 > motion.PRESS_WAVE_MS):
             self._press_obj = 0
             self._press_pt = None
             self._release_t0 = None
             self.queue_draw()
         # retire a finished outline morph
         if (self._morph_t0 is not None
-                and (t - self._morph_t0) / 1000.0 >= _MORPH_MS):
+                and (t - self._morph_t0) / 1000.0 >= motion.MORPH_MS):
             self._morph_t0 = None
             self.queue_draw()
         animating = (self._seg_hover_id or self._seg_selected or self._press_obj
@@ -974,10 +865,7 @@ class ImageView(Gtk.Widget):
         t0 = self._pop.get(oid)
         if t0 is None:
             return 1.0
-        p = (self._now() - t0) / 1000.0 / _POP_MS
-        if p <= 0.0 or p >= 1.0:
-            return 1.0
-        return 1.0 + 0.09 * math.sin(p * math.pi) * (1.0 - p)
+        return motion.pop_scale((self._now() - t0) / 1000.0)
 
     def widget_to_image(self, px, py):
         """Invert do_snapshot's transform: widget px -> image px (or None)."""
@@ -1439,11 +1327,11 @@ class ImageView(Gtk.Widget):
         else:
             snapshot.append_scaled_texture(tex, Gsk.ScalingFilter.TRILINEAR, rect)
             if self._scanning:
-                self._snapshot_shimmer(snapshot, rect, iw, ih)
+                motion.append_shimmer(snapshot, rect, self._scan_phase)
             if self._seg_mode:
                 if self._reveal < 1.0:      # fade + gentle scale-in of overlays
                     snapshot.push_opacity(max(0.0, self._reveal))
-                    s = 0.97 + 0.03 * self._reveal
+                    s = motion.reveal_scale(self._reveal)
                     snapshot.translate(Graphene.Point().init(iw / 2, ih / 2))
                     snapshot.scale(s, s)
                     snapshot.translate(Graphene.Point().init(-iw / 2, -ih / 2))
@@ -1457,57 +1345,19 @@ class ImageView(Gtk.Widget):
         if self.on_paint:
             self.on_paint(int(round(scale * 100)))
 
-    def _snapshot_shimmer(self, snapshot, rect, iw, ih):
-        """A soft diagonal highlight band sweeping over the image on a loop — the
-        "scanning" cue. A moving bright stop in an otherwise-transparent linear
-        gradient (top-left -> bottom-right), clipped to the image bounds."""
-        # p sweeps from before the top-left to past the bottom-right so the band
-        # enters and leaves rather than wrapping abruptly.
-        p = -0.20 + 1.40 * self._scan_phase
-        band = 0.13
-
-        def stop(off, a):
-            s = Gsk.ColorStop()
-            c = Gdk.RGBA()
-            c.red = c.green = c.blue = 1.0
-            c.alpha = a
-            s.offset = min(1.0, max(0.0, off))
-            s.color = c
-            return s
-
-        stops = [stop(0.0, 0.0), stop(p - band, 0.0), stop(p, 0.18),
-                 stop(p + band, 0.0), stop(1.0, 0.0)]
-        snapshot.push_opacity(0.9)
-        snapshot.append_linear_gradient(
-            rect, Graphene.Point().init(0, 0),
-            Graphene.Point().init(iw, ih), stops)
-        snapshot.pop()
-
     def _tint(self, snapshot, tex, col, alpha, rect):
         """Draw `col` at `alpha` wherever `tex`'s luminance is set."""
-        snapshot.push_mask(Gsk.MaskMode.LUMINANCE)
-        snapshot.append_texture(tex, rect)              # mask (first)
-        snapshot.pop()
-        snapshot.push_opacity(alpha)
-        snapshot.append_color(col, rect)                # content
-        snapshot.pop()
-        snapshot.pop()
+        motion.append_tint(snapshot, motion.MaskLayer(tex, rect, Gsk.MaskMode.LUMINANCE),
+                           col, alpha)
 
     def _glow(self, snapshot, tex, col, alpha, radius, rect):
         """Soft blurred halo of `col` around the masked shape."""
-        snapshot.push_blur(radius)
-        self._tint(snapshot, tex, col, alpha, rect)
-        snapshot.pop()
+        motion.append_glow(snapshot, motion.MaskLayer(tex, rect, Gsk.MaskMode.LUMINANCE),
+                           col, alpha, radius)
 
     def _ants(self, snapshot, path, col, scale):
-        """Animated marching-ants stroke along `path` (image-px coords). Dash and
-        width are divided by `scale` so they stay screen-constant under zoom."""
-        if path is None:
-            return
-        st = Gsk.Stroke.new(max(0.6, 1.6 / scale))
-        st.set_dash([6.0 / scale, 4.5 / scale])
-        st.set_dash_offset(-self._ant / scale)
-        snapshot.append_stroke(path, st, col)
+        """Animated marching-ants stroke along `path` (image-px coords)."""
+        motion.append_ants(snapshot, path, col, scale, self._ant)
 
     # ---------- outline morph (focus change) ----------
     def _focus(self, oid):
@@ -1536,37 +1386,13 @@ class ImageView(Gtk.Widget):
         self._morph_t0 = self._now()
         self._start_anim()
 
-    @staticmethod
-    def _blend(a, b, e):
-        c = Gdk.RGBA()
-        c.red = a.red + (b.red - a.red) * e
-        c.green = a.green + (b.green - a.green) * e
-        c.blue = a.blue + (b.blue - a.blue) * e
-        c.alpha = a.alpha + (b.alpha - a.alpha) * e
-        return c
-
-    @staticmethod
-    def _alpha(col, a):
-        c = Gdk.RGBA()
-        c.red, c.green, c.blue = col.red, col.green, col.blue
-        c.alpha = col.alpha * max(0.0, min(1.0, a))
-        return c
-
-    def _ring_path(self, ring):
-        pb = Gsk.PathBuilder()
-        pb.move_to(ring[0][0], ring[0][1])
-        for x, y in ring[1:]:
-            pb.line_to(x, y)
-        pb.close()
-        return pb.to_path()
-
     def _snapshot_focus_outline(self, snapshot, hover, sel, scale):
         """The hovered object's marching-ants outline. While the focus is
         changing, tween the largest ring old->new and crossfade the rest."""
         now = self._now()
         if (self._morph_t0 is not None
-                and (now - self._morph_t0) / 1000.0 < _MORPH_MS):
-            e = _ease_out((now - self._morph_t0) / 1000.0 / _MORPH_MS)
+                and (now - self._morph_t0) / 1000.0 < motion.MORPH_MS):
+            e = motion.ease_out((now - self._morph_t0) / 1000.0 / motion.MORPH_MS)
             self._draw_morph(snapshot, e, scale)
             return
         if hover and hover in self._seg_masks and hover not in sel:
@@ -1575,27 +1401,20 @@ class ImageView(Gtk.Widget):
 
     def _draw_morph(self, snapshot, e, scale):
         a, b = self._morph_from, self._morph_to
-        if a is not None and b is not None:              # switch: lerp ring
-            ring = [(pa[0] + (pb[0] - pa[0]) * e, pa[1] + (pb[1] - pa[1]) * e)
-                    for pa, pb in zip(a, b)]
-            col, env = self._blend(self._morph_cf, self._morph_ct, e), 1.0
-        elif b is not None:                              # enter: bloom from centroid
-            cx, cy = self._morph_cen_to or b[0]
-            ring = [(cx + (pb[0] - cx) * e, cy + (pb[1] - cy) * e) for pb in b]
-            col, env = self._morph_ct, e
-        elif a is not None:                              # leave: collapse to centroid
-            cx, cy = self._morph_cen_from or a[0]
-            ring = [(pa[0] + (cx - pa[0]) * e, pa[1] + (cy - pa[1]) * e) for pa in a]
-            col, env = self._morph_cf, 1.0 - e
-        else:
+        morph = motion.Morph(a, b, self._morph_cf, self._morph_ct,
+                             self._morph_cen_from or (a[0] if a else None),
+                             self._morph_cen_to or (b[0] if b else None))
+        step = morph.at(e)
+        if step is None:
             return
-        self._ants(snapshot, self._ring_path(ring), self._alpha(col, env), scale)
+        ring, col = step
+        self._ants(snapshot, motion.ring_path(ring), col, scale)
         if self._morph_sec_from is not None:
             self._ants(snapshot, self._morph_sec_from,
-                       self._alpha(self._morph_cf, 1.0 - e), scale)
+                       motion.with_alpha(self._morph_cf, 1.0 - e), scale)
         if self._morph_sec_to is not None:
             self._ants(snapshot, self._morph_sec_to,
-                       self._alpha(self._morph_ct, e), scale)
+                       motion.with_alpha(self._morph_ct, e), scale)
 
     def _snapshot_seg(self, snapshot, rect, scale):
         """Faintly tint clickable objects; glow + march ants on the hovered and
@@ -1700,9 +1519,9 @@ class ImageView(Gtk.Widget):
         self._glow(snapshot, current, col, 0.20 + 0.18 * self._pulse, 20.0, rect)
         self._tint(snapshot, current, col, 0.30, rect)
         if (self._morph_t0 is not None
-                and (self._now() - self._morph_t0) / 1000.0 < _MORPH_MS):
-            self._draw_morph(snapshot, _ease_out((self._now() - self._morph_t0) / 1000.0
-                                                 / _MORPH_MS), scale)
+                and (self._now() - self._morph_t0) / 1000.0 < motion.MORPH_MS):
+            self._draw_morph(snapshot, motion.ease_out(
+                (self._now() - self._morph_t0) / 1000.0 / motion.MORPH_MS), scale)
         else:
             self._ants(snapshot, self._point_path, col, scale)
 
@@ -1763,20 +1582,19 @@ class ImageView(Gtk.Widget):
     def _snapshot_press(self, snapshot, rect, scale):
         """The press "swizzle": a slight press-scale, an intensified glow that
         decays after release, and expanding waves clipped to the object. Waves
-        spawn every _PRESS_SPAWN_MS while held; each lives _PRESS_WAVE_MS — so a
+        spawn every PRESS_SPAWN_MS while held; each lives PRESS_WAVE_MS — so a
         quick tap still plays one full wave that outlives the click."""
         oid = self._press_obj
         tex = self._seg_masks[oid]
         col = self._seg_colors.get(oid, self._seg_point_color)
         now = self._now()
         held = self._release_t0 is None
-        rel_ms = 0.0 if held else (now - self._release_t0) / 1000.0
-        fade = 1.0 if held else max(0.0, 1.0 - rel_ms / _PRESS_DECAY_MS)
-        # press-scale: 0.97 while held, springs back to 1.0 (with overshoot).
-        if held:
-            sc = 0.97
-        else:
-            sc = 0.97 + 0.03 * _ease_out_back(min(1.0, rel_ms / _PRESS_SPRING_MS))
+        age_ms = (now - self._press_t0) / 1000.0
+        frame = motion.ripple(age_ms, None if held else
+                              (self._release_t0 - self._press_t0) / 1000.0)
+        fade = frame.fade
+        # press-scale: dipped while held, springs back to 1.0 (with overshoot).
+        sc = frame.scale
         iw, ih = self.pixbuf.get_width(), self.pixbuf.get_height()
         cx, cy = self._seg_centroids.get(oid) or (iw / 2, ih / 2)
         snapshot.save()
@@ -1795,28 +1613,11 @@ class ImageView(Gtk.Widget):
             ant_col.alpha = col.alpha * fade
         self._ants(snapshot, self._seg_paths.get(oid), ant_col, scale)
         # expanding waves from the press point, clipped to the object
-        px, py = self._press_pt
-        maxr = self._seg_radius.get(oid, 160.0)
-        age_total = (now - self._press_t0) / 1000.0
-        last_spawn = age_total if held else (self._release_t0 - self._press_t0) / 1000.0
-        n = int(last_spawn / _PRESS_SPAWN_MS) + 1
-        first = max(0, int((age_total - _PRESS_WAVE_MS) / _PRESS_SPAWN_MS))
         snapshot.push_mask(Gsk.MaskMode.LUMINANCE)
         snapshot.append_texture(tex, rect)              # clip content to object
         snapshot.pop()
-        for i in range(first, n):
-            age = age_total - i * _PRESS_SPAWN_MS
-            if age < 0.0 or age >= _PRESS_WAVE_MS:
-                continue
-            ph = age / _PRESS_WAVE_MS
-            r = 8.0 + _ease_out(ph) * maxr
-            a = (1.0 - ph) * 0.5 * (1.0 if held else fade)
-            ring = Gsk.PathBuilder()
-            ring.add_circle(Graphene.Point().init(px, py), r)
-            st = Gsk.Stroke.new(max(1.0, 3.0 / scale))
-            rc = Gdk.RGBA()
-            rc.red, rc.green, rc.blue, rc.alpha = 1.0, 1.0, 1.0, a
-            snapshot.append_stroke(ring.to_path(), st, rc)
+        motion.append_waves(snapshot, frame.waves, self._press_pt,
+                            self._seg_radius.get(oid, 160.0), scale)
         snapshot.pop()
         snapshot.restore()
 

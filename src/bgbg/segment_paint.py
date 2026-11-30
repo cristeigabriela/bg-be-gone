@@ -105,6 +105,154 @@ def expand(mask: HitMask) -> bytes:
     return bytes(out)
 
 
+# Each byte's 8 bits ORed in pairs, as the 4 bits they become; and a nibble moved up 4.
+_PAIRS = bytes(sum(((value >> (2 * bit)) & 3 != 0) << bit for bit in range(4))
+               for value in range(256))
+_HIGH_NIBBLE = bytes((value << 4) & 0xFF for value in range(256))
+
+
+def _halve(bits: int) -> int:
+    """A row with each pair of pixels ORed into one: pixel x is 2x or 2x + 1 of ``bits``."""
+    if not bits:
+        return 0
+    data = bits.to_bytes((bits.bit_length() + 15) // 16 * 2, "little").translate(_PAIRS)
+    # Byte j now holds 4 output pixels, 4j..4j+3: even bytes go low, odd bytes high.
+    return (int.from_bytes(data[0::2], "little")
+            | int.from_bytes(data[1::2].translate(_HIGH_NIBBLE), "little"))
+
+
+def pooled(mask: HitMask, level: int) -> HitMask:
+    """``mask`` at 1 / 2**level of its size: a pixel is set where any it covers is.
+
+    Pixel (x, y) stands for source pixels x * 2**level up to the next one. Drawn
+    at a zoom where a source pixel is smaller than a screen pixel, the outline
+    stays within a screen pixel of the true one.
+    """
+    if level <= 0 or not mask.area:
+        return mask
+    step = 1 << level
+    stride, data = mask.stride, mask.bits
+    # Rows are ORed in the mask's own coordinates, shifted only onto the coarse grid.
+    offset, base = mask.x & (step - 1), mask.x >> level
+    lines = []
+    for top in range(mask.y >> level, ((mask.y + mask.height - 1) >> level) + 1):
+        first = max(mask.y, top * step) - mask.y
+        last = min(mask.y + mask.height, (top + 1) * step) - mask.y
+        bits = 0
+        for row in range(first, last):
+            bits |= int.from_bytes(data[row * stride:(row + 1) * stride], "little")
+        bits <<= offset
+        for _ in range(level):
+            bits = _halve(bits)
+        lines.append((top, bits << base))
+    return _packed(lines)
+
+
+def _spread(bits: int, reach: int) -> int:
+    """A row with every set pixel grown ``reach`` pixels both ways."""
+    for _ in range(reach):
+        bits |= (bits << 1) | (bits >> 1)
+    return bits
+
+
+def ring(mask: HitMask, reach: int) -> HitMask:
+    """The pixels within ``reach`` of ``mask`` (a square around each) but not in it: its outline.
+
+    One texture an outline instead of the mask drawn nine times: Cairo pays
+    for every texture pixel it reads, on every draw.
+    """
+    if not mask.area or reach <= 0:
+        return EMPTY
+    top, bottom = mask.y - reach, mask.y + mask.height + reach
+    grown = {y: _spread(_line(mask, y), reach) for y in range(mask.y, mask.y + mask.height)}
+    lines = []
+    for y in range(max(0, top), bottom):
+        bits = 0
+        for near in range(y - reach, y + reach + 1):
+            bits |= grown.get(near, 0)
+        lines.append((y, bits & ~_line(mask, y)))
+    return _packed(lines)
+
+
+def contours(mask: HitMask) -> list[list[tuple[int, int]]]:
+    """Every closed outline of ``mask``'s pixels: outer edges and holes, along pixel edges.
+
+    Points are pixel corners in the mask's own coordinates. Each outline runs
+    with the mask on its right (clockwise on screen, where y grows down), and
+    keeps only its corners.
+    """
+    if not mask.area:
+        return []
+    # Each directed edge, start corner -> end corners: the mask is on its right.
+    edges: dict[tuple[int, int], list[tuple[int, int]]] = {}
+
+    def add(start: tuple[int, int], end: tuple[int, int]) -> None:
+        edges.setdefault(start, []).append(end)
+
+    def runs(bits: int):
+        """(first, last) pixel of each run of set bits."""
+        starts = bits & ~(bits << 1)
+        ends = bits & ~(bits >> 1)
+        while starts:
+            low = starts & -starts
+            high = ends & -ends
+            yield low.bit_length() - 1, high.bit_length() - 1
+            starts ^= low
+            ends ^= high
+
+    def ones(bits: int):
+        while bits:
+            low = bits & -bits
+            yield low.bit_length() - 1
+            bits ^= low
+
+    above = 0
+    for y in range(mask.y, mask.y + mask.height + 1):
+        row = _line(mask, y)
+        # A row's top edge runs east; the row above's exposed bottom edge runs west.
+        for first, last in runs(row & ~above):
+            add((first, y), (last + 1, y))
+        for first, last in runs(above & ~row):
+            add((last + 1, y), (first, y))
+        # A left edge runs north, a right edge south.
+        for x in ones(row & ~(row << 1)):
+            add((x, y + 1), (x, y))
+        for x in ones(row & ~(row >> 1)):
+            add((x + 1, y), (x + 1, y + 1))
+        above = row
+
+    outlines = []
+    while edges:
+        start = next(iter(edges))
+        points = [start]
+        at = start
+        while True:
+            ends = edges[at]
+            end = ends.pop()
+            if not ends:
+                del edges[at]
+            if end == start:
+                break
+            points.append(end)
+            at = end
+        outlines.append(_corners(points))
+    return outlines
+
+
+def _corners(points: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """A closed outline with the points along its straight runs dropped."""
+    count = len(points)
+    out = []
+    for i, (x, y) in enumerate(points):
+        px, py = points[i - 1]
+        nx, ny = points[(i + 1) % count]
+        # Collinear: both neighbours share this point's x, or both its y.
+        if (px == x == nx) or (py == y == ny):
+            continue
+        out.append((x, y))
+    return out or points
+
+
 def centre(mask: HitMask) -> tuple[float, float]:
     """The middle of a mask's box, in source pixels: where a glyph goes."""
     return mask.x + mask.width / 2, mask.y + mask.height / 2

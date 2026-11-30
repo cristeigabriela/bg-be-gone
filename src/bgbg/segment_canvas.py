@@ -5,59 +5,98 @@ input handlers. A press, a drag and a release go to the binding as they
 happen; the canvas never decides what a click does.
 
 What it draws, never by colour alone:
-  kept             a still, solid outline; everything else dims once something is kept
-  the click target marching ants for about a second, then a still two-tone dash
+  kept             a still, solid blue outline and a soft fill; the rest dims
+  the click target marching ants, a breathing glow; the ants sweep to the next target
   a settled cut    short dots and a "−" glyph
   a cut's effect   a diagonal hatch over exactly the pixels that leave Result
   peek             hairlines around the other objects under the pointer
   suggestions      faint neutral hairlines
-  a find draft     its points; its box, blue dashes with handles; its outline, "Draft"
+  Find all         a soft diagonal shimmer sweeping Source while it runs
+  a find draft     its points; its box, blue marching dashes with handles; its outline,
+                   marching as the old Click to select's did, "Draft"
 
-Outlines are drawn from each mask's own pixels, offset by a screen-pixel
-width, so they stay exact at every zoom and need no traced contour.
+Its motion is the old page's, from segment_motion: the same look and timing.
+
+Frames stay cheap however big the photo:
+  - The still layers (Cairo's scaled photo, the dim and every still outline)
+    are rendered once into textures at the current zoom. They're made again
+    when the scene or the zoom changes; a pan within their margin reuses them.
+  - Each frame adds only what moves.
+  - Masks are drawn from copies pooled down to about a screen pixel. A
+    4000 x 6000 mask costs what it covers on screen, and outlines stay within
+    a screen pixel of the true edge at every zoom.
 """
 from __future__ import annotations
 
+import logging
 import math
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
-from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Graphene, Gsk, Gtk
 
+import segment_motion as motion
 import segment_paint as paint
 from segment_binding import Hover, Mark, Marker, Outline, Peek, SegmentBinding, Tool
 from segment_controller import Keys
-from segment_document import WHOLE_PHOTO, Eye, PointSign, Shape
-from segment_words import COMPACT_REST_MS, DraftPlace, brush_badge
+from segment_document import WHOLE_PHOTO, PointSign, Shape
 from segment_geometry import HitMask
+from segment_history import Status
+from segment_words import COMPACT_REST_MS, DraftPlace, brush_badge
 from viewer import ImageView
+
+_log = logging.getLogger("bgbg")
 
 # A box find not answered yet keeps its box on screen, saying why it waits.
 _BOX_LABELS = {Mark.PENDING: "Finding…", Mark.PAUSED: "Paused"}
-
-ANTS_MS = 1000.0
-"""Marching ants move this long on a new target, then hold still."""
-
-ANT_SPEED_PX = 30.0
-"""How fast the ants march, in screen pixels a second."""
 
 DOUBLE_CLICK_FALLBACK_MS = 400
 DOUBLE_CLICK_FALLBACK_PX = 5
 
 TEXTURE_BUDGET = 512 * 1024 * 1024
 """Bytes of mask textures kept; the least recently drawn go first."""
+OUTLINES_KEPT = 64
+"""Traced outlines kept, for the targets and their morphs."""
+LAYER_MARGIN = 0.5
+"""A cached layer covers this much of the view's size again on each side, so a pan reuses it."""
+SLOW_LAYER_MS = 16.0
+"""A cached layer slower than a frame to make is stretched while a zoom is under way."""
+ZOOM_REST_MS = 150
+AMBIENT_FRAME_US = 30_000
+"""On Cairo, the ants, the glow's breath and the shimmer redraw at most this often (about 33
+a second): Cairo draws in software, for as long as the pointer rests on a target."""
+"""How long after the last zoom step the stretched layers are made again, sharp."""
+
+
+class _Mode(Enum):
+    """What the page is doing: picking objects, or editing one's shape."""
+
+    PICK = "pick"
+    EDIT = "edit"
+
+
+class _Caching(Enum):
+    """Whether the still layers are cached: off for good once the renderer fails to make one."""
+
+    ON = "on"
+    BROKEN = "broken"
+
+
+class _Renderer(Enum):
+    GPU = "gpu"
+    CAIRO = "cairo"
+
 
 class Line(Enum):
-    """How an outline is drawn: each state has its own shape, never only a colour."""
+    """How a still outline is drawn: each state has its own shape, never only a colour."""
 
-    # Kept: still and solid, with a dark edge so it reads on any photo.
+    # Kept: still and solid, in the target's blue.
     KEPT = "kept"
     # Peek and suggestions: a thin line in the colour given.
     HAIRLINE = "hairline"
-    # The click target: two-tone dashes that march for a second, then hold.
-    ANTS = "ants"
     # A settled cut: short dots.
     DOTS = "dots"
 
@@ -67,8 +106,19 @@ class Handles(Enum):
     HIDDEN = "hidden"
 
 
+class Movement(Enum):
+    """What the canvas's motion is now, for whoever waits for it to settle."""
+
+    # Nothing moves: the tick has stopped.
+    STILL = "still"
+    # Only loops that never end on their own: the ants, the glow's breath, the shimmer.
+    STEADY = "steady"
+    # Something that plays out: an outline's sweep, a pop, a reveal, a ripple, a box.
+    CHANGING = "changing"
+
+
 class BoxDecode(Enum):
-    """Whether a box's decode is out: its dashes march while it is."""
+    """Whether a box's object is being found: its dashes march meanwhile."""
 
     IDLE = "idle"
     RUNNING = "running"
@@ -79,8 +129,14 @@ class _Button(Enum):
     DOWN = "down"
 
 
-ANT_PERIOD_PX = 14.0
-"""One dash and its gap, along the diagonal, in screen pixels."""
+class _Slot(Enum):
+    """The layers rendered once and reused while nothing in them changes."""
+
+    PHOTO = "photo"          # Cairo only: the GPU scales the photo itself for free
+    OVERLAY = "overlay"      # the dim, and every still outline
+    GLOW = "glow"            # the target's halo, at full strength; its pulse is an opacity
+
+
 DOT_PERIOD_PX = 5.0
 HATCH_PERIOD_PX = 7.0
 POINT_RADIUS_PX = 7.0
@@ -89,19 +145,30 @@ POINT_SELECTED_RADIUS_PX = 9.0
 HANDLE_PX = 9.0
 """A box handle's side, as the old Click to select drew it."""
 PILL_PAD_PX = 5.0
-# The old Click to select box: its line, its under-stroke, its dashes and their march.
-BOX_LINE_PX = 1.8
-BOX_UNDER_PX = 3.4
-BOX_DASH_PX = [7.0, 5.0]
-BOX_ANT_SPEED_PX = 24.0
-"""How fast the box's dashes march, in screen pixels a second."""
 DRAFT_LABEL_RISE_PX = 14.0
 """A draft with no box has its label this far above its first point's marker."""
-DIAGONAL = math.sqrt(0.5)
-"""Each of the outline's 8 offsets is this far along both axes, for the diagonal ones."""
 
-# Screen-pixel widths of each line style.
-_LINE_PX = {Line.KEPT: 2.0, Line.ANTS: 2.5, Line.HAIRLINE: 1.0, Line.DOTS: 2.0}
+# Screen-pixel widths of each still line.
+_LINE_PX = {Line.KEPT: 1.8, Line.HAIRLINE: 1.0, Line.DOTS: 2.0}
+
+# The old Click to select's look: the target glows and breathes, kept ones are still.
+GLOW_RADIUS = 20.0
+"""The target's halo, in source pixels, as the old page drew it."""
+_GLOW_REACH = 3
+"""A blur has faded out this many radii from its edge: the halo's layer covers that far."""
+_GLOW_ALPHA = (0.20, 0.18)        # its strength: a base, plus this much at the pulse's peak
+_TARGET_FILL = 0.30
+_SUGGESTION_FILL = 0.12
+_PRESS_GLOW = (0.34, 0.24)        # pressed: a stronger base, and more at the pulse's peak
+_PRESS_GLOW_RELEASED = 0.40       # just released, fading with the ripple
+_RIPPLE_REACH = 0.6
+"""The ripple's waves reach this share of the target's larger side."""
+_KEPT_FILL = 0.18
+_DIM_ALPHA = 0.55
+# The old Click to select box: its line, its under-stroke, and its dashes.
+_BOX_DASH_PX = (7.0, 5.0)
+_BOX_LINE_PX = 1.8
+_BOX_UNDER_PX = 3.4
 
 
 def _rgba(r: float, g: float, b: float, a: float = 1.0) -> Gdk.RGBA:
@@ -112,20 +179,15 @@ def _rgba(r: float, g: float, b: float, a: float = 1.0) -> Gdk.RGBA:
 
 _LIGHT = _rgba(1.0, 1.0, 1.0)
 _DARK = _rgba(0.08, 0.09, 0.11)
-_ACCENT = _rgba(0.11, 0.44, 0.82)     # blue for the target: "good", never green
-_DIM = _rgba(0.0, 0.0, 0.0, 0.55)
+_BLUE = _rgba(0.20, 0.52, 0.90)       # the old page's selection blue: "good", never green
+_ACCENT = _rgba(0.11, 0.44, 0.82)     # markers' rings
+_DIM = _rgba(0.0, 0.0, 0.0, _DIM_ALPHA)
+_UNDER = _rgba(0.0, 0.0, 0.0, 0.6)
 _HAIR = _rgba(1.0, 1.0, 1.0, 0.55)
 _FAINT = _rgba(1.0, 1.0, 1.0, 0.22)
 _HATCH = _rgba(1.0, 1.0, 1.0, 0.85)
 _EDIT_TINT = _rgba(0.11, 0.44, 0.82, 0.35)
 _CLEAR = _rgba(0.0, 0.0, 0.0, 0.0)
-_BOX_BLUE = _rgba(0.20, 0.52, 0.90)
-_BOX_UNDER = _rgba(0.0, 0.0, 0.0, 0.6)
-
-
-def _animations_on() -> bool:
-    settings = Gtk.Settings.get_default()
-    return settings is None or bool(settings.get_property("gtk-enable-animations"))
 
 
 def _stop(offset: float, colour: Gdk.RGBA) -> Gsk.ColorStop:
@@ -137,6 +199,19 @@ def _stop(offset: float, colour: Gdk.RGBA) -> Gsk.ColorStop:
 
 def _stripes(first: Gdk.RGBA, second: Gdk.RGBA, share: float = 0.5) -> list[Gsk.ColorStop]:
     return [_stop(0.0, first), _stop(share, first), _stop(share, second), _stop(1.0, second)]
+
+
+def level_for(scale: float, renderer: _Renderer = _Renderer.GPU) -> int:
+    """How many times to halve a mask before drawing it at ``scale`` (screen px per source px).
+
+    On the GPU, one of its pixels is at most one screen pixel. Cairo's cost
+    grows with every texture pixel it reads, so there the nearest level wins:
+    a pixel is within 1.4 screen pixels. 0 at or past 100 %.
+    """
+    if scale >= 1.0 or scale <= 0.0:
+        return 0
+    halvings = math.log2(1.0 / scale)
+    return max(0, round(halvings) if renderer is _Renderer.CAIRO else math.floor(halvings))
 
 
 @dataclass(frozen=True)
@@ -153,6 +228,121 @@ class Scene:
     edit: HitMask | None = None
 
 
+Region = tuple[int, int, int, int]
+"""(x, y, width, height) in view space: widget pixels, with the image's centre at 0, 0."""
+
+
+@dataclass(frozen=True)
+class _View:
+    """Where the photo is on screen this frame, and how to get there."""
+
+    scale: float                 # widget pixels per source pixel
+    origin: tuple[int, int]      # the image's centre, in whole widget pixels
+    size: tuple[int, int]        # the widget's
+    device: float                # device pixels per widget pixel
+    turns: int                   # quarter turns clockwise
+    flips: tuple[int, int]       # -1 where an axis is flipped
+    image: tuple[int, int]       # the photo's size in source pixels
+    renderer: _Renderer = _Renderer.GPU
+
+    @property
+    def shape(self) -> tuple[object, ...]:
+        """What a cached layer depends on besides its content: everything but the pan."""
+        return (self.scale, self.device, self.turns, self.flips, self.image)
+
+    @property
+    def turned(self) -> tuple[object, ...]:
+        """The shape but the zoom: a layer made at another zoom can stand in, stretched."""
+        return (self.device, self.turns, self.flips, self.image)
+
+    @property
+    def level(self) -> int:
+        return level_for(self.scale * self.device, self.renderer)
+
+    def into_image(self, snapshot: Gtk.Snapshot) -> None:
+        """From view space into source pixels."""
+        iw, ih = self.image
+        snapshot.scale(self.scale, self.scale)
+        if self.turns:
+            snapshot.rotate(self.turns * 90)
+        snapshot.scale(*self.flips)
+        snapshot.translate(Graphene.Point().init(-iw / 2, -ih / 2))
+
+    def to_view(self, x: float, y: float) -> tuple[float, float]:
+        """A source pixel's place in view space."""
+        iw, ih = self.image
+        ux, uy = (x - iw / 2) * self.flips[0], (y - ih / 2) * self.flips[1]
+        for _ in range(self.turns):
+            ux, uy = -uy, ux
+        return ux * self.scale, uy * self.scale
+
+    def bounds(self, x: float, y: float, width: float, height: float) -> Region:
+        """A source rectangle's box in view space, whole pixels around it."""
+        corners = [self.to_view(cx, cy) for cx in (x, x + width) for cy in (y, y + height)]
+        left = math.floor(min(c[0] for c in corners))
+        top = math.floor(min(c[1] for c in corners))
+        return (left, top, math.ceil(max(c[0] for c in corners)) - left,
+                math.ceil(max(c[1] for c in corners)) - top)
+
+    def visible(self, margin: float = 0.0) -> Region:
+        """The widget in view space, grown by ``margin`` of its size on each side."""
+        w, h = self.size
+        grow_x, grow_y = int(w * margin), int(h * margin)
+        return (-self.origin[0] - grow_x, -self.origin[1] - grow_y, w + 2 * grow_x,
+                h + 2 * grow_y)
+
+
+def _intersect(a: Region, b: Region) -> Region | None:
+    left, top = max(a[0], b[0]), max(a[1], b[1])
+    right, bottom = min(a[0] + a[2], b[0] + b[2]), min(a[1] + a[3], b[1] + b[3])
+    if right <= left or bottom <= top:
+        return None
+    return (left, top, right - left, bottom - top)
+
+
+def _overlap(a: HitMask, b: HitMask) -> int:
+    """How much two masks' boxes overlap, in source pixels: 0 when they don't."""
+    width = min(a.x + a.width, b.x + b.width) - max(a.x, b.x)
+    height = min(a.y + a.height, b.y + b.height) - max(a.y, b.y)
+    return max(0, width) * max(0, height)
+
+
+def _contains(outer: Region, inner: Region) -> bool:
+    return (outer[0] <= inner[0] and outer[1] <= inner[1]
+            and inner[0] + inner[2] <= outer[0] + outer[2]
+            and inner[1] + inner[3] <= outer[1] + outer[3])
+
+
+@dataclass(frozen=True)
+class _Cached:
+    """A layer rendered once: what it was made from, where it covers, and its pixels."""
+
+    key: object
+    region: Region
+    texture: Gdk.Texture | None
+    scale: float                 # the zoom it was rendered at
+    turned: tuple[object, ...]   # the view's shape but the zoom
+    cost_ms: float               # how long it took to render
+
+
+@dataclass(frozen=True)
+class _Press:
+    """A press on the click target: its ripple plays until it has decayed after the release."""
+
+    mask: HitMask
+    point: tuple[float, float]       # where it was pressed, source pixels
+    t0: int                          # when, µs on the frame clock
+    held_ms: float | None = None     # how long it was held; None while it is
+
+
+@dataclass(frozen=True)
+class _Outline:
+    """A mask's traced outline at one level: its path for the ants, its ring for the morph."""
+
+    path: Gsk.Path | None
+    ring: motion.Ring | None
+
+
 class SegmentCanvas(ImageView):
     """Source, for the redesigned page. ``binding`` is set by the page before input arrives."""
 
@@ -167,37 +357,84 @@ class SegmentCanvas(ImageView):
         self.on_view: Callable[[], None] = lambda: None
         self.on_key: Callable[[int, Gdk.ModifierType], bool] = lambda key, state: False
         self.on_released: Callable[[object], None] = lambda result: None
-        # The cut's hatch the worker rendered: an A8 texture, and its box (x, y, w, h).
-        self.hatch: tuple[Any, tuple[int, int, int, int]] | None = None
         # Said on the find draft in place of "Draft", such as "Waiting for the model".
         self.draft_note = ""
-        self.scene = Scene()
+        # The cut's hatch the worker rendered: an A8 texture, and its box (x, y, w, h).
+        self.hatch: tuple[Any, tuple[int, int, int, int]] | None = None
         self.hover_state: Hover | None = None
         self.highlight: tuple[HitMask, ...] = ()
         self.markers: tuple[Marker, ...] = ()
         self.peek_ms = 1600.0
-        self._textures: dict[HitMask, Any] = {}
+        # Mask textures by (mask, level, ring width or 0 for the mask itself), and their bytes.
+        self._textures: OrderedDict[tuple[HitMask, int, int], motion.MaskLayer] = OrderedDict()
         self._texture_bytes = 0
+        self._outlines: OrderedDict[tuple[HitMask, int], _Outline] = OrderedDict()
+        self._layers: dict[_Slot, _Cached] = {}
+        self._caching = _Caching.ON
         self._keys = Keys.PLAIN
         self._pointer: tuple[float, float] | None = None
         self._moved_at = 0
         self._rest_timer = 0
         self._peek_timer = 0
         self._peek_state = Peek.WAITING
-        self._ants_t0: int | None = None
-        self._ant_phase = 0.0
-        self._ants_tick = 0
         self._pan_from: tuple[float, float] | None = None
         self._button = _Button.UP
         self._last_release: tuple[int, float, float] | None = None
         self._box_now: tuple[float, float] | None = None
-        # The box's dashes march while it's dragged or its decode is out.
-        self._box_ant = 0.0
-        self._box_tick = 0
-        self._box_tick_last: int | None = None
+
+        # ---- motion, on the frame clock (see _tick) ----
+        self._tick_id = 0
+        self._epoch: int | None = None        # when the ants and the pulse started, µs
+        self._last_frame: int | None = None
+        self._scanning = False
+        self._reveal_t0: int | None = None
+        self._pops: dict[HitMask, int] = {}   # a kept object swelling in, from when
+        self._primary: HitMask | None = None  # the target the ants are on
+        self._last_ring: motion.Ring | None = None   # where the next sweep starts from
+        self._morph: motion.Morph | None = None
+        self._morph_t0 = 0
+        self._morph_mask: HitMask | None = None
         self._box_decode = BoxDecode.IDLE
+        self._box_travel = 0.0                # the box's own dash travel, screen px
+        self._zoom_timer = 0                  # set while a zoom is under way
+        self._last_drawn = 0                  # the tick's last redraw, µs
+        self._press: _Press | None = None
+        self._scene = Scene()
+        # Cairo's photo, halved toward the screen's size: level -> (pixbuf, texture).
+        self._photo_source: GdkPixbuf.Pixbuf | None = None
+        self._photo_levels: dict[int, tuple[GdkPixbuf.Pixbuf, Gdk.Texture]] = {}
 
         self._install_input()
+
+    @property
+    def scene(self) -> Scene:
+        return self._scene
+
+    @scene.setter
+    def scene(self, scene: Scene) -> None:
+        """A new scene: Find all's masks reveal, a kept suggestion pops, a new find sweeps in."""
+        old, self._scene = self._scene, scene
+        binding = self.binding
+        slot = binding.scanning() if binding is not None else None
+        self.set_scanning(slot is not None and slot.status is Status.PENDING)
+        if scene == old or not motion.animations_on():
+            return
+        known = set(old.suggestions) | set(old.kept)
+        if any(mask not in known for mask in scene.suggestions):
+            self._reveal_t0 = self._now()
+        was_suggested = set(old.suggestions)
+        was_kept = set(old.kept)
+        gone = [mask for mask in old.kept if mask not in set(scene.kept)]
+        for mask in scene.kept:
+            if mask in was_kept:
+                continue
+            if mask in was_suggested:
+                self._pops[mask] = self._now()
+            elif mask is not self._primary and mask != self._primary:
+                # A kept object whose shape changed (a cut, an edit) tweens from its old
+                # outline; a new find sweeps over from the last one's.
+                self._sweep(mask, max(gone, key=lambda was: _overlap(was, mask), default=None))
+        self._kick()
 
     @property
     def pointer_position(self) -> tuple[float, float] | None:
@@ -287,6 +524,11 @@ class SegmentCanvas(ImageView):
         self._brush_edge(gesture.get_current_event_state())
         self.binding.press((x, y), source, self._event_keys(gesture), self._count(x, y))
         self._refresh((x, y), source)
+        targets = self._targets()
+        if targets and motion.animations_on():
+            # The old page's press and hold: waves from the press, clipped to the target.
+            self._press = _Press(targets[0], source, self._now())
+            self._kick()
 
     def _on_drag(self, gesture: Gtk.GestureDrag, dx: float, dy: float) -> None:
         if self._pan_from is not None:
@@ -306,8 +548,8 @@ class SegmentCanvas(ImageView):
             if self._box_now is None:
                 self.hover_state = None          # what a click would have done is gone
                 self.on_hover(None, 0.0, 0.0)
-                self._march_box()
             self._box_now = source
+            self._kick()                         # its dashes march while it's dragged
             self.queue_box_redraw()
             return
         self._box_now = source if self._editing_drag() else None
@@ -326,6 +568,9 @@ class SegmentCanvas(ImageView):
             return
         self._button = _Button.UP
         self._box_now = None
+        press = self._press
+        if press is not None and press.held_ms is None:
+            self._press = replace(press, held_ms=(self._now() - press.t0) / 1000.0)
         x, y = x0 + dx, y0 + dy
         source = self.widget_to_image(x, y) or (0.0, 0.0)
         count = self._count(x0, y0)
@@ -403,9 +648,8 @@ class SegmentCanvas(ImageView):
             return
         rested = (GLib.get_monotonic_time() - self._moved_at) / 1000.0
         hover = binding.hover(widget, source, self._keys, rested, self._peek_state)
-        if self.hover_state is None or hover.target != self.hover_state.target:
-            self._start_ants()
         self.hover_state = hover
+        self._kick()
         if binding.editing is not None:
             tip = binding.edit_hover(source)
             self.set_tooltip_text(tip or None)
@@ -489,121 +733,649 @@ class SegmentCanvas(ImageView):
             self._brush_edge(state & ~Gdk.ModifierType.SHIFT_MASK)
         return False
 
-    # ---------- the ants' second of motion ----------
-    def _start_ants(self) -> None:
-        self._ant_phase = 0.0
-        if not _animations_on():
-            self._ants_t0 = None
+    # ---------- motion, on the frame clock ----------
+    def _now(self) -> int:
+        clock = self.get_frame_clock()
+        return clock.get_frame_time() if clock is not None else GLib.get_monotonic_time()
+
+    def set_scanning(self, on: bool) -> None:
+        """Find all is running: the scan shimmer sweeps Source, as on Single's Generate."""
+        if on == self._scanning:
             return
-        self._ants_t0 = None
-        if not self._ants_tick:
-            self._ants_tick = self.add_tick_callback(self._tick_ants)
-
-    def _tick_ants(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
-        now = clock.get_frame_time()
-        if self._ants_t0 is None:
-            self._ants_t0 = now
-        elapsed = (now - self._ants_t0) / 1000.0
-        self._ant_phase = min(elapsed, ANTS_MS) / 1000.0 * ANT_SPEED_PX
+        self._scanning = on
+        self._kick()
         self.queue_draw()
-        if elapsed >= ANTS_MS:
-            # Settled: the canvas stops redrawing when the pointer does.
-            self._ants_tick = 0
-            return GLib.SOURCE_REMOVE
-        return GLib.SOURCE_CONTINUE
 
-    # ---------- textures ----------
-    def texture(self, mask: HitMask) -> Any:
-        """A mask's A8 texture, in its own box; made once and kept while it's drawn."""
-        texture = self._textures.pop(mask, None)
-        if texture is None:
-            if not mask.width or not mask.height:
+    def set_box_decode(self, state: BoxDecode) -> None:
+        """Whether a box's object is being found: its dashes march meanwhile."""
+        if state is self._box_decode:
+            return
+        self._box_decode = state
+        self._kick()
+        self.queue_draw()
+
+    def queue_box_redraw(self) -> None:
+        """Redraw for a box that moved: only the moving layers are drawn again."""
+        self.queue_draw()
+
+    def _box_marching(self) -> bool:
+        return self._box_decode is BoxDecode.RUNNING or self._box_now is not None
+
+    def _animating(self) -> bool:
+        """Whether anything moves: the tick stops once this is false, so an idle canvas sleeps."""
+        if not motion.animations_on() or self.pixbuf is None or not self.get_mapped():
+            return False
+        binding = self.binding
+        draft = binding.find_draft if binding is not None else None
+        return bool(self._targets() or self._morph is not None or self._pops
+                    or self._reveal_t0 is not None or self._scanning or self._box_marching()
+                    or self._press is not None or (draft is not None and draft.outline))
+
+    def _kick(self) -> None:
+        """Start the tick if something now moves; it stops itself when nothing does."""
+        if not self._tick_id and self._animating():
+            self._last_frame = None
+            self._tick_id = self.add_tick_callback(self._tick)
+
+    def _tick(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
+        now = clock.get_frame_time()
+        if self._epoch is None:
+            self._epoch = now
+        if self._box_marching() and self._last_frame is not None:
+            # Its own travel, so the box's dashes pick up where they stopped.
+            self._box_travel += (now - self._last_frame) / 1e6 * motion.ANT_SPEED_PX
+        self._last_frame = now
+        ended = self._retire(now)
+        if ended or not self._capped() or now - self._last_drawn >= AMBIENT_FRAME_US:
+            self._last_drawn = now
+            self.queue_draw()
+        if self._animating():
+            return GLib.SOURCE_CONTINUE
+        self._tick_id = 0
+        return GLib.SOURCE_REMOVE
+
+    def movement(self) -> Movement:
+        """What moves now: nothing, only steady loops, or something that plays out."""
+        if not self._animating():
+            return Movement.STILL
+        if self._morph is not None or self._pops or self._reveal_t0 is not None \
+                or self._box_marching() or self._press is not None:
+            return Movement.CHANGING
+        return Movement.STEADY
+
+    def _capped(self) -> bool:
+        """Whether this frame may be skipped: on Cairo, while only slow, steady motion runs.
+
+        Cairo draws in software, so there the ants, the glow's breath and the
+        shimmer redraw about 33 times a second. A morph, pop, reveal or box
+        moves at the display's rate, as everything does on the GPU.
+        """
+        if self._renderer()[1] is not _Renderer.CAIRO:
+            return False
+        return self.movement() is not Movement.CHANGING
+
+    def _retire(self, now: int) -> bool:
+        """Drop the animations that have played out; whether any did, so their end is drawn."""
+        ended = False
+        if self._morph is not None and (now - self._morph_t0) / 1000.0 >= motion.MORPH_MS:
+            self._morph = None
+            self._morph_mask = None
+            ended = True
+        if self._reveal_t0 is not None and \
+                motion.reveal_level((now - self._reveal_t0) / 1000.0) >= 1.0:
+            self._reveal_t0 = None
+            ended = True
+        for mask in [m for m, t0 in self._pops.items() if (now - t0) / 1000.0 >= motion.POP_MS]:
+            del self._pops[mask]
+            ended = True
+        press = self._press
+        if press is not None and motion.ripple_over((now - press.t0) / 1000.0, press.held_ms):
+            self._press = None
+            ended = True
+        return ended
+
+    def _elapsed_s(self) -> float:
+        return 0.0 if self._epoch is None else (self._now() - self._epoch) / 1e6
+
+    def _ant_travel(self) -> float:
+        return self._elapsed_s() * motion.ANT_SPEED_PX if motion.animations_on() else 0.0
+
+    def _pulse_level(self) -> float:
+        return motion.pulse(self._elapsed_s()) if motion.animations_on() else 0.5
+
+    def _follow(self, primary: HitMask | None, level: int) -> None:
+        """The target changed: its outline tweens over from the last one's."""
+        if primary is self._primary or primary == self._primary:
+            return
+        old, self._primary = self._primary, primary
+        if primary is not None and self._morph is not None and primary == self._morph_mask:
+            return                            # already sweeping in
+        start = self._outline(old, level).ring if old is not None else None
+        end = self._outline(primary, level).ring if primary is not None else None
+        if primary is not None and end is not None:
+            self._last_ring = end
+        if not motion.animations_on() or (start is None and end is None):
+            self._morph = None
+            return
+        self._morph = motion.Morph(start, end, _BLUE, _BLUE)
+        self._morph_t0 = self._now()
+        self._morph_mask = primary
+        self._kick()
+
+    def _sweep(self, mask: HitMask, was: HitMask | None = None) -> None:
+        """A kept outline sweeps in: from ``was``, its shape before, if it overlaps;
+        else from the last outline shown, or out of its centre."""
+        view = self._view()
+        level = view.level if view is not None else 0
+        end = self._outline(mask, level).ring
+        if end is None:
+            return
+        start = self._last_ring
+        if was is not None and _overlap(was, mask):
+            start = self._outline(was, level).ring
+        self._morph = motion.Morph(start, end, _BLUE, _BLUE)
+        self._morph_t0 = self._now()
+        self._morph_mask = mask
+        self._last_ring = end
+
+    # ---------- masks, at about a screen pixel ----------
+    def _mask_layer(self, mask: HitMask, level: int) -> motion.MaskLayer | None:
+        """A mask's A8 texture pooled down ``level`` times, and its rect in source pixels.
+
+        Made once and kept while it's drawn; the least recently drawn go first.
+        """
+        return self._texture_layer((mask, level, 0), level,
+                                   lambda: paint.pooled(mask, level))
+
+    def _ring_layer(self, mask: HitMask, level: int, reach: int) -> motion.MaskLayer | None:
+        """The pixels ``reach`` around a mask pooled down ``level`` times: its outline's texture."""
+        return self._texture_layer((mask, level, reach), level,
+                                   lambda: paint.ring(paint.pooled(mask, level), reach))
+
+    def _texture_layer(self, key: tuple[HitMask, int, int], level: int,
+                       make: Callable[[], HitMask]) -> motion.MaskLayer | None:
+        layer = self._textures.pop(key, None)
+        if layer is None:
+            small = make()
+            if not small.width or not small.height:
                 return None
-            data = GLib.Bytes.new(paint.expand(mask))
-            texture = Gdk.MemoryTexture.new(mask.width, mask.height, Gdk.MemoryFormat.A8,
-                                            data, mask.width)
-            self._texture_bytes += mask.width * mask.height
+            data = GLib.Bytes.new(paint.expand(small))
+            texture = Gdk.MemoryTexture.new(small.width, small.height, Gdk.MemoryFormat.A8,
+                                            data, small.width)
+            step = 1 << level
+            layer = motion.MaskLayer(texture, Graphene.Rect().init(
+                small.x * step, small.y * step, small.width * step, small.height * step))
+            self._texture_bytes += small.width * small.height
             while self._texture_bytes > TEXTURE_BUDGET and self._textures:
-                old = next(iter(self._textures))
-                self._textures.pop(old)
-                self._texture_bytes -= old.width * old.height
-        self._textures[mask] = texture   # newest last: least recently drawn go first
-        return texture
+                _, old = self._textures.popitem(last=False)
+                self._texture_bytes -= old.texture.get_width() * old.texture.get_height()
+        self._textures[key] = layer   # newest last
+        return layer
+
+    def _outline(self, mask: HitMask, level: int) -> _Outline:
+        """A mask's outline traced at ``level``: a path for the ants, a ring for the morph."""
+        key = (mask, level)
+        found = self._outlines.pop(key, None)
+        if found is None:
+            step = 1 << level
+            loops = [[(x * step, y * step) for x, y in loop]
+                     for loop in paint.contours(paint.pooled(mask, level))]
+            found = _Outline(motion.path_from_contours(loops), motion.ring_of(loops))
+            while len(self._outlines) >= OUTLINES_KEPT:
+                self._outlines.popitem(last=False)
+        self._outlines[key] = found
+        return found
 
     def forget_textures(self) -> None:
         self._textures.clear()
         self._texture_bytes = 0
+        self._outlines.clear()
+        self._layers.clear()
+        self._primary = None
+        self._last_ring = None
+        self._morph = None
+        self._pops.clear()
 
-    # ---------- drawing, in source pixels ----------
-    def _snapshot_seg(self, snapshot: Gtk.Snapshot, rect: Graphene.Rect, scale: float) -> None:
+    # ---------- the view, and the layers cached for it ----------
+    def _renderer(self) -> tuple[Gsk.Renderer | None, _Renderer]:
+        native = self.get_native()
+        renderer = native.get_renderer() if native is not None else None
+        kind = _Renderer.CAIRO if isinstance(renderer, Gsk.CairoRenderer) else _Renderer.GPU
+        return renderer, kind
+
+    def _device_scale(self) -> float:
+        native = self.get_native()
+        surface = native.get_surface() if native is not None else None
+        if surface is not None and hasattr(surface, "get_scale"):
+            return float(surface.get_scale())
+        return float(self.get_scale_factor())
+
+    def _view(self) -> _View | None:
+        if self.pixbuf is None:
+            return None
+        w, h = self.get_width(), self.get_height()
+        ew, eh = self._effective_size()
+        if not ew or not eh or w <= 0 or h <= 0:
+            return None                  # unallocated: the scale would be 0
+        scale = min(w / ew, h / eh) * self.zoom
+        return _View(scale=scale, origin=(round(w / 2 + self.ox), round(h / 2 + self.oy)),
+                     size=(w, h), device=self._device_scale(), turns=self.rot % 4,
+                     flips=(-1 if self.fh else 1, -1 if self.fv else 1),
+                     image=(self.pixbuf.get_width(), self.pixbuf.get_height()),
+                     renderer=self._renderer()[1])
+
+    def _zoom_at(self, factor: float, cx: float, cy: float) -> None:
+        """Zoom; slow layers stretch meanwhile, and are made again once the zoom rests."""
+        super()._zoom_at(factor, cx, cy)
+        if self._zoom_timer:
+            GLib.source_remove(self._zoom_timer)
+        self._zoom_timer = GLib.timeout_add(ZOOM_REST_MS, self._zoom_rested)
+
+    @property
+    def _zooming(self) -> bool:
+        return bool(self._zoom_timer)
+
+    def _zoom_rested(self) -> bool:
+        self._zoom_timer = 0
+        self.queue_draw()
+        return GLib.SOURCE_REMOVE
+
+    def _layer(self, slot: _Slot, key: object, view: _View, extent: Region,
+               build: Callable[[Gtk.Snapshot], None]) -> _Cached | None:
+        """``slot``'s texture over ``extent`` (view space), made by ``build`` in source pixels.
+
+        Reused while its key and the view's zoom hold and it still covers what's
+        on screen; otherwise rendered again, over the view and a margin around it.
+        """
+        renderer, _ = self._renderer()
+        needed = _intersect(extent, view.visible())
+        if renderer is None or needed is None or self._caching is _Caching.BROKEN:
+            return None
+        full_key = (key, view.shape)
+        cached = self._layers.get(slot)
+        if cached is not None and cached.key == full_key and _contains(cached.region, needed):
+            return cached
+        if cached is not None and cached.cost_ms > SLOW_LAYER_MS and self._zooming \
+                and cached.turned == view.turned and cached.key[0] == key:
+            # Mid-zoom, a slow layer is stretched; it's made again once the zoom rests.
+            return cached
+        started = GLib.get_monotonic_time()
+        region = _intersect(extent, view.visible(LAYER_MARGIN)) or needed
+        snapshot = Gtk.Snapshot()
+        snapshot.scale(view.device, view.device)
+        snapshot.translate(Graphene.Point().init(-region[0], -region[1]))
+        view.into_image(snapshot)
+        build(snapshot)
+        node = snapshot.to_node()
+        if node is None:
+            return None                       # nothing to draw
+        try:
+            texture = renderer.render_texture(node, Graphene.Rect().init(
+                0, 0, math.ceil(region[2] * view.device), math.ceil(region[3] * view.device)))
+        except (GLib.Error, TypeError) as error:
+            texture = None
+            _log.warning("can't cache the Segment canvas's layers (%s): drawing them every "
+                         "frame instead", error)
+        if texture is None:
+            self._caching = _Caching.BROKEN
+            self._layers.clear()
+            return None
+        cached = _Cached(full_key, region, texture, view.scale, view.turned,
+                         (GLib.get_monotonic_time() - started) / 1000.0)
+        self._layers[slot] = cached
+        return cached
+
+    def _append_layer(self, snapshot: Gtk.Snapshot, view: _View, cached: _Cached | None,
+                      build: Callable[[Gtk.Snapshot], None]) -> None:
+        """A cached layer, in place; without one (off screen, empty, or caching broken),
+        what it would hold, drawn directly."""
+        if cached is None or cached.texture is None:
+            if self._caching is _Caching.BROKEN:
+                self._in_image(snapshot, view, build)
+            return
+        x, y, _, _ = cached.region
+        texture = cached.texture
+        stretch = view.scale / cached.scale        # 1 but mid-zoom
+        snapshot.append_texture(texture, Graphene.Rect().init(
+            view.origin[0] + x * stretch, view.origin[1] + y * stretch,
+            texture.get_width() / view.device * stretch,
+            texture.get_height() / view.device * stretch))
+
+    def _image_extent(self, view: _View) -> Region:
+        iw, ih = view.image
+        return view.bounds(0, 0, iw, ih)
+
+    # ---------- drawing ----------
+    def do_snapshot(self, snapshot: Gtk.Snapshot) -> None:
+        w, h = self.get_width(), self.get_height()
+        self._snapshot_checker(snapshot, w, h)
+        photo = self._get_texture()
+        view = self._view()
+        if photo is None or view is None:
+            return
+        iw, ih = view.image
+        rect = Graphene.Rect().init(0, 0, iw, ih)
+        _, kind = self._renderer()
+        if kind is _Renderer.CAIRO:
+            # Cairo scales in software: 0.2-0.4 s for a 24 MP photo, so it's
+            # scaled once a zoom, from a copy halved down near the screen's size.
+            # Less than 2x from there, a linear filter looks the same as a
+            # trilinear one, which Cairo makes far slower.
+            small = self._photo_at(view.level)
+
+            def scaled(s: Gtk.Snapshot) -> None:
+                s.append_scaled_texture(small, Gsk.ScalingFilter.LINEAR, rect)
+
+            self._append_layer(snapshot, view, self._layer(
+                _Slot.PHOTO, self.pixbuf, view, self._image_extent(view), scaled), scaled)
+        else:
+            self._in_image(snapshot, view, lambda s: s.append_scaled_texture(
+                photo, Gsk.ScalingFilter.TRILINEAR, rect))
+        binding = self.binding
+        if binding is not None:
+            binding.scale = view.scale
+            targets = self._targets()
+            self._follow(targets[0] if targets else None, view.level)
+            self._snapshot_overlay(snapshot, view)
+            if self._scanning and motion.animations_on():
+                self._in_image(snapshot, view, lambda s: motion.append_shimmer(
+                    s, rect, motion.scan_phase(self._elapsed_s())))
+            if targets:
+                self._glow(snapshot, view, targets[0])
+            self._in_image(snapshot, view, lambda s: self._snapshot_live(s, view, targets))
+            self._snapshot_tag(snapshot, w, h)
+        if self.on_paint:
+            self.on_paint(int(round(view.scale * 100)))
+
+    def _photo_at(self, level: int) -> Gdk.Texture:
+        """The photo halved ``level`` times, each halving made once from the one before."""
+        if self._photo_source is not self.pixbuf:
+            self._photo_source = self.pixbuf
+            self._photo_levels = {}
+        if level <= 0 or self.pixbuf is None:
+            return self._get_texture()
+        found = self._photo_levels.get(level)
+        if found is None:
+            larger = self._photo_pixbuf(level - 1)
+            pixbuf = larger.scale_simple(max(1, larger.get_width() // 2),
+                                         max(1, larger.get_height() // 2),
+                                         GdkPixbuf.InterpType.BILINEAR)
+            found = (pixbuf, Gdk.Texture.new_for_pixbuf(pixbuf))
+            self._photo_levels[level] = found
+        return found[1]
+
+    def _photo_pixbuf(self, level: int) -> GdkPixbuf.Pixbuf:
+        if level <= 0:
+            return self.pixbuf
+        self._photo_at(level)
+        return self._photo_levels[level][0]
+
+    def _in_image(self, snapshot: Gtk.Snapshot, view: _View,
+                  draw: Callable[[Gtk.Snapshot], None]) -> None:
+        snapshot.save()
+        try:
+            snapshot.translate(Graphene.Point().init(*view.origin))
+            view.into_image(snapshot)
+            draw(snapshot)
+        finally:
+            snapshot.restore()
+
+    def _snapshot_overlay(self, snapshot: Gtk.Snapshot, view: _View) -> None:
+        """The still layers: the dim and every still outline, cached at this zoom."""
         binding = self.binding
         if binding is None:
             return
-        binding.scale = scale
         scene = self.scene
+        level = view.level
+        mode = _Mode.EDIT if binding.editing is not None else _Mode.PICK
+        popping = frozenset(self._pops)
+
+        def build(s: Gtk.Snapshot) -> None:
+            self._draw_still(s, scene, view, level, mode, popping)
+
+        if not (scene.kept or scene.cuts or scene.suggestions or scene.kept_union):
+            return
+        cached = self._layer(_Slot.OVERLAY, (scene, mode, popping), view,
+                             self._image_extent(view), build)
+        if self._reveal_t0 is None:
+            self._append_layer(snapshot, view, cached, build)
+            return
+        # Find all's masks fade and scale in, as the old page's did.
+        reveal = motion.reveal_level((self._now() - self._reveal_t0) / 1000.0)
+        snapshot.push_opacity(max(0.0, reveal))
+        snapshot.save()
+        grow = motion.reveal_scale(reveal)
+        snapshot.translate(Graphene.Point().init(*view.origin))
+        snapshot.scale(grow, grow)
+        snapshot.translate(Graphene.Point().init(-view.origin[0], -view.origin[1]))
+        self._append_layer(snapshot, view, cached, build)
+        snapshot.restore()
+        snapshot.pop()
+
+    def _draw_still(self, snapshot: Gtk.Snapshot, scene: Scene, view: _View, level: int,
+                    mode: _Mode, popping: frozenset[HitMask]) -> None:
+        iw, ih = view.image
+        rect = Graphene.Rect().init(0, 0, iw, ih)
         if scene.kept_union is not None and scene.kept_union.area:
-            self._dim_outside(snapshot, scene.kept_union, rect)
-        elif binding.document.photo is Eye.ON:
-            pass                              # Whole photo kept: nothing is outside
-        editing = binding.editing
-        if editing is None:
-            for mask in scene.suggestions:
-                self._ring(snapshot, mask, scale, Line.HAIRLINE, _FAINT)
-            for mask in scene.kept:
-                self._ring(snapshot, mask, scale, Line.KEPT)
-            for mask in scene.cuts:
-                self._ring(snapshot, mask, scale, Line.DOTS)
-            for mask in self.highlight:
-                self._ring(snapshot, mask, scale, Line.ANTS)
-            hover = self.hover_state
-            if hover is not None:
-                document = binding.document
-                for ident in hover.peek:
-                    if ident in document.geometry.masks:
-                        self._ring(snapshot, document.hard(ident, Shape.AFTER_CUTS), scale,
-                                   Line.HAIRLINE, _HAIR)
-                if self.hatch is not None:
-                    self._hatch(snapshot, *self.hatch, scale)
-                for ident in hover.target:
-                    if ident != WHOLE_PHOTO and ident in document.rows:
-                        self._ring(snapshot, document.hard(ident, Shape.AFTER_CUTS), scale,
-                                   Line.ANTS)
-            if scene.choice is not None:
-                self._ring(snapshot, scene.choice, scale, Line.ANTS)
-        else:
-            if scene.edit is not None:
-                self._tint_mask(snapshot, scene.edit, _EDIT_TINT)
-                self._ring(snapshot, scene.edit, scale, Line.ANTS)
-            stroke = binding.stroke_preview()
-            if stroke is not None:
-                document = binding.document
-                painted = paint.stroke_mask(stroke, document.width, document.height)
-                colour = _EDIT_TINT if stroke.sign is paint.PaintSign.IN else _DIM
-                self._tint_mask(snapshot, painted, colour)
+            self._dim_outside(snapshot, scene.kept_union, rect, level)
+        if mode is _Mode.EDIT:
+            return
+        for mask in scene.suggestions:
+            # The old page's faint tint in each object's own colour, under the neutral
+            # hairline that says what it is: the colour only tells objects apart.
+            layer = self._mask_layer(mask, level)
+            if layer is not None:
+                motion.append_tint(snapshot, layer, motion.object_colour(*paint.centre(mask)),
+                                   _SUGGESTION_FILL)
+            self._ring(snapshot, mask, view.scale, level, Line.HAIRLINE, _FAINT)
+        for mask in scene.kept:
+            if mask not in popping:
+                self._draw_kept(snapshot, mask, view.scale, level)
+        for mask in scene.cuts:
+            self._ring(snapshot, mask, view.scale, level, Line.DOTS)
+
+    def _draw_kept(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, level: int) -> None:
+        """A kept object, as the old Click to select drew one: a soft fill and a still line."""
+        layer = self._mask_layer(mask, level)
+        if layer is None:
+            return
+        motion.append_tint(snapshot, layer, _BLUE, _KEPT_FILL)
+        self._ring(snapshot, mask, scale, level, Line.KEPT, _BLUE)
+
+    def _targets(self) -> list[HitMask]:
+        """What a click acts on, the primary target first: these get the ants."""
+        binding = self.binding
+        if binding is None:
+            return []
+        scene = self.scene
+        if binding.editing is not None:
+            return [scene.edit] if scene.edit is not None and scene.edit.area else []
+        out: list[HitMask] = []
+        hover = self.hover_state
+        document = binding.document
+        if hover is not None:
+            for ident in hover.target:
+                if ident != WHOLE_PHOTO and ident in document.rows:
+                    out.append(document.hard(ident, Shape.AFTER_CUTS))
+        out.extend(self.highlight)
+        if scene.choice is not None:
+            out.append(scene.choice)
+        unique: list[HitMask] = []
+        for mask in out:
+            if mask.area and all(mask is not seen and mask != seen for seen in unique):
+                unique.append(mask)
+        return unique
+
+    def _snapshot_live(self, snapshot: Gtk.Snapshot, view: _View,
+                       targets: list[HitMask]) -> None:
+        """Everything that moves or follows the pointer, in source pixels, every frame."""
+        binding = self.binding
+        if binding is None:
+            return
+        scale, level = view.scale, view.level
+        if binding.editing is not None:
+            self._snapshot_editing(snapshot, view, targets)
+            return
+        now = self._now()
+        for mask, t0 in self._pops.items():
+            self._popping(snapshot, mask, scale, level, motion.pop_scale((now - t0) / 1000.0))
+        hover = self.hover_state
+        if hover is not None:
+            document = binding.document
+            for ident in hover.peek:
+                if ident in document.geometry.masks:
+                    self._ring(snapshot, document.hard(ident, Shape.AFTER_CUTS), scale, level,
+                               Line.HAIRLINE, _HAIR)
+            if self.hatch is not None:
+                self._hatch(snapshot, *self.hatch, scale)
+        self._snapshot_targets(snapshot, view, targets)
+        self._snapshot_press(snapshot, view)
+        draft = binding.find_draft
+        if draft is not None and draft.outline:
+            self._draft_outline(snapshot, draft.outline, scale)
+
+    def _snapshot_targets(self, snapshot: Gtk.Snapshot, view: _View,
+                          targets: list[HitMask]) -> None:
+        """The click target, as the old page's: a breathing glow, a fill and marching ants."""
+        scale, level = view.scale, view.level
+        travel = self._ant_travel()
+        for mask in targets:
+            layer = self._mask_layer(mask, level)
+            if layer is not None:
+                motion.append_tint(snapshot, layer, _BLUE, _TARGET_FILL)
+        morphing = self._morph_frame()
+        for index, mask in enumerate(targets):
+            if index == 0 and morphing is not None and mask == self._morph_mask:
+                continue                      # the sweep draws its ants
+            motion.append_ants(snapshot, self._outline(mask, level).path, _BLUE, scale, travel)
+        if morphing is not None:
+            ring, colour = morphing
+            motion.append_ants(snapshot, motion.ring_path(ring), colour, scale, travel)
+
+    def _snapshot_press(self, snapshot: Gtk.Snapshot, view: _View) -> None:
+        """The press "swizzle": the target dips a little, glows harder, and waves spread
+        from the press inside it; after the release it springs back and fades."""
+        press = self._press
+        if press is None:
+            return
+        level = view.level
+        layer = self._mask_layer(press.mask, level)
+        if layer is None:
+            return
+        frame = motion.ripple((self._now() - press.t0) / 1000.0, press.held_ms)
+        mask = press.mask
+        cx, cy = paint.centre(mask)
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(cx, cy))
+        snapshot.scale(frame.scale, frame.scale)
+        snapshot.translate(Graphene.Point().init(-cx, -cy))
+        motion.append_tint(snapshot, layer, _BLUE, _TARGET_FILL * frame.fade)
+        motion.append_ants(snapshot, self._outline(mask, level).path,
+                           motion.with_alpha(_BLUE, frame.fade), view.scale, self._ant_travel())
+        snapshot.push_mask(Gsk.MaskMode.ALPHA)
+        snapshot.append_texture(layer.texture, layer.rect)
+        snapshot.pop()
+        motion.append_waves(snapshot, frame.waves, press.point,
+                            _RIPPLE_REACH * max(mask.width, mask.height, 8), view.scale)
+        snapshot.pop()
+        snapshot.restore()
+
+    def _glow_alpha(self, mask: HitMask) -> float:
+        """The halo's strength: breathing, and stronger while the target is pressed."""
+        pulse = self._pulse_level()
+        alpha = _GLOW_ALPHA[0] + _GLOW_ALPHA[1] * pulse
+        press = self._press
+        if press is None or not (press.mask is mask or press.mask == mask):
+            return alpha
+        if press.held_ms is None:
+            return _PRESS_GLOW[0] + _PRESS_GLOW[1] * pulse
+        fade = motion.ripple((self._now() - press.t0) / 1000.0, press.held_ms).fade
+        return max(alpha, _PRESS_GLOW_RELEASED * fade)
+
+    def _morph_frame(self) -> tuple[motion.Ring, Gdk.RGBA] | None:
+        morph = self._morph
+        if morph is None:
+            return None
+        p = (self._now() - self._morph_t0) / 1000.0 / motion.MORPH_MS
+        if p >= 1.0:
+            return None
+        return morph.at(motion.ease_out(max(0.0, p)))
+
+    def _glow(self, snapshot: Gtk.Snapshot, view: _View, mask: HitMask) -> None:
+        """The target's halo, breathing by its opacity.
+
+        The GPU blurs it every frame for less than reading a cached copy back
+        costs on each new target (10-20 ms). Cairo blurs in software, so it
+        renders the halo once a target, at full strength.
+        """
+        level = view.level
+        layer = self._mask_layer(mask, level)
+        if layer is None:
+            return
+        if view.renderer is _Renderer.GPU:
+            self._in_image(snapshot, view, lambda s: motion.append_glow(
+                s, layer, _BLUE, self._glow_alpha(mask), GLOW_RADIUS))
+            return
+        reach = GLOW_RADIUS * _GLOW_REACH
+        extent = view.bounds(mask.x - reach, mask.y - reach, mask.width + 2 * reach,
+                             mask.height + 2 * reach)
+
+        def build(s: Gtk.Snapshot) -> None:
+            motion.append_glow(s, layer, _BLUE, 1.0, GLOW_RADIUS)
+
+        cached = self._layer(_Slot.GLOW, mask, view, extent, build)
+        snapshot.push_opacity(self._glow_alpha(mask))
+        self._append_layer(snapshot, view, cached, build)
+        snapshot.pop()
+
+    def _popping(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, level: int,
+             grow: float) -> None:
+        """A newly kept object swells a little and settles, as the old page's "pop"."""
+        cx, cy = paint.centre(mask)
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(cx, cy))
+        snapshot.scale(grow, grow)
+        snapshot.translate(Graphene.Point().init(-cx, -cy))
+        self._draw_kept(snapshot, mask, scale, level)
+        snapshot.restore()
+
+    def _snapshot_editing(self, snapshot: Gtk.Snapshot, view: _View,
+                          targets: list[HitMask]) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        scene = self.scene
+        if scene.edit is not None:
+            layer = self._mask_layer(scene.edit, view.level)
+            if layer is not None:
+                motion.append_tint(snapshot, layer, _EDIT_TINT, 1.0)
+        self._snapshot_targets(snapshot, view, targets)
+        stroke = binding.stroke_preview()
+        if stroke is not None:
+            document = binding.document
+            painted = paint.stroke_mask(stroke, document.width, document.height)
+            colour = _EDIT_TINT if stroke.sign is paint.PaintSign.IN else _DIM
+            if painted.width and painted.height:
+                # A new mask every frame of a stroke: drawn, never kept.
+                texture = Gdk.MemoryTexture.new(
+                    painted.width, painted.height, Gdk.MemoryFormat.A8,
+                    GLib.Bytes.new(paint.expand(painted)), painted.width)
+                motion.append_tint(snapshot, motion.MaskLayer(texture, self._bounds(painted)),
+                                   colour, 1.0)
 
     def _bounds(self, mask: HitMask, grow: float = 0.0) -> Graphene.Rect:
         return Graphene.Rect().init(mask.x - grow, mask.y - grow, mask.width + 2 * grow,
                                     mask.height + 2 * grow)
 
-    def _dim_outside(self, snapshot: Gtk.Snapshot, kept: HitMask, rect: Graphene.Rect) -> None:
-        texture = self.texture(kept)
-        if texture is None:
+    def _dim_outside(self, snapshot: Gtk.Snapshot, kept: HitMask, rect: Graphene.Rect,
+                     level: int) -> None:
+        layer = self._mask_layer(kept, level)
+        if layer is None:
             return
         snapshot.push_mask(Gsk.MaskMode.INVERTED_ALPHA)
-        snapshot.append_texture(texture, self._bounds(kept))
+        snapshot.append_texture(layer.texture, layer.rect)
         snapshot.pop()
         snapshot.append_color(_DIM, rect)
-        snapshot.pop()
-
-    def _tint_mask(self, snapshot: Gtk.Snapshot, mask: HitMask, colour: Gdk.RGBA) -> None:
-        texture = self.texture(mask)
-        if texture is None:
-            return
-        bounds = self._bounds(mask)
-        snapshot.push_mask(Gsk.MaskMode.ALPHA)
-        snapshot.append_texture(texture, bounds)
-        snapshot.pop()
-        snapshot.append_color(colour, bounds)
         snapshot.pop()
 
     def _hatch(self, snapshot: Gtk.Snapshot, texture: Any, box: tuple[int, int, int, int],
@@ -621,40 +1393,27 @@ class SegmentCanvas(ImageView):
                                                   _stripes(_HATCH, _CLEAR, 0.3))
         snapshot.pop()
 
-    def _ring(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, line: Line,
+    def _ring(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, level: int, line: Line,
               colour: Gdk.RGBA = _LIGHT) -> None:
-        """An outline just outside a mask's pixels, never over them, in ``line``'s style."""
-        texture = self.texture(mask)
-        if texture is None:
+        """A still outline just outside a mask's pixels, never over them, in ``line``'s style."""
+        # The line's width in the pooled mask's pixels: at least one.
+        texel = scale * (1 << level)
+        layer = self._ring_layer(mask, level, max(1, round(_LINE_PX[line] / texel)))
+        if layer is None:
             return
-        reach = _LINE_PX[line] / scale
-        near = reach * DIAGONAL
-        bounds = self._bounds(mask)
-        grown = self._bounds(mask, reach + 1.0 / scale)
-        snapshot.push_mask(Gsk.MaskMode.INVERTED_ALPHA)
-        snapshot.append_texture(texture, bounds)
-        snapshot.pop()
+        bounds = layer.rect
         snapshot.push_mask(Gsk.MaskMode.ALPHA)
-        # The mask shifted 8 ways, minus the mask itself, is a ring around it.
-        for dx, dy in ((reach, 0.0), (-reach, 0.0), (0.0, reach), (0.0, -reach),
-                       (near, near), (-near, -near), (near, -near), (-near, near)):
-            snapshot.append_texture(texture, Graphene.Rect().init(
-                mask.x + dx, mask.y + dy, mask.width, mask.height))
+        snapshot.append_texture(layer.texture, bounds)
         snapshot.pop()
-        if line in (Line.ANTS, Line.DOTS):
-            ants = line is Line.ANTS
-            period = (ANT_PERIOD_PX if ants else DOT_PERIOD_PX) / scale
-            phase = self._ant_phase / scale if ants else 0.0
-            start = Graphene.Point().init(mask.x + phase, mask.y)
-            end = Graphene.Point().init(mask.x + phase + period, mask.y + period)
-            # Ants: blue and white dashes. Dots: white dots with clear gaps between.
-            stops = (_stripes(_ACCENT, _LIGHT) if ants else _stripes(_LIGHT, _CLEAR, 0.45))
-            snapshot.append_repeating_linear_gradient(grown, start, end, stops)
+        if line is Line.DOTS:
+            period = DOT_PERIOD_PX / scale
+            start = Graphene.Point().init(mask.x, mask.y)
+            end = Graphene.Point().init(mask.x + period, mask.y + period)
+            # White dots with clear gaps between.
+            snapshot.append_repeating_linear_gradient(bounds, start, end,
+                                                      _stripes(_LIGHT, _CLEAR, 0.45))
         else:
-            if line is Line.KEPT:
-                snapshot.append_color(_DARK, grown)
-            snapshot.append_color(colour, grown)
-        snapshot.pop()
+            snapshot.append_color(colour, bounds)
         snapshot.pop()
 
     # ---------- drawing, in widget pixels ----------
@@ -744,88 +1503,18 @@ class SegmentCanvas(ImageView):
         snapshot.append_layout(layout, _LIGHT)
         snapshot.restore()
 
-    def draw_box(self, snapshot: Gtk.Snapshot, box: Iterable[float], handles: Handles,
-                 label: str = "") -> None:
-        """A box as the old Click to select drew it, in widget pixels; ``box`` in source pixels.
-
-        Blue dashes over a dark under-stroke, so it reads on any photo, and
-        with its handles shown, a white square with a dark rim at each corner
-        and side. The dashes march while its decode runs or it's dragged.
-        """
-        x0, y0, x1, y1 = box
-        a = self.image_to_widget(x0, y0)
-        b = self.image_to_widget(x1, y1)
-        if a is None or b is None:
-            return
-        left, top = min(a[0], b[0]), min(a[1], b[1])
-        rect = Graphene.Rect().init(left, top, abs(b[0] - a[0]), abs(b[1] - a[1]))
-        builder = Gsk.PathBuilder.new()
-        builder.add_rect(rect)
-        path = builder.to_path()
-        snapshot.append_stroke(path, Gsk.Stroke.new(BOX_UNDER_PX), _BOX_UNDER)
-        dashes = Gsk.Stroke.new(BOX_LINE_PX)
-        dashes.set_dash(BOX_DASH_PX)
-        dashes.set_dash_offset(-self._box_ant)
-        snapshot.append_stroke(path, dashes, _BOX_BLUE)
-        if handles is Handles.SHOWN:
-            half = HANDLE_PX / 2
-            for hx in (x0, (x0 + x1) / 2, x1):
-                for hy in (y0, (y0 + y1) / 2, y1):
-                    at = self.image_to_widget(hx, hy)
-                    if at is None or (hx, hy) == ((x0 + x1) / 2, (y0 + y1) / 2):
-                        continue
-                    snapshot.append_color(_BOX_UNDER, Graphene.Rect().init(
-                        at[0] - half - 1, at[1] - half - 1, HANDLE_PX + 2, HANDLE_PX + 2))
-                    snapshot.append_color(_LIGHT, Graphene.Rect().init(
-                        at[0] - half, at[1] - half, HANDLE_PX, HANDLE_PX))
-        if label:
-            self._pill(snapshot, label, left + 24, top - 10)
-
-    # ---------- the find draft ----------
-    def set_box_decode(self, state: BoxDecode) -> None:
-        """Whether the box's decode is out: its dashes march until it lands."""
-        self._box_decode = state
-        self._march_box()
-        self.queue_box_redraw()
-
-    def queue_box_redraw(self) -> None:
-        """Redraw what a box drag moves. Until the canvas draws in layers, that's all of it."""
-        self.queue_draw()
-
-    def _box_marching(self) -> bool:
-        return self._box_decode is BoxDecode.RUNNING or self._box_now is not None
-
-    def _march_box(self) -> None:
-        if self._box_tick or not _animations_on() or not self._box_marching():
-            return
-        self._box_tick_last = None
-        self._box_tick = self.add_tick_callback(self._tick_box)
-
-    def _tick_box(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
-        now = clock.get_frame_time()
-        if self._box_tick_last is not None:
-            # Its own phase, so the dashes pick up where they stopped.
-            self._box_ant += (now - self._box_tick_last) / 1_000_000.0 * BOX_ANT_SPEED_PX
-        self._box_tick_last = now
-        self.queue_box_redraw()
-        if self._box_marching():
-            return GLib.SOURCE_CONTINUE
-        self._box_tick = 0
-        return GLib.SOURCE_REMOVE
-
     def _draw_box_draft(self, snapshot: Gtk.Snapshot) -> None:
         """The find draft waiting for Keep, or a box being dragged, in widget pixels.
 
-        Its draft decode's outline, labelled Draft (or ``draft_note``, such as
-        "Waiting for the model"); its ＋ and − points, as Edit shape draws
-        them; and its box with handles, as the old Click to select drew it.
+        Its label, Draft (or ``draft_note``, such as "Waiting for the model");
+        its ＋ and − points, as Edit shape draws them; and its box with handles,
+        as the old Click to select drew it. Its outline marches in source
+        pixels, with the other moving layers (_draft_outline).
         """
         binding = self.binding
         if binding is None:
             return
         draft = binding.find_draft
-        if draft is not None and draft.outline:
-            self._draft_outline(snapshot, draft.outline)
         label = ""
         if draft is not None:
             label = self.draft_note or ("Draft" if draft.outline else "")
@@ -841,20 +1530,53 @@ class SegmentCanvas(ImageView):
             if at is not None:
                 self._pill(snapshot, label, at[0], at[1] - POINT_RADIUS_PX - DRAFT_LABEL_RISE_PX)
 
-    def _draft_outline(self, snapshot: Gtk.Snapshot, outline: Outline) -> None:
-        """A draft decode's contour: a light line over a dark one, so it reads anywhere."""
+    def _draft_outline(self, snapshot: Gtk.Snapshot, outline: Outline, scale: float) -> None:
+        """A draft decode's outline, in source pixels, as the old Click to select drew its
+        found object: a soft blue fill, and blue marching ants."""
+        path = motion.path_from_contours(outline)
+        if path is None:
+            return
+        snapshot.append_fill(path, Gsk.FillRule.EVEN_ODD,
+                             motion.with_alpha(_BLUE, _TARGET_FILL))
+        motion.append_ants(snapshot, path, _BLUE, scale, self._ant_travel())
+
+    def draw_box(self, snapshot: Gtk.Snapshot, box: Iterable[float], handles: Handles,
+                 label: str = "") -> None:
+        """A box prompt as the old page drew it, ``box`` (x0, y0, x1, y1) in source pixels.
+
+        Blue dashes over a dark under-stroke, so it reads on any photo, and a
+        white handle at each corner and side. Its dashes march while its
+        object is being found (set_box_decode) or it's dragged.
+        """
+        x0, y0, x1, y1 = box
+        a = self.image_to_widget(x0, y0)
+        b = self.image_to_widget(x1, y1)
+        if a is None or b is None:
+            return
+        left, top = min(a[0], b[0]), min(a[1], b[1])
+        rect = Graphene.Rect().init(left, top, abs(b[0] - a[0]), abs(b[1] - a[1]))
         builder = Gsk.PathBuilder.new()
-        for poly in outline:
-            points = [self.image_to_widget(x, y) for x, y in poly]
-            if len(points) < 3 or any(at is None for at in points):
-                continue
-            builder.move_to(*points[0])
-            for at in points[1:]:
-                builder.line_to(*at)
-            builder.close()
+        builder.add_rect(rect)
         path = builder.to_path()
-        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
-        snapshot.append_stroke(path, Gsk.Stroke.new(1.5), _LIGHT)
+        dashes = Gsk.Stroke.new(_BOX_LINE_PX)
+        dashes.set_dash(list(_BOX_DASH_PX))
+        dashes.set_dash_offset(-self._box_travel)
+        snapshot.append_stroke(path, Gsk.Stroke.new(_BOX_UNDER_PX), _UNDER)
+        snapshot.append_stroke(path, dashes, _BLUE)
+        if handles is Handles.SHOWN:
+            half = HANDLE_PX / 2
+            for hx in (x0, (x0 + x1) / 2, x1):
+                for hy in (y0, (y0 + y1) / 2, y1):
+                    if hx == (x0 + x1) / 2 and hy == (y0 + y1) / 2:
+                        continue
+                    at = self.image_to_widget(hx, hy)
+                    if at is not None:
+                        snapshot.append_color(_UNDER, Graphene.Rect().init(
+                            at[0] - half - 1, at[1] - half - 1, HANDLE_PX + 2, HANDLE_PX + 2))
+                        snapshot.append_color(_LIGHT, Graphene.Rect().init(
+                            at[0] - half, at[1] - half, HANDLE_PX, HANDLE_PX))
+        if label:
+            self._pill(snapshot, label, left + 24, top - 10)
 
     def _brush_ring(self, snapshot: Gtk.Snapshot, binding: SegmentBinding) -> None:
         """A ring at the brush size, with ＋ or −: Ctrl shows Paint out, Shift "whole disc".
