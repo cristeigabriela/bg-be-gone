@@ -4663,7 +4663,9 @@ class App(Adw.Application):
         self.do_activate()
 
     def _on_about(self, *_):
-        about = Adw.AboutWindow(
+        # A dialog over the window, animated like Help's. AboutWindow, which
+        # libadwaita 1.6 deprecated, is a second window of its own.
+        about = Adw.AboutDialog(
             application_name="bg-be-gone",
             application_icon="io.github.cristeigabriela.BgBeGone",
             developer_name="bg-be-gone",
@@ -4672,8 +4674,7 @@ class App(Adw.Application):
                      "object segmentation (Segment Anything / SAM 2.1).",
             license_type=Gtk.License.MIT_X11,
             website="https://github.com/cristeigabriela/bg-be-gone")
-        about.set_transient_for(self.get_active_window())
-        about.present()
+        about.present(self.get_active_window())
 
 
 def main():
