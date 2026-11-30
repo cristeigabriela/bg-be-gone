@@ -5,17 +5,24 @@ outline, the menu and the click itself always agree. Controller resolves
 the pointer against one document: the target order, the walk, Ctrl's base
 and cutter, and a press frozen until release.
 
+SegmentSession binds those actions to one image's history, finds included.
+
 Widget positions are in widget pixels; source positions are image pixels,
 possibly fractional, floored to a pixel here.
 """
 from __future__ import annotations
 
+from collections.abc import (
+    Mapping,
+)
 from dataclasses import (
     dataclass,
+    replace,
 )
 from enum import Enum
 from math import dist, floor
 from typing import (
+    Any,
     Union,
 )
 
@@ -24,8 +31,26 @@ from segment_document import (
     Chosen,
     CutRefusedError,
     Document,
+    Draft,
     Eye,
+    PointSign,
+    Prompt,
     Refusal,
+    Row,
+    SegmentDocumentError,
+    Touched,
+    shared_pixels,
+)
+from segment_history import (
+    Command,
+    Empty,
+    History,
+    Outcome,
+    PendingFind,
+    Rejected,
+    Slot,
+    Status,
+    Ticket,
 )
 
 WALK_RADIUS_PX = 6
@@ -33,6 +58,9 @@ WALK_RADIUS_PX = 6
 
 BOX_LATCH_PX = 12
 """A press becomes a box once it moves this far along either widget axis."""
+
+REFIND_MATCH_PERCENT = 90
+"""A find covering this much of a known row, and it of the find, asks Replace or Keep separate."""
 
 # A position in widget pixels, a position in source pixels, and a source pixel.
 Widget = tuple[float, float]
@@ -324,3 +352,236 @@ class Controller:
         else:
             return action
         return Blocked(Refusal.TARGET_CHANGED)
+
+
+class MissingCutIdError(SegmentDocumentError):
+    def __init__(self, base: int) -> None:
+        super().__init__(f"a find cut from {base} needs a reserved cut id")
+        self.base = base
+
+
+class UnknownMatchError(SegmentDocumentError):
+    def __init__(self, ident: int, matches: tuple[int, ...]) -> None:
+        super().__init__(f"object {ident} is not one of the matches {matches}")
+        self.ident = ident
+        self.matches = matches
+
+
+class UnknownActionError(SegmentDocumentError):
+    def __init__(self, action: object) -> None:
+        super().__init__(f"no command for pick action {action!r}")
+        self.action = action
+
+
+class Reuse(Enum):
+    """What a find that matches a known row does to that row's shape."""
+
+    KEEP_SHAPE = "keep shape"
+    REPLACE_SHAPE = "replace shape"
+
+
+@dataclass(frozen=True)
+class Found:
+    """A find's answer, ready to apply: a new row, or a known one it found again."""
+
+    request: Find
+    row: Row
+    existing: int | None
+    relation: int | None
+    reuse: Reuse = Reuse.KEEP_SHAPE
+
+    def apply(self, document: Document) -> None:
+        staged = document.clone()
+        self._apply(staged)
+        document.adopt(staged)
+
+    def _apply(self, document: Document) -> None:
+        base = self.request.base
+        if base is not None and document.eye(base) is Eye.OFF:
+            raise CutRefusedError(base, self.row.id, Refusal.BASE_HIDDEN)
+        if self.existing is None:
+            # A Ctrl find's object is a cutter, not kept on its own.
+            eye = Eye.OFF if base is not None else Eye.ON
+            document.add(replace(self.row, eye=eye, touched=Touched.WORKED_ON))
+            target = self.row.id
+        else:
+            target = self.existing
+            if self.reuse is Reuse.REPLACE_SHAPE:
+                document.replace(target, self.row.mask, self.row.alpha)
+                document.remember_draft(target, self.row.draft)
+            if base is None:
+                document.set_eye(target, Eye.ON)
+        if base is not None:
+            refusal = document.cut_refusal(base, target, Chosen.AUTOMATICALLY)
+            if refusal:
+                raise CutRefusedError(base, target, refusal)
+            if self.relation is None:
+                raise MissingCutIdError(base)
+            document.add_cut(self.relation, base, target)
+
+
+@dataclass(frozen=True)
+class ChooseMatch:
+    """A find close to known rows: Replace one of ``existing``, or keep it ``separate``."""
+
+    existing: tuple[int, ...]
+    separate: Found
+
+    def replace(self, ident: int) -> Found:
+        if ident not in self.existing:
+            raise UnknownMatchError(ident, self.existing)
+        return replace(self.separate, existing=ident, reuse=Reuse.REPLACE_SHAPE)
+
+
+def found(document: Document, request: Find, row: Row,
+          relation: int | None = None) -> Found | ChooseMatch | Blocked:
+    """Classify a find's answer against the document as it was at the find's slot.
+
+    The same pixels as a known row reuse it. A near match, at
+    REFIND_MATCH_PERCENT both ways, asks. Anything else is a new row.
+    """
+    seed = request.point if request.box is None else None
+    if not row.mask.area or (seed is not None and not row.mask.covers(*seed)):
+        return Blocked(Refusal.NO_SEPARATE_SHAPE if request.base is not None
+                       else Refusal.NOTHING_FOUND)
+    if request.base is not None and relation is None:
+        raise MissingCutIdError(request.base)
+    action = Found(request, row, existing=None, relation=relation)
+    exact = document.matches(row.mask, seed)
+    near = []
+    if exact:
+        action = replace(action, existing=exact[0])
+    else:
+        for ident in document.geometry.order:
+            if ident == request.base:
+                continue
+            old = document.hard(ident)
+            if seed is not None and not old.covers(*seed):
+                continue
+            shared = shared_pixels(old, row.mask)
+            if 100 * shared >= REFIND_MATCH_PERCENT * max(old.area, row.mask.area):
+                near.append(ident)
+    if request.base is not None:
+        base = request.base
+        if (base != WHOLE_PHOTO and base not in document.rows) or document.eye(base) is Eye.OFF:
+            return Blocked(Refusal.TARGET_CHANGED)
+        trial = document.clone()
+        try:
+            action._apply(trial)
+        except CutRefusedError as error:
+            return Blocked(error.refusal)
+    return ChooseMatch(tuple(near), action) if near else action
+
+
+class SegmentSession:
+    """Binds the canvas and the row actions to one image's history."""
+
+    def __init__(self, document: Document) -> None:
+        self.history = History(document)
+        self.pointer = Controller(self.history.document)
+        self.publish()
+
+    def publish(self) -> None:
+        """Point the pointer at the current document, its geometry worked out."""
+        document = self.history.document
+        document.prepare()
+        self.pointer.doc = document
+
+    def _intent(self, action: Action | AddCut) -> PendingFind | Command | Rejected:
+        if isinstance(action, Find):
+            targets = (action.base,) if action.base not in (None, WHOLE_PHOTO) else ()
+            return PendingFind(action, targets)
+        if isinstance(action, Blocked):
+            return Rejected(action.reason)
+        if isinstance(action, CutTarget):
+            action = action.bind(self.history.allocate_id())
+        if isinstance(action, AddCut):
+            return Command(action.apply, (action.base, action.cutter))
+        if isinstance(action, Restore):
+            return Command(action.apply, (action.base,))
+        if isinstance(action, SetEye):
+            return Command(action.apply, (action.row,))
+        raise UnknownActionError(action)
+
+    def dispatch(self, action: Action | AddCut | None) -> Slot | Rejected | None:
+        """Do what a click or a row action resolved to: a slot in history, or why not."""
+        if action is None:
+            return None
+        intent = self._intent(action)
+        if isinstance(intent, Rejected):
+            return intent
+        if isinstance(intent, PendingFind):
+            return self.history.reserve(intent)
+        return self.record(intent)
+
+    def record(self, command: Command) -> Slot:
+        slot = self.history.record(command)
+        self.publish()
+        return slot
+
+    def _row(self, record: Mapping[str, Any]) -> Row:
+        ident = self.history.allocate_id()
+        return Row.from_record(ident, f"Object {ident}", record)
+
+    def finish_find(self, ticket: Ticket,
+                    answer: Row | Mapping[str, Any] | None) -> Outcome:
+        """Fill a find's slot with its object (a row or a publish_mask record), or nothing."""
+        slot = self.history.active(ticket)
+        if slot is None or not isinstance(slot.intent, PendingFind):
+            return Outcome.IGNORED
+        if answer is None:
+            done = self.history.finish(ticket, Empty.NOTHING_FOUND)
+            self.publish()
+            return done
+        request = slot.intent.request
+        if not isinstance(request, Find):
+            return Outcome.IGNORED
+        row = answer if isinstance(answer, Row) else self._row(answer)
+        prompts = (Prompt(PointSign.PLUS, *request.point),) if request.box is None else ()
+        row = replace(row, draft=Draft(prompts=prompts, box=request.box))
+        relation = self.history.allocate_id() if request.base is not None else None
+        action = found(self.history.before(slot), request, row, relation)
+        if isinstance(action, ChooseMatch):
+            return self.history.offer(ticket, action)
+        if isinstance(action, Blocked):
+            done = self.history.finish(ticket, Rejected(action.reason))
+        else:
+            done = self.history.finish(ticket, self._command(action))
+        self.publish()
+        return done
+
+    def _command(self, action: Found) -> Command:
+        targets = tuple(ident for ident in (action.existing, action.request.base)
+                        if ident not in (None, WHOLE_PHOTO))
+        return Command(action.apply, targets)
+
+    def choose(self, slot: Slot, use: int | None) -> Outcome:
+        """Answer a re-find's choice: the id of a row to Replace, the new row's id, or None.
+
+        The new row's id keeps it separate; None drops the find from history.
+        """
+        choice = slot.answer
+        if slot.status is not Status.CHOOSING or not isinstance(choice, ChooseMatch):
+            return Outcome.IGNORED
+        if use is None:
+            done = self.history.cancel(slot)
+        else:
+            action = choice.separate if use == choice.separate.row.id else choice.replace(use)
+            done = self.history.choose(slot, self._command(action))
+        self.publish()
+        return done
+
+    def cancel(self, slot: Slot) -> Outcome:
+        canceled = self.history.cancel(slot)
+        self.publish()
+        return canceled
+
+    def undo(self) -> Ticket | None:
+        ticket = self.history.undo()
+        self.publish()
+        return ticket
+
+    def redo(self) -> Slot | None:
+        slot = self.history.redo()
+        self.publish()
+        return slot

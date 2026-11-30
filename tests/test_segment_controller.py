@@ -5,12 +5,15 @@ import pytest
 from segment_controller import (
     Armed,
     Blocked,
+    ChooseMatch,
     Controller,
     CutTarget,
     Find,
     Keys,
     Restore,
+    SegmentSession,
     SetEye,
+    found,
 )
 from segment_document import (
     OPAQUE,
@@ -18,7 +21,14 @@ from segment_document import (
     Chosen,
     Document,
     Eye,
+    PointSign,
+    Prompt,
     Refusal,
+)
+from segment_history import (
+    Command,
+    History,
+    Outcome,
 )
 from segscene import (
     PERSON,
@@ -177,3 +187,76 @@ def test_a_late_child_changes_the_frozen_hide_promise(person):
     person.set_eye(SHIRT, Eye.ON)
     assert pointer.release((1, 0), (1, 0)) == Blocked(Refusal.TARGET_CHANGED), (
         "hiding Person would now hide Shirt too, which the press never promised")
+
+
+def test_an_exact_refind_reuses_its_row(person):
+    same = found(person, Find((5, 0)), piece(8, 3, 15))
+    same.apply(person)
+    assert eyes(person) == (SHIRT,) and 8 not in person.rows, "Shirt found again is kept, not added"
+
+
+def test_a_near_refind_asks_and_replace_keeps_the_row(person):
+    choice = found(person, Find((5, 0)), piece(9, 3, 14))
+    assert isinstance(choice, ChooseMatch) and choice.existing == (SHIRT,), (
+        "14 of Shirt's 15 px is a near match both ways")
+    choice.replace(SHIRT).apply(person)
+    assert person.hard(SHIRT).area == 14 and 9 not in person.rows
+
+
+def test_a_find_that_misses_its_click_found_nothing(person):
+    assert found(person, Find((0, 0)), piece(7, 3, 14)) == Blocked(Refusal.NOTHING_FOUND)
+
+
+def test_boxing_a_person_round_kept_pieces_then_hiding_it_is_one_undo_step():
+    hand, bag, straddler, boxed = 1, 2, 3, 4
+    document = Document(32, 1)
+    document.add(piece(hand, 2, 4, Eye.ON))
+    document.add(piece(bag, 8, 6, Eye.ON))
+    # Over 18-25: only 2 of its 8 px fall inside the box.
+    document.add(piece(straddler, 18, 8, Eye.ON))
+    pointer = Controller(document)
+    pointer.armed = Armed.NEW_FIND
+    pointer.begin((2, 0), (2, 0))
+    request = pointer.release((20, 0), (20, 0))
+    assert request == Find((2, 0), box=(2, 0, 20, 0))
+    history = History(document)
+    history.record(Command(found(document, request, piece(boxed, 0, 20)).apply))
+    assert history.document.parents() == {hand: boxed, bag: boxed, straddler: None, boxed: None}
+    history.record(Command(lambda d: d.set_eye(boxed, Eye.OFF), (boxed,)))
+    assert eyes(history.document) == (straddler,)
+    assert history.document.returns == {hand: boxed, bag: boxed}
+    assert [history.document.result(x, 0) for x in (4, 10, 24)] == [0, 0, OPAQUE]
+    history.undo()
+    assert eyes(history.document) == (hand, bag, straddler, boxed), "one Undo brings all four back"
+
+
+def test_a_delayed_find_keeps_its_input_order_and_old_attempts_are_ignored(person):
+    session = SegmentSession(person)
+    point = (25, 0)
+    session.pointer.begin(point, point)
+    pending = session.dispatch(session.pointer.release(point, point))
+    old = session.history.ticket(pending)
+    session.undo()
+    assert session.finish_find(old, None) is Outcome.IGNORED, "the undone find's reply is late"
+    session.redo()
+    current = session.history.ticket(pending)
+    session.record(Command(Document.keep_none))
+    new = piece(session.history.allocate_id(), 25, 2)
+    assert session.finish_find(current, new) is Outcome.APPLIED
+    assert session.pointer.doc.eye(new.id) is Eye.OFF, "Keep none came after the click"
+    session.undo()
+    assert session.pointer.doc.rows[new.id].draft.prompts == (Prompt(PointSign.PLUS, 25, 0),)
+    assert session.pointer.doc.result(*point) == OPAQUE
+
+
+def test_a_changed_refinds_choice_stays_in_its_original_slot(person):
+    session = SegmentSession(person)
+    slot = session.dispatch(Find((5, 0)))
+    new = piece(session.history.allocate_id(), 3, 14)
+    assert session.finish_find(session.history.ticket(slot), new) is Outcome.APPLIED
+    session.record(Command(Document.keep_none))
+    assert session.choose(slot, SHIRT) is Outcome.APPLIED
+    assert session.pointer.doc.hard(SHIRT).area == 14
+    assert session.pointer.doc.eye(SHIRT) is Eye.OFF, "the choice replays before Keep none"
+    session.undo()
+    assert session.pointer.doc.eye(SHIRT) is Eye.ON
