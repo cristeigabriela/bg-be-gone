@@ -94,9 +94,10 @@ class Job(enum.Enum):
     SEG_RUN = "seg_run"          # Segment everything
     SEG_REFINE = "seg_refine"    # one decode of clicks and a box: Click to select, or refining
     SEG_EDIT = "seg_edit"        # the found objects after a refine or a merge
-    SEG_MATTE = "seg_matte"      # alpha matting of objects' edges
-    SEG_PREVIEW = "seg_preview"  # the live composite in Segment's result panel
-    SEG_SAVE = "seg_save"        # the full-size render behind Save selection
+    # The live composite in Segment's result panel, and the full-size render
+    # behind Save selection: the same request, so the preview is the file saved.
+    SEG_PREVIEW = "seg_preview"
+    SEG_SAVE = "seg_save"
     RECOMPOSITE = "recomposite"  # the shown result, put onto a changed background
 
 
@@ -117,8 +118,8 @@ _JOB_ENDS = {
 _RECOMPOSITE_DELAY_MS = 150
 # Replies after which a Generate's kept folder belongs to the shown result.
 _KEPT_ADOPTED = {"done_single", "gif_done"}
-_SEG_JOBS = {Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_REFINE, Job.SEG_EDIT, Job.SEG_MATTE,
-             Job.SEG_PREVIEW, Job.SEG_SAVE}
+_SEG_JOBS = {Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_REFINE, Job.SEG_EDIT, Job.SEG_PREVIEW,
+             Job.SEG_SAVE}
 # While a box is dragged, how long it rests before its draft decode goes out:
 # about one decode on the GPU (20-35 ms) plus its reply, so drafts keep up.
 _DRAFT_MS = 60
@@ -269,8 +270,7 @@ class _InFlight:
     input: Optional[str] = None              # SINGLE: its input, deleted if we encoded it
     kept: Optional["_Kept"] = None           # SINGLE: what it keeps, the result's once shown
     loads: Optional[tuple] = None            # SEG_LOAD: the (source, model) it loads
-    # SEG_MATTE: what runs on the matted masks; SEG_EDIT: what runs once shown
-    then: Optional[Callable] = None
+    then: Optional[Callable] = None          # SEG_EDIT: what runs once shown
     sent_at: float = 0.0                     # SEG_REFINE: when it went, for its latency
     rev: int = 0                             # SEG_REFINE: the prompt revision it decodes
 
@@ -1988,7 +1988,7 @@ class Window(Adw.ApplicationWindow):
         # Single's Alpha matting, shown here too: one setting, two rows.
         self.seg_alpha_row = Adw.SwitchRow(
             title="Alpha matting",
-            subtitle="Soft edges on Keep, Done and Save, for hair and fur. Slower")
+            subtitle="Soft edges for hair and fur, in the result and what's saved. Slower")
         self.alpha_row.bind_property(
             "active", self.seg_alpha_row, "active",
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
@@ -2124,6 +2124,9 @@ class Window(Adw.ApplicationWindow):
         for rid in rids:
             self.worker.cancel(rid)
             self._abandoned[rid] = self._jobs.pop(rid)
+        if Job.SEG_PREVIEW in jobs and rids:
+            # Once the caller is done: it may send the next preview right away.
+            GLib.idle_add(self._seg_preview_settled)
         if rids and not self._jobs:
             # The last job went without a reply of its own to end it: an
             # Engine change that waited for it gets its turn here.
@@ -2637,6 +2640,7 @@ class Window(Adw.ApplicationWindow):
                 req["draft"] = True
             view.set_box_decode(BoxDecode.RUNNING)
             rev = self._refine.rev if self._refine is not None else self._seg_rev
+            self._seg_preview_after_decode()
             self._send_job(Job.SEG_REFINE, req, sent_at=GLib.get_monotonic_time(), rev=rev)
             self._sync_seg_buttons()
         self._ensure_seg_loaded(send)
@@ -2697,29 +2701,22 @@ class Window(Adw.ApplicationWindow):
         return (self._refine is None and self._seg_has_selection()
                 and not (self._seg_mode() == "point" and self._seg_prompts_pending()))
 
-    def _with_matting(self, items, then):
-        """then(items) with each [{"mask", "contour"}] item's edge solved again
-        by alpha matting when Alpha matting is on; as is when it's off."""
-        if not self.alpha_row.get_active():
-            then(items)
-            return
-        self._seg_set_busy(True, cancel=True)
-        self.seg_status.set_text("Refining edges with alpha matting…")
-        self._send_job(Job.SEG_MATTE, {
-            "op": "seg_matte", "masks": [i["mask"] for i in items],
-            "input": self._seg_input}, then=then)
-
     # ---- Click to select: Keep ----
     def _on_seg_keep(self):
         mask = self._seg_current_mask()
         if mask is None or self.seg_busy or self._has_job(Job.SEG_REFINE):
             self._seg_answer_prompts()     # Keep waits for the prompts' full mask
             return
-        self._with_matting([{"mask": mask, "contour": self._seg_point_contour}], self._keep)
+        self._keep({"mask": mask, "contour": self._seg_point_contour})
 
-    def _keep(self, items):
-        """Add `items` to the kept objects, and start on the next one."""
-        self._seg_kept.extend(items)
+    def _keep(self, item):
+        """Add `item` to the kept objects, and start on the next one.
+
+        It keeps SAM's mask as decoded: alpha matting is applied to the
+        result and the saved file (_seg_extract_req), so switching it off
+        gets the mask back.
+        """
+        self._seg_kept.append(item)
         view = self.seg_panel.view
         view.set_kept([(i["mask"], i["contour"]) for i in self._seg_kept])
         self.seg_points = []
@@ -2818,10 +2815,8 @@ class Window(Adw.ApplicationWindow):
         if not self._seg_mask_answers():
             self._seg_answer_prompts()     # its full mask is on its way; Done waits
             return
-        oid = r.oid
-        self._with_matting([{"mask": r.mask, "contour": r.contour}],
-                         lambda items: self._replace_objects(
-                             {oid: [items[0]["mask"]]}, "Object refined."))
+        # SAM's mask, as Keep's: alpha matting is applied to what's shown and saved.
+        self._replace_objects({r.oid: [r.mask]}, "Object refined.")
 
     def _on_seg_merge(self):
         sel = self.seg_panel.view.get_seg_selection()
@@ -3018,13 +3013,17 @@ class Window(Adw.ApplicationWindow):
         sel = set(self.seg_panel.view.get_seg_selection())
         return [o["mask"] for o in self.seg_objects if o["id"] in sel]
 
-    def _seg_extract_req(self, outp, masks=None):
+    def _seg_extract_req(self, outp):
+        """The selection over the chosen background, with alpha matting as the
+        switch says: the live preview and Save selection both send this."""
         bg, blur = self._extract_bg()
         # Mask files and the image by path, not object ids: the worker may have
         # dropped its objects (a reload, a restart) while the page kept them.
+        # The masks are SAM's own; the worker mattes them, and reuses each
+        # mask's matte, so switching matting back on or saving costs nothing new.
         return {"op": "seg_extract", "bg": bg, "blur": blur, "output": outp,
-                "input": self._seg_input,
-                "masks": masks if masks is not None else self._seg_selected_masks()}
+                "input": self._seg_input, "masks": self._seg_selected_masks(),
+                "matte": self.alpha_row.get_active()}
 
     def _update_seg_preview(self):
         """Debounced worker prerender: the right panel shows the real output —
@@ -3052,6 +3051,35 @@ class Window(Adw.ApplicationWindow):
                 os.path.join(self.tmpdir, "seg_preview.png")))
         return False
 
+    def _seg_preview_after_decode(self):
+        """A decode goes before the preview's alpha matting, which takes seconds
+        on a big photo: the preview is dropped, and sent again after the decode.
+
+        The worker stops a matting only between objects, so the decode can
+        still wait for the object being matted.
+        """
+        if self.alpha_row.get_active() and self._abandon_jobs({Job.SEG_PREVIEW}) is Abandoned.SOME:
+            self._update_seg_preview()
+
+    def _seg_preview_matting(self, msg):
+        """The preview is matting edges: the result panel shimmers, and the
+        footer bar counts the objects, unless a job of the page's own has it."""
+        self._seg_preview_matting_shown = True
+        self.seg_res_panel.view.set_scanning(True)
+        if not self.seg_busy and not self.busy:
+            self._footer_progress(msg["done"], msg["total"])
+
+    def _seg_preview_settled(self):
+        """End the preview's matting progress once no preview is on its way."""
+        if self._has_job(Job.SEG_PREVIEW) or getattr(self, "_seg_preview_timer", None):
+            return False
+        if getattr(self, "_seg_preview_matting_shown", False):
+            self._seg_preview_matting_shown = False
+            self.seg_res_panel.view.set_scanning(False)
+            if not self.seg_busy and not self.busy:
+                self._hide_footer_progress()
+        return False
+
     def _on_seg_save(self):
         """Render the final PNG in the worker, then offer a save dialog."""
         if self.seg_busy or self._has_job(Job.OPEN):
@@ -3069,14 +3097,15 @@ class Window(Adw.ApplicationWindow):
             return
         if self._worker_state is not WorkerState.UP:
             return
-        self._with_matting([{"mask": m, "contour": None} for m in self._seg_selected_masks()],
-                         lambda items: self._seg_export([i["mask"] for i in items]))
+        self._seg_export()
 
-    def _seg_export(self, masks):
-        """Render `masks` over the chosen background, for Save selection's dialog."""
-        self._seg_set_busy(True)
-        self.seg_status.set_text("Preparing export…")
-        req = self._seg_extract_req(os.path.join(self.tmpdir, "seg_result.png"), masks)
+    def _seg_export(self):
+        """Render the selection over the chosen background, for Save selection's dialog."""
+        req = self._seg_extract_req(os.path.join(self.tmpdir, "seg_result.png"))
+        # Matting what the preview hasn't yet can take seconds: it can be cancelled.
+        self._seg_set_busy(True, cancel=req["matte"])
+        self.seg_status.set_text("Refining edges with alpha matting…" if req["matte"]
+                                 else "Preparing export…")
         if self._send_job(Job.SEG_SAVE, req, alpha=_alpha_of(req["bg"])) == -1:
             # No reply will come to end the busy state: end it here.
             self._seg_set_busy(False)
@@ -3111,7 +3140,7 @@ class Window(Adw.ApplicationWindow):
         # keeps its model for the next run, but runs nothing.
         self.seg_pending = None
         # Its reply (stopped, or skipped if still queued) ends the busy state.
-        self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_MATTE)
+        self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_SAVE)   # Save: while it mattes
         self.seg_cancel_btn.set_sensitive(False)
         self.seg_status.set_text("Cancelling…")
 
@@ -3121,7 +3150,7 @@ class Window(Adw.ApplicationWindow):
         self._seg_shown_mode = mode
         # A run started in the other mode would land in this one: stop it. A
         # load keeps going, for the next run, but runs nothing.
-        moving = {Job.SEG_RUN, Job.SEG_REFINE, Job.SEG_MATTE, Job.SEG_EDIT, Job.SEG_PREVIEW}
+        moving = {Job.SEG_RUN, Job.SEG_REFINE, Job.SEG_EDIT, Job.SEG_PREVIEW, Job.SEG_SAVE}
         if self._has_job(*moving):
             self._abandon_jobs(moving)
             self._seg_set_busy(False)
@@ -3974,6 +4003,9 @@ class Window(Adw.ApplicationWindow):
         elif t == "seg_step":
             label = {m["rung"]: m["label"] for m in self._seg_models}.get(msg["rung"], msg["rung"])
             self.seg_status.set_text("%s couldn't load — trying a lighter model…" % label)
+        elif t == "seg_progress" and job is Job.SEG_PREVIEW:
+            # The page's status stays the user's: what they selected and how.
+            self._seg_preview_matting(msg)
         elif t == "seg_progress":
             # The scan shimmer conveys activity; keep a calm static label, but
             # also drive the shared footer progress bar.
@@ -4013,13 +4045,10 @@ class Window(Adw.ApplicationWindow):
                 msg.get("general_map"), msg.get("depth_map"), done=shown)
         elif t == "seg_mask" and req is not None:
             self._on_seg_mask(req, msg)
-        elif t == "seg_matte":
-            self._seg_set_busy(False)
-            if req is not None and req.then is not None:
-                req.then([{"mask": m["mask"], "contour": m["contour"]} for m in msg["masks"]])
         elif t == "seg_extracted":
             out = msg["output"]
             if job is Job.SEG_PREVIEW:              # live prerender → right panel
+                self._seg_preview_settled()
                 # The selection can be cleared while the prerender was out.
                 if not self._seg_has_selection():
                     return False
@@ -4057,6 +4086,7 @@ class Window(Adw.ApplicationWindow):
         """Show a failed job's message on its own page, and keep it on screen."""
         if job is Job.SEG_PREVIEW:
             # The live preview only: a Segment run may still be going.
+            self._seg_preview_settled()
             self.seg_status.set_text(text)
         elif job in _SEG_JOBS:
             self.seg_pending = None
@@ -4165,6 +4195,7 @@ class Window(Adw.ApplicationWindow):
         self._jobs.clear()
         self._abandoned.clear()
         self._preparing.clear()
+        self._seg_preview_settled()           # a preview's matting won't finish now
         for req in lost:
             self._remove_temp_input(req.input)
             self._drop_kept(req.kept)
