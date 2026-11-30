@@ -63,7 +63,9 @@ exclude = [
 
 [tool.ruff.lint]
 # BLE: no `except Exception` unless a noqa on that line allows it.
-select = ["E", "F", "W", "B", "UP", "BLE"]
+# FBT001, FBT002: a parameter that takes True or False is an enum instead,
+# so a call says what it means. FBT003 isn't on: GTK's own calls take bools.
+select = ["E", "F", "W", "B", "UP", "BLE", "FBT001", "FBT002"]
 ignore = [
     "E402",   # imports after gi.require_version() / runtime lib setup
     "B008",   # GObject constructors as defaults are fine here
@@ -72,12 +74,14 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # NOTE: the files the Segment redesign and the performance work are changing
-# now. They keep their 3.9-era spelling until that work lands, so it merges
-# without conflicts.
-"src/bgbg/{app,viewer,worker,segmentation,segment_*,gesture}.py" = ["UP007", "UP035", "UP045", "B905"]
-"tests/{test_seg_*,test_segment_*,test_recomposite,test_worker_cancel,test_gesture,samstandin,segscene}.py" = ["UP007", "UP035", "UP045", "B905"]
-"tests/testdata/standin_seg_worker.py" = ["UP007", "UP035", "UP045", "B905"]
-"tools/bench_worker.py" = ["UP007", "UP035", "UP045", "B905"]
+# now. They keep their 3.9-era spelling, and their bool parameters, until that
+# work lands, so it merges without conflicts.
+"src/bgbg/{app,viewer,worker,segmentation,segment_*,gesture}.py" = ["UP007", "UP035", "UP045", "B905", "FBT001", "FBT002"]
+"tests/{test_seg_*,test_segment_*,test_recomposite,test_worker_cancel,test_gesture,samstandin,segscene}.py" = ["UP007", "UP035", "UP045", "B905", "FBT001", "FBT002"]
+"tests/testdata/standin_seg_worker.py" = ["UP007", "UP035", "UP045", "B905", "FBT001", "FBT002"]
+"tools/bench_worker.py" = ["UP007", "UP035", "UP045", "B905", "FBT001", "FBT002"]
+# Upstream's signatures (timm's, BiRefNet's), kept so the code stays diffable against them.
+"src/bgbg/{mobilesam/timm_helpers,birefnet/modules}.py" = ["FBT001", "FBT002"]
 
 # Type checking, in CI too: every file not listed in `ignore` must pass.
 [tool.pyright]
