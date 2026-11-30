@@ -1068,8 +1068,11 @@ class SamSession:
                     break
                 points = grid[i:i + step, None, :]
                 logits, scores = self.backend.decode(points, np.ones((len(points), 1), np.float32))
-                for k in range(len(points)):
-                    lg, score = self._best(logits[k], scores[k])
+                # Every candidate of every point faces the gates on its own, as
+                # in Meta's generator: where the best-scored fails, another
+                # can pass (413 of 1,024 points on the coffee photo, Tiny).
+                for lg, score in zip(logits.reshape(-1, *logits.shape[2:]),
+                                     scores.reshape(-1).tolist()):
                     if score >= pred_iou_thresh and _stability(lg) >= stability_thresh:
                         crop = self._crop(lg)
                         low = crop > 0.0

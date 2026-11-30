@@ -196,3 +196,45 @@ def test_a_streamed_object_png_is_named_by_its_id_and_holds_that_object(tmp_path
     assert sorted(p.name for p in tmp_path.glob("*.png")) == [
         "stream_depth.png", "stream_general.png", "stream_labelmap.png",
         "stream_obj1.png", "stream_obj2.png"], "no PNG is left under its place in the scan"
+
+
+class Answers:
+    """A backend that answers every grid point with the same candidates, and notes the points."""
+
+    batch = 1
+
+    def __init__(self, *candidates):
+        self.candidates = candidates      # (logits [256, 256], score) each
+        self.points = []
+
+    def decode(self, coords, labels, prior=None):
+        self.points += coords[:, 0].tolist()
+        logits = np.stack([low for low, _ in self.candidates])[None]
+        scores = np.array([[score for _, score in self.candidates]], np.float32)
+        return np.repeat(logits, len(coords), 0), np.repeat(scores, len(coords), 0)
+
+
+def scan_session(backend, size=SIZE):
+    session = BoxesSession()
+    session._size = size
+    session._scale = 1024.0 / max(size)
+    session._nw = round(size[0] * session._scale)
+    session._nh = round(size[1] * session._scale)
+    session.backend = backend
+    return session
+
+
+def box_logits(y0, y1, x0, x1, inside=8.0):
+    low = np.full((256, 256), -8.0, np.float32)
+    low[y0:y1, x0:x1] = inside
+    return low
+
+
+def test_a_candidate_that_passes_is_kept_when_the_best_scored_one_fails():
+    """Meta gates each of a point's three masks on its own; only the best was gated."""
+    unstable = box_logits(20, 170, 10, 110, inside=0.5)    # barely over 0: not stable
+    steady = box_logits(40, 150, 140, 240)
+    session = scan_session(Answers((unstable, 0.97), (steady, 0.90)))
+    masks = session.everything(points_per_side=2)
+    assert len(masks) == 1, "the steady candidate is found, though it scored second"
+    assert masks[0][150, 300], "and it is the steady one's object"
