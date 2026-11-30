@@ -79,6 +79,8 @@ from segment_matte import (
     ResultRevision,
     SaveReady,
     SaveWaiting,
+    Stage,
+    Wait,
 )
 from segment_recipe import AssetStore, compile_recipe
 from segment_rows import CutState, Kind, ListRow, Look, inside, path_to, project
@@ -148,6 +150,15 @@ THINNED_HATCH = 120
 _HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPAQUE}.get(byte, 0)
                      for byte in range(256))
 
+EDGES_BAR_PX = 72
+"""The width of Result's edges progress bar."""
+
+STATE_CHARS = 16
+"""Result's header says its state in at most this many characters' room; the rest ellipsizes."""
+
+# Waits that Result's header shows already, so Save doesn't say them again.
+_EDGES_WAITS = (Wait.FINISHING_EDGES, Wait.EDGES_PAUSED, Wait.EDGES_FAILED)
+
 BADGE_GAP_PX = 16
 """The badge's distance from the pointer, so it never covers the pixel aimed at."""
 
@@ -193,6 +204,8 @@ CSS = """
              padding: 4px 11px; font-size: 0.86em;
              box-shadow: 0 3px 10px alpha(black, 0.35); }
 .seg-badge .hint { opacity: 0.72; font-size: 0.92em; }
+/* Adwaita's trough wants 150 px: Result's header has room for a short bar only. */
+progressbar.seg-edges-bar.horizontal > trough { min-width: 48px; }
 .seg-glyph { font-weight: 700; min-width: 16px; }
 """
 
@@ -219,6 +232,9 @@ class SegmentHost(Protocol):
         """(background, blur strength, alpha matting) for Result and Save."""
 
     def output_button(self) -> Gtk.Widget: ...
+
+    def progress_motion(self, bar: Gtk.ProgressBar) -> Any:
+        """The window's motion for a progress bar: eased steps, sheen and fade."""
 
     def result_view(self) -> Any:
         """A Result panel: .box to show, .view an ImageView, .add_tool(widget)."""
@@ -261,6 +277,14 @@ class Visibility(Enum):
 
     SHOWN = "shown"
     HIDDEN = "hidden"
+
+
+class Said(Enum):
+    """Where the page says why Save waits."""
+
+    BESIDE_SAVE = "beside save"
+    # Result's header says it already; Save keeps it as its tooltip.
+    IN_RESULT = "in result"
 
 
 class _Load(Enum):
@@ -492,6 +516,8 @@ class SegmentPage:
         add("keep-wholes", lambda _: self._bound(lambda b: b.keep_all_wholes()))
         add("keep-none", lambda _: self._bound(lambda b: b.keep_none()))
         add("combine", lambda _: self._bound(lambda b: b.start_combine()))
+        add("edges", lambda _: self._edges_button())
+        add("matting-off", lambda _: self._matting_off())
         add("expand-all", lambda _: self._expand_all(_Branch.EXPANDED))
         add("collapse-all", lambda _: self._expand_all(_Branch.COLLAPSED))
         add("remove-box", lambda _: self._bound(lambda b: b.remove_box()))
@@ -692,19 +718,26 @@ class SegmentPage:
         self.paned.set_start_child(self._build_source())
         self.result = self.host.result_view()
         self.result.add_tool(self.host.output_button())
-        self.result_state = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self.result_state_lbl = Gtk.Label()
+        # How edges are going, in one place: words that give way first, a bar, and
+        # a compact menu; the view buttons beside them always fit.
+        self.result_state = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                                    margin_start=8)
+        # A label asks for its whole text, ellipsized or not: capped, so the header fits.
+        self.result_state_lbl = Gtk.Label(xalign=0, max_width_chars=STATE_CHARS,
+                                          ellipsize=Pango.EllipsizeMode.END)
         self.result_state_lbl.add_css_class("dim-label")
         self.result_state.append(self.result_state_lbl)
-        # Both show only while edges are unfinished (_sync_result_state).
-        self.edges_btn = Gtk.Button(label="Cancel", visible=False)
-        self.edges_btn.add_css_class("flat")
-        self.edges_btn.connect("clicked", lambda *_: self._edges_button())
-        self.edges_off_btn = Gtk.Button(label="Turn off matting", visible=False)
-        self.edges_off_btn.add_css_class("flat")
-        self.edges_off_btn.connect("clicked", lambda *_: self._matting_off())
-        self.result_state.append(self.edges_btn)
-        self.result_state.append(self.edges_off_btn)
+        self.edges_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, visible=False)
+        self.edges_bar.add_css_class("footer-progress")
+        self.edges_bar.add_css_class("seg-edges-bar")
+        self.edges_bar.set_size_request(EDGES_BAR_PX, -1)
+        self._edges_motion = self.host.progress_motion(self.edges_bar)
+        self.result_state.append(self.edges_bar)
+        # Shown only while edges are unfinished (_sync_result_state).
+        self.edges_menu = Gtk.MenuButton(icon_name="view-more-symbolic", visible=False,
+                                         tooltip_text="Edges")
+        self.edges_menu.add_css_class("flat")
+        self.result_state.append(self.edges_menu)
         self.result.add_tool(self.result_state)
         self.paned.set_end_child(self.result.box)
         self.paned.set_resize_start_child(True)
@@ -1072,7 +1105,8 @@ class SegmentPage:
         return True
 
     def can_save(self) -> bool:
-        return self.binding is not None and not self._waiting()
+        waiting, _where = self._waiting()
+        return self.binding is not None and not waiting
 
     def edit(self, ident: int) -> None:
         binding = self.binding
@@ -1673,8 +1707,9 @@ class SegmentPage:
         self.undo_btn.set_tooltip_text(words.undo_tooltip(undo))
         self.redo_btn.set_sensitive(redo is not None)
         self.redo_btn.set_tooltip_text(words.redo_tooltip(redo))
-        waiting = self._waiting()
-        self.waiting_lbl.set_text(waiting)
+        waiting, where = self._waiting()
+        self.waiting_lbl.set_text(waiting if where is Said.BESIDE_SAVE else "")
+        self.save_btn.set_tooltip_text(waiting or None)
         self.save_btn.set_sensitive(not waiting)
         self.banner.set_revealed(binding.held is Held.PAUSED)
         self.strip.set_reveal_child(self.teaching.show_strip())
@@ -1697,21 +1732,23 @@ class SegmentPage:
         self._sync_status()
         self.canvas.rehover()
 
-    def _waiting(self) -> str:
-        """Why Save waits, said beside it; empty when it can save."""
+    def _waiting(self) -> tuple[str, Said]:
+        """Why Save waits, empty when it can save, and where the page says it."""
         binding = self.binding
         if binding is None:
-            return words.Waiting.NOTHING_KEPT.value
+            return words.Waiting.NOTHING_KEPT.value, Said.BESIDE_SAVE
         waiting = binding.waiting()
         if waiting is not words.Waiting.NOTHING:
-            return waiting.value
+            return waiting.value, Said.BESIDE_SAVE
         state = self._save_state()
         if state is None or isinstance(state, SaveReady):
-            return ""
+            return "", Said.BESIDE_SAVE
         progress = state.progress
+        # Result's header shows how edges are going: beside Save it'd be said twice.
+        where = Said.IN_RESULT if state.reason in _EDGES_WAITS else Said.BESIDE_SAVE
         if progress is not None and progress.total:
-            return f"{state.reason.value} {progress.done} / {progress.total}"
-        return state.reason.value
+            return f"{state.reason.value} {progress.done} / {progress.total}", where
+        return state.reason.value, where
 
     def _scene(self) -> Scene:
         binding = self.binding
@@ -2178,7 +2215,11 @@ class SegmentPage:
         if wanted is None:
             self._sync()
             return GLib.SOURCE_REMOVE
-        mattes = {row: plan.solved[key] for row, key in wanted.mattes if key is not None}
+        # While edges finish, Result keeps SAM's edges for every object, as the spec
+        # says: some matted and some not looked half done. The final one has them all.
+        mattes: dict[int, MatteAsset] = {}
+        if wanted.stage is Stage.FINAL:
+            mattes = {row: plan.solved[key] for row, key in wanted.mattes if key is not None}
         change = renders.result(document, self._output(), self._alpha_of(document, mattes))
         self._apply(change, _Kind.RENDER, wanted)
         if change.send is None:
@@ -2291,11 +2332,23 @@ class SegmentPage:
         else:
             text = {Edges.PAUSED: "Edges unfinished",
                     Edges.FAILED: "Couldn't finish edges"}.get(edges, "")
-        self.result_state_lbl.set_text(text)
-        self.edges_btn.set_visible(edges in (Edges.FINISHING, Edges.PAUSED, Edges.FAILED))
-        self.edges_btn.set_label({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
-            edges, "Cancel"))
-        self.edges_off_btn.set_visible(edges is Edges.PAUSED)
+        finishing = status is not None and edges is Edges.FINISHING and status.progress.total
+        # While edges finish the bar says it, with its words as the bar's tooltip.
+        self.result_state_lbl.set_text("" if finishing else text)
+        self.result_state_lbl.set_tooltip_text(text or None)
+        self.edges_bar.set_tooltip_text(text if finishing else None)
+        if finishing and status is not None:
+            self._edges_motion.move_to(status.progress.done / status.progress.total)
+        elif self.edges_bar.get_visible():
+            self._edges_motion.fade_out()
+        unfinished = edges in (Edges.FINISHING, Edges.PAUSED, Edges.FAILED)
+        self.edges_menu.set_visible(unfinished)
+        if unfinished:
+            menu = Gio.Menu()
+            menu.append({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
+                edges, "Cancel"), "seg.edges")
+            menu.append("Turn off matting", "seg.matting-off")
+            self.edges_menu.set_menu_model(menu)
         self.result_toggle.set_label("Result • Preview edit" if binding is not None
                                      and binding.editing is not None else "Result")
 

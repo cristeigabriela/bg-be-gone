@@ -63,6 +63,20 @@ class Panel:
         self.box.append(widget)
 
 
+class Motion:
+    """The window's ProgressMotion, as far as the page drives it: the bar shows, then goes."""
+
+    def __init__(self, bar):
+        self.bar = bar
+
+    def move_to(self, fraction):
+        self.bar.set_visible(True)
+        self.bar.set_fraction(fraction)
+
+    def fade_out(self):
+        self.bar.set_visible(False)
+
+
 @dataclass
 class Host:
     """The window's side of the page, recording what the page asks of the worker."""
@@ -126,6 +140,9 @@ class Host:
 
     def seg_cleanup(self):
         return {}
+
+    def progress_motion(self, bar):
+        return Motion(bar)
 
     def requests(self, op):
         return [(rid, req) for rid, req in enumerate(self.sent, 1) if req["op"] == op]
@@ -433,7 +450,7 @@ def test_with_no_image_result_offers_no_edges_actions(tmp_path):
     window = Gtk.Window(child=page.widget)
     window.present()
     page.page_shown(Visibility.SHOWN)
-    shown = (page.edges_btn.get_visible(), page.edges_off_btn.get_visible())
+    shown = (page.edges_menu.get_visible(), page.edges_bar.get_visible())
     window.destroy()
     assert shown == (False, False), "nothing is loaded, so there are no edges to finish"
 
@@ -443,7 +460,7 @@ def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
     person, _shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
     spin(lambda: host.requests("seg_render"))
-    assert not page.edges_btn.get_visible() and not page.edges_off_btn.get_visible(), \
+    assert not page.edges_menu.get_visible() and not page.edges_bar.get_visible(), \
         "matting is off: Cancel and Turn off matting have nothing to act on"
 
 
@@ -496,3 +513,40 @@ def test_with_no_image_the_list_is_closed_and_find_all_isnt_suggested(tmp_path):
     assert opened == (True, True), "an image brings the list back, as it was left"
     remembered = host.settings.get("segment_list_shown")
     assert remembered is not False, "closing it for no image isn't a choice to remember"
+
+
+def matte_answer(page, host, tmp_path, rid, request, name):
+    """The worker's seg_matte for a request: a constant matte file."""
+    matte = tmp_path / f"{name}-matte.alpha8"
+    matte.write_bytes(bytes([200]) * 40)
+    page.on_reply(rid, {"type": "seg_matte", "source": request["asset"]["hit"]["path"],
+                        "version": MATTE_VERSION,
+                        "alpha": {"path": str(matte), "box": request["asset"]["hit"]["box"]},
+                        "id": rid})
+    return str(matte)
+
+
+def render_alphas(request):
+    return {shape.get("leaf", {}).get("alpha", {}).get("path")
+            for shape in request["recipe"]["shapes"]}
+
+
+def test_while_edges_finish_result_keeps_sams_edges_for_every_object(page, tmp_path):
+    page, host = page
+    host.matting = Matting.ON
+    page.output_changed()
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_matte"))
+    (rid, request), = host.requests("seg_matte")
+    matte = matte_answer(page, host, tmp_path, rid, request, "person")
+    spin(lambda: any(matte in render_alphas(req) for _, req in host.requests("seg_render")))
+    before = len(host.requests("seg_render"))
+    page.binding.set_eye(shirt, Eye.ON)          # a new edge to finish
+    spin(lambda: len(host.requests("seg_render")) > before)
+    (_, provisional), *_ = host.requests("seg_render")[before:]
+    assert page.edges_menu.get_visible(), "edges are unfinished: their menu is in Result's header"
+    assert page.waiting_lbl.get_text() == "", "Result's header says it; beside Save would repeat it"
+    assert "Finishing edges" in (page.save_btn.get_tooltip_text() or "")
+    assert matte not in render_alphas(provisional), \
+        "Person matted and Shirt not looked half done: until both are, neither is"

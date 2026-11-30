@@ -3542,6 +3542,10 @@ class Window(Adw.ApplicationWindow):
     def set_matting(self, matting):
         self.alpha_row.set_active(matting is SegmentMatting.ON)
 
+    def progress_motion(self, bar):
+        """Segment's edges bar moves as the footer's does."""
+        return ProgressMotion(bar)
+
     def seg_cleanup(self):
         return self._seg_cleanup()
 
