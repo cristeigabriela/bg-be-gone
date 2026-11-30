@@ -16,18 +16,23 @@ from PIL import Image
 
 from segment_binding import (
     SegmentBinding,
+    Tool,
+    strokes_on,
 )
 from segment_controller import (
     Find,
+    Keys,
     Output,
     Renders,
     SegmentSession,
 )
 from segment_document import (
+    Alpha,
     Document,
     Eye,
 )
 from segment_hints import Teaching
+from segment_matte import LiveMatting, Solved
 from segment_recipe import AssetStore
 from segment_work import edit_request, record_of
 from workerpipe import TESTDATA, WORKER
@@ -134,3 +139,49 @@ def test_a_cut_renders_through_seg_render(page, tmp_path):
     in_hat, person_only, outside = (80, 80), (150, 150), (10, 10)
     assert alpha_at(result, in_hat, person_only, outside) == (0, 255, 0), (
         "the hat's pixels leave Person; the rest of Person stays")
+
+
+def test_a_stroke_replays_onto_the_matte_result_renders(page, tmp_path):
+    binding, link, w = page
+    person = boxed(binding, link, PERSON_BOX)
+    binding.begin_edit(person)
+    binding.set_tool(Tool.PAINT_OUT)
+    binding.editing.radius = 8.0
+    binding.press((150.5, 150.5), (150.5, 150.5))
+    binding.release((150.5, 150.5), (150.5, 150.5))
+    binding.apply_edit()
+    document = binding.document
+    live = LiveMatting(object())
+    plan = live.plan(document)
+    job = live.next_job(plan)
+    assert job is not None and job.row == person, "the kept object's edge is solved"
+    reply, _ = w.ask(job.request(str(IMAGE)), until=ENDS)
+    answer = job.answer(reply)
+    assert isinstance(answer, Solved), reply.get("message")
+    live.answer(job, answer)
+    matte = live.plan(document).mattes()[person]
+    x, y, width, height = matte.box
+    solved = Alpha(x, y, width, height, open(matte.path, "rb").read())
+
+    def alpha_of(row):
+        return strokes_on(row, solved, SIZE, SIZE) if row.id == person else row.alpha
+
+    result = render(w, tmp_path, document, alpha_of)
+    painted, kept = (150, 150), (100, 100)
+    assert alpha_at(result, painted, kept) == (0, 255), "the stroke shows on the matted edge"
+
+
+def test_an_edit_decodes_from_the_starting_mask_and_applies_as_one_step(page):
+    binding, link, _ = page
+    person = boxed(binding, link, PERSON_BOX)
+    binding.begin_edit(person)
+    corner = (70.5, 70.5)
+    binding.press(corner, corner, Keys.CTRL)      # a − point in the corner
+    binding.release(corner, corner)
+    shaped = binding.editing.preview[0]
+    assert not shaped.covers(70, 70) and shaped.covers(150, 150), (
+        "the − point took its part; the rest of Person stays")
+    binding.apply_edit()
+    assert binding.editing is None and not binding.document.hard(person).covers(70, 70)
+    binding.undo()
+    assert binding.document.hard(person).covers(70, 70), "applying was one page step"
