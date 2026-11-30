@@ -15,6 +15,7 @@ first, so the test knows where it is. The steps:
 
 The waits are handshakes, not delays, so a busy machine changes nothing.
 """
+
 import errno
 import sys
 import threading

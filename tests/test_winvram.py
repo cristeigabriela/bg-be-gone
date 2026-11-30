@@ -1,4 +1,5 @@
 """Which DXGI adapters count as a GPU: a software renderer never does."""
+
 from types import SimpleNamespace
 
 import pytest
@@ -20,5 +21,6 @@ winvram = pytest.importorskip("plat.winvram")
 )
 def test_a_software_renderer_is_no_gpu(flags, vendor, device, expected):
     desc = SimpleNamespace(Flags=flags, VendorId=vendor, DeviceId=device)
-    assert winvram._is_software(desc) is expected, \
+    assert winvram._is_software(desc) is expected, (
         "the main adapter, and so DirectML and the VRAM probe, is never WARP"
+    )

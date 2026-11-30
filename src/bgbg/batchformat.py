@@ -14,6 +14,7 @@ hold the result:
 
 An animation always keeps its own format, whatever the row says.
 """
+
 from __future__ import annotations
 
 import enum
@@ -29,15 +30,18 @@ class BatchFormat(enum.Enum):
     """The Format row's choice for stills; its value is the key a batch
     request and the settings file name it by."""
 
-    ORIGINAL = "original"    # each image's own format, when it can hold the result
+    ORIGINAL = "original"  # each image's own format, when it can hold the result
     PNG = "png"
     WEBP = "webp"
     JPEG = "jpeg"
 
 
 # The one format each fixed choice writes every still in.
-_FIXED = {BatchFormat.PNG: formats.PNG, BatchFormat.WEBP: formats.WEBP,
-          BatchFormat.JPEG: formats.JPEG}
+_FIXED = {
+    BatchFormat.PNG: formats.PNG,
+    BatchFormat.WEBP: formats.WEBP,
+    BatchFormat.JPEG: formats.JPEG,
+}
 # What Original writes a still as when its own format won't do.
 FALLBACK = formats.PNG
 
@@ -83,10 +87,10 @@ def written_choice(choice: BatchFormat, alpha: Alpha) -> BatchFormat:
 class Reason(enum.Enum):
     """Why a result is written in the format it is."""
 
-    OWN = "own"                           # its source's own format
-    PICKED = "picked"                     # the one format picked for every still
-    NO_TRANSPARENCY = "no_transparency"   # PNG: its own can't keep the transparency
-    NOT_WRITABLE = "not_writable"         # PNG: bg-be-gone doesn't write its own
+    OWN = "own"  # its source's own format
+    PICKED = "picked"  # the one format picked for every still
+    NO_TRANSPARENCY = "no_transparency"  # PNG: its own can't keep the transparency
+    NOT_WRITABLE = "not_writable"  # PNG: bg-be-gone doesn't write its own
 
 
 @dataclass(frozen=True)
@@ -94,9 +98,9 @@ class Target:
     """What a batch writes one source as, and why."""
 
     format: ImageFormat
-    suffix: str                       # the result's, with the dot
+    suffix: str  # the result's, with the dot
     reason: Reason
-    source: ImageFormat | None        # what the source's name says it is
+    source: ImageFormat | None  # what the source's name says it is
 
     @property
     def note(self) -> str | None:
@@ -115,8 +119,12 @@ def _name(source: ImageFormat | None) -> str:
     return "this format" if source is None else source.name
 
 
-def still_target(path: str, choice: BatchFormat, alpha: Alpha,
-                 writable: Iterable[ImageFormat] = formats.STILL_WRITE_FORMATS) -> Target:
+def still_target(
+    path: str,
+    choice: BatchFormat,
+    alpha: Alpha,
+    writable: Iterable[ImageFormat] = formats.STILL_WRITE_FORMATS,
+) -> Target:
     """What a still at `path` is written as, by its name alone.
 
     `writable` is what this install can encode: the worker narrows the
@@ -139,8 +147,9 @@ def batch_target(path: str, choice: BatchFormat, alpha: Alpha) -> Target:
     animated = formats.animated_format(path)
     if animated is None:
         return still_target(path, choice, alpha)
-    return Target(animated, formats.result_suffix(path, animated), Reason.OWN,
-                  formats.format_of(path))
+    return Target(
+        animated, formats.result_suffix(path, animated), Reason.OWN, formats.format_of(path)
+    )
 
 
 def changes_note(changed: Iterable[tuple[ImageFormat | None, Reason]]) -> str:
@@ -148,33 +157,41 @@ def changes_note(changed: Iterable[tuple[ImageFormat | None, Reason]]) -> str:
     format, reason): "PNG for 3 JPEGs and 1 BMP, to keep the transparency."
     Results in their own or the picked format aren't counted; "" when none
     gave way."""
-    counts = Counter((source, reason) for source, reason in changed
-                     if reason in (Reason.NO_TRANSPARENCY, Reason.NOT_WRITABLE))
+    counts = Counter(
+        (source, reason)
+        for source, reason in changed
+        if reason in (Reason.NO_TRANSPARENCY, Reason.NOT_WRITABLE)
+    )
     sentences = []
     for reason in (Reason.NO_TRANSPARENCY, Reason.NOT_WRITABLE):
         here = [(source, n) for (source, r), n in counts.items() if r is reason]
         if not here:
             continue
         here.sort(key=lambda item: _order(item[0]))
-        listed = _join(["%d %s%s" % (n, _name(source), "" if n == 1 else "s")
-                        for source, n in here])
+        listed = _join(
+            ["%d %s%s" % (n, _name(source), "" if n == 1 else "s") for source, n in here]
+        )
         if reason is Reason.NO_TRANSPARENCY:
             sentences.append("%s for %s, to keep the transparency." % (FALLBACK.name, listed))
         else:
             names = _join([_name(source) for source, _ in here], "or")
-            sentences.append("%s for %s: bg-be-gone can't write %s."
-                             % (FALLBACK.name, listed, names))
+            sentences.append(
+                "%s for %s: bg-be-gone can't write %s." % (FALLBACK.name, listed, names)
+            )
     return " ".join(sentences)
 
 
 def _order(source: ImageFormat | None) -> int:
     """READ_FORMATS's order, so a note lists formats the same way each time."""
-    return formats.READ_FORMATS.index(source) if source in formats.READ_FORMATS \
+    return (
+        formats.READ_FORMATS.index(source)
+        if source in formats.READ_FORMATS
         else len(formats.READ_FORMATS)
+    )
 
 
 def _join(words: list[str], last: str = "and") -> str:
-    """"a", "a and b", "a, b and c"."""
+    """ "a", "a and b", "a, b and c"."""
     if len(words) == 1:
         return words[0]
     return "%s %s %s" % (", ".join(words[:-1]), last, words[-1])

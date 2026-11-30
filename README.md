@@ -187,7 +187,7 @@ bg-be-gone remembers your folders, subject, model, background and window size be
 <details>
 <summary><b>Linux</b></summary>
 
-You need GTK 4, libadwaita and PyGObject from your distro, plus [uv](https://docs.astral.sh/uv/) *or* Python 3.9 to 3.12.
+You need GTK 4, libadwaita and PyGObject from your distro, plus [uv](https://docs.astral.sh/uv/) *or* Python 3.11 or 3.12.
 
 | Distro | Command |
 | --- | --- |

@@ -7,6 +7,7 @@ and how to build a session with the options these models need.
 Importing it imports onnxruntime, so the worker imports it only after
 ``plat.prepare_process()``.
 """
+
 import os
 
 import onnxruntime as ort
@@ -18,6 +19,7 @@ from engines import EngineError
 try:
     from rembg import remove  # noqa: F401  (the worker runs jobs through it)
     from rembg.sessions import sessions_class, sessions_names
+
     HAVE_REMBG = True
 except Exception:  # noqa: BLE001
     HAVE_REMBG = False
@@ -79,8 +81,9 @@ def choose_providers(available, unusable, machine_options=None):
 
 
 def preferred_providers():
-    return choose_providers(ort.get_available_providers(), plat.unusable_providers(),
-                            plat.provider_options())
+    return choose_providers(
+        ort.get_available_providers(), plat.unusable_providers(), plat.provider_options()
+    )
 
 
 def provider_names():
@@ -89,8 +92,12 @@ def provider_names():
 
 # The first inference of a session still warms up (memory alloc, kernel load),
 # so the first generation is a little slower; the UI mentions this.
-GPU_PROVIDERS = {"CUDAExecutionProvider", "ROCMExecutionProvider",
-                 "MIGraphXExecutionProvider", "DmlExecutionProvider"}
+GPU_PROVIDERS = {
+    "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
+    "MIGraphXExecutionProvider",
+    "DmlExecutionProvider",
+}
 
 
 def session_options(providers=()):
@@ -141,10 +148,18 @@ def is_runtime_error(e):
     which BiRefNet surfaces as a failed Mul node deep in the ASPP decoder."""
     if type(e).__module__.startswith("onnxruntime"):
         return True
-    if isinstance(e, RuntimeWarning):      # NaN mask, promoted by the worker
+    if isinstance(e, RuntimeWarning):  # NaN mask, promoted by the worker
         return True
     m = str(e).lower()
-    return ("onnxruntimeerror" in m or "non-zero status" in m
-            or "out of memory" in m or "cuda" in m or "cudnn" in m
-            or "failed to allocate" in m or "hiperroroutofmemory" in m
-            or "dml" in m or "d3d12" in m or "directml" in m)
+    return (
+        "onnxruntimeerror" in m
+        or "non-zero status" in m
+        or "out of memory" in m
+        or "cuda" in m
+        or "cudnn" in m
+        or "failed to allocate" in m
+        or "hiperroroutofmemory" in m
+        or "dml" in m
+        or "d3d12" in m
+        or "directml" in m
+    )

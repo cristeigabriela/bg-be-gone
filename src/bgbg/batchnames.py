@@ -3,6 +3,7 @@
 Standard library only: the worker names and publishes the outputs, and the
 frontend can check a rename pattern with the same rules while it is typed.
 """
+
 import os
 import secrets
 import string
@@ -39,21 +40,24 @@ def _check_tokens(pattern):
     try:
         parsed = list(string.Formatter().parse(pattern))
     except ValueError as err:
-        raise BatchPatternError(pattern, str(err),
-                                "The rename pattern has a { or } without its pair.") from err
+        raise BatchPatternError(
+            pattern, str(err), "The rename pattern has a { or } without its pair."
+        ) from err
     for _, field, spec, conversion in parsed:
         if field is None:
             continue
         if field not in TOKENS:
             raise BatchPatternError(
-                pattern, f"unknown token {{{field}}}",
-                "The rename pattern uses {%s}, which isn't a token. Use {name} or {n}."
-                % field)
+                pattern,
+                f"unknown token {{{field}}}",
+                "The rename pattern uses {%s}, which isn't a token. Use {name} or {n}." % field,
+            )
         if spec or conversion:
             raise BatchPatternError(
-                pattern, f"{{{field}}} has a format spec or conversion",
-                "The rename pattern can only use {name} and {n}, with nothing else in "
-                "the braces.")
+                pattern,
+                f"{{{field}}} has a format spec or conversion",
+                "The rename pattern can only use {name} and {n}, with nothing else in the braces.",
+            )
 
 
 def stem_for(pattern, source, n):
@@ -67,9 +71,11 @@ def stem_for(pattern, source, n):
     name = os.path.splitext(os.path.basename(source))[0]
     stem = pattern.format(name=name, n=n)
     if stem.strip() in _NOT_FILE_NAMES or set(stem) & _SEPARATORS:
-        raise BatchPatternError(pattern, f"{stem!r} is not a file name",
-                                "The rename pattern gives %r, which can't be a file name."
-                                % stem)
+        raise BatchPatternError(
+            pattern,
+            f"{stem!r} is not a file name",
+            "The rename pattern gives %r, which can't be a file name." % stem,
+        )
     return stem
 
 
@@ -84,8 +90,10 @@ def check_pattern(pattern):
     bad = sorted(set(pattern.format(name="example", n=1)) & set(_BAD_CHARS))
     if bad:
         raise BatchPatternError(
-            pattern, f"name has {''.join(bad)}",
-            "File names can't contain %s, so the rename pattern can't either." % " ".join(bad))
+            pattern,
+            f"name has {''.join(bad)}",
+            "File names can't contain %s, so the rename pattern can't either." % " ".join(bad),
+        )
     stem_for(pattern, "example.png", 1)
 
 
@@ -174,10 +182,12 @@ def _move_no_replace(src, dst):
 
 
 if os.name == "nt":
+
     def _rename_no_replace(src, dst):
         """Windows' rename fails with FileExistsError when `dst` exists, in one step."""
         os.rename(src, dst)
 else:
+
     def _rename_no_replace(src, dst):
         """Claim `dst`, then move `src` over the claim.
 

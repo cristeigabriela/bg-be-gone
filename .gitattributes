@@ -1,0 +1,3 @@
+# Text files are stored with LF, whatever the machine they're committed on;
+# Git picks text from binary itself.
+* text=auto

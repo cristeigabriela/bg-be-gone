@@ -11,7 +11,7 @@ APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/512x512/apps"
 BINDIR="$HOME/.local/bin"
 
-# Worker needs Python 3.9-3.12 (onnxruntime); the system Python may be newer.
+# Worker needs Python 3.11 or 3.12 (onnxruntime); the system Python may be newer.
 PYVER="3.12"
 
 # --segment-only builds a lean venv with just the Segment Anything stack

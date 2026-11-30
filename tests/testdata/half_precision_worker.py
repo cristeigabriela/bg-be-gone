@@ -19,6 +19,7 @@ BGBG_TEST_HALF says how fp16 goes:
 
 A {"op":"probe"} request answers what was built, and where SAM's encoder is.
 """
+
 import dataclasses
 import os
 import sys
@@ -42,10 +43,12 @@ worker.plat.probe_vram = lambda: {"total": 12288, "free": free, "gpu": True}
 
 torch_birefnet.MODELS["u2netp"] = torch_birefnet.MODELS["birefnet-general"]
 modelinfo.BG_MODELS["u2netp"] = dataclasses.replace(
-    modelinfo.BG_MODELS["birefnet-general"], key="u2netp",
-    vram_rocm={Precision.HALF: 2225, Precision.FULL: 4102})
+    modelinfo.BG_MODELS["birefnet-general"],
+    key="u2netp",
+    vram_rocm={Precision.HALF: 2225, Precision.FULL: 4102},
+)
 
-built = []       # the precision of every PyTorch session made, in order
+built = []  # the precision of every PyTorch session made, in order
 
 
 class StandInCheckError(RuntimeError):
@@ -76,8 +79,7 @@ def check_half():
         raise StandInCheckError()
 
 
-def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None,
-         **on_torch):
+def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progress=None, **on_torch):
     session, _ = samstandin.session()
     if probe_image is not None:
         session.encode(probe_image)
@@ -86,9 +88,15 @@ def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progres
 
 def handle_probe(req):
     session = worker._seg["session"] if worker._seg else None
-    worker.out({"type": "probe", "built": built, "half": worker._torch.half.value,
-                "encoder_loaded": session.encoder_loaded if session else None,
-                "id": req.get("id")})
+    worker.out(
+        {
+            "type": "probe",
+            "built": built,
+            "half": worker._torch.half.value,
+            "encoder_loaded": session.encoder_loaded if session else None,
+            "id": req.get("id"),
+        }
+    )
 
 
 torch_birefnet.TorchEngine._check = staticmethod(lambda model: None)

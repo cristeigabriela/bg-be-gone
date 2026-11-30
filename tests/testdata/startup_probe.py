@@ -16,6 +16,7 @@ Prints one JSON object:
 - ``models_dir`` and ``config_path``: where segmentation keeps its models and
   config.
 """
+
 import argparse
 import importlib.abc
 import json
@@ -43,7 +44,7 @@ class _WatchOnnxruntime(importlib.abc.MetaPathFinder):
             seen["unusable"] = sorted(sys.modules["plat"].unusable_providers())
             seen["exec_ld_library_path"] = (_exec_environ() or {}).get("LD_LIBRARY_PATH")
             seen["u2net_home"] = os.environ.get("U2NET_HOME")
-        return None    # the normal finders do the import
+        return None  # the normal finders do the import
 
 
 parser = argparse.ArgumentParser()

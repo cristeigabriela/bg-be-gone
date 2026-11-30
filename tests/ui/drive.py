@@ -3,6 +3,7 @@ the places and readings the tests share.
 
 Places are pixels of tests/testdata/ui-shapes.png on Segment's Source canvas.
 """
+
 from __future__ import annotations
 
 import enum
@@ -25,12 +26,12 @@ TESTDATA = Path(__file__).resolve().parents[1] / "testdata"
 SHAPES = TESTDATA / "ui-shapes.png"
 SUBJECT = TESTDATA / "subject.png"
 SIZE = (1460, 845)
-LOAD_TIMEOUT_MS = 180_000      # a find, once the model is loaded, on a busy CPU
+LOAD_TIMEOUT_MS = 180_000  # a find, once the model is loaded, on a busy CPU
 # Loading Segment's model: seconds for a CPU worker's MobileSAM, but minutes for a
 # GPU's first load (MIOpen tunes its kernels for SAM 2.1 Large on ROCm).
 MODEL_TIMEOUT_S = 900.0
 STEP_TIMEOUT_MS = 60_000
-QUIET_MS = 300                 # no frame painted for this long: an animation is over
+QUIET_MS = 300  # no frame painted for this long: an animation is over
 
 # The shapes in ui-shapes.png (tests/testdata/make_ui_fixtures.py): a pixel inside
 # each, and a box around the blue block, in image pixels.
@@ -63,18 +64,31 @@ class App:
     watch: uidrive.WorkerLogWatch
 
     @classmethod
-    def start(cls, worker_python: Path, models: str | None, scratch: Path, session: Path,
-              size: tuple[int, int], settings: dict[str, Any]) -> App:
+    def start(
+        cls,
+        worker_python: Path,
+        models: str | None,
+        scratch: Path,
+        session: Path,
+        size: tuple[int, int],
+        settings: dict[str, Any],
+    ) -> App:
         if scratch.exists():
             shutil.rmtree(scratch)
         config = uidrive.LaunchConfig(
-            tree=uidrive.REPO, python=Path(sys.executable), worker_python=worker_python,
-            size=size, models=Path(models) if models else None, scratch=scratch,
-            settings=settings)
+            tree=uidrive.REPO,
+            python=Path(sys.executable),
+            worker_python=worker_python,
+            size=size,
+            models=Path(models) if models else None,
+            scratch=scratch,
+            settings=settings,
+        )
         instance = uidrive.launch(config)
         client = uidrive.Client(instance.port)
-        return cls(instance, client, uidrive.Session(client, session),
-                   uidrive.WorkerLogWatch(instance))
+        return cls(
+            instance, client, uidrive.Session(client, session), uidrive.WorkerLogWatch(instance)
+        )
 
     def close(self) -> None:
         try:
@@ -112,7 +126,7 @@ class App:
                 return value
             waited = f"{what or reading.__name__}: not within {timeout_s:.0f} s"
             assert time.monotonic() < deadline, waited
-            time.sleep(0.05)   # polling another process's state, with a deadline
+            time.sleep(0.05)  # polling another process's state, with a deadline
 
     # ----- acting -----
     def open_on(self, page: Page, image: Path = SHAPES) -> None:
@@ -123,8 +137,9 @@ class App:
 
     def switch_to(self, page: Page) -> None:
         """Click the page's tab, as a person does."""
-        self.session.click({"widget": {"type": "AdwViewSwitcherButton",
-                                       "text": page.value.capitalize()}})
+        self.session.click(
+            {"widget": {"type": "AdwViewSwitcherButton", "text": page.value.capitalize()}}
+        )
 
     def draft_at(self, pixel: list[int]) -> None:
         """A click on nothing: it opens a new object's draft, which finds nothing yet."""
@@ -160,10 +175,12 @@ class App:
         assert presses, f"{what} reached no widget: GTK saw no press"
         assert all(_CANVAS in name for name in landed), (
             f"{what} landed on {', '.join(landed)}, not Segment's canvas: something "
-            "covers the canvas there (the Objects list as an overlay, at this size?)")
+            "covers the canvas there (the Objects list as an overlay, at this size?)"
+        )
 
     def wait_model(self) -> None:
         """Wait while Segment's model loads for the open image, if it does."""
+
         def ready() -> bool:
             reply = self.client.request("state")
             loading = "Segment's model is loading" in reply["busy"]
@@ -182,19 +199,23 @@ class App:
         def counted() -> tuple[list[str]] | None:
             self.watch.check(self.client)
             rows = self.rows()
-            return (rows,) if len(rows) == count else None   # a tuple: true for no rows too
+            return (rows,) if len(rows) == count else None  # a tuple: true for no rows too
 
         return self.wait_for(counted, timeout_s, f"the Objects list holding {count}")[0]
 
     def quiet(self, timeout_s: float = 30.0) -> None:
         """Wait until nothing has painted for a moment: a bar's crossfade is over, so
         a click lands on what it shows. Unlike idle, a worker at work doesn't count."""
-        self.wait_for(lambda: self.client.request("state")["quiet_ms"] >= QUIET_MS,
-                      timeout_s, "the window to stop animating")
+        self.wait_for(
+            lambda: self.client.request("state")["quiet_ms"] >= QUIET_MS,
+            timeout_s,
+            "the window to stop animating",
+        )
 
     def on_page(self, page: Page, timeout_s: float = 30.0) -> None:
         """Wait until ``page`` shows and nothing has painted for a moment: the tab
         change's crossfade is over. Unlike idle, a worker still starting doesn't count."""
+
         def there() -> bool:
             reply = self.client.request("state")
             return reply["state"]["page"] == page.value and reply["quiet_ms"] >= QUIET_MS

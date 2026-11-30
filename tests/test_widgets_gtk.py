@@ -2,6 +2,7 @@
 
 These need GTK 4, libadwaita and a display; without them they skip.
 """
+
 from __future__ import annotations
 
 import time
@@ -35,7 +36,7 @@ def spin(until, failure="the window didn't get there in time", deadline=DEADLINE
         if time.monotonic() > end:
             raise AssertionError(failure)
         context.iteration(False)
-        time.sleep(0.005)   # a poll interval, as test_segment_page_gtk.py's spin()
+        time.sleep(0.005)  # a poll interval, as test_segment_page_gtk.py's spin()
 
 
 def drawn(window, widget):
@@ -60,7 +61,7 @@ def allocated(widget):
 def next_frame(window):
     """Run the main loop until `window` paints one more frame, laid out first."""
     clock = window.get_frame_clock()
-    painted = []   # the frame's counter, once it's painted
+    painted = []  # the frame's counter, once it's painted
     handler = clock.connect("after-paint", lambda clock: painted.append(clock.get_frame_counter()))
     clock.request_phase(Gdk.FrameClockPhase.AFTER_PAINT)
     spin(lambda: painted, "the window painted no frame")
@@ -96,8 +97,10 @@ def test_the_busy_spinner_still_turns_after_its_page_was_hidden_and_shown(window
     spin(lambda: drawn(window, spinner) is not None, "the started spinner drew nothing")
     first = drawn(window, spinner)
     # Any later picture that differs is a turn; a frozen ring never gives one.
-    spin(lambda: drawn(window, spinner) not in (None, first),
-         "the spinner drew the same picture for %g s: it's frozen, not turning" % DEADLINE_S)
+    spin(
+        lambda: drawn(window, spinner) not in (None, first),
+        "the spinner drew the same picture for %g s: it's frozen, not turning" % DEADLINE_S,
+    )
 
 
 def test_starting_and_stopping_the_busy_spinner_leaves_the_bar_as_it_was(window):

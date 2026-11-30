@@ -34,6 +34,7 @@ private attributes (``_jobs``, ``_worker_state``...), since adding public
 accessors for a tool would grow the app for no user. A rename there breaks
 ``state``; its reply then names the missing attribute.
 """
+
 from __future__ import annotations
 
 import dataclasses
@@ -48,7 +49,8 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
+from collections.abc import Callable
 
 import gi
 
@@ -87,8 +89,8 @@ Reply = Callable[[dict[str, Any]], None]
 class Visible(enum.Enum):
     """Which widgets ``tree`` and ``find`` look at."""
 
-    MAPPED = "mapped"   # on screen now
-    ANY = "any"         # hidden ones too
+    MAPPED = "mapped"  # on screen now
+    ANY = "any"  # hidden ones too
 
 
 class Recording(enum.Enum):
@@ -106,8 +108,8 @@ class Stroke(enum.Enum):
 class Capture(enum.Enum):
     """What a recording keeps of each painted frame."""
 
-    PIXELS = "pixels"   # the frame as a PNG, and its times
-    TIMES = "times"     # its times only: no capture cost added to the frame
+    PIXELS = "pixels"  # the frame as a PNG, and its times
+    TIMES = "times"  # its times only: no capture cost added to the frame
 
 
 class AutomationError(Exception):
@@ -141,11 +143,17 @@ class Target(Protocol):
 
 # ---------- command line ----------
 
+
 def add_option(app: Gtk.Application) -> None:
     """Declare ``--automation-port=N`` on ``app``; read it with :func:`port_of`."""
-    app.add_main_option(OPTION, 0, GLib.OptionFlags.NONE, GLib.OptionArg.INT,
-                        "Serve the development automation protocol on 127.0.0.1:PORT",
-                        "PORT")
+    app.add_main_option(
+        OPTION,
+        0,
+        GLib.OptionFlags.NONE,
+        GLib.OptionArg.INT,
+        "Serve the development automation protocol on 127.0.0.1:PORT",
+        "PORT",
+    )
 
 
 def port_of(options: GLib.VariantDict) -> int | None:
@@ -155,6 +163,7 @@ def port_of(options: GLib.VariantDict) -> int | None:
 
 
 # ---------- Win32 ----------
+
 
 class _Win32:
     """The Win32 calls the server makes. Python ships no binding for them, so
@@ -226,6 +235,7 @@ class _Win32:
     def __init__(self) -> None:
         import ctypes
         import ctypes.wintypes as wt
+
         self.ctypes, self.wt = ctypes, wt
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
@@ -239,8 +249,13 @@ class _Win32:
         self.WNDPROC = ctypes.WINFUNCTYPE(wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
         self.user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
         self.user32.SetWindowLongPtrW.restype = ctypes.c_void_p
-        self.user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM,
-                                                wt.LPARAM]
+        self.user32.CallWindowProcW.argtypes = [
+            ctypes.c_void_p,
+            wt.HWND,
+            wt.UINT,
+            wt.WPARAM,
+            wt.LPARAM,
+        ]
         self.user32.CallWindowProcW.restype = wt.LPARAM
         # hwnd -> (our procedure, GDK's): kept alive while the window lives.
         self._hooked: dict[int, tuple[Any, int]] = {}
@@ -274,10 +289,12 @@ class _Win32:
 
         callback = self.WNDPROC(procedure)
         original = self.user32.SetWindowLongPtrW(
-            hwnd, self.GWLP_WNDPROC, self.ctypes.cast(callback, self.ctypes.c_void_p))
+            hwnd, self.GWLP_WNDPROC, self.ctypes.cast(callback, self.ctypes.c_void_p)
+        )
         if not original:
-            raise AutomationError(f"SetWindowLongPtrW failed: Win32 error "
-                                  f"{self.ctypes.get_last_error()}")
+            raise AutomationError(
+                f"SetWindowLongPtrW failed: Win32 error {self.ctypes.get_last_error()}"
+            )
         self._hooked[hwnd] = (callback, original)
 
     def post_leave(self, hwnd: int) -> None:
@@ -301,8 +318,12 @@ class _Win32:
         ctypes, wt = self.ctypes, self.wt
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.GetModuleHandleW.restype = ctypes.c_void_p
-        kernel32.VirtualProtect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wt.DWORD,
-                                            ctypes.POINTER(wt.DWORD)]
+        kernel32.VirtualProtect.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            wt.DWORD,
+            ctypes.POINTER(wt.DWORD),
+        ]
         base = kernel32.GetModuleHandleW(module)
         if not base:
             raise AutomationError(f"{module} isn't loaded")
@@ -318,7 +339,7 @@ class _Win32:
             if self.pointer is None:
                 return real_message_pos()
             x, y = self.pointer
-            return ((y & 0xFFFF) << 16) | (x & 0xFFFF)   # as MAKELONG(x, y)
+            return ((y & 0xFFFF) << 16) | (x & 0xFFFF)  # as MAKELONG(x, y)
 
         def cursor(point: Any) -> int:
             if self.pointer is None:
@@ -332,9 +353,11 @@ class _Win32:
                 return self._pointer_hwnd
             return real_from_point(point) or 0
 
-        replacements = {"GetCursorPos": GetCursorPos(cursor),
-                        "WindowFromPoint": WindowFromPoint(from_point),
-                        "GetMessagePos": GetMessagePos(message_pos)}
+        replacements = {
+            "GetCursorPos": GetCursorPos(cursor),
+            "WindowFromPoint": WindowFromPoint(from_point),
+            "GetMessagePos": GetMessagePos(message_pos),
+        }
         for name, function in replacements.items():
             slot = slots[name]
             old = wt.DWORD()
@@ -365,8 +388,9 @@ class _Win32:
 
     def post(self, hwnd: int, message: int, wparam: int, lparam: int) -> None:
         if not self.user32.PostMessageW(hwnd, message, wparam, lparam):
-            raise AutomationError(f"PostMessageW failed: Win32 error "
-                                  f"{self.ctypes.get_last_error()}")
+            raise AutomationError(
+                f"PostMessageW failed: Win32 error {self.ctypes.get_last_error()}"
+            )
 
     def to_screen(self, hwnd: int, x: float, y: float) -> tuple[int, int]:
         point = self.wt.POINT(int(round(x)), int(round(y)))
@@ -394,17 +418,26 @@ class _Win32:
         state = self.ctypes.create_string_buffer(256)
         self.user32.GetKeyboardState(state)
         raw = bytearray(state.raw)
-        for vk in (self.VK_SHIFT, self.VK_CONTROL, self.VK_MENU,
-                   self.VK_LSHIFT, self.VK_LCONTROL, self.VK_LMENU,
-                   self.VK_LBUTTON, self.VK_RBUTTON, self.VK_MBUTTON):
+        for vk in (
+            self.VK_SHIFT,
+            self.VK_CONTROL,
+            self.VK_MENU,
+            self.VK_LSHIFT,
+            self.VK_LCONTROL,
+            self.VK_LMENU,
+            self.VK_LBUTTON,
+            self.VK_RBUTTON,
+            self.VK_MBUTTON,
+        ):
             raw[vk] = 0
         for vk in keys:
-            raw[vk] = 0x80   # the high bit: down (GetKeyboardState's documentation)
+            raw[vk] = 0x80  # the high bit: down (GetKeyboardState's documentation)
         self.user32.SetKeyboardState(bytes(raw))
 
 
 def _import_slots(ctypes: Any, base: int, dll: str, w: _Win32) -> dict[str, int]:
     """The addresses of a loaded module's import-table slots for ``dll``'s functions, by name."""
+
     def u16(at: int) -> int:
         return ctypes.c_uint16.from_address(at).value
 
@@ -414,23 +447,23 @@ def _import_slots(ctypes: Any, base: int, dll: str, w: _Win32) -> dict[str, int]
     def u64(at: int) -> int:
         return ctypes.c_uint64.from_address(at).value
 
-    pe = base + u32(base + 0x3C)                      # IMAGE_DOS_HEADER.e_lfanew
-    optional = pe + 24                                # after the signature and file header
+    pe = base + u32(base + 0x3C)  # IMAGE_DOS_HEADER.e_lfanew
+    optional = pe + 24  # after the signature and file header
     if u16(optional) != w.IMAGE_NT_OPTIONAL_HDR64_MAGIC:
         raise AutomationError("not a 64-bit module")
-    directory = optional + 112 + 8 * w.IMAGE_DIRECTORY_ENTRY_IMPORT   # DataDirectory[1]
+    directory = optional + 112 + 8 * w.IMAGE_DIRECTORY_ENTRY_IMPORT  # DataDirectory[1]
     descriptor = base + u32(directory)
     slots: dict[str, int] = {}
-    while u32(descriptor + 12):                       # IMAGE_IMPORT_DESCRIPTOR.Name
+    while u32(descriptor + 12):  # IMAGE_IMPORT_DESCRIPTOR.Name
         name = ctypes.string_at(base + u32(descriptor + 12)).decode().lower()
         if name == dll:
-            names = base + u32(descriptor)            # OriginalFirstThunk
-            thunks = base + u32(descriptor + 16)      # FirstThunk: the slots the code calls through
+            names = base + u32(descriptor)  # OriginalFirstThunk
+            thunks = base + u32(descriptor + 16)  # FirstThunk: the slots the code calls through
             i = 0
             while u64(names + 8 * i):
                 entry = u64(names + 8 * i)
                 if not entry & w.IMAGE_ORDINAL_FLAG64:
-                    function = ctypes.string_at(base + entry + 2).decode()   # past the hint
+                    function = ctypes.string_at(base + entry + 2).decode()  # past the hint
                     slots[function] = thunks + 8 * i
                 i += 1
         descriptor += 20
@@ -460,16 +493,37 @@ def _hwnd_of(native: Gtk.Native) -> int | None:
 
 # Key names the protocol takes -> virtual keys. Letters and digits are their own codes.
 _KEYS = {
-    "BackSpace": _Win32.VK_BACK, "Tab": _Win32.VK_TAB, "Return": _Win32.VK_RETURN,
-    "Enter": _Win32.VK_RETURN, "Escape": _Win32.VK_ESCAPE, "space": _Win32.VK_SPACE,
-    "Page_Up": _Win32.VK_PRIOR, "Page_Down": _Win32.VK_NEXT, "End": _Win32.VK_END,
-    "Home": _Win32.VK_HOME, "Left": _Win32.VK_LEFT, "Up": _Win32.VK_UP,
-    "Right": _Win32.VK_RIGHT, "Down": _Win32.VK_DOWN, "Delete": _Win32.VK_DELETE,
-    "Shift": _Win32.VK_SHIFT, "Control": _Win32.VK_CONTROL, "Alt": _Win32.VK_MENU,
+    "BackSpace": _Win32.VK_BACK,
+    "Tab": _Win32.VK_TAB,
+    "Return": _Win32.VK_RETURN,
+    "Enter": _Win32.VK_RETURN,
+    "Escape": _Win32.VK_ESCAPE,
+    "space": _Win32.VK_SPACE,
+    "Page_Up": _Win32.VK_PRIOR,
+    "Page_Down": _Win32.VK_NEXT,
+    "End": _Win32.VK_END,
+    "Home": _Win32.VK_HOME,
+    "Left": _Win32.VK_LEFT,
+    "Up": _Win32.VK_UP,
+    "Right": _Win32.VK_RIGHT,
+    "Down": _Win32.VK_DOWN,
+    "Delete": _Win32.VK_DELETE,
+    "Shift": _Win32.VK_SHIFT,
+    "Control": _Win32.VK_CONTROL,
+    "Alt": _Win32.VK_MENU,
     **{f"F{n}": _Win32.VK_F1 + n - 1 for n in range(1, 13)},
 }
-_EXTENDED = {_Win32.VK_PRIOR, _Win32.VK_NEXT, _Win32.VK_END, _Win32.VK_HOME, _Win32.VK_LEFT,
-             _Win32.VK_UP, _Win32.VK_RIGHT, _Win32.VK_DOWN, _Win32.VK_DELETE}
+_EXTENDED = {
+    _Win32.VK_PRIOR,
+    _Win32.VK_NEXT,
+    _Win32.VK_END,
+    _Win32.VK_HOME,
+    _Win32.VK_LEFT,
+    _Win32.VK_UP,
+    _Win32.VK_RIGHT,
+    _Win32.VK_DOWN,
+    _Win32.VK_DELETE,
+}
 # Modifier names -> (the virtual key held, the mouse message's MK_ flag or 0).
 _MODIFIERS = {
     "shift": (_Win32.VK_SHIFT, _Win32.MK_SHIFT),
@@ -489,9 +543,10 @@ def virtual_key(name: str) -> int:
     if name in _KEYS:
         return _KEYS[name]
     if len(name) == 1 and name.isascii() and name.isalnum():
-        return ord(name.upper())   # VK_A..VK_Z and VK_0..VK_9 are their ASCII codes
-    raise AutomationError(f"unknown key {name!r}; known: {', '.join(sorted(_KEYS))}, "
-                          "letters and digits")
+        return ord(name.upper())  # VK_A..VK_Z and VK_0..VK_9 are their ASCII codes
+    raise AutomationError(
+        f"unknown key {name!r}; known: {', '.join(sorted(_KEYS))}, letters and digits"
+    )
 
 
 def _point_lparam(x: float, y: float) -> int:
@@ -501,13 +556,14 @@ def _point_lparam(x: float, y: float) -> int:
 
 # ---------- geometry ----------
 
+
 @dataclass(frozen=True)
 class Frame:
     """How one native surface's logical pixels map to its window's client pixels."""
 
     hwnd: int | None
-    origin: tuple[float, float]   # the widget tree's origin in the surface (CSD shadow)
-    scale: float                  # client pixels per logical pixel
+    origin: tuple[float, float]  # the widget tree's origin in the surface (CSD shadow)
+    scale: float  # client pixels per logical pixel
 
     def to_client(self, x: float, y: float) -> tuple[float, float]:
         return (x + self.origin[0]) * self.scale, (y + self.origin[1]) * self.scale
@@ -553,10 +609,24 @@ def _rects(widget: Gtk.Widget) -> dict[str, Any] | None:
 
 # ---------- widgets ----------
 
-_TEXT_PROPS = ("label", "title", "subtitle", "text", "tooltip-text", "icon-name",
-               "placeholder-text")
-_STATE_PROPS = ("active", "selected", "value", "visible-child-name", "show-sidebar",
-                "collapsed", "revealed")
+_TEXT_PROPS = (
+    "label",
+    "title",
+    "subtitle",
+    "text",
+    "tooltip-text",
+    "icon-name",
+    "placeholder-text",
+)
+_STATE_PROPS = (
+    "active",
+    "selected",
+    "value",
+    "visible-child-name",
+    "show-sidebar",
+    "collapsed",
+    "revealed",
+)
 
 
 def _props(widget: Gtk.Widget, names: tuple[str, ...]) -> dict[str, Any]:
@@ -573,8 +643,12 @@ def _props(widget: Gtk.Widget, names: tuple[str, ...]) -> dict[str, Any]:
 
 
 def describe(widget: Gtk.Widget, path: str) -> dict[str, Any]:
-    node: dict[str, Any] = {"type": type(widget).__name__, "gtype": widget.__gtype__.name,
-                            "css": widget.get_css_name(), "path": path}
+    node: dict[str, Any] = {
+        "type": type(widget).__name__,
+        "gtype": widget.__gtype__.name,
+        "css": widget.get_css_name(),
+        "path": path,
+    }
     name = widget.get_name()
     if name and name != widget.__gtype__.name:
         node["name"] = name
@@ -674,8 +748,9 @@ def find(root: Gtk.Widget, selector: dict[str, Any]) -> list[tuple[Gtk.Widget, s
     unmapped widgets too.
     """
     visible = Visible(selector.get("visible", Visible.MAPPED.value))
-    return [(w, p) for w, p in _walk(root, root.__gtype__.name, visible)
-            if _matches(w, p, selector)]
+    return [
+        (w, p) for w, p in _walk(root, root.__gtype__.name, visible) if _matches(w, p, selector)
+    ]
 
 
 def one(root: Gtk.Widget, selector: dict[str, Any]) -> tuple[Gtk.Widget, str]:
@@ -684,8 +759,9 @@ def one(root: Gtk.Widget, selector: dict[str, Any]) -> tuple[Gtk.Widget, str]:
     if not found:
         raise AutomationError(f"no widget matches {json.dumps(selector)}")
     if index >= len(found):
-        raise AutomationError(f"{len(found)} widgets match {json.dumps(selector)}; "
-                              f"index {index} is past them")
+        raise AutomationError(
+            f"{len(found)} widgets match {json.dumps(selector)}; index {index} is past them"
+        )
     return found[index]
 
 
@@ -710,7 +786,8 @@ def activate(widget: Gtk.Widget, params: dict[str, Any]) -> str:
     # Switches, switch rows and check or toggle buttons flip; a plain button has
     # no "active" and is clicked below.
     toggles = isinstance(widget, (Gtk.ToggleButton, Gtk.CheckButton)) or (
-        widget.find_property("active") is not None and not isinstance(widget, Gtk.Button))
+        widget.find_property("active") is not None and not isinstance(widget, Gtk.Button)
+    )
     if toggles:
         wanted = params.get("active", not widget.get_property("active"))
         widget.set_property("active", bool(wanted))
@@ -741,6 +818,7 @@ def region_at(window: Gtk.Window, frame: Frame, at: tuple[float, float]) -> list
 
 # ---------- capture ----------
 
+
 def _popup_offset(surface: Gdk.Surface, top: Gdk.Surface) -> tuple[float, float] | None:
     """Where a popup surface sits in ``top``'s logical pixels, through any popups
     between them (a submenu's), or None when it isn't one of ``top``'s."""
@@ -770,10 +848,12 @@ def _draw_popovers(window: Gtk.Window, snapshot: Gtk.Snapshot) -> None:
             continue
         origin = widget.get_surface_transform()
         snapshot.save()
-        snapshot.translate(Graphene.Point().init(offset[0] + origin[0] - window_origin[0],
-                                                 offset[1] + origin[1] - window_origin[1]))
-        Gtk.WidgetPaintable.new(widget).snapshot(snapshot, widget.get_width(),
-                                                 widget.get_height())
+        snapshot.translate(
+            Graphene.Point().init(
+                offset[0] + origin[0] - window_origin[0], offset[1] + origin[1] - window_origin[1]
+            )
+        )
+        Gtk.WidgetPaintable.new(widget).snapshot(snapshot, widget.get_width(), widget.get_height())
         snapshot.restore()
 
 
@@ -800,8 +880,9 @@ def render(window: Gtk.Window, shrink: float = 1.0) -> tuple[rawpng.Image, Frame
     downloader.set_format(Gdk.MemoryFormat.R8G8B8)
     data, stride = downloader.download_bytes()
     pixels = data.get_data()
-    return rawpng.from_rows(texture.get_width(), texture.get_height(), rawpng.Layout.RGB,
-                            pixels, stride), frame
+    return rawpng.from_rows(
+        texture.get_width(), texture.get_height(), rawpng.Layout.RGB, pixels, stride
+    ), frame
 
 
 @dataclass
@@ -827,8 +908,7 @@ class _Recorder:
         if self._clock is None:
             raise AutomationError("the window has no frame clock: it isn't shown")
         self._started_us = GLib.get_monotonic_time()
-        self._writer = threading.Thread(target=self._write, daemon=True,
-                                        name="automation-frames")
+        self._writer = threading.Thread(target=self._write, daemon=True, name="automation-frames")
         self._writer.start()
         self._handler = self._clock.connect("after-paint", self._on_paint)
         # One frame now, so the recording starts with what's on screen.
@@ -875,13 +955,20 @@ class _Recorder:
         refresh = None
         if self._clock is not None:
             refresh = self._clock.get_refresh_info(0)[0]
-        return {"frames": self.frames, "started_us": self._started_us,
-                "stopped_us": GLib.get_monotonic_time(), "refresh_interval_us": refresh,
-                "renderer": type(self.window.get_renderer()).__name__,
-                "capture": self.capture.value, "every": self.every, "shrink": self.shrink}
+        return {
+            "frames": self.frames,
+            "started_us": self._started_us,
+            "stopped_us": GLib.get_monotonic_time(),
+            "refresh_interval_us": refresh,
+            "renderer": type(self.window.get_renderer()).__name__,
+            "capture": self.capture.value,
+            "every": self.every,
+            "shrink": self.shrink,
+        }
 
 
 # ---------- input ----------
+
 
 @dataclass
 class _InputRun:
@@ -898,7 +985,7 @@ class _InputRun:
     at: tuple[float, float] = (0.0, 0.0)
     index: int = 0
     seen: list[dict[str, Any]] = field(default_factory=list)
-    due_us: int = 0      # when the next event is due, on the main loop's clock
+    due_us: int = 0  # when the next event is due, on the main loop's clock
     _watch: Gtk.EventControllerLegacy | None = None
 
     def start(self) -> None:
@@ -915,15 +1002,22 @@ class _InputRun:
         self.due_us = GLib.get_monotonic_time()
         GLib.idle_add(self._step, priority=GLib.PRIORITY_DEFAULT)
 
-    _WATCHED = {Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE,
-                Gdk.EventType.KEY_PRESS, Gdk.EventType.KEY_RELEASE, Gdk.EventType.SCROLL}
+    _WATCHED = {
+        Gdk.EventType.BUTTON_PRESS,
+        Gdk.EventType.BUTTON_RELEASE,
+        Gdk.EventType.KEY_PRESS,
+        Gdk.EventType.KEY_RELEASE,
+        Gdk.EventType.SCROLL,
+    }
 
     def _saw(self, controller: Gtk.EventControllerLegacy, event: Gdk.Event | None) -> bool:
         event = event or controller.get_current_event()
         if event is None or event.get_event_type() not in self._WATCHED:
             return False
-        entry: dict[str, Any] = {"t_us": GLib.get_monotonic_time(),
-                                 "type": event.get_event_type().value_nick}
+        entry: dict[str, Any] = {
+            "t_us": GLib.get_monotonic_time(),
+            "type": event.get_event_type().value_nick,
+        }
         ok, x, y = event.get_position()
         if ok:
             window = self.server.target.window
@@ -936,6 +1030,7 @@ class _InputRun:
 
     def _finish(self, answer: dict[str, Any]) -> None:
         """Reply once GTK has had a moment for the last messages posted."""
+
         def done() -> bool:
             _w32().coarse_timers()
             if self._watch is not None:
@@ -976,8 +1071,10 @@ class _InputRun:
 
     def _sync_keys(self) -> None:
         """The thread's key state: the modifiers and buttons held now."""
-        _w32().set_keys_down({_MODIFIERS[name][0] for name in self.modifiers}
-                             | {_BUTTONS[button][3] for button in self.buttons})
+        _w32().set_keys_down(
+            {_MODIFIERS[name][0] for name in self.modifiers}
+            | {_BUTTONS[button][3] for button in self.buttons}
+        )
 
     def _post(self, event: dict[str, Any]) -> int:
         """Post one event; return how long to wait before the next, in ms."""
@@ -1023,8 +1120,12 @@ class _InputRun:
             sx, sy = w.to_screen(self.hwnd, *self.at)
             for step in steps:
                 delta = int(round(step * w.WHEEL_DELTA))
-                w.post(self.hwnd, w.WM_MOUSEWHEEL, ((delta & 0xFFFF) << 16) | self._mk(),
-                       _point_lparam(sx, sy))
+                w.post(
+                    self.hwnd,
+                    w.WM_MOUSEWHEEL,
+                    ((delta & 0xFFFF) << 16) | self._mk(),
+                    _point_lparam(sx, sy),
+                )
         elif kind == "key":
             vk = virtual_key(event["key"])
             action = event.get("action", "press")
@@ -1037,8 +1138,12 @@ class _InputRun:
                 w.post(self.hwnd, w.WM_CHAR, ord(ch), 1)
         else:
             raise AutomationError(f"unknown input event {event!r}")
-        entry = {"index": self.index, "t_us": GLib.get_monotonic_time(), "event": event,
-                 "client": [round(self.at[0]), round(self.at[1])]}
+        entry = {
+            "index": self.index,
+            "t_us": GLib.get_monotonic_time(),
+            "event": event,
+            "client": [round(self.at[0]), round(self.at[1])],
+        }
         if kind in ("move", "down", "up", "wheel"):
             entry["region"] = self._region()
         self.log.append(entry)
@@ -1052,8 +1157,11 @@ class _InputRun:
                 # added up to a drag taking twice as long as asked.
                 now = GLib.get_monotonic_time()
                 if self.due_us > now + _EARLY_US:
-                    GLib.timeout_add(max(1, (self.due_us - now) // 1000), self._step,
-                                     priority=GLib.PRIORITY_DEFAULT)
+                    GLib.timeout_add(
+                        max(1, (self.due_us - now) // 1000),
+                        self._step,
+                        priority=GLib.PRIORITY_DEFAULT,
+                    )
                     return False
                 wait = self._post(self.events[self.index])
                 self.index += 1
@@ -1077,13 +1185,14 @@ class _InputRun:
             except AutomationError:
                 _log.exception("releasing %s", button)
         self.buttons.clear()
-        try:   # _hold syncs the key state: no button or modifier left down
+        try:  # _hold syncs the key state: no button or modifier left down
             self._hold(set())
         except AutomationError:
             _log.exception("releasing the modifiers")
 
 
 # ---------- the server ----------
+
 
 class Server:
     """Serves the protocol for ``target`` on 127.0.0.1:``port``."""
@@ -1096,13 +1205,25 @@ class Server:
         self._last_paint_us = GLib.get_monotonic_time()
         self._paint_handler: tuple[Gdk.FrameClock, int] | None = None
         self._handlers: dict[str, Callable[[dict[str, Any], Reply], None]] = {
-            "hello": self._hello, "clock": self._clock, "tree": self._tree, "find": self._find,
-            "state": self._state, "idle": self._idle, "screenshot": self._screenshot,
-            "activate": self._activate, "action": self._action, "open": self._open,
+            "hello": self._hello,
+            "clock": self._clock,
+            "tree": self._tree,
+            "find": self._find,
+            "state": self._state,
+            "idle": self._idle,
+            "screenshot": self._screenshot,
+            "activate": self._activate,
+            "action": self._action,
+            "open": self._open,
             "goto": self._goto,
-            "close": self._close, "present": self._present, "region": self._region,
-            "map": self._map, "zoom": self._zoom, "input": self._input,
-            "record_start": self._record_start, "record_stop": self._record_stop,
+            "close": self._close,
+            "present": self._present,
+            "region": self._region,
+            "map": self._map,
+            "zoom": self._zoom,
+            "input": self._input,
+            "record_start": self._record_start,
+            "record_stop": self._record_stop,
         }
         threading.Thread(target=self._accept, daemon=True, name="automation-accept").start()
         _log.warning("automation server on 127.0.0.1:%d (development only)", self.port)
@@ -1114,8 +1235,9 @@ class Server:
                 conn, _addr = self._sock.accept()
             except OSError:
                 return
-            threading.Thread(target=self._serve, args=(conn,), daemon=True,
-                             name="automation-conn").start()
+            threading.Thread(
+                target=self._serve, args=(conn,), daemon=True, name="automation-conn"
+            ).start()
 
     def _serve(self, conn: socket.socket) -> None:
         with conn, conn.makefile("rwb") as stream:
@@ -1145,14 +1267,18 @@ class Server:
             op = request.get("op")
             handler = self._handlers.get(op)
             if handler is None:
-                reply({"ok": False, "error": f"unknown op {op!r}; known: "
-                                             f"{', '.join(sorted(self._handlers))}"})
+                reply(
+                    {
+                        "ok": False,
+                        "error": f"unknown op {op!r}; known: {', '.join(sorted(self._handlers))}",
+                    }
+                )
                 return False
             try:
                 handler(request, reply)
             except AutomationError as e:
                 reply({"ok": False, "error": str(e)})
-            except Exception as e:   # a bug in a handler: the client sees it, the app goes on
+            except Exception as e:  # a bug in a handler: the client sees it, the app goes on
                 _log.exception("automation op %s", op)
                 reply({"ok": False, "error": f"{type(e).__name__}: {e}"})
             return False
@@ -1186,16 +1312,22 @@ class Server:
         window = self.target.window
         self._watch_paints()
         frame = frame_of(window) if window.get_native() is not None else None
-        reply({"app": "bg-be-gone", "protocol": PROTOCOL, "pid": os.getpid(),
-               "instance": window.get_application().get_application_id()
-               if window.get_application() else None,
-               "renderer": type(window.get_renderer()).__name__
-               if window.get_renderer() else None,
-               "hwnd": frame.hwnd if frame else None,
-               "scale": frame.scale if frame else None,
-               "origin": list(frame.origin) if frame else None,
-               "size": [window.get_width(), window.get_height()],
-               "clock_us": GLib.get_monotonic_time()})
+        reply(
+            {
+                "app": "bg-be-gone",
+                "protocol": PROTOCOL,
+                "pid": os.getpid(),
+                "instance": window.get_application().get_application_id()
+                if window.get_application()
+                else None,
+                "renderer": type(window.get_renderer()).__name__ if window.get_renderer() else None,
+                "hwnd": frame.hwnd if frame else None,
+                "scale": frame.scale if frame else None,
+                "origin": list(frame.origin) if frame else None,
+                "size": [window.get_width(), window.get_height()],
+                "clock_us": GLib.get_monotonic_time(),
+            }
+        )
 
     def _clock(self, params: dict[str, Any], reply: Reply) -> None:
         reply({"clock_us": GLib.get_monotonic_time()})
@@ -1215,8 +1347,13 @@ class Server:
         reply({"widgets": [describe(w, p) for w, p in found]})
 
     def _state(self, params: dict[str, Any], reply: Reply) -> None:
-        reply({"state": self.target.state(), "busy": self.target.busy(),
-               "quiet_ms": (GLib.get_monotonic_time() - self._last_paint_us) // 1000})
+        reply(
+            {
+                "state": self.target.state(),
+                "busy": self.target.busy(),
+                "quiet_ms": (GLib.get_monotonic_time() - self._last_paint_us) // 1000,
+            }
+        )
 
     def _idle(self, params: dict[str, Any], reply: Reply) -> None:
         """Answer once nothing is busy and the window hasn't painted for ``quiet_ms``."""
@@ -1236,8 +1373,15 @@ class Server:
                 reply({"idle": True, "waited_ms": waited})
                 return False
             if waited >= timeout_ms:
-                reply({"ok": False, "idle": False, "waited_ms": waited, "busy": reasons,
-                       "error": "not idle after %d ms: %s" % (waited, "; ".join(reasons))})
+                reply(
+                    {
+                        "ok": False,
+                        "idle": False,
+                        "waited_ms": waited,
+                        "busy": reasons,
+                        "error": "not idle after %d ms: %s" % (waited, "; ".join(reasons)),
+                    }
+                )
                 return False
             return True
 
@@ -1253,11 +1397,18 @@ class Server:
             image, frame = render(window)
             path.parent.mkdir(parents=True, exist_ok=True)
             rawpng.write(path, image)
-            reply({"path": str(path), "size": [image.width, image.height],
-                   "scale": frame.scale,
-                   "origin_client": [round(frame.origin[0] * frame.scale),
-                                     round(frame.origin[1] * frame.scale)],
-                   "clock_us": GLib.get_monotonic_time()})
+            reply(
+                {
+                    "path": str(path),
+                    "size": [image.width, image.height],
+                    "scale": frame.scale,
+                    "origin_client": [
+                        round(frame.origin[0] * frame.scale),
+                        round(frame.origin[1] * frame.scale),
+                    ],
+                    "clock_us": GLib.get_monotonic_time(),
+                }
+            )
 
         try:
             shoot()
@@ -1281,8 +1432,13 @@ class Server:
         def gave_up() -> bool:
             # A minimized window paints nothing, so no next frame comes.
             clock.disconnect(pending["handler"])
-            reply({"ok": False, "error": "the window painted no frame in "
-                                         f"{_SCREENSHOT_WAIT_MS} ms: is it minimized?"})
+            reply(
+                {
+                    "ok": False,
+                    "error": "the window painted no frame in "
+                    f"{_SCREENSHOT_WAIT_MS} ms: is it minimized?",
+                }
+            )
             return False
 
         pending["handler"] = clock.connect("after-paint", painted)
@@ -1390,10 +1546,13 @@ class Server:
     def _record_start(self, params: dict[str, Any], reply: Reply) -> None:
         if self._recorder is not None:
             raise AutomationError("already recording")
-        recorder = _Recorder(self.target.window, Path(params["folder"]),
-                             Capture(params.get("capture", Capture.PIXELS.value)),
-                             max(1, int(params.get("every", 1))),
-                             min(1.0, max(0.1, float(params.get("shrink", 0.5)))))
+        recorder = _Recorder(
+            self.target.window,
+            Path(params["folder"]),
+            Capture(params.get("capture", Capture.PIXELS.value)),
+            max(1, int(params.get("every", 1))),
+            min(1.0, max(0.1, float(params.get("shrink", 0.5)))),
+        )
         recorder.start()
         self._recorder = recorder
         reply({"recording": Recording.ON.value, "clock_us": GLib.get_monotonic_time()})
@@ -1406,6 +1565,7 @@ class Server:
 
 
 # ---------- bg-be-gone's window ----------
+
 
 def _missing(name: str) -> str:
     return f"<{name} is gone: automation.py reads it and needs updating>"
@@ -1429,11 +1589,12 @@ class WindowTarget:
         out: dict[str, Any] = {
             "page": win.stack.get_visible_child_name(),
             "source": getattr(win, "source_path", None),
-            "result": getattr(win, "result_output", None),   # Single's cutout, once made
+            "result": getattr(win, "result_output", None),  # Single's cutout, once made
             "busy": getattr(win, "busy", _missing("Window.busy")),
             "seg_busy": getattr(win, "seg_busy", _missing("Window.seg_busy")),
-            "worker": getattr(getattr(win, "_worker_state", None), "name",
-                              _missing("Window._worker_state")),
+            "worker": getattr(
+                getattr(win, "_worker_state", None), "name", _missing("Window._worker_state")
+            ),
             "worker_ready": getattr(win.worker, "_queued", ()) is None,
             # Segment's model holds the open image: finds no longer wait for a load.
             "seg_model_ready": bool(getattr(win, "seg_loaded_for", None))
@@ -1468,8 +1629,11 @@ class WindowTarget:
                 reasons.append("Segment's model is loading")
             binding = page.binding
             if binding is not None and binding.jobs is not None:
-                pending = [s for s in binding.session.history.slots
-                           if s.status.name in ("PENDING", "WAITING")]
+                pending = [
+                    s
+                    for s in binding.session.history.slots
+                    if s.status.name in ("PENDING", "WAITING")
+                ]
                 if pending:
                     reasons.append(f"{len(pending)} find(s) pending")
         return reasons
@@ -1511,8 +1675,11 @@ def _plain(value: Any, depth: int = 3) -> Any:
     if isinstance(value, dict):
         return {str(k): _plain(v, depth - 1) for k, v in value.items()}
     if dataclasses.is_dataclass(value):
-        return {f.name: _plain(getattr(value, f.name), depth - 1)
-                for f in dataclasses.fields(value) if not f.name.startswith("_")}
+        return {
+            f.name: _plain(getattr(value, f.name), depth - 1)
+            for f in dataclasses.fields(value)
+            if not f.name.startswith("_")
+        }
     return str(value)
 
 
@@ -1537,30 +1704,53 @@ def _segment_state(page: Any) -> dict[str, Any]:
         row = doc.rows.get(ident)
         if row is None:
             continue
-        rows.append({"id": row.id, "name": row.name, "eye": doc.eye(row.id).name,
-                     "touched": row.touched.name, "compound": ident in doc.groups})
+        rows.append(
+            {
+                "id": row.id,
+                "name": row.name,
+                "eye": doc.eye(row.id).name,
+                "touched": row.touched.name,
+                "compound": ident in doc.groups,
+            }
+        )
     slots = binding.session.history.slots
-    out.update({
-        "size": [doc.width, doc.height],
-        "rows": rows,
-        "photo_eye": doc.photo.name,
-        "cuts": len(doc.cuts),
-        "slots": [{"seq": s.seq, "intent": type(s.intent).__name__, "status": s.status.name}
-                  for s in slots],
-        "scanning": binding.scanning() is not None,
-        "combine": list(binding.combine) if binding.combine is not None else None,
-        "editing": None if binding.editing is None else {
-            "row": binding.editing.target, "tool": binding.editing.tool.name,
-            "dirty": binding.editing.edit.dirty},
-        "armed": binding.pointer.armed.name,
-        "escape": binding.escape_meaning().name,
-        "waiting": binding.waiting().name,
-        "markers": [{"seq": m.seq, "number": m.number, "point": list(m.point),
-                     "mark": m.mark.name, "text": m.text} for m in binding.markers()],
-        "undo": binding.undo_label(),
-        "redo": binding.redo_label(),
-        "held": binding.held.name,
-    })
+    out.update(
+        {
+            "size": [doc.width, doc.height],
+            "rows": rows,
+            "photo_eye": doc.photo.name,
+            "cuts": len(doc.cuts),
+            "slots": [
+                {"seq": s.seq, "intent": type(s.intent).__name__, "status": s.status.name}
+                for s in slots
+            ],
+            "scanning": binding.scanning() is not None,
+            "combine": list(binding.combine) if binding.combine is not None else None,
+            "editing": None
+            if binding.editing is None
+            else {
+                "row": binding.editing.target,
+                "tool": binding.editing.tool.name,
+                "dirty": binding.editing.edit.dirty,
+            },
+            "armed": binding.pointer.armed.name,
+            "escape": binding.escape_meaning().name,
+            "waiting": binding.waiting().name,
+            "markers": [
+                {
+                    "seq": m.seq,
+                    "number": m.number,
+                    "point": list(m.point),
+                    "mark": m.mark.name,
+                    "text": m.text,
+                }
+                for m in binding.markers()
+            ],
+            "undo": binding.undo_label(),
+            "redo": binding.redo_label(),
+            "held": binding.held.name,
+        }
+    )
     # A click or box waiting for Keep: its points, box and outline.
     if binding.find_draft is not None:
         out["find_draft"] = _plain(binding.find_draft)

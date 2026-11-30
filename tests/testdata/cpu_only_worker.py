@@ -5,6 +5,7 @@ Usage: python cpu_only_worker.py <src/bgbg>
 Stands in for a machine without a GPU, so a test can tell which provider
 must run. Only onnxruntime's report of the hardware is replaced.
 """
+
 import sys
 
 sys.path.insert(0, sys.argv[1])

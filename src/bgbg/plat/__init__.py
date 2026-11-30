@@ -24,6 +24,7 @@ and for the frontend:
 - ``frontend_handed_off()``: this start passed its files to a bg-be-gone
   already running, and ends without a window.
 """
+
 import os
 
 if os.name == "nt":
@@ -63,7 +64,20 @@ else:
         worker_log_path,
     )
 
-__all__ = ["config_dir", "default_worker_python", "frontend_handed_off", "frontend_started",
-           "frontend_starting", "frontend_window", "kernel_cache_dir", "models_dir",
-           "prepare_process", "probe_vram", "provider_options", "subprocess_flags",
-           "unusable_providers", "worker_env", "worker_log_path"]
+__all__ = [
+    "config_dir",
+    "default_worker_python",
+    "frontend_handed_off",
+    "frontend_started",
+    "frontend_starting",
+    "frontend_window",
+    "kernel_cache_dir",
+    "models_dir",
+    "prepare_process",
+    "probe_vram",
+    "provider_options",
+    "subprocess_flags",
+    "unusable_providers",
+    "worker_env",
+    "worker_log_path",
+]

@@ -25,6 +25,7 @@ higher: 5,291 MiB for BiRefNet General, against 4,105 after.
 
 Standard library only, so the frontend and the worker can both import it.
 """
+
 from __future__ import annotations
 
 import enum
@@ -57,28 +58,29 @@ class Measured(enum.Enum):
 class TorchStack(enum.Enum):
     """The GPU stack under PyTorch, which says which of its VRAM figures apply."""
 
-    ROCM = "rocm"          # AMD's, measured with expandable segments and grid batch 16
-    CUDA = "cuda"          # NVIDIA's, never measured: the higher figures from before both
-    UNKNOWN = "unknown"    # PyTorch hasn't started yet: the higher figures, to be safe
+    ROCM = "rocm"  # AMD's, measured with expandable segments and grid batch 16
+    CUDA = "cuda"  # NVIDIA's, never measured: the higher figures from before both
+    UNKNOWN = "unknown"  # PyTorch hasn't started yet: the higher figures, to be safe
 
 
 def torch_stack(label: str | None) -> TorchStack:
     """The stack under PyTorch's device, from the label the worker names it by."""
     return {TORCH_AMD: TorchStack.ROCM, TORCH_NVIDIA: TorchStack.CUDA}.get(
-        label, TorchStack.UNKNOWN)
+        label, TorchStack.UNKNOWN
+    )
 
 
 @dataclass(frozen=True)
 class ModelInfo:
     """One model, as the pickers describe it."""
 
-    key: str              # rembg's session name, or Segment's rung
-    name: str             # full name, for the open picker
-    short: str            # the row's value, short enough for the sidebar
+    key: str  # rembg's session name, or Segment's rung
+    name: str  # full name, for the open picker
+    short: str  # the row's value, short enough for the sidebar
     family: Family
-    purpose: str          # a few words on when to pick it
-    download: dict = field(default_factory=dict)   # Engine -> bytes to download
-    vram: dict = field(default_factory=dict)       # Engine -> peak MiB or Measured
+    purpose: str  # a few words on when to pick it
+    download: dict = field(default_factory=dict)  # Engine -> bytes to download
+    vram: dict = field(default_factory=dict)  # Engine -> peak MiB or Measured
     # PyTorch's peaks on ROCm, where they were measured again (TorchStack):
     # Precision -> MiB. Where one is missing, vram's PyTorch figure applies.
     vram_rocm: dict = field(default_factory=dict)
@@ -96,8 +98,12 @@ class ModelInfo:
     def download_bytes(self, engine: Engine) -> int | None:
         return self.download.get(self.engine_for(engine))
 
-    def vram_mib(self, engine: Engine, stack: TorchStack = TorchStack.UNKNOWN,
-                 precision: Precision = Precision.FULL) -> int | Measured | None:
+    def vram_mib(
+        self,
+        engine: Engine,
+        stack: TorchStack = TorchStack.UNKNOWN,
+        precision: Precision = Precision.FULL,
+    ) -> int | Measured | None:
         """The peak VRAM on the engine that runs it; for PyTorch, on `stack` in `precision`."""
         runs = self.engine_for(engine)
         if runs is Engine.TORCH and stack is TorchStack.ROCM and precision in self.vram_rocm:
@@ -109,8 +115,8 @@ class ModelInfo:
 class SwitchCost:
     """What switching a model's precision costs on disk, where it needs another file."""
 
-    fetch: int     # bytes of the other file, downloaded or converted once
-    kept: int      # bytes of both files, which both stay
+    fetch: int  # bytes of the other file, downloaded or converted once
+    kept: int  # bytes of both files, which both stay
 
 
 def precision_switch_cost(info: ModelInfo, engine: Engine) -> SwitchCost | None:
@@ -124,12 +130,15 @@ def precision_switch_cost(info: ModelInfo, engine: Engine) -> SwitchCost | None:
 
 def switch_warning(cost: SwitchCost) -> str:
     """The Full precision row's warning when switching needs another file."""
-    return ("switching gets another copy of the model once (%s), and keeps both (%s on disk)"
-            % (size_text(cost.fetch), size_text(cost.kept)))
+    return "switching gets another copy of the model once (%s), and keeps both (%s on disk)" % (
+        size_text(cost.fetch),
+        size_text(cost.kept),
+    )
 
 
-def precision_row_subtitle(asked: Precision, half: HalfPrecision, engine: Engine,
-                           cost: SwitchCost | None) -> str:
+def precision_row_subtitle(
+    asked: Precision, half: HalfPrecision, engine: Engine, cost: SwitchCost | None
+) -> str:
     """The Advanced "Full precision" row's subtitle: what BiRefNet runs in, and why.
 
     Args:
@@ -143,23 +152,32 @@ def precision_row_subtitle(asked: Precision, half: HalfPrecision, engine: Engine
     elif asked is Precision.FULL:
         text = "On: BiRefNet runs in full precision, in about twice the VRAM"
     elif half is HalfPrecision.UNUSABLE:
-        text = ("Half precision broke on this GPU, so BiRefNet runs in full precision "
-                "until bg-be-gone restarts")
+        text = (
+            "Half precision broke on this GPU, so BiRefNet runs in full precision "
+            "until bg-be-gone restarts"
+        )
     else:
         text = "Off: BiRefNet runs in half precision, in about half the VRAM"
     return "%s; %s" % (text, switch_warning(cost)) if cost else text
 
 
 def _birefnet(key, name, short, purpose, onnx, pth, vram_ort, vram_torch, rocm_half, rocm_full):
-    return ModelInfo(key, name, short, Family.BIREFNET, purpose,
-                     download={Engine.ORT: onnx, Engine.TORCH: pth},
-                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch},
-                     vram_rocm={Precision.HALF: rocm_half, Precision.FULL: rocm_full})
+    return ModelInfo(
+        key,
+        name,
+        short,
+        Family.BIREFNET,
+        purpose,
+        download={Engine.ORT: onnx, Engine.TORCH: pth},
+        vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch},
+        vram_rocm={Precision.HALF: rocm_half, Precision.FULL: rocm_full},
+    )
 
 
 def _ort(key, name, short, family, purpose, onnx, vram):
-    return ModelInfo(key, name, short, family, purpose,
-                     download={Engine.ORT: onnx}, vram={Engine.ORT: vram})
+    return ModelInfo(
+        key, name, short, family, purpose, download={Engine.ORT: onnx}, vram={Engine.ORT: vram}
+    )
 
 
 # The two sizes every full-size BiRefNet shares: rembg's ONNX export, and the
@@ -178,36 +196,115 @@ _BIREFNET_ROCM_FULL_MIB = 4_105
 _BIREFNET_ROCM = (_BIREFNET_ROCM_HALF_MIB, _BIREFNET_ROCM_FULL_MIB)
 
 # Background removal, in picker order: rembg session name -> what it is.
-BG_MODELS = {m.key: m for m in [
-    _birefnet("birefnet-general", "BiRefNet General", "BiRefNet",
-              "best all-round", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
-    _birefnet("birefnet-general-lite", "BiRefNet General Lite", "BiRefNet Lite",
-              "faster and lighter than General", 224_005_088, 177_791_685,
-              10_158 + 5_369, 3_642, 1_211, 2_055),       # spills on DirectML too
-    _birefnet("birefnet-massive", "BiRefNet Massive", "BiRefNet Massive",
-              "General, trained on more data", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
-    _birefnet("birefnet-portrait", "BiRefNet Portrait", "BiRefNet Portrait",
-              "people and portraits", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
-    _birefnet("birefnet-hrsod", "BiRefNet HRSOD", "BiRefNet HRSOD",
-              "high-resolution photos", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
-    _birefnet("birefnet-dis", "BiRefNet DIS", "BiRefNet DIS",
-              "fine detail, like hair and wires", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
-    _ort("isnet-general-use", "ISNet General", "ISNet", Family.ISNET,
-         "older all-round model", 178_648_008, 747),
-    _ort("isnet-anime", "ISNet Anime", "ISNet Anime", Family.ISNET,
-         "anime and illustrations", 176_069_933, 709),
-    _ort("u2net", "U²-Net", "U²-Net", Family.U2NET,
-         "fast, rough edges", 175_997_641, 454),
-    _ort("u2net_human_seg", "U²-Net Human", "U²-Net Human", Family.U2NET,
-         "fast, people only", 175_997_641, 454),
-    _ort("silueta", "Silueta", "Silueta", Family.U2NET,
-         "U²-Net shrunk to a quarter of the size", 44_173_029, 332),
-]}
+BG_MODELS = {
+    m.key: m
+    for m in [
+        _birefnet(
+            "birefnet-general",
+            "BiRefNet General",
+            "BiRefNet",
+            "best all-round",
+            _BIREFNET_ONNX,
+            _BIREFNET_PTH,
+            _BIREFNET_ORT_MIB,
+            _BIREFNET_TORCH_MIB,
+            *_BIREFNET_ROCM,
+        ),
+        _birefnet(
+            "birefnet-general-lite",
+            "BiRefNet General Lite",
+            "BiRefNet Lite",
+            "faster and lighter than General",
+            224_005_088,
+            177_791_685,
+            10_158 + 5_369,
+            3_642,
+            1_211,
+            2_055,
+        ),  # spills on DirectML too
+        _birefnet(
+            "birefnet-massive",
+            "BiRefNet Massive",
+            "BiRefNet Massive",
+            "General, trained on more data",
+            _BIREFNET_ONNX,
+            _BIREFNET_PTH,
+            _BIREFNET_ORT_MIB,
+            _BIREFNET_TORCH_MIB,
+            *_BIREFNET_ROCM,
+        ),
+        _birefnet(
+            "birefnet-portrait",
+            "BiRefNet Portrait",
+            "BiRefNet Portrait",
+            "people and portraits",
+            _BIREFNET_ONNX,
+            _BIREFNET_PTH,
+            _BIREFNET_ORT_MIB,
+            _BIREFNET_TORCH_MIB,
+            *_BIREFNET_ROCM,
+        ),
+        _birefnet(
+            "birefnet-hrsod",
+            "BiRefNet HRSOD",
+            "BiRefNet HRSOD",
+            "high-resolution photos",
+            _BIREFNET_ONNX,
+            _BIREFNET_PTH,
+            _BIREFNET_ORT_MIB,
+            _BIREFNET_TORCH_MIB,
+            *_BIREFNET_ROCM,
+        ),
+        _birefnet(
+            "birefnet-dis",
+            "BiRefNet DIS",
+            "BiRefNet DIS",
+            "fine detail, like hair and wires",
+            _BIREFNET_ONNX,
+            _BIREFNET_PTH,
+            _BIREFNET_ORT_MIB,
+            _BIREFNET_TORCH_MIB,
+            *_BIREFNET_ROCM,
+        ),
+        _ort(
+            "isnet-general-use",
+            "ISNet General",
+            "ISNet",
+            Family.ISNET,
+            "older all-round model",
+            178_648_008,
+            747,
+        ),
+        _ort(
+            "isnet-anime",
+            "ISNet Anime",
+            "ISNet Anime",
+            Family.ISNET,
+            "anime and illustrations",
+            176_069_933,
+            709,
+        ),
+        _ort("u2net", "U²-Net", "U²-Net", Family.U2NET, "fast, rough edges", 175_997_641, 454),
+        _ort(
+            "u2net_human_seg",
+            "U²-Net Human",
+            "U²-Net Human",
+            Family.U2NET,
+            "fast, people only",
+            175_997_641,
+            454,
+        ),
+        _ort(
+            "silueta",
+            "Silueta",
+            "Silueta",
+            Family.U2NET,
+            "U²-Net shrunk to a quarter of the size",
+            44_173_029,
+            332,
+        ),
+    ]
+}
 
 # rembg models the picker leaves out, each with why. The worker lists every
 # rembg model, so a new rembg release that adds one fails the tests until it
@@ -228,11 +325,18 @@ NOT_OFFERED = {
     "birefnet-dynamic": "BiRefNet for any input size, not measured",
 }
 
+
 def _sam(key, name, family, purpose, onnx, pt, vram_ort, vram_torch, vram_rocm):
-    return ModelInfo(key, name, name, family, purpose,
-                     download={Engine.ORT: onnx, Engine.TORCH: pt},
-                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch},
-                     vram_rocm={Precision.FULL: vram_rocm})      # SAM runs in fp32 only
+    return ModelInfo(
+        key,
+        name,
+        name,
+        family,
+        purpose,
+        download={Engine.ORT: onnx, Engine.TORCH: pt},
+        vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch},
+        vram_rocm={Precision.FULL: vram_rocm},
+    )  # SAM runs in fp32 only
 
 
 # Segment's models, best first: rung -> what it is. On ONNX Runtime the
@@ -244,20 +348,66 @@ def _sam(key, name, family, purpose, onnx, pt, vram_ort, vram_torch, vram_rocm):
 # CUDA's, with the grid in batches of 64 and PyTorch's default allocator, and
 # ROCm's, in batches of 16 with expandable segments. With less free, the grid
 # goes in smaller batches still (engines/torch_sam.py).
-SEG_MODELS = {m.key: m for m in [
-    _sam("large", "SAM 2.1 Large", Family.SAM2, "most precise, slowest",
-         805_244_997, 898_083_611, 3_041, 5_184, 2_571),
-    _sam("base_plus", "SAM 2.1 Base+", Family.SAM2, "precise, a little lighter than Large",
-         271_998_747, 323_606_802, 2_591, 4_601, 1_987),
-    _sam("small", "SAM 2.1 Small", Family.SAM2, "balanced",
-         142_896_844, 184_416_285, 2_392, 4_632, 1_284),
-    _sam("tiny", "SAM 2.1 Tiny", Family.SAM2, "fast, for smaller GPUs",
-         116_507_723, 156_008_466, 2_347, 4_354, 1_263),
-    _sam("mobile", "MobileSAM", Family.MOBILESAM, "fastest, fine on the CPU",
-         28_157_093 + 16_501_323, 40_728_226,
-         Measured.RUNS_ON_CPU,      # its encoder computes NaN on DirectML
-         4_258, 923),
-]}
+SEG_MODELS = {
+    m.key: m
+    for m in [
+        _sam(
+            "large",
+            "SAM 2.1 Large",
+            Family.SAM2,
+            "most precise, slowest",
+            805_244_997,
+            898_083_611,
+            3_041,
+            5_184,
+            2_571,
+        ),
+        _sam(
+            "base_plus",
+            "SAM 2.1 Base+",
+            Family.SAM2,
+            "precise, a little lighter than Large",
+            271_998_747,
+            323_606_802,
+            2_591,
+            4_601,
+            1_987,
+        ),
+        _sam(
+            "small",
+            "SAM 2.1 Small",
+            Family.SAM2,
+            "balanced",
+            142_896_844,
+            184_416_285,
+            2_392,
+            4_632,
+            1_284,
+        ),
+        _sam(
+            "tiny",
+            "SAM 2.1 Tiny",
+            Family.SAM2,
+            "fast, for smaller GPUs",
+            116_507_723,
+            156_008_466,
+            2_347,
+            4_354,
+            1_263,
+        ),
+        _sam(
+            "mobile",
+            "MobileSAM",
+            Family.MOBILESAM,
+            "fastest, fine on the CPU",
+            28_157_093 + 16_501_323,
+            40_728_226,
+            Measured.RUNS_ON_CPU,  # its encoder computes NaN on DirectML
+            4_258,
+            923,
+        ),
+    ]
+}
 
 
 def by_family(models: dict) -> list:
@@ -276,10 +426,10 @@ class Pick(enum.Enum):
     The first three values are the worker's ``seg_ready`` modes.
     """
 
-    AUTO = "auto"          # Auto chose it
-    MANUAL = "manual"      # picked by name in the row itself
+    AUTO = "auto"  # Auto chose it
+    MANUAL = "manual"  # picked by name in the row itself
     FALLBACK = "fallback"  # what ran after the first choice failed
-    PRESET = "preset"      # a friendly preset (Subject) that maps to a model
+    PRESET = "preset"  # a friendly preset (Subject) that maps to a model
 
 
 class Device(enum.Enum):
@@ -314,8 +464,12 @@ def free_text(free_mib: int) -> str:
     return "%.1f GB free" % (free_mib / 1024)
 
 
-def entry_subtitle(info: ModelInfo, engine: Engine, stack: TorchStack = TorchStack.UNKNOWN,
-                   precision: Precision = Precision.FULL) -> str:
+def entry_subtitle(
+    info: ModelInfo,
+    engine: Engine,
+    stack: TorchStack = TorchStack.UNKNOWN,
+    precision: Precision = Precision.FULL,
+) -> str:
     """The second line of a model in an open picker: cost, then purpose."""
     parts = []
     size = info.download_bytes(engine)
@@ -326,10 +480,16 @@ def entry_subtitle(info: ModelInfo, engine: Engine, stack: TorchStack = TorchSta
     return " · ".join(parts)
 
 
-def row_subtitle(pick: Pick, info: ModelInfo | None, engine: Engine,
-                 why: str | None = None, name: str | None = None,
-                 device: Device = Device.GPU, stack: TorchStack = TorchStack.UNKNOWN,
-                 precision: Precision = Precision.FULL) -> str:
+def row_subtitle(
+    pick: Pick,
+    info: ModelInfo | None,
+    engine: Engine,
+    why: str | None = None,
+    name: str | None = None,
+    device: Device = Device.GPU,
+    stack: TorchStack = TorchStack.UNKNOWN,
+    precision: Precision = Precision.FULL,
+) -> str:
     """A model row's subtitle: what is in use and what it costs.
 
     Every model row renders through this, so a row on Auto always names its
@@ -364,8 +524,9 @@ def row_subtitle(pick: Pick, info: ModelInfo | None, engine: Engine,
     return "%s (%s)" % (text, why) if why else text
 
 
-def _vram_part(info: ModelInfo | None, engine: Engine, device: Device,
-               stack: TorchStack, precision: Precision) -> str:
+def _vram_part(
+    info: ModelInfo | None, engine: Engine, device: Device, stack: TorchStack, precision: Precision
+) -> str:
     """The VRAM a row names, the same in every row: "on the CPU" when it runs there."""
     if device is Device.CPU:
         return "on the CPU"

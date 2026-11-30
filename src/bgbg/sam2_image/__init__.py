@@ -16,6 +16,7 @@ What it keeps from upstream, so the masks match Meta's and the ONNX exports':
   and SAM2ImagePredictor._predict's call into the heads, its logits clamped
   to +-32 as it returns them.
 """
+
 import torch
 from torch import nn
 
@@ -30,14 +31,29 @@ from .transformer import TwoWayTransformer
 # leaves out stays Hiera's default. The neck's channels are the trunk's, last
 # stage first.
 _TRUNKS = {
-    "tiny": dict(embed_dim=96, num_heads=1, stages=(1, 2, 7, 2),
-                 global_att_blocks=(5, 7, 9), window_pos_embed_bkg_spatial_size=(7, 7)),
-    "small": dict(embed_dim=96, num_heads=1, stages=(1, 2, 11, 2),
-                  global_att_blocks=(7, 10, 13), window_pos_embed_bkg_spatial_size=(7, 7)),
+    "tiny": dict(
+        embed_dim=96,
+        num_heads=1,
+        stages=(1, 2, 7, 2),
+        global_att_blocks=(5, 7, 9),
+        window_pos_embed_bkg_spatial_size=(7, 7),
+    ),
+    "small": dict(
+        embed_dim=96,
+        num_heads=1,
+        stages=(1, 2, 11, 2),
+        global_att_blocks=(7, 10, 13),
+        window_pos_embed_bkg_spatial_size=(7, 7),
+    ),
     "base_plus": dict(embed_dim=112, num_heads=2),
-    "large": dict(embed_dim=144, num_heads=2, stages=(2, 6, 36, 4),
-                  global_att_blocks=(23, 33, 43), window_pos_embed_bkg_spatial_size=(7, 7),
-                  window_spec=(8, 4, 16, 8)),
+    "large": dict(
+        embed_dim=144,
+        num_heads=2,
+        stages=(2, 6, 36, 4),
+        global_att_blocks=(23, 33, 43),
+        window_pos_embed_bkg_spatial_size=(7, 7),
+        window_spec=(8, 4, 16, 8),
+    ),
 }
 _CHANNELS = {
     "tiny": [768, 384, 192, 96],
@@ -48,8 +64,8 @@ _CHANNELS = {
 RUNGS = tuple(_TRUNKS)
 
 _IMAGE_SIZE = 1024
-_HIDDEN = 256               # the neck's d_model, SAM2Base's hidden_dim
-_EMBED_SIDE = _IMAGE_SIZE // 16   # backbone stride 16: a 64x64 embedding
+_HIDDEN = 256  # the neck's d_model, SAM2Base's hidden_dim
+_EMBED_SIDE = _IMAGE_SIZE // 16  # backbone stride 16: a 64x64 embedding
 
 # The checkpoint's parts this model has; every other key belongs to the video
 # path (memory_attention., memory_encoder., maskmem_*, obj_ptr_*, ...).
@@ -62,26 +78,40 @@ class Sam2Image(nn.Module):
     def __init__(self, rung):
         super().__init__()
         neck = FpnNeck(
-            position_encoding=PositionEmbeddingSine(num_pos_feats=_HIDDEN, normalize=True,
-                                                    scale=None, temperature=10000),
-            d_model=_HIDDEN, backbone_channel_list=_CHANNELS[rung],
-            fpn_top_down_levels=[2, 3], fpn_interp_model="nearest")
+            position_encoding=PositionEmbeddingSine(
+                num_pos_feats=_HIDDEN, normalize=True, scale=None, temperature=10000
+            ),
+            d_model=_HIDDEN,
+            backbone_channel_list=_CHANNELS[rung],
+            fpn_top_down_levels=[2, 3],
+            fpn_interp_model="nearest",
+        )
         self.image_encoder = ImageEncoder(trunk=Hiera(**_TRUNKS[rung]), neck=neck, scalp=1)
         self.sam_prompt_encoder = PromptEncoder(
-            embed_dim=_HIDDEN, image_embedding_size=(_EMBED_SIDE, _EMBED_SIDE),
-            input_image_size=(_IMAGE_SIZE, _IMAGE_SIZE), mask_in_chans=16)
+            embed_dim=_HIDDEN,
+            image_embedding_size=(_EMBED_SIDE, _EMBED_SIDE),
+            input_image_size=(_IMAGE_SIZE, _IMAGE_SIZE),
+            mask_in_chans=16,
+        )
         self.sam_mask_decoder = MaskDecoder(
             num_multimask_outputs=3,
-            transformer=TwoWayTransformer(depth=2, embedding_dim=_HIDDEN, mlp_dim=2048,
-                                          num_heads=8),
-            transformer_dim=_HIDDEN, iou_head_depth=3, iou_head_hidden_dim=256,
-            use_high_res_features=True, iou_prediction_use_sigmoid=True,
-            pred_obj_scores=True, pred_obj_scores_mlp=True,
+            transformer=TwoWayTransformer(
+                depth=2, embedding_dim=_HIDDEN, mlp_dim=2048, num_heads=8
+            ),
+            transformer_dim=_HIDDEN,
+            iou_head_depth=3,
+            iou_head_hidden_dim=256,
+            use_high_res_features=True,
+            iou_prediction_use_sigmoid=True,
+            pred_obj_scores=True,
+            pred_obj_scores_mlp=True,
             use_multimask_token_for_obj_ptr=True,
             # What build_sam2(apply_postprocessing=True) adds. It acts only on
             # single-mask output, which this model never asks for.
-            dynamic_multimask_via_stability=True, dynamic_multimask_stability_delta=0.05,
-            dynamic_multimask_stability_thresh=0.98)
+            dynamic_multimask_via_stability=True,
+            dynamic_multimask_stability_delta=0.05,
+            dynamic_multimask_stability_thresh=0.98,
+        )
         # What a frame with no memory adds to its embedding (SAM 2.1's configs
         # set directly_add_no_mem_embed).
         self.no_mem_embed = nn.Parameter(torch.zeros(1, 1, _HIDDEN))
@@ -111,13 +141,18 @@ class Sam2Image(nn.Module):
             mask_input: [B, 1, 256, 256] starting-mask logits, or None.
         """
         embed, high_0, high_1 = features
-        sparse, dense = self.sam_prompt_encoder(points=(coords, labels), boxes=None,
-                                                masks=mask_input)
+        sparse, dense = self.sam_prompt_encoder(
+            points=(coords, labels), boxes=None, masks=mask_input
+        )
         logits, scores, _, _ = self.sam_mask_decoder(
-            image_embeddings=embed, image_pe=self.sam_prompt_encoder.get_dense_pe(),
-            sparse_prompt_embeddings=sparse, dense_prompt_embeddings=dense,
-            multimask_output=True, repeat_image=coords.shape[0] > 1,
-            high_res_features=[high_0, high_1])
+            image_embeddings=embed,
+            image_pe=self.sam_prompt_encoder.get_dense_pe(),
+            sparse_prompt_embeddings=sparse,
+            dense_prompt_embeddings=dense,
+            multimask_output=True,
+            repeat_image=coords.shape[0] > 1,
+            high_res_features=[high_0, high_1],
+        )
         # As SAM2ImagePredictor returns them, and the ONNX exports' graphs do:
         # it matters when they come back as a starting mask, where -114 and
         # -32 are not the same prompt.

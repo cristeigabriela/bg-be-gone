@@ -1,5 +1,6 @@
 """tools/uidrive.py without a window: drag paths, frame analysis, the real-input
 lock, and letting go of held keys and buttons when a step fails."""
+
 from __future__ import annotations
 
 import json
@@ -27,6 +28,7 @@ def solid(width, height, rgb):
 
 # ---------- input paths ----------
 
+
 def test_a_drag_path_is_one_point_a_frame_and_ends_on_its_last_point():
     points = list(uidrive._along([(0.0, 0.0), (100.0, 0.0), (100.0, 50.0)], ms=150))
 
@@ -38,6 +40,7 @@ def test_a_drag_path_is_one_point_a_frame_and_ends_on_its_last_point():
 
 # ---------- frame analysis ----------
 
+
 def recording(tmp_path, changes_at, input_at_us):
     """A recording of 6 frames 16 ms apart, the region changing from frame ``changes_at``."""
     folder = tmp_path / "rec"
@@ -47,13 +50,35 @@ def recording(tmp_path, changes_at, input_at_us):
         image = solid(8, 8, (200, 0, 0) if i >= changes_at else (0, 0, 200))
         rawpng.write(folder / "frames" / f"{i:06d}.png", image)
         t = 1_000_000 + i * 16_000
-        frames.append({"index": i, "counter": i, "frame_us": t, "painted_us": t + 2_000,
-                       "file": f"frames/{i:06d}.png", "capture_us": 1_000})
-    meta = {"frames": frames, "started_us": 1_000_000, "stopped_us": 1_100_000,
-            "refresh_interval_us": 16_667, "renderer": "CairoRenderer", "shrink": 1.0,
-            "origin_client": [0, 0],
-            "inputs": [{"index": 0, "t_us": input_at_us, "label": "click",
-                        "event": {"kind": "down"}, "client": [2, 2], "region": [0, 0, 8, 8]}]}
+        frames.append(
+            {
+                "index": i,
+                "counter": i,
+                "frame_us": t,
+                "painted_us": t + 2_000,
+                "file": f"frames/{i:06d}.png",
+                "capture_us": 1_000,
+            }
+        )
+    meta = {
+        "frames": frames,
+        "started_us": 1_000_000,
+        "stopped_us": 1_100_000,
+        "refresh_interval_us": 16_667,
+        "renderer": "CairoRenderer",
+        "shrink": 1.0,
+        "origin_client": [0, 0],
+        "inputs": [
+            {
+                "index": 0,
+                "t_us": input_at_us,
+                "label": "click",
+                "event": {"kind": "down"},
+                "client": [2, 2],
+                "region": [0, 0, 8, 8],
+            }
+        ],
+    }
     (folder / "recording.json").write_text(json.dumps(meta), encoding="utf-8")
     return folder
 
@@ -84,7 +109,7 @@ def test_diff_names_the_changed_pixels(tmp_path):
     b.mkdir()
     rawpng.write(a / "001-step.png", solid(4, 4, (10, 10, 10)))
     changed = bytearray(solid(4, 4, (10, 10, 10)).pixels)
-    changed[3 * (4 * 2 + 1):3 * (4 * 2 + 1) + 3] = b"\xff\xff\xff"   # the pixel at (1, 2)
+    changed[3 * (4 * 2 + 1) : 3 * (4 * 2 + 1) + 3] = b"\xff\xff\xff"  # the pixel at (1, 2)
     rawpng.write(b / "001-step.png", rawpng.Image(4, 4, rawpng.Layout.RGB, bytes(changed)))
 
     (entry,) = uidrive.diff(a, b, tmp_path / "out")
@@ -95,13 +120,20 @@ def test_diff_names_the_changed_pixels(tmp_path):
 
 # ---------- real input ----------
 
+
 class FakeClient:
     port = 0
 
     def request(self, op, failure=None, **params):
         if op == "hello":
-            return {"ok": True, "pid": 1, "hwnd": 0, "instance": "test", "scale": 1.0,
-                    "origin": [0, 0]}
+            return {
+                "ok": True,
+                "pid": 1,
+                "hwnd": 0,
+                "instance": "test",
+                "scale": 1.0,
+                "origin": [0, 0],
+            }
         if op == "clock":
             return {"ok": True, "clock_us": 0}
         if op == "region":
@@ -141,9 +173,11 @@ def test_a_failing_step_still_lets_go_of_the_button_and_ctrl(lock_name, monkeypa
     monkeypatch.setattr(uidrive.RealInput, "_check", lambda self: None)
     monkeypatch.setattr(uidrive.RealInput, "_send", lambda self, *inputs: sent.extend(inputs))
     session = uidrive.Session(FakeClient(), tmp_path, uidrive.InputWay.REAL, lock_timeout_s=1)
-    events = [{"kind": "mods", "held": ["ctrl"]},
-              {"kind": "down", "button": "left", "at": [5, 5]},
-              {"kind": "text", "text": "posted input only"}]
+    events = [
+        {"kind": "mods", "held": ["ctrl"]},
+        {"kind": "down", "button": "left", "at": [5, 5]},
+        {"kind": "text", "text": "posted input only"},
+    ]
 
     with pytest.raises(uidrive.UidriveError, match="posted-input only"):
         session.input(events)
@@ -153,17 +187,17 @@ def test_a_failing_step_still_lets_go_of_the_button_and_ctrl(lock_name, monkeypa
     assert button.type == uidrive.W.INPUT_MOUSE
     assert button.u.mi.dwFlags == uidrive.W.MOUSEEVENTF_LEFTUP
     assert key.type == uidrive.W.INPUT_KEYBOARD
-    assert (key.u.ki.wVk, key.u.ki.dwFlags) == (uidrive._MOD_VK["ctrl"],
-                                                uidrive.W.KEYEVENTF_KEYUP)
+    assert (key.u.ki.wVk, key.u.ki.dwFlags) == (uidrive._MOD_VK["ctrl"], uidrive.W.KEYEVENTF_KEYUP)
 
 
 # ---------- the worker's GPU ----------
+
 
 def test_a_gpu_kernel_error_in_the_worker_log_stops_the_session_once(tmp_path):
     instance = uidrive.Instance(0, 0, "test", tmp_path, None, tmp_path / "app.out")
     watch = uidrive.WorkerLogWatch(instance)
     watch.log.parent.mkdir(parents=True)
-    watch.check()   # no log yet: nothing to say
+    watch.check()  # no log yet: nothing to say
 
     shutil.copy(TESTDATA / "uidrive" / "worker-gpu-error.txt", watch.log)
     with pytest.raises(uidrive.GpuError, match="kernel image is invalid"):
@@ -171,18 +205,32 @@ def test_a_gpu_kernel_error_in_the_worker_log_stops_the_session_once(tmp_path):
     with open(watch.log, "a", encoding="utf-8") as log:
         log.write("worker INFO: a later, healthy line\n")
 
-    watch.check()   # the error was reported once; only new lines count after it
+    watch.check()  # the error was reported once; only new lines count after it
 
 
 def times_only_session(root, name):
     """A session with one recording made with capture=times: frame times, no pictures."""
     folder = root / name / "001-drag"
     (folder / "frames").mkdir(parents=True)
-    frames = [{"index": i, "counter": i, "frame_us": 1_000_000 + i * 16_000,
-               "painted_us": 1_002_000 + i * 16_000} for i in range(6)]
-    meta = {"frames": frames, "started_us": 1_000_000, "stopped_us": 1_100_000,
-            "refresh_interval_us": 16_667, "renderer": "CairoRenderer", "shrink": 0.5,
-            "origin_client": [0, 0], "inputs": []}
+    frames = [
+        {
+            "index": i,
+            "counter": i,
+            "frame_us": 1_000_000 + i * 16_000,
+            "painted_us": 1_002_000 + i * 16_000,
+        }
+        for i in range(6)
+    ]
+    meta = {
+        "frames": frames,
+        "started_us": 1_000_000,
+        "stopped_us": 1_100_000,
+        "refresh_interval_us": 16_667,
+        "renderer": "CairoRenderer",
+        "shrink": 0.5,
+        "origin_client": [0, 0],
+        "inputs": [],
+    }
     (folder / "recording.json").write_text(json.dumps(meta), encoding="utf-8")
     return root / name
 

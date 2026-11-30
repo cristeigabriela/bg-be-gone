@@ -3,6 +3,7 @@
 It never writes over a file (clashing names get a number), and it never
 leaves its own unfinished file behind.
 """
+
 import json
 import os
 import shutil
@@ -15,8 +16,9 @@ from PIL import Image
 from formats import Alpha
 from workerpipe import BACKGROUND_PIXEL, SUBJECT_PIXEL, TESTDATA, WORKER
 
-_ONLY_BARE_TOKENS = ("The rename pattern can only use {name} and {n}, with nothing else in "
-                     "the braces.")
+_ONLY_BARE_TOKENS = (
+    "The rename pattern can only use {name} and {n}, with nothing else in the braces."
+)
 # How long a worker may take to exit when no write holds it up.
 _EXIT_S = 5
 # ... and with a write stuck: the worker waits 5 s for it, then deletes its part.
@@ -27,8 +29,14 @@ _HANDSHAKE_GUARD_S = 120
 
 
 def batch_request(indir, outdir, pattern="{name}_nobg", **options):
-    return {"op": "batch", "model": "u2netp", "input_dir": str(indir),
-            "output_dir": str(outdir), "pattern": pattern, **options}
+    return {
+        "op": "batch",
+        "model": "u2netp",
+        "input_dir": str(indir),
+        "output_dir": str(outdir),
+        "pattern": pattern,
+        **options,
+    }
 
 
 def run_request(worker, request):
@@ -68,8 +76,7 @@ def test_the_same_folder_with_a_bare_name_pattern_keeps_every_source(worker, tmp
     original = source.read_bytes()
     reply = run_batch(worker, photos, photos, "{name}")
     assert source.read_bytes() == original, "the source must not be written over"
-    assert names(photos) == ["a (2).png", "a.png"], \
-        "the cut-out takes the next free number instead"
+    assert names(photos) == ["a (2).png", "a.png"], "the cut-out takes the next free number instead"
     assert reply["renamed"] == 1, "the reply counts the renamed output"
 
 
@@ -109,13 +116,21 @@ def test_an_output_name_never_holds_an_unfinished_file(worker, folders):
     outdir.mkdir()
     add_image(indir, "a.png")
     add_image(indir, "b.png")
-    worker.send({"op": "batch", "model": "u2netp", "input_dir": str(indir),
-                 "output_dir": str(outdir), "pattern": "{name}_nobg"})
+    worker.send(
+        {
+            "op": "batch",
+            "model": "u2netp",
+            "input_dir": str(indir),
+            "output_dir": str(outdir),
+            "pattern": "{name}_nobg",
+        }
+    )
     unfinished = set()
     while True:
         # Looks between replies too: a name must never be visible half-done.
-        unfinished |= {p.name for p in outdir.iterdir()
-                       if not p.name.startswith(".") and p.stat().st_size == 0}
+        unfinished |= {
+            p.name for p in outdir.iterdir() if not p.name.startswith(".") and p.stat().st_size == 0
+        }
         reply = worker.reply_within(0.005)
         if reply is not None and reply.get("type") in ("done_batch", "error"):
             break
@@ -125,13 +140,20 @@ def test_an_output_name_never_holds_an_unfinished_file(worker, folders):
 
 
 def test_a_batch_cancelled_mid_run_leaves_no_unfinished_file(worker, folders):
-    """"Stop and quit" shut the worker down mid-file, which left the file being
+    """ "Stop and quit" shut the worker down mid-file, which left the file being
     written behind; the window now cancels first, and this is what it waits on."""
     indir, outdir = folders
     for name in ("a.png", "b.png", "c.png"):
         add_image(indir, name)
-    rid = worker.send({"op": "batch", "model": "u2netp", "input_dir": str(indir),
-                       "output_dir": str(outdir), "pattern": "{name}_nobg"})
+    rid = worker.send(
+        {
+            "op": "batch",
+            "model": "u2netp",
+            "input_dir": str(indir),
+            "output_dir": str(outdir),
+            "pattern": "{name}_nobg",
+        }
+    )
     while True:
         reply = worker.next_reply()
         if reply.get("type") == "progress" and reply.get("name") == "b.png":
@@ -149,8 +171,9 @@ def test_names_that_differ_only_in_case_get_their_own_outputs(worker, folders):
     add_image(indir, "A.png")
     add_image(indir, "a.jpg", fixture="subject.jpg")
     run_batch(worker, indir, outdir, "{name}_nobg")
-    assert sorted(n.lower() for n in names(outdir)) == ["a_nobg (2).png", "a_nobg.png"], \
+    assert sorted(n.lower() for n in names(outdir)) == ["a_nobg (2).png", "a_nobg.png"], (
         "the two results never share a name, whatever the disk's case rules"
+    )
 
 
 def test_one_unreadable_file_does_not_stop_the_rest(worker, folders):
@@ -163,8 +186,8 @@ def test_one_unreadable_file_does_not_stop_the_rest(worker, folders):
     assert names(outdir) == ["a_nobg.png", "c_nobg.png"], "the files around the bad one still run"
     assert reply["count"] == 2, "the summary counts only the files that were done"
     assert reply["failed"] == [
-        {"name": "b.png", "message": "b.png isn't an image bg-be-gone can read."}], \
-        "the summary names the file that failed, and why"
+        {"name": "b.png", "message": "b.png isn't an image bg-be-gone can read."}
+    ], "the summary names the file that failed, and why"
     assert "batch: " in worker.log_text(), "the failure's traceback goes to the log"
 
 
@@ -188,14 +211,19 @@ def single_animation(worker, source, out, keep=None):
     return out
 
 
-@pytest.mark.parametrize("fixture, suffix", [
-    # Three frames, each with its own duration, looping twice (make_gif_fixture.py).
-    ("animated.gif", ".gif"),
-    # Three frames with soft edges: WebP keeps the full alpha.
-    ("animated.webp", ".webp"),
-], ids=["gif", "webp"])
-def test_an_animation_comes_out_as_the_single_page_writes_it(worker, folders, tmp_path,
-                                                            fixture, suffix):
+@pytest.mark.parametrize(
+    "fixture, suffix",
+    [
+        # Three frames, each with its own duration, looping twice (make_gif_fixture.py).
+        ("animated.gif", ".gif"),
+        # Three frames with soft edges: WebP keeps the full alpha.
+        ("animated.webp", ".webp"),
+    ],
+    ids=["gif", "webp"],
+)
+def test_an_animation_comes_out_as_the_single_page_writes_it(
+    worker, folders, tmp_path, fixture, suffix
+):
     """Batch left animations out; now it runs them through Single's own pipeline."""
     indir, outdir = folders
     source = add_image(indir, "moving" + suffix, fixture=fixture)
@@ -203,8 +231,9 @@ def test_an_animation_comes_out_as_the_single_page_writes_it(worker, folders, tm
     assert reply["count"] == 1, "the animation is processed, not skipped"
     result = outdir / ("moving_nobg" + suffix)
     single = single_animation(worker, source, tmp_path / ("single" + suffix))
-    assert result.read_bytes() == single.read_bytes(), \
+    assert result.read_bytes() == single.read_bytes(), (
         "the same frames and settings give the file Single writes"
+    )
     with Image.open(result) as im, Image.open(source) as original:
         assert im.n_frames == original.n_frames, "every frame is kept"
         assert im.info.get("loop") == original.info.get("loop"), "the loop count is kept"
@@ -233,22 +262,30 @@ def test_an_animated_png_keeps_every_frame_single_cuts_out(worker, folders, tmp_
 def test_a_bad_frame_fails_that_file_only(worker, folders):
     """An animation cut off in its last frame, as a stopped download."""
     indir, outdir = folders
-    files = [add_image(indir, "a.png"),
-             add_image(indir, "broken.gif", fixture="broken-frame.gif"),
-             add_image(indir, "c.png")]
+    files = [
+        add_image(indir, "a.png"),
+        add_image(indir, "broken.gif", fixture="broken-frame.gif"),
+        add_image(indir, "c.png"),
+    ]
     reply, _ = run_request(worker, batch_request(indir, outdir, files=[str(f) for f in files]))
-    assert names(outdir) == ["a_nobg.png", "c_nobg.png"], \
+    assert names(outdir) == ["a_nobg.png", "c_nobg.png"], (
         "the files around it still run, and it leaves nothing behind"
+    )
     (failure,) = reply["failed"]
     assert failure["name"] == "broken.gif", "the summary names the animation"
-    assert failure["message"].startswith("Can't read frame 3 of 3 in broken.gif"), \
+    assert failure["message"].startswith("Can't read frame 3 of 3 in broken.gif"), (
         "and says which frame couldn't be read: %s" % failure["message"]
+    )
 
 
-@pytest.mark.parametrize("fixture, name", [
-    # A still GIF: one frame, so it's a still like any other.
-    ("subject.gif", "still.gif"),
-], ids=["still-gif"])
+@pytest.mark.parametrize(
+    "fixture, name",
+    [
+        # A still GIF: one frame, so it's a still like any other.
+        ("subject.gif", "still.gif"),
+    ],
+    ids=["still-gif"],
+)
 def test_a_still_gif_is_written_in_the_chosen_format(worker, folders, fixture, name):
     indir, outdir = folders
     add_image(indir, name, fixture=fixture)
@@ -294,36 +331,61 @@ def test_writing_an_animation_holds_one_frame_file_open_at_a_time(tmp_path, kind
     """The APNG and WebP writers opened every frame before encoding, so a
     long animation ran out of file handles (testdata/open_frames_probe.py)."""
     probe = subprocess.run(
-        [sys.executable, str(TESTDATA / "open_frames_probe.py"), str(WORKER.parent),
-         str(tmp_path), kind, "200"],
-        capture_output=True, text=True, timeout=120)
+        [
+            sys.executable,
+            str(TESTDATA / "open_frames_probe.py"),
+            str(WORKER.parent),
+            str(tmp_path),
+            kind,
+            "200",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
     assert probe.returncode == 0, probe.stderr
     most_open = json.loads(probe.stdout.strip().splitlines()[-1])["most_open"]
     assert most_open <= 1, "%d of 200 frame files were open at once" % most_open
 
 
-@pytest.mark.parametrize("pattern, message", [
-    # A token that doesn't exist: refused, never quietly replaced by "{name}_nobg".
-    ("{foo}", "The rename pattern uses {foo}, which isn't a token. Use {name} or {n}."),
-    # A typo'd brace, which str.format raises on: refused the same way.
-    ("{name", "The rename pattern has a { or } without its pair."),
-    # Would write outside the output folder.
-    ("../{name}", "File names can't contain /, so the rename pattern can't either."),
-    # A format spec: "{n:c}" made item 47 "/", so its output left the folder.
-    ("{n:c}outside", _ONLY_BARE_TOKENS),
-    # A nested field, which str.format raises KeyError on, out of the UI callback.
-    ("{name:{missing}}", _ONLY_BARE_TOKENS),
-    # A conversion is the other way to put more than a name in the braces.
-    ("{name!r}", _ONLY_BARE_TOKENS),
-], ids=["unknown-token", "unpaired-brace", "folder-separator", "format-spec",
-        "nested-field", "conversion"])
+@pytest.mark.parametrize(
+    "pattern, message",
+    [
+        # A token that doesn't exist: refused, never quietly replaced by "{name}_nobg".
+        ("{foo}", "The rename pattern uses {foo}, which isn't a token. Use {name} or {n}."),
+        # A typo'd brace, which str.format raises on: refused the same way.
+        ("{name", "The rename pattern has a { or } without its pair."),
+        # Would write outside the output folder.
+        ("../{name}", "File names can't contain /, so the rename pattern can't either."),
+        # A format spec: "{n:c}" made item 47 "/", so its output left the folder.
+        ("{n:c}outside", _ONLY_BARE_TOKENS),
+        # A nested field, which str.format raises KeyError on, out of the UI callback.
+        ("{name:{missing}}", _ONLY_BARE_TOKENS),
+        # A conversion is the other way to put more than a name in the braces.
+        ("{name!r}", _ONLY_BARE_TOKENS),
+    ],
+    ids=[
+        "unknown-token",
+        "unpaired-brace",
+        "folder-separator",
+        "format-spec",
+        "nested-field",
+        "conversion",
+    ],
+)
 def test_a_bad_pattern_is_refused_before_anything_is_written(worker, folders, pattern, message):
     indir, outdir = folders
     add_image(indir, "a.png")
     reply, _ = worker.ask(
-        {"op": "batch", "model": "u2netp", "input_dir": str(indir),
-         "output_dir": str(outdir), "pattern": pattern},
-        until={"done_batch", "error"})
+        {
+            "op": "batch",
+            "model": "u2netp",
+            "input_dir": str(indir),
+            "output_dir": str(outdir),
+            "pattern": pattern,
+        },
+        until={"done_batch", "error"},
+    )
     assert reply["type"] == "error", "a pattern that can't name files must not run"
     assert reply["message"] == message, "the error says what is wrong with the pattern"
     assert not outdir.exists(), "nothing is written, not even the output folder"
@@ -337,8 +399,15 @@ def test_a_file_that_appears_during_the_run_is_not_overwritten(worker, folders):
     add_image(indir, "a.png")
     add_image(indir, "b.png")
     late = outdir / "b_nobg.png"
-    worker.send({"op": "batch", "model": "u2netp", "input_dir": str(indir),
-                 "output_dir": str(outdir), "pattern": "{name}_nobg"})
+    worker.send(
+        {
+            "op": "batch",
+            "model": "u2netp",
+            "input_dir": str(indir),
+            "output_dir": str(outdir),
+            "pattern": "{name}_nobg",
+        }
+    )
     while True:
         reply = worker.next_reply()
         if reply.get("type") == "progress" and reply.get("name") == "a.png":
@@ -346,13 +415,16 @@ def test_a_file_that_appears_during_the_run_is_not_overwritten(worker, folders):
         if reply.get("type") in ("done_batch", "error"):
             break
     assert reply["type"] == "done_batch", "the batch finishes: %s" % reply.get("message")
-    assert late.read_bytes() == b"copied in while a.png was processed", \
+    assert late.read_bytes() == b"copied in while a.png was processed", (
         "a file that appeared after the run started is still not overwritten"
-    assert names(outdir) == ["a_nobg.png", "b_nobg (2).png", "b_nobg.png"], \
+    )
+    assert names(outdir) == ["a_nobg.png", "b_nobg (2).png", "b_nobg.png"], (
         "b's result takes the next free number instead"
+    )
 
 
 # --- The files a batch is given ------------------------------------------------
+
 
 def test_only_the_files_left_selected_are_processed(worker, folders):
     """The gallery sends the images still selected; the rest of the folder is left alone."""
@@ -368,8 +440,12 @@ def test_only_the_files_left_selected_are_processed(worker, folders):
 def test_every_image_reports_how_it_ended(worker, folders):
     """Each gallery tile shows its own image's state, from these replies."""
     indir, outdir = folders
-    files = [add_image(indir, "a.png"), add_image(indir, "b.png", fixture="not_an_image.webp"),
-             add_image(indir, "still.gif", fixture="subject.gif"), add_image(indir, "c.png")]
+    files = [
+        add_image(indir, "a.png"),
+        add_image(indir, "b.png", fixture="not_an_image.webp"),
+        add_image(indir, "still.gif", fixture="subject.gif"),
+        add_image(indir, "c.png"),
+    ]
     _, seen = run_request(worker, batch_request(indir, outdir, files=[str(f) for f in files]))
     states = {}
     for reply in seen:
@@ -398,20 +474,26 @@ def test_a_finished_image_gets_a_small_thumbnail_to_flip_to(worker, folders, tmp
 
 # --- What a batch writes --------------------------------------------------------
 
-@pytest.mark.parametrize("key, bg, written_as, alpha, background_colour", [
-    # The default: a cut-out with its transparency.
-    ("png", "transparent", "PNG", Alpha.TRANSPARENT, None),
-    # WebP keeps the transparency too.
-    ("webp", "transparent", "WEBP", Alpha.TRANSPARENT, None),
-    # JPEG only once the background is flattened, here onto white.
-    ("jpeg", "#ffffff", "JPEG", Alpha.FLATTENED, (255, 255, 255)),
-    # Blur keeps the photo, so the background is no flat colour to check.
-    ("png", "blur", "PNG", Alpha.FLATTENED, None),
-    # A colour, in a lossy format: close to it, not exact.
-    ("webp", "#00b140", "WEBP", Alpha.FLATTENED, (0, 177, 64)),
-], ids=["png-transparent", "webp-transparent", "jpeg-white", "png-blur", "webp-colour"])
+
+@pytest.mark.parametrize(
+    "key, bg, written_as, alpha, background_colour",
+    [
+        # The default: a cut-out with its transparency.
+        ("png", "transparent", "PNG", Alpha.TRANSPARENT, None),
+        # WebP keeps the transparency too.
+        ("webp", "transparent", "WEBP", Alpha.TRANSPARENT, None),
+        # JPEG only once the background is flattened, here onto white.
+        ("jpeg", "#ffffff", "JPEG", Alpha.FLATTENED, (255, 255, 255)),
+        # Blur keeps the photo, so the background is no flat colour to check.
+        ("png", "blur", "PNG", Alpha.FLATTENED, None),
+        # A colour, in a lossy format: close to it, not exact.
+        ("webp", "#00b140", "WEBP", Alpha.FLATTENED, (0, 177, 64)),
+    ],
+    ids=["png-transparent", "webp-transparent", "jpeg-white", "png-blur", "webp-colour"],
+)
 def test_each_format_and_background_gives_its_own_kind_of_file(
-        worker, folders, key, bg, written_as, alpha, background_colour):
+    worker, folders, key, bg, written_as, alpha, background_colour
+):
     indir, outdir = folders
     add_image(indir, "a.png")
     run_request(worker, batch_request(indir, outdir, format=key, bg=bg, blur=8))
@@ -429,19 +511,23 @@ def test_each_format_and_background_gives_its_own_kind_of_file(
         assert rgba.convert("L").getpixel(SUBJECT_PIXEL) < 100, "the dark subject is kept on top"
     if background_colour is not None:
         got = rgba.getpixel(BACKGROUND_PIXEL)[:3]
-        assert all(abs(g - w) <= 16 for g, w in zip(got, background_colour)), \
+        assert all(abs(g - w) <= 16 for g, w in zip(got, background_colour, strict=True)), (
             "the background is the colour asked for: %s" % (got,)
+        )
 
 
 def test_a_transparent_batch_is_never_written_as_jpeg(worker, folders):
     """JPEG has no alpha channel: the cut-out would come out on black."""
     indir, outdir = folders
     add_image(indir, "a.png")
-    reply, _ = worker.ask(batch_request(indir, outdir, format="jpeg", bg="transparent"),
-                          until={"done_batch", "error"})
+    reply, _ = worker.ask(
+        batch_request(indir, outdir, format="jpeg", bg="transparent"), until={"done_batch", "error"}
+    )
     assert reply["type"] == "error", "the run is refused"
-    assert reply["message"] == ("JPEG can't keep a transparent background. Choose PNG or WebP, "
-                                "or a background to flatten onto."), "the error says what to pick"
+    assert reply["message"] == (
+        "JPEG can't keep a transparent background. Choose PNG or WebP, "
+        "or a background to flatten onto."
+    ), "the error says what to pick"
     assert not outdir.exists(), "nothing is written, not even the output folder"
 
 
@@ -458,9 +544,16 @@ def test_a_result_in_another_format_still_never_overwrites(worker, folders):
 
 # A folder with a still in every format the app reads, each with its own stem:
 # {its name: the fixture it's a copy of}.
-_MIXED = {"a.png": "subject.png", "b.webp": "subject.webp", "c.avif": "subject.avif",
-          "d.tif": "subject.tif", "e.jpg": "subject.jpg", "f.bmp": "subject.bmp",
-          "g.gif": "subject.gif", "h.heic": "subject.heic"}
+_MIXED = {
+    "a.png": "subject.png",
+    "b.webp": "subject.webp",
+    "c.avif": "subject.avif",
+    "d.tif": "subject.tif",
+    "e.jpg": "subject.jpg",
+    "f.bmp": "subject.bmp",
+    "g.gif": "subject.gif",
+    "h.heic": "subject.heic",
+}
 # What Original writes each one as, transparent: {source: (result, Pillow's format, reason)}.
 _ORIGINAL_REMOVE = {
     # An alpha channel holds the cut-out: each keeps its format.
@@ -491,36 +584,48 @@ _ORIGINAL_COLOUR = {
 }
 
 
-@pytest.mark.parametrize("bg, alpha, want", [
-    # Remove: only formats with an alpha channel are kept.
-    ("transparent", Alpha.TRANSPARENT, _ORIGINAL_REMOVE),
-    # Colour: every format bg-be-gone writes is kept.
-    ("#ffffff", Alpha.FLATTENED, _ORIGINAL_COLOUR),
-], ids=["remove", "colour"])
+@pytest.mark.parametrize(
+    "bg, alpha, want",
+    [
+        # Remove: only formats with an alpha channel are kept.
+        ("transparent", Alpha.TRANSPARENT, _ORIGINAL_REMOVE),
+        # Colour: every format bg-be-gone writes is kept.
+        ("#ffffff", Alpha.FLATTENED, _ORIGINAL_COLOUR),
+    ],
+    ids=["remove", "colour"],
+)
 def test_original_writes_each_still_in_its_own_format_unless_it_cant_hold_it(
-        worker, folders, bg, alpha, want):
+    worker, folders, bg, alpha, want
+):
     indir, outdir = folders
     for name, fixture in _MIXED.items():
         add_image(indir, name, fixture=fixture)
     reply, seen = run_request(worker, batch_request(indir, outdir, format="original", bg=bg))
     assert reply["failed"] == [], "every file is written"
-    reasons = {os.path.basename(r["input"]): r.get("reason") for r in seen
-               if r.get("type") == "batch_file" and r["state"] == "done"}
+    reasons = {
+        os.path.basename(r["input"]): r.get("reason")
+        for r in seen
+        if r.get("type") == "batch_file" and r["state"] == "done"
+    }
     for source, (result, written_as, reason) in want.items():
         assert reasons[source] == reason, "%s's reply says why it's in its format" % source
         with Image.open(outdir / result) as im:
             assert im.format == written_as, "%s is a real %s, not just named one" % (
-                result, written_as)
+                result,
+                written_as,
+            )
             rgba = im.convert("RGBA")
         opacity = rgba.getchannel("A")
         assert opacity.getpixel(SUBJECT_PIXEL) > 224, "%s keeps the subject opaque" % result
         if alpha is Alpha.TRANSPARENT:
-            assert opacity.getpixel(BACKGROUND_PIXEL) < 32, \
+            assert opacity.getpixel(BACKGROUND_PIXEL) < 32, (
                 "%s keeps the background cut away" % result
+            )
         else:
             assert opacity.getextrema() == (255, 255), "%s is flattened, opaque" % result
-    assert names(outdir) == sorted(result for result, _, _ in want.values()), \
+    assert names(outdir) == sorted(result for result, _, _ in want.values()), (
         "one result each, nothing else"
+    )
 
 
 def test_original_keeps_the_sources_own_suffix_spelling(worker, folders):
@@ -531,46 +636,64 @@ def test_original_keeps_the_sources_own_suffix_spelling(worker, folders):
     assert names(outdir) == ["a_nobg.jpeg", "b_nobg.tiff"], ".jpeg stays .jpeg, in lower case"
 
 
-@pytest.mark.parametrize("orientation", [
-    # Stored turned a quarter, sides swapped on disk, as phones write portraits.
-    6,
-    # Stored mirrored: the same size, so only the pixels tell.
-    2,
-], ids=["turned", "mirrored"])
-@pytest.mark.parametrize("bg", [
-    # The cut-out alone.
-    "transparent",
-    # The blur, which reads the picture around the subject.
-    "blur",
-], ids=["transparent", "blur"])
-def test_a_batch_writes_a_photo_as_generate_does_upright(worker, folders, tmp_path,
-                                                         orientation, bg):
+@pytest.mark.parametrize(
+    "orientation",
+    [
+        # Stored turned a quarter, sides swapped on disk, as phones write portraits.
+        6,
+        # Stored mirrored: the same size, so only the pixels tell.
+        2,
+    ],
+    ids=["turned", "mirrored"],
+)
+@pytest.mark.parametrize(
+    "bg",
+    [
+        # The cut-out alone.
+        "transparent",
+        # The blur, which reads the picture around the subject.
+        "blur",
+    ],
+    ids=["transparent", "blur"],
+)
+def test_a_batch_writes_a_photo_as_generate_does_upright(
+    worker, folders, tmp_path, orientation, bg
+):
     """oriented-N.jpg (make_orientation_fixtures.py): the gallery shows it upright,
     so the result a tile flips to must be upright too, and Generate's own file."""
     indir, outdir = folders
     add_image(indir, "a.jpg", fixture=f"oriented-{orientation}.jpg")
     generated = tmp_path / "generated.png"
     reply, _ = worker.ask(
-        {"op": "single", "model": "u2netp", "input": str(indir / "a.jpg"),
-         "output": str(generated), "bg": bg},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "input": str(indir / "a.jpg"),
+            "output": str(generated),
+            "bg": bg,
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", reply.get("message")
     run_request(worker, batch_request(indir, outdir, bg=bg))
     batch, single = Image.open(outdir / "a_nobg.png"), Image.open(generated)
     assert batch.size == (256, 192), "the result is the upright picture's size"
-    assert (batch.mode, batch.tobytes()) == (single.mode, single.tobytes()), \
+    assert (batch.mode, batch.tobytes()) == (single.mode, single.tobytes()), (
         "a batch writes, pixel for pixel, what Generate writes"
+    )
 
 
 # --- Unfinished files -------------------------------------------------------------
 
+
 @pytest.fixture
 def held_worker(start_worker):
     """A worker whose batch stops at `step` (see testdata/held_batch_worker.py)."""
+
     def start(step):
-        command = [sys.executable, str(TESTDATA / "held_batch_worker.py"), str(WORKER.parent),
-                   step]
+        command = [sys.executable, str(TESTDATA / "held_batch_worker.py"), str(WORKER.parent), step]
         return start_worker(None, command=command)
+
     return start
 
 
@@ -647,12 +770,15 @@ def test_a_shutdown_during_a_write_lets_the_result_get_its_name(held_worker, fol
     run_until_held(w, batch_request(indir, outdir))
     w.write({"op": "shutdown"})
     code = w.proc.wait(timeout=_HANDSHAKE_GUARD_S)
-    assert names(outdir) == ["a_nobg.png"], \
+    assert names(outdir) == ["a_nobg.png"], (
         "the result being written is finished and named before the worker exits"
-    assert w.last_replies()[-1] == {"type": "exiting", "part_left": False}, \
+    )
+    assert w.last_replies()[-1] == {"type": "exiting", "part_left": False}, (
         "the worker says it's exiting, with nothing left behind, for the frontend to wait on"
-    assert (code, "Fatal Python error" in w.log_text()) == (0, False), \
+    )
+    assert (code, "Fatal Python error" in w.log_text()) == (0, False), (
         "the worker exits cleanly, not by an abort at interpreter shutdown"
+    )
 
 
 def test_a_write_stuck_past_the_exit_wait_has_its_part_deleted(held_worker, folders):
@@ -664,8 +790,9 @@ def test_a_write_stuck_past_the_exit_wait_has_its_part_deleted(held_worker, fold
     w.write({"op": "shutdown"})
     w.proc.wait(timeout=_STUCK_EXIT_S)
     assert names(outdir) == [], "the part file is deleted, and nothing was published"
-    assert w.last_replies()[-1] == {"type": "exiting", "part_left": False}, \
+    assert w.last_replies()[-1] == {"type": "exiting", "part_left": False}, (
         "the worker says nothing was left behind"
+    )
 
 
 def test_a_write_that_fails_leaves_no_unfinished_file(held_worker, folders):
@@ -678,7 +805,7 @@ def test_a_write_that_fails_leaves_no_unfinished_file(held_worker, folders):
         reply = w.next_reply()
         if reply["type"] in ("done_batch", "error"):
             break
-    assert reply["failed"] == [{"name": "a.png", "message": "Not enough disk space to write "
-                                                            "the result."}], \
-        "the image is reported as failed, and why"
+    assert reply["failed"] == [
+        {"name": "a.png", "message": "Not enough disk space to write the result."}
+    ], "the image is reported as failed, and why"
     assert names(outdir) == [], "its part file is gone"

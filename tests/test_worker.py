@@ -3,6 +3,7 @@
 Uses rembg's smallest model (u2netp, ~5 MB), downloaded on first use into
 U2NET_HOME; CI caches it.
 """
+
 import importlib.metadata
 import json
 import os
@@ -38,9 +39,15 @@ def test_a_single_cutout_succeeds(worker, tmp_path):
     so every background removal failed before a model loaded."""
     out = tmp_path / "cutout.png"
     reply, seen = worker.ask(
-        {"op": "single", "model": "u2netp", "id": 1,
-         "input": str(TESTDATA / "subject.png"), "output": str(out)},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(out),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", "the cutout must succeed: %s" % reply.get("message")
     devices = [r["provider"] for r in seen if r.get("type") == "device"]
     assert devices, "the worker reports the device it ran on"
@@ -50,23 +57,35 @@ def test_a_single_cutout_succeeds(worker, tmp_path):
 
 
 def test_the_ready_message_carries_every_field_the_frontend_reads(worker):
-    assert set(worker.ready) == {"type", "models", "providers", "bgremove", "seg",
-                                 "seg_models", "engines", "engine", "engine_why", "settings"}, \
-        "the frontend reads each of these on start-up"
+    assert set(worker.ready) == {
+        "type",
+        "models",
+        "providers",
+        "bgremove",
+        "seg",
+        "seg_models",
+        "engines",
+        "engine",
+        "engine_why",
+        "settings",
+    }, "the frontend reads each of these on start-up"
     assert worker.ready["engines"][0] == "ort", "ONNX Runtime is always on offer"
-    assert worker.ready["providers"][-1] == "CPUExecutionProvider", \
+    assert worker.ready["providers"][-1] == "CPUExecutionProvider", (
         "the CPU is always the last provider, so the status bar always has one to show"
+    )
     assert "u2netp" in worker.ready["models"], "rembg's models are listed"
 
 
 def test_every_model_the_worker_lists_is_described_or_left_out_on_purpose(worker):
-    unaccounted = (set(worker.ready["models"]) - set(modelinfo.BG_MODELS)
-                   - set(modelinfo.NOT_OFFERED))
+    unaccounted = (
+        set(worker.ready["models"]) - set(modelinfo.BG_MODELS) - set(modelinfo.NOT_OFFERED)
+    )
     # The worker runs on this interpreter, so this is the rembg it lists.
     rembg = importlib.metadata.version("rembg")
-    assert not unaccounted, \
-        "rembg %s lists models with no modelinfo entry or NOT_OFFERED reason: %s" % (
-            rembg, sorted(unaccounted))
+    assert not unaccounted, (
+        "rembg %s lists models with no modelinfo entry or NOT_OFFERED reason: %s"
+        % (rembg, sorted(unaccounted))
+    )
 
 
 def test_every_model_the_picker_offers_is_one_the_worker_runs(worker):
@@ -77,8 +96,9 @@ def test_every_model_the_picker_offers_is_one_the_worker_runs(worker):
 def test_every_segment_model_the_worker_lists_is_described(worker):
     rungs = {m["rung"] for m in worker.ready["seg_models"]}
     assert rungs, "the CPU worker has segmentation"
-    assert rungs == set(modelinfo.SEG_MODELS), \
+    assert rungs == set(modelinfo.SEG_MODELS), (
         "Segment's picker and the worker must offer the same models"
+    )
 
 
 def test_with_no_engine_set_start_up_says_nothing_but_ready(start_worker, engine_env):
@@ -97,9 +117,15 @@ def test_asking_for_pytorch_keeps_onnx_runtime_and_says_so(start_worker, engine_
     cpu_only = [sys.executable, str(TESTDATA / "cpu_only_worker.py"), str(WORKER.parent)]
     w = start_worker(dict(engine_env, BGBG_ENGINE="torch"), command=cpu_only)
     reply, seen = w.ask(
-        {"op": "single", "model": "u2netp", "id": 3,
-         "input": str(TESTDATA / "subject.png"), "output": str(tmp_path / "cutout.png")},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 3,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(tmp_path / "cutout.png"),
+        },
+        until={"done_single", "error"},
+    )
     notices = [r["message"] for r in seen if r.get("type") == "notice"]
     assert any("PyTorch" in m for m in notices), "the user learns PyTorch isn't used"
     assert reply["type"] == "done_single", "the cutout still succeeds: %s" % reply.get("message")
@@ -116,18 +142,27 @@ def test_a_librarys_output_on_stdout_never_reaches_the_replies(start_worker, eng
     noisy = [sys.executable, str(TESTDATA / "noisy_worker.py"), str(WORKER.parent)]
     w = start_worker(engine_env, command=noisy)
     for rid in (1, 2):
-        reply, _ = w.ask({"op": "frames", "input": str(TESTDATA / "subject.png"), "id": rid},
-                         until={"frames", "error"})
-        assert (reply["type"], reply["id"], reply["frames"]) == ("frames", rid, 1), \
+        reply, _ = w.ask(
+            {"op": "frames", "input": str(TESTDATA / "subject.png"), "id": rid},
+            until={"frames", "error"},
+        )
+        assert (reply["type"], reply["id"], reply["frames"]) == ("frames", rid, 1), (
             "each reply arrives whole, after the noise as before it"
+        )
     assert "noise from a library" in w.log_text(), "the noise goes to the log instead"
 
 
 def test_an_unknown_model_is_named_in_the_error(worker, tmp_path):
     reply, _ = worker.ask(
-        {"op": "single", "model": "u2net_typo", "id": 2,
-         "input": str(TESTDATA / "subject.png"), "output": str(tmp_path / "x.png")},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2net_typo",
+            "id": 2,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(tmp_path / "x.png"),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "error", "an unknown model can't produce a cutout"
     assert "u2net_typo" in reply["message"], "the error names the model it couldn't find"
 
@@ -142,12 +177,17 @@ def test_rembg_sessions_turn_graph_optimisation_off():
     env = dict(os.environ, OMP_NUM_THREADS="2")
     done = subprocess.run(
         [sys.executable, str(TESTDATA / "session_options_probe.py"), str(WORKER.parent)],
-        capture_output=True, text=True, env=env, timeout=REPLY_TIMEOUT_S)
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=REPLY_TIMEOUT_S,
+    )
     assert done.returncode == 0, done.stderr
     options = json.loads(done.stdout.strip().splitlines()[-1])
     assert options["optimisation_off"], "graph optimisation must be off"
-    assert options["intra_op_threads"] == 2, \
+    assert options["intra_op_threads"] == 2, (
         "OMP_NUM_THREADS must still cap the threads, as rembg.new_session did"
+    )
 
 
 def test_subject_fixture_matches_the_pixels_the_tests_check():
@@ -158,21 +198,25 @@ def test_subject_fixture_matches_the_pixels_the_tests_check():
 
 
 # subject.png saved in each format the worker reads (make_format_fixtures.py).
-FORMAT_FIXTURES = pytest.mark.parametrize("fixture", [
-    "subject.png",
-    "subject.jpg",
-    "subject.webp",
-    # AVIF: Pillow's own plugin, no extra package.
-    "subject.avif",
-    # HEIC: needs pi-heif; Pillow alone can't read it.
-    "subject.heic",
-    "subject.tif",
-    # 16-bit greyscale: Pillow's own conversion clips it to white.
-    "subject16.tif",
-    # A two-colour palette BMP, not RGB: its preview must still come out RGB.
-    "subject.bmp",
-    "subject.gif",
-], ids=["png", "jpeg", "webp", "avif", "heic", "tiff", "tiff-16-bit-grey", "bmp", "gif"])
+FORMAT_FIXTURES = pytest.mark.parametrize(
+    "fixture",
+    [
+        "subject.png",
+        "subject.jpg",
+        "subject.webp",
+        # AVIF: Pillow's own plugin, no extra package.
+        "subject.avif",
+        # HEIC: needs pi-heif; Pillow alone can't read it.
+        "subject.heic",
+        "subject.tif",
+        # 16-bit greyscale: Pillow's own conversion clips it to white.
+        "subject16.tif",
+        # A two-colour palette BMP, not RGB: its preview must still come out RGB.
+        "subject.bmp",
+        "subject.gif",
+    ],
+    ids=["png", "jpeg", "webp", "avif", "heic", "tiff", "tiff-16-bit-grey", "bmp", "gif"],
+)
 
 
 def assert_cut_out(path):
@@ -185,21 +229,27 @@ def assert_cut_out(path):
 def test_a_cutout_succeeds_for_every_format_the_worker_reads(worker, tmp_path, fixture):
     out = tmp_path / "cutout.png"
     reply, _ = worker.ask(
-        {"op": "single", "model": "u2netp", "id": 1,
-         "input": str(TESTDATA / fixture), "output": str(out)},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(TESTDATA / fixture),
+            "output": str(out),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", "the cutout must succeed: %s" % reply.get("message")
     assert_cut_out(out)
 
 
 @FORMAT_FIXTURES
-def test_convert_decodes_every_readable_format_into_a_png_to_preview(
-        worker, tmp_path, fixture):
+def test_convert_decodes_every_readable_format_into_a_png_to_preview(worker, tmp_path, fixture):
     """The frontend's fallback when GdkPixbuf has no loader for the format."""
     out = tmp_path / "preview.png"
     reply, _ = worker.ask(
         {"op": "convert", "id": 1, "input": str(TESTDATA / fixture), "output": str(out)},
-        until={"converted", "error"})
+        until={"converted", "error"},
+    )
     assert reply["type"] == "converted", "the worker reads it: %s" % reply.get("message")
     assert reply["frames"] == 1, "a still image has one frame"
     preview = Image.open(out)
@@ -211,21 +261,31 @@ def test_convert_decodes_every_readable_format_into_a_png_to_preview(
     assert grey.getpixel(BACKGROUND_PIXEL) < 250, "the light grey background isn't clipped to white"
 
 
-@pytest.mark.parametrize("fixture", [
-    # Phone photos: GdkPixbuf has no HEIC loader on Windows or most Linux installs.
-    "subject.heic",
-    # The same for AVIF.
-    "subject.avif",
-    # Windows' GdkPixbuf has no WebP loader either.
-    "subject.webp",
-], ids=["heic", "avif", "webp"])
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        # Phone photos: GdkPixbuf has no HEIC loader on Windows or most Linux installs.
+        "subject.heic",
+        # The same for AVIF.
+        "subject.avif",
+        # Windows' GdkPixbuf has no WebP loader either.
+        "subject.webp",
+    ],
+    ids=["heic", "avif", "webp"],
+)
 def test_a_thumbnail_conversion_fits_the_size_asked_for(worker, tmp_path, fixture):
     """The Batch gallery asks the worker for thumbnails of what GdkPixbuf can't read."""
     out = tmp_path / "thumb.png"
     reply, _ = worker.ask(
-        {"op": "convert", "id": 1, "input": str(TESTDATA / fixture), "output": str(out),
-         "max_size": 64},
-        until={"converted", "error"})
+        {
+            "op": "convert",
+            "id": 1,
+            "input": str(TESTDATA / fixture),
+            "output": str(out),
+            "max_size": 64,
+        },
+        until={"converted", "error"},
+    )
     assert reply["type"] == "converted", "the worker reads it: %s" % reply.get("message")
     assert Image.open(out).size == (64, 64), "the 256 px square shrinks to the size asked for"
 
@@ -234,8 +294,16 @@ def test_batch_cuts_out_every_still_format_and_skips_other_files(worker, tmp_pat
     """A one-frame GIF is a still like the rest; animations are in test_batch.py."""
     inp, outdir = tmp_path / "in", tmp_path / "out"
     inp.mkdir()
-    stills = ["subject.png", "subject.jpg", "subject.webp", "subject.avif",
-              "subject.heic", "subject.tif", "subject.bmp", "subject.gif"]
+    stills = [
+        "subject.png",
+        "subject.jpg",
+        "subject.webp",
+        "subject.avif",
+        "subject.heic",
+        "subject.tif",
+        "subject.bmp",
+        "subject.gif",
+    ]
     for name in stills:
         # Named after the format, so no two outputs collide; upper case, as
         # cameras write them, so the scan must ignore case.
@@ -243,26 +311,38 @@ def test_batch_cuts_out_every_still_format_and_skips_other_files(worker, tmp_pat
         shutil.copyfile(TESTDATA / name, inp / f"{suffix}.{suffix.upper()}")
     (inp / "notes.txt").write_text("not an image\n")
     reply, _ = worker.ask(
-        {"op": "batch", "model": "u2netp", "id": 1,
-         "input_dir": str(inp), "output_dir": str(outdir)},
-        until={"done_batch", "error"})
+        {
+            "op": "batch",
+            "model": "u2netp",
+            "id": 1,
+            "input_dir": str(inp),
+            "output_dir": str(outdir),
+        },
+        until={"done_batch", "error"},
+    )
     assert reply["type"] == "done_batch", "the batch must succeed: %s" % reply.get("message")
     want = {name.rsplit(".", 1)[1] + "_nobg.png" for name in stills}
-    assert {p.name for p in outdir.iterdir()} == want, \
+    assert {p.name for p in outdir.iterdir()} == want, (
         "every still format is cut out; the text file is not"
+    )
     for out in outdir.iterdir():
         assert_cut_out(out)
 
 
-@pytest.mark.parametrize("fixture, frames", [
-    ("animated.webp", 3),
-    # The odd one out: a still WebP is one frame.
-    ("subject.webp", 1),
-], ids=["animated", "still"])
+@pytest.mark.parametrize(
+    "fixture, frames",
+    [
+        ("animated.webp", 3),
+        # The odd one out: a still WebP is one frame.
+        ("subject.webp", 1),
+    ],
+    ids=["animated", "still"],
+)
 def test_frames_counts_a_webp_from_the_file_itself(worker, fixture, frames):
     """The frontend asks this, not GdkPixbuf, whose WebP loader may decode stills only."""
-    reply, _ = worker.ask({"op": "frames", "id": 1, "input": str(TESTDATA / fixture)},
-                          until={"frames", "error"})
+    reply, _ = worker.ask(
+        {"op": "frames", "id": 1, "input": str(TESTDATA / fixture)}, until={"frames", "error"}
+    )
     assert reply.get("frames") == frames, reply
 
 
@@ -271,17 +351,25 @@ def cutout(worker, tmp_path):
     """A transparent cut-out of subject.png, as the frontend would save it."""
     out = tmp_path / "cutout.png"
     reply, _ = worker.ask(
-        {"op": "single", "model": "u2netp", "id": 1,
-         "input": str(TESTDATA / "subject.png"), "output": str(out)},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(out),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", reply.get("message")
     return out
 
 
 def test_a_cutout_saved_as_webp_keeps_its_transparency(worker, tmp_path, cutout):
     saved = tmp_path / "saved.webp"
-    reply, _ = worker.ask({"op": "convert", "id": 2, "input": str(cutout), "output": str(saved)},
-                          until={"converted", "error"})
+    reply, _ = worker.ask(
+        {"op": "convert", "id": 2, "input": str(cutout), "output": str(saved)},
+        until={"converted", "error"},
+    )
     assert reply["type"] == "converted", reply.get("message")
     assert Image.open(saved).format == "WEBP", "the suffix picks the format"
     assert_cut_out(saved)
@@ -290,8 +378,10 @@ def test_a_cutout_saved_as_webp_keeps_its_transparency(worker, tmp_path, cutout)
 def test_a_result_with_an_alpha_channel_still_saves_as_jpeg(worker, tmp_path, cutout):
     """JPEG has no alpha channel; the worker drops it rather than fail."""
     saved = tmp_path / "saved.jpg"
-    reply, _ = worker.ask({"op": "convert", "id": 2, "input": str(cutout), "output": str(saved)},
-                          until={"converted", "error"})
+    reply, _ = worker.ask(
+        {"op": "convert", "id": 2, "input": str(cutout), "output": str(saved)},
+        until={"converted", "error"},
+    )
     assert reply["type"] == "converted", reply.get("message")
     assert Image.open(saved).format == "JPEG", "the suffix picks the format"
 
@@ -299,23 +389,37 @@ def test_a_result_with_an_alpha_channel_still_saves_as_jpeg(worker, tmp_path, cu
 def test_an_unreadable_image_is_named_in_the_error_and_the_log(worker, tmp_path):
     bad = TESTDATA / "not_an_image.webp"
     reply, _ = worker.ask(
-        {"op": "single", "model": "u2netp", "id": 1,
-         "input": str(bad), "output": str(tmp_path / "x.png")},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(bad),
+            "output": str(tmp_path / "x.png"),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "error", "a text file can't be decoded"
-    assert reply["message"] == "not_an_image.webp isn't an image bg-be-gone can read.", \
+    assert reply["message"] == "not_an_image.webp isn't an image bg-be-gone can read.", (
         "the error, which the frontend shows, names the file in plain words"
-    assert str(bad) in (tmp_path / "worker.log").read_text(), \
+    )
+    assert str(bad) in (tmp_path / "worker.log").read_text(), (
         "the worker log has the file's full path"
+    )
 
 
 def test_an_animated_webp_comes_back_animated_with_its_timing(worker, tmp_path):
     """Animated WebP goes through the GIF pipeline but stays a WebP, with full alpha."""
     out = tmp_path / "result.webp"
     reply, _ = worker.ask(
-        {"op": "gif", "model": "u2netp", "id": 1,
-         "input": str(TESTDATA / "animated.webp"), "output": str(out)},
-        until={"gif_done", "error"})
+        {
+            "op": "gif",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(TESTDATA / "animated.webp"),
+            "output": str(out),
+        },
+        until={"gif_done", "error"},
+    )
     assert reply["type"] == "gif_done", "the animation must succeed: %s" % reply.get("message")
     result = Image.open(out)
     assert result.format == "WEBP", "the result keeps the source's format"
@@ -328,8 +432,9 @@ def test_an_animated_webp_comes_back_animated_with_its_timing(worker, tmp_path):
         assert alpha.getpixel(SUBJECT_PIXEL) > 224, "every frame keeps the subject"
         assert alpha.getpixel(BACKGROUND_PIXEL) < 32, "every frame drops the background"
     assert durations == [80, 120, 160], "each frame keeps its own duration"
-    assert Image.open(reply["preview"]).format == "PNG", \
+    assert Image.open(reply["preview"]).format == "PNG", (
         "a PNG first frame stands in where GdkPixbuf has no WebP loader"
+    )
 
 
 def test_a_soft_edge_keeps_the_pictures_own_colours(worker, tmp_path):
@@ -337,18 +442,29 @@ def test_a_soft_edge_keeps_the_pictures_own_colours(worker, tmp_path):
     that showed as a dark rim around the subject."""
     out = tmp_path / "cutout.png"
     reply, _ = worker.ask(
-        {"op": "single", "model": "u2netp", "id": 1, "input": str(TESTDATA / "subject.png"),
-         "output": str(out)},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(out),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", reply.get("message")
     cut = Image.open(out).convert("RGBA")
     picture = Image.open(TESTDATA / "subject.png").convert("RGB")
-    soft = [(x, y) for x in range(cut.width) for y in range(cut.height)
-            if 16 < cut.getpixel((x, y))[3] < 240]
+    soft = [
+        (x, y)
+        for x in range(cut.width)
+        for y in range(cut.height)
+        if 16 < cut.getpixel((x, y))[3] < 240
+    ]
     assert soft, "the cut-out has a soft edge to check"
     for xy in soft:
-        assert cut.getpixel(xy)[:3] == picture.getpixel(xy), \
+        assert cut.getpixel(xy)[:3] == picture.getpixel(xy), (
             f"the edge pixel at {xy} has the picture's colour, not one darkened by its alpha"
+        )
 
 
 @pytest.mark.parametrize("orientation", range(1, 9), ids=lambda o: f"orientation {o}")
@@ -360,13 +476,16 @@ def test_a_photo_with_an_exif_orientation_is_cut_out_upright(worker, tmp_path, o
     out = tmp_path / "cutout.png"
     reply, _ = worker.ask(
         {"op": "single", "model": "u2netp", "id": 1, "input": str(source), "output": str(out)},
-        until={"done_single", "error"})
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", reply.get("message")
     cut = Image.open(out).convert("RGBA")
     upright = ImageOps.exif_transpose(Image.open(source)).convert("RGB")
     assert cut.size == upright.size, "the result is the upright picture's size"
-    shown = [(x, y) for x in range(cut.width) for y in range(cut.height)
-             if cut.getpixel((x, y))[3] > 16]
+    shown = [
+        (x, y) for x in range(cut.width) for y in range(cut.height) if cut.getpixel((x, y))[3] > 16
+    ]
     assert shown, "something is cut out"
-    assert all(cut.getpixel(xy)[:3] == upright.getpixel(xy) for xy in shown), \
+    assert all(cut.getpixel(xy)[:3] == upright.getpixel(xy) for xy in shown), (
         "the cut-out's colours are the upright picture's, pixel for pixel"
+    )

@@ -16,12 +16,16 @@ def pytest_addoption(parser):
     group.addoption("--ui", action="store_true", help="run the UI suite")
     group.addoption("--ui-worker-python", help="the worker's Python, for the UI suite")
     group.addoption("--ui-models", help="a models folder to link into each instance")
-    group.addoption("--ui-scratch", help="where instances keep their folders (default: a "
-                                         "temp folder); on the models' drive, to link them")
+    group.addoption(
+        "--ui-scratch",
+        help="where instances keep their folders (default: a "
+        "temp folder); on the models' drive, to link them",
+    )
 
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "ui: drives the real window (run with --ui)")
+
 
 # Where the app keeps its settings, logs and downloaded models: %LOCALAPPDATA%
 # on Windows, the XDG folders elsewhere.

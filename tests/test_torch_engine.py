@@ -4,6 +4,7 @@ how the worker falls back and reports when PyTorch can't run.
 The worker tests put a stand-in torch package on PYTHONPATH
 (testdata/fake_torch), which looks installed but has no GPU.
 """
+
 import enum
 import hashlib
 import json
@@ -27,8 +28,11 @@ def release(tmp_path, monkeypatch):
     served.mkdir()
     (served / "model.pth").write_bytes(GOOD)
     monkeypatch.setattr(torch_birefnet, "_RELEASE", served.as_uri() + "/")
-    monkeypatch.setattr(torch_birefnet, "MODELS", {
-        "birefnet-test": ("model.pth", "swin_v1_t", hashlib.sha256(GOOD).hexdigest())})
+    monkeypatch.setattr(
+        torch_birefnet,
+        "MODELS",
+        {"birefnet-test": ("model.pth", "swin_v1_t", hashlib.sha256(GOOD).hexdigest())},
+    )
     return served
 
 
@@ -51,8 +55,11 @@ def test_a_download_with_the_wrong_digest_is_refused(release, tmp_path):
 @pytest.fixture
 def torch_env(tmp_path):
     """No engine named anywhere, and the stand-in torch importable."""
-    env = {k: v for k, v in os.environ.items()
-           if k not in {"BGBG_ENGINE", "BGBG_NO_TORCH", "BGBG_NO_ROCM"}}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"BGBG_ENGINE", "BGBG_NO_TORCH", "BGBG_NO_ROCM"}
+    }
     env["XDG_CONFIG_HOME"] = str(tmp_path / "config")
     env["LOCALAPPDATA"] = str(tmp_path / "local")
     env["BGBG_PROFILE"] = str(tmp_path / "no-profile.json")
@@ -103,8 +110,7 @@ def test_pytorch_is_on_offer_when_installed(start_worker, torch_env):
 )
 def test_ready_names_the_engine_that_runs_birefnet(start_worker, torch_env, asked, expected):
     w = start_worker(dict(torch_env, **asked))
-    assert w.ready["engine"] == expected, \
-        "the frontend shows this engine's VRAM from the start"
+    assert w.ready["engine"] == expected, "the frontend shows this engine's VRAM from the start"
 
 
 class Build(enum.Enum):
@@ -112,7 +118,7 @@ class Build(enum.Enum):
 
     ROCM = "rocm"
     CUDA = "cuda"
-    UNSAID = None       # the stand-in alone: no metadata says
+    UNSAID = None  # the stand-in alone: no metadata says
 
 
 def as_build(env, build):
@@ -144,12 +150,15 @@ def test_a_kill_switch_takes_pytorch_off_the_table(start_worker, torch_env, swit
     assert not torch_imported(env), f"{switch} stops PyTorch before it is imported"
 
 
-@pytest.mark.parametrize("build", [
-    # An NVIDIA card's PyTorch, as PyTorch's index names it.
-    pytest.param(Build.CUDA, id="cuda"),
-    # A build whose version doesn't say (a plain 2.5.1 from PyPI is CUDA's).
-    pytest.param(Build.UNSAID, id="unsaid"),
-])
+@pytest.mark.parametrize(
+    "build",
+    [
+        # An NVIDIA card's PyTorch, as PyTorch's index names it.
+        pytest.param(Build.CUDA, id="cuda"),
+        # A build whose version doesn't say (a plain 2.5.1 from PyPI is CUDA's).
+        pytest.param(Build.UNSAID, id="unsaid"),
+    ],
+)
 def test_the_amd_switch_leaves_a_pytorch_that_isnt_rocms_running(start_worker, torch_env, build):
     """BGBG_NO_ROCM takes the AMD GPU out; only a build that says it's ROCm's runs on it."""
     env = as_build(dict(torch_env, BGBG_ENGINE="torch", BGBG_NO_ROCM="1"), build)
@@ -158,21 +167,34 @@ def test_the_amd_switch_leaves_a_pytorch_that_isnt_rocms_running(start_worker, t
     assert w.ready["engine"] == "torch", "and runs BiRefNet"
 
 
-@pytest.mark.parametrize("users, seen", [
-    # Nothing of the user's: expandable segments, under the name every build reads first.
-    pytest.param({}, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, id="none"),
-    # Each of the user's names alone is left in charge, and nothing is added beside it.
-    pytest.param({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"},
-                 {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}, id="cuda"),
-    # A default under the CUDA name would mask this one on ROCm, which reads CUDA first.
-    pytest.param({"PYTORCH_HIP_ALLOC_CONF": "max_split_size_mb:128"},
-                 {"PYTORCH_HIP_ALLOC_CONF": "max_split_size_mb:128"}, id="hip"),
-    # The generic name, read last: a CUDA default would mask it on every build.
-    pytest.param({"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"},
-                 {"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"}, id="generic"),
-])
+@pytest.mark.parametrize(
+    "users, seen",
+    [
+        # Nothing of the user's: expandable segments, under the name every build reads first.
+        pytest.param({}, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, id="none"),
+        # Each of the user's names alone is left in charge, and nothing is added beside it.
+        pytest.param(
+            {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"},
+            {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"},
+            id="cuda",
+        ),
+        # A default under the CUDA name would mask this one on ROCm, which reads CUDA first.
+        pytest.param(
+            {"PYTORCH_HIP_ALLOC_CONF": "max_split_size_mb:128"},
+            {"PYTORCH_HIP_ALLOC_CONF": "max_split_size_mb:128"},
+            id="hip",
+        ),
+        # The generic name, read last: a CUDA default would mask it on every build.
+        pytest.param(
+            {"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"},
+            {"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"},
+            id="generic",
+        ),
+    ],
+)
 def test_pytorch_gets_expandable_segments_unless_the_user_set_its_allocator(
-        start_worker, torch_env, tmp_path, users, seen):
+    start_worker, torch_env, tmp_path, users, seen
+):
     env = {k: v for k, v in torch_env.items() if k not in torch_birefnet.ALLOCATOR_VARS}
     env.update(users, BGBG_TEST_TORCH_ALLOC=str(tmp_path / "alloc.json"))
     w = start_worker(env)
@@ -191,8 +213,9 @@ def test_an_allocator_variable_set_to_nothing_is_still_the_users():
 def test_automatic_without_pytorch_is_onnx_runtime_and_says_why(start_worker, torch_env):
     env = {k: v for k, v in torch_env.items() if k != "PYTHONPATH"}
     w = start_worker(env)
-    assert (w.ready["engine"], w.ready["engine_why"]) == ("ort", "PyTorch isn't installed"), \
+    assert (w.ready["engine"], w.ready["engine_why"]) == ("ort", "PyTorch isn't installed"), (
         "the Engine row says what Automatic picked, and why"
+    )
 
 
 def test_automatic_reports_how_the_pytorch_start_up_went_unasked(start_worker, torch_env):
@@ -201,8 +224,9 @@ def test_automatic_reports_how_the_pytorch_start_up_went_unasked(start_worker, t
     assert (w.ready["engine"], w.ready["engine_why"]) == ("torch", "it's installed")
     started = w.next_reply()
     assert started["type"] == "engine_started", "the start-up's outcome comes after ready"
-    assert (started["engine"], started["state"]) == ("torch", "failed"), \
+    assert (started["engine"], started["state"]) == ("torch", "failed"), (
         "the stand-in has no GPU, so PyTorch didn't start"
+    )
     assert "sees no ROCm or CUDA GPU" in started["reason"], "and it says why"
 
 
@@ -220,8 +244,10 @@ def test_pytorch_without_a_gpu_reports_that_it_failed_and_why(start_worker, torc
 @pytest.fixture
 def settings_pin_ort(torch_env):
     """settings.json choosing ONNX Runtime, where the worker reads it on Windows and on Linux."""
-    for folder in (os.path.join(torch_env["LOCALAPPDATA"], "bg-be-gone", "config"),
-                   os.path.join(torch_env["XDG_CONFIG_HOME"], "bg-be-gone")):
+    for folder in (
+        os.path.join(torch_env["LOCALAPPDATA"], "bg-be-gone", "config"),
+        os.path.join(torch_env["XDG_CONFIG_HOME"], "bg-be-gone"),
+    ):
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, "settings.json"), "w", encoding="utf-8") as f:
             f.write((TESTDATA / "engine" / "settings-ort.json").read_text(encoding="utf-8"))
@@ -229,7 +255,8 @@ def settings_pin_ort(torch_env):
 
 
 def test_the_installers_probe_asks_pytorch_even_when_settings_pin_onnx_runtime(
-        start_worker, settings_pin_ort):
+    start_worker, settings_pin_ort
+):
     """What Enable-PyTorch.ps1 and install.sh ask before they keep PyTorch.
 
     A plain engine_status answers for the settled engine, here ONNX Runtime,
@@ -239,8 +266,9 @@ def test_the_installers_probe_asks_pytorch_even_when_settings_pin_onnx_runtime(
     env = dict(settings_pin_ort, BGBG_ENGINE="torch")
     w = start_worker(env)
     plain, _ = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
-    assert (plain["engine"], plain["state"]) == ("ort", "ready"), \
+    assert (plain["engine"], plain["state"]) == ("ort", "ready"), (
         "the saved setting wins over BGBG_ENGINE, so a plain probe would see ONNX Runtime"
+    )
     probe, _ = w.ask({"op": "engine_status", "engine": "torch", "id": 2}, until={"engine_status"})
     assert probe["engine"] == "torch", "the probe's answer is PyTorch's"
     assert probe["state"] == "failed", "a PyTorch that can't reach a GPU isn't reported ready"
@@ -256,23 +284,32 @@ def test_the_probe_reports_a_pytorch_that_isnt_there(start_worker, settings_pin_
 
 
 def test_a_birefnet_job_without_a_gpu_runs_on_onnx_runtime_and_says_why(
-        start_worker, torch_env, tmp_path):
+    start_worker, torch_env, tmp_path
+):
     """u2netp stands in for BiRefNet (testdata/torch_fallback_worker.py)."""
     command = [sys.executable, str(TESTDATA / "torch_fallback_worker.py"), str(WORKER.parent)]
     w = start_worker(dict(torch_env, BGBG_ENGINE="torch"), command=command)
     out = tmp_path / "cutout.png"
     reply, seen = w.ask(
-        {"op": "single", "model": "u2netp", "id": 3,
-         "input": str(TESTDATA / "subject.png"), "output": str(out)},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 3,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(out),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single" and out.exists(), "the job still completes"
     notices = [r["message"] for r in seen if r.get("type") == "notice"]
-    assert any("sees no ROCm or CUDA GPU" in m and "ONNX Runtime" in m for m in notices), \
+    assert any("sees no ROCm or CUDA GPU" in m and "ONNX Runtime" in m for m in notices), (
         "the user hears why PyTorch wasn't used"
+    )
 
 
 def test_a_session_that_falls_back_says_which_engine_really_runs_it(
-        start_worker, torch_env, tmp_path):
+    start_worker, torch_env, tmp_path
+):
     """ready names PyTorch, the start-up choice; this model then fell back.
 
     The device reply names the model and its engine, so the pickers show the
@@ -282,17 +319,25 @@ def test_a_session_that_falls_back_says_which_engine_really_runs_it(
     w = start_worker(dict(torch_env, BGBG_ENGINE="torch"), command=command)
     assert w.ready["engine"] == "torch", "PyTorch is the start-up choice"
     _, seen = w.ask(
-        {"op": "single", "model": "u2netp", "id": 3,
-         "input": str(TESTDATA / "subject.png"), "output": str(tmp_path / "cutout.png")},
-        until={"done_single", "error"})
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 3,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(tmp_path / "cutout.png"),
+        },
+        until={"done_single", "error"},
+    )
     devices = [(r.get("model"), r.get("engine")) for r in seen if r.get("type") == "device"]
-    assert devices == [("u2netp", "ort")], \
+    assert devices == [("u2netp", "ort")], (
         "the session that was made runs on ONNX Runtime, and the reply says so"
+    )
 
 
 def test_a_loader_thread_that_cannot_start_leaves_onnx_runtime_in_charge(monkeypatch):
     """Thread.start() can raise (out of threads); requests waiting on the
     engine must still get an answer, so they fall back to ONNX Runtime."""
+
     def refuse(self):
         raise RuntimeError("can't start new thread")
 
@@ -313,27 +358,36 @@ class Fails(enum.Enum):
 @pytest.fixture
 def checks_worker(start_worker, torch_env, tmp_path):
     """The worker on the stand-in torch with an AMD GPU, `fails` failing its check."""
+
     def start(fails):
         env = dict(torch_env, BGBG_TEST_TORCH_GPU="1", BGBG_TEST_TORCH_FAILS=fails.value)
         command = [sys.executable, str(TESTDATA / "torch_checks_worker.py"), str(WORKER.parent)]
         w = start_worker(env, command=command)
         status, _ = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
         return w, status
+
     return start
 
 
 def birefnet_job(w, tmp_path):
     """A u2netp job, which asks PyTorch first as a BiRefNet one does; its notices."""
-    reply, seen = w.ask({"op": "single", "model": "u2netp", "input": str(TESTDATA / "subject.png"),
-                         "output": str(tmp_path / "cutout.png")},
-                        until={"done_single", "error"})
+    reply, seen = w.ask(
+        {
+            "op": "single",
+            "model": "u2netp",
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(tmp_path / "cutout.png"),
+        },
+        until={"done_single", "error"},
+    )
     assert reply["type"] == "done_single", reply.get("message")
     return [r["message"] for r in seen if r.get("type") == "notice"]
 
 
 def sam_offered_pytorch(w):
-    reply, _ = w.ask({"op": "seg_load", "input": str(TESTDATA / "subject.png")},
-                     until={"seg_ready", "error"})
+    reply, _ = w.ask(
+        {"op": "seg_load", "input": str(TESTDATA / "subject.png")}, until={"seg_ready", "error"}
+    )
     assert reply["type"] == "seg_ready", reply.get("message")
     return w.ask({"op": "probe"}, until={"probe"})[0]["offered"] == [True]
 
@@ -345,8 +399,9 @@ def test_birefnet_without_its_kernels_leaves_sam_on_pytorch(checks_worker, tmp_p
     assert list(status["failed"]) == ["birefnet"], "BiRefNet alone failed its check"
     assert sam_offered_pytorch(w), "SAM loads on PyTorch"
     notices = birefnet_job(w, tmp_path)
-    assert any("no birefnet kernels" in m and "ONNX Runtime" in m for m in notices), \
+    assert any("no birefnet kernels" in m and "ONNX Runtime" in m for m in notices), (
         "BiRefNet runs on ONNX Runtime, and the user hears why"
+    )
 
 
 def test_sam_without_its_kernels_leaves_birefnet_on_pytorch(checks_worker):
@@ -359,8 +414,12 @@ def test_sam_without_its_kernels_leaves_birefnet_on_pytorch(checks_worker):
 
 def strict_checks_worker(start_worker, torch_env, fails):
     """checks_worker's stand-in, with BGBG_STRICT_ENGINE=1: no fallback to ONNX Runtime."""
-    env = dict(torch_env, BGBG_TEST_TORCH_GPU="1", BGBG_TEST_TORCH_FAILS=fails.value,
-               BGBG_STRICT_ENGINE="1")
+    env = dict(
+        torch_env,
+        BGBG_TEST_TORCH_GPU="1",
+        BGBG_TEST_TORCH_FAILS=fails.value,
+        BGBG_STRICT_ENGINE="1",
+    )
     command = [sys.executable, str(TESTDATA / "torch_checks_worker.py"), str(WORKER.parent)]
     return start_worker(env, command=command)
 
@@ -369,23 +428,34 @@ def test_a_strict_engine_fails_a_birefnet_job_pytorch_cant_run(start_worker, tor
     """A benchmark of PyTorch must never time ONNX Runtime: the job fails instead."""
     w = strict_checks_worker(start_worker, torch_env, Fails.BIREFNET)
     out = tmp_path / "cutout.png"
-    reply, seen = w.ask({"op": "single", "model": "u2netp", "id": 3,
-                         "input": str(TESTDATA / "subject.png"), "output": str(out)},
-                        until={"done_single", "error"})
-    assert reply["type"] == "error" and "BGBG_STRICT_ENGINE" in reply["message"], \
+    reply, seen = w.ask(
+        {
+            "op": "single",
+            "model": "u2netp",
+            "id": 3,
+            "input": str(TESTDATA / "subject.png"),
+            "output": str(out),
+        },
+        until={"done_single", "error"},
+    )
+    assert reply["type"] == "error" and "BGBG_STRICT_ENGINE" in reply["message"], (
         "the job fails, and says the switch is why"
+    )
     assert not out.exists(), "nothing ran the model"
     assert not [r for r in seen if r.get("type") == "device"], "no ONNX Runtime session was made"
 
 
 def test_a_strict_engine_fails_a_segment_load_pytorch_cant_run(start_worker, torch_env):
     w = strict_checks_worker(start_worker, torch_env, Fails.SAM)
-    reply, _ = w.ask({"op": "seg_load", "input": str(TESTDATA / "subject.png")},
-                     until={"seg_ready", "error"})
-    assert reply["type"] == "error" and "BGBG_STRICT_ENGINE" in reply["message"], \
+    reply, _ = w.ask(
+        {"op": "seg_load", "input": str(TESTDATA / "subject.png")}, until={"seg_ready", "error"}
+    )
+    assert reply["type"] == "error" and "BGBG_STRICT_ENGINE" in reply["message"], (
         "Segment's load fails rather than run SAM on ONNX Runtime"
-    assert w.ask({"op": "probe"}, until={"probe"})[0]["offered"] == [], \
+    )
+    assert w.ask({"op": "probe"}, until={"probe"})[0]["offered"] == [], (
         "no SAM session was picked at all"
+    )
 
 
 def test_automatic_names_the_switch_that_stopped_pytorch(start_worker, torch_env):
@@ -397,11 +467,13 @@ def test_automatic_names_the_switch_that_stopped_pytorch(start_worker, torch_env
 def test_unloading_segment_hands_pytorchs_cache_back(checks_worker, torch_env):
     """Another app can't use the blocks PyTorch keeps cached after the model goes."""
     w, _ = checks_worker(Fails.BIREFNET)
-    reply, _ = w.ask({"op": "seg_load", "input": str(TESTDATA / "subject.png")},
-                     until={"seg_ready", "error"})
+    reply, _ = w.ask(
+        {"op": "seg_load", "input": str(TESTDATA / "subject.png")}, until={"seg_ready", "error"}
+    )
     assert reply["type"] == "seg_ready", reply.get("message")
     calls = Path(torch_env["BGBG_TEST_TORCH_CALLS"])
     before = calls.read_text(encoding="utf-8").count("empty_cache") if calls.exists() else 0
     w.ask({"op": "unload", "scope": "seg"}, until={"unloaded"})
-    assert calls.read_text(encoding="utf-8").count("empty_cache") > before, \
+    assert calls.read_text(encoding="utf-8").count("empty_cache") > before, (
         "PyTorch's cache is emptied once Segment's model is gone"
+    )

@@ -8,6 +8,7 @@ Run with `uv run tests/testdata/make_format_fixtures.py`. pillow-heif is only
 needed here, to encode the HEIC copy: the worker decodes HEIC with pi-heif,
 which has no encoder.
 """
+
 from pathlib import Path
 
 from PIL import Image
@@ -34,8 +35,14 @@ def main():
     # Three frames, each with its own duration, so a test can tell whether the
     # timing survives. The disc stays put so the same pixels can be checked.
     frames = [subject, subject.point(lambda v: min(255, v + 10)), subject]
-    frames[0].save(HERE / "animated.webp", save_all=True, append_images=frames[1:],
-                   duration=[80, 120, 160], loop=0, quality=90)
+    frames[0].save(
+        HERE / "animated.webp",
+        save_all=True,
+        append_images=frames[1:],
+        duration=[80, 120, 160],
+        loop=0,
+        quality=90,
+    )
 
     (HERE / "not_an_image.webp").write_text("bg-be-gone test: this file is not an image\n")
 

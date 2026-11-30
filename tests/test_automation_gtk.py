@@ -4,6 +4,7 @@ These need GTK 4 and a display; without them they skip. On Windows they run
 on a hidden desktop as well as on the user's, since input is posted to the
 window itself: nothing here moves the real mouse or takes the focus.
 """
+
 from __future__ import annotations
 
 import json
@@ -35,8 +36,8 @@ from viewer import ImageView  # noqa: E402
 DEADLINE_S = 20.0
 IMAGE_W, IMAGE_H = 100, 50
 POPOVER_W, POPOVER_H = 120, 80
-SWATCH = (1.0, 0.0, 1.0)            # magenta: nothing else in the window is
-SWATCH_BYTES = bytes([255, 0, 255])   # SWATCH as an RGB pixel
+SWATCH = (1.0, 0.0, 1.0)  # magenta: nothing else in the window is
+SWATCH_BYTES = bytes([255, 0, 255])  # SWATCH as an RGB pixel
 
 
 def spin(until, deadline=DEADLINE_S):
@@ -153,7 +154,7 @@ def target():
     target = Target()
     target.window.present()
     spin(lambda: target.window.get_mapped() and target.pad.get_width() > 0)
-    run_main_loop(0.2)   # one more layout pass
+    run_main_loop(0.2)  # one more layout pass
     yield target
     target.window.destroy()
 
@@ -233,10 +234,17 @@ def test_a_posted_click_clicks_the_button_and_logs_its_region(server, target):
     at = centre(button)
     before = target.seen.clicks
 
-    (reply,) = ask(server, {"op": "input", "events": [
-        {"kind": "move", "at": at, "after_ms": 20},
-        {"kind": "down", "at": at, "after_ms": 40},
-        {"kind": "up", "at": at, "after_ms": 40}]})
+    (reply,) = ask(
+        server,
+        {
+            "op": "input",
+            "events": [
+                {"kind": "move", "at": at, "after_ms": 20},
+                {"kind": "down", "at": at, "after_ms": 40},
+                {"kind": "up", "at": at, "after_ms": 40},
+            ],
+        },
+    )
     spin(lambda: target.seen.clicks > before)
 
     assert reply["ok"], reply
@@ -249,9 +257,11 @@ def test_clicks_on_the_same_spot_all_click(server, target):
     button = find_one(server, {"text": "Press me", "type": "GtkButton"})
     at = centre(button)
     before = target.seen.clicks
-    click = [{"kind": "move", "at": at, "after_ms": 20},
-             {"kind": "down", "at": at, "after_ms": 40},
-             {"kind": "up", "at": at, "after_ms": 120}]
+    click = [
+        {"kind": "move", "at": at, "after_ms": 20},
+        {"kind": "down", "at": at, "after_ms": 40},
+        {"kind": "up", "at": at, "after_ms": 120},
+    ]
 
     ask(server, {"op": "input", "events": click * 5})
     spin(lambda: target.seen.clicks >= before + 5)
@@ -264,14 +274,21 @@ def test_a_posted_drag_with_ctrl_reaches_the_gesture(server, target):
     x, y = centre(pad)
     target.seen.drag.clear()
 
-    (reply,) = ask(server, {"op": "input", "events": [
-        {"kind": "mods", "held": ["ctrl"]},
-        {"kind": "move", "at": [x, y], "after_ms": 20},
-        {"kind": "down", "at": [x, y], "after_ms": 20},
-        {"kind": "move", "at": [x + 20, y + 10], "after_ms": 20},
-        {"kind": "move", "at": [x + 40, y + 20], "after_ms": 20},
-        {"kind": "up", "at": [x + 40, y + 20], "after_ms": 20},
-        {"kind": "mods", "held": []}]})
+    (reply,) = ask(
+        server,
+        {
+            "op": "input",
+            "events": [
+                {"kind": "mods", "held": ["ctrl"]},
+                {"kind": "move", "at": [x, y], "after_ms": 20},
+                {"kind": "down", "at": [x, y], "after_ms": 20},
+                {"kind": "move", "at": [x + 20, y + 10], "after_ms": 20},
+                {"kind": "move", "at": [x + 40, y + 20], "after_ms": 20},
+                {"kind": "up", "at": [x + 40, y + 20], "after_ms": 20},
+                {"kind": "mods", "held": []},
+            ],
+        },
+    )
     spin(lambda: any(phase == "end" for phase, *_ in target.seen.drag))
 
     assert reply["ok"], reply
@@ -290,10 +307,17 @@ def test_posted_moves_are_hover_motion(server, target):
     x, y = centre(pad)
     target.seen.motion.clear()
 
-    ask(server, {"op": "input", "events": [
-        {"kind": "move", "at": [x - 30, y], "after_ms": 20},
-        {"kind": "move", "at": [x, y], "after_ms": 20},
-        {"kind": "move", "at": [x + 30, y], "after_ms": 20}]})
+    ask(
+        server,
+        {
+            "op": "input",
+            "events": [
+                {"kind": "move", "at": [x - 30, y], "after_ms": 20},
+                {"kind": "move", "at": [x, y], "after_ms": 20},
+                {"kind": "move", "at": [x + 30, y], "after_ms": 20},
+            ],
+        },
+    )
     spin(lambda: len(target.seen.motion) >= 3)
 
     xs = [mx for mx, _my in target.seen.motion[-3:]]
@@ -304,12 +328,19 @@ def test_a_posted_wheel_scrolls(server, target):
     pad = find_one(server, {"name": "pad"})
     target.seen.scroll.clear()
 
-    ask(server, {"op": "input", "events": [
-        {"kind": "move", "at": centre(pad), "after_ms": 20},
-        {"kind": "wheel", "at": centre(pad), "notches": -1, "after_ms": 20}]})
+    ask(
+        server,
+        {
+            "op": "input",
+            "events": [
+                {"kind": "move", "at": centre(pad), "after_ms": 20},
+                {"kind": "wheel", "at": centre(pad), "notches": -1, "after_ms": 20},
+            ],
+        },
+    )
     spin(lambda: target.seen.scroll)
 
-    assert target.seen.scroll[0] > 0   # a notch towards the user scrolls down
+    assert target.seen.scroll[0] > 0  # a notch towards the user scrolls down
 
 
 def test_each_wheel_notch_zooms_the_canvas_a_step(server, target):
@@ -319,13 +350,20 @@ def test_each_wheel_notch_zooms_the_canvas_a_step(server, target):
     at = centre(find_one(server, {"type": "ImageView"}))
 
     def wheel(notches):
-        ask(server, {"op": "input", "events": [
-            {"kind": "move", "at": at, "after_ms": 20},
-            {"kind": "wheel", "at": at, "notches": notches, "after_ms": 20}]})
+        ask(
+            server,
+            {
+                "op": "input",
+                "events": [
+                    {"kind": "move", "at": at, "after_ms": 20},
+                    {"kind": "wheel", "at": at, "notches": notches, "after_ms": 20},
+                ],
+            },
+        )
         run_main_loop(0.1)
         return target.canvas.zoom
 
-    assert wheel(2) == pytest.approx(1.1 ** 2), "two notches away from the user: two steps in"
+    assert wheel(2) == pytest.approx(1.1**2), "two notches away from the user: two steps in"
     assert wheel(-2) == pytest.approx(1.0), "two back: where it started"
 
 
@@ -344,11 +382,18 @@ def test_zoom_centres_the_canvas_on_an_image_pixel(server, target):
 def test_posted_keys_arrive_with_their_modifiers(server, target):
     target.seen.keys.clear()
 
-    ask(server, {"op": "input", "events": [
-        {"kind": "key", "key": "Escape", "after_ms": 20},
-        {"kind": "mods", "held": ["ctrl"]},
-        {"kind": "key", "key": "z", "after_ms": 20},
-        {"kind": "mods", "held": []}]})
+    ask(
+        server,
+        {
+            "op": "input",
+            "events": [
+                {"kind": "key", "key": "Escape", "after_ms": 20},
+                {"kind": "mods", "held": ["ctrl"]},
+                {"kind": "key", "key": "z", "after_ms": 20},
+                {"kind": "mods", "held": []},
+            ],
+        },
+    )
     spin(lambda: any(k == Gdk.KEY_z for k, _s in target.seen.keys))
 
     assert target.seen.keys[0][0] == Gdk.KEY_Escape
@@ -361,11 +406,18 @@ def test_a_bad_event_still_releases_the_held_button(server, target):
     x, y = centre(pad)
     target.seen.drag.clear()
 
-    (reply,) = ask(server, {"op": "input", "events": [
-        {"kind": "move", "at": [x, y], "after_ms": 20},
-        {"kind": "down", "at": [x, y], "after_ms": 20},
-        {"kind": "move", "at": [x + 30, y], "after_ms": 20},
-        {"kind": "fly"}]})
+    (reply,) = ask(
+        server,
+        {
+            "op": "input",
+            "events": [
+                {"kind": "move", "at": [x, y], "after_ms": 20},
+                {"kind": "down", "at": [x, y], "after_ms": 20},
+                {"kind": "move", "at": [x + 30, y], "after_ms": 20},
+                {"kind": "fly"},
+            ],
+        },
+    )
     spin(lambda: any(phase == "end" for phase, *_ in target.seen.drag))
 
     assert not reply["ok"]
@@ -377,8 +429,10 @@ def test_a_screenshot_is_the_window_at_client_size(server, target, tmp_path):
 
     image = rawpng.read(tmp_path / "shot.png")
     scale = reply["scale"]
-    assert (image.width, image.height) == (round(target.window.get_width() * scale),
-                                           round(target.window.get_height() * scale))
+    assert (image.width, image.height) == (
+        round(target.window.get_width() * scale),
+        round(target.window.get_height() * scale),
+    )
 
 
 def swatch_pixels(path):
@@ -391,7 +445,7 @@ def test_a_screenshot_shows_an_open_popover(server, target, tmp_path):
     (closed,) = ask(server, {"op": "screenshot", "path": str(tmp_path / "closed.png")})
     target.menu.popup()
     spin(lambda: target.menu.get_popover().get_mapped())
-    run_main_loop(0.2)   # its first frame
+    run_main_loop(0.2)  # its first frame
     try:
         (opened,) = ask(server, {"op": "screenshot", "path": str(tmp_path / "open.png")})
     finally:
@@ -400,8 +454,9 @@ def test_a_screenshot_shows_an_open_popover(server, target, tmp_path):
     scale = opened["scale"]
     shown = swatch_pixels(tmp_path / "open.png")
     assert swatch_pixels(tmp_path / "closed.png") == 0
-    assert shown >= 0.5 * POPOVER_W * POPOVER_H * scale ** 2, \
+    assert shown >= 0.5 * POPOVER_W * POPOVER_H * scale**2, (
         "the open popover's content is in the capture"
+    )
 
 
 def test_a_recording_keeps_each_painted_frame(server, target, tmp_path):
@@ -472,14 +527,22 @@ def test_clicks_in_a_row_on_segment_each_land_as_a_point_of_the_draft(tmp_path):
     def points():
         draft = target.page.binding.find_draft
         return len(draft.prompts) if draft is not None else 0
+
     try:
         for x in (8, 40, 24):
             (mapped,) = ask(server, {"op": "map", "points": [[x, 16]]})
             at = mapped["points"][0]["client"]
-            (reply,) = ask(server, {"op": "input", "events": [
-                {"kind": "move", "at": at, "after_ms": 20},
-                {"kind": "down", "at": at, "after_ms": 60},
-                {"kind": "up", "at": at, "after_ms": 300}]})
+            (reply,) = ask(
+                server,
+                {
+                    "op": "input",
+                    "events": [
+                        {"kind": "move", "at": at, "after_ms": 20},
+                        {"kind": "down", "at": at, "after_ms": 60},
+                        {"kind": "up", "at": at, "after_ms": 300},
+                    ],
+                },
+            )
             # A click that reached something else (the Objects list over Source) says so.
             landed = [e.get("widget") for e in reply["seen"] if e["type"] == "button-press"]
             on_canvas = landed and all("SegmentCanvas" in (w or "") for w in landed)

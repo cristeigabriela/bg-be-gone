@@ -8,6 +8,7 @@ engine's models sends a u2netp request down the same path: PyTorch is
 asked, fails, and the job falls back to ONNX Runtime. onnxruntime sees only
 the CPU, so the provider that runs is known.
 """
+
 import sys
 
 sys.path.insert(0, sys.argv[1])

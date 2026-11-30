@@ -8,11 +8,11 @@ The worker decodes every format in READ_FORMATS with Pillow, plus pi-heif for
 HEIC/HEIF. The frontend previews with GdkPixbuf and asks the worker for a PNG
 when no GdkPixbuf loader is installed for the format.
 """
+
 import os
 import struct
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
 
 
 class Animation(Enum):
@@ -32,15 +32,15 @@ class Alpha(Enum):
 class Transparency(Enum):
     """How much of a cut-out's transparency a format keeps."""
 
-    ALPHA = "alpha"          # an alpha channel: soft edges and all
-    ON_OFF = "on_off"        # each pixel clear or opaque, so soft edges go jagged
-    NONE = "none"            # every pixel opaque
+    ALPHA = "alpha"  # an alpha channel: soft edges and all
+    ON_OFF = "on_off"  # each pixel clear or opaque, so soft edges go jagged
+    NONE = "none"  # every pixel opaque
 
 
 @dataclass(frozen=True)
 class ImageFormat:
-    name: str              # shown in dialogs and messages
-    suffixes: tuple        # lower case, with the dot; the first is the one we write
+    name: str  # shown in dialogs and messages
+    suffixes: tuple  # lower case, with the dot; the first is the one we write
     mime_types: tuple
     animation: Animation
     transparency: Transparency
@@ -50,16 +50,16 @@ class ImageFormat:
         return self.suffixes[0]
 
 
-PNG = ImageFormat("PNG", (".png", ".apng"), ("image/png",), Animation.STILL,
-                  Transparency.ALPHA)
-JPEG = ImageFormat("JPEG", (".jpg", ".jpeg", ".jpe"), ("image/jpeg",), Animation.STILL,
-                   Transparency.NONE)
+PNG = ImageFormat("PNG", (".png", ".apng"), ("image/png",), Animation.STILL, Transparency.ALPHA)
+JPEG = ImageFormat(
+    "JPEG", (".jpg", ".jpeg", ".jpe"), ("image/jpeg",), Animation.STILL, Transparency.NONE
+)
 WEBP = ImageFormat("WebP", (".webp",), ("image/webp",), Animation.ANIMATED, Transparency.ALPHA)
 AVIF = ImageFormat("AVIF", (".avif",), ("image/avif",), Animation.STILL, Transparency.ALPHA)
-HEIF = ImageFormat("HEIF", (".heic", ".heif"), ("image/heic", "image/heif"), Animation.STILL,
-                   Transparency.ALPHA)
-TIFF = ImageFormat("TIFF", (".tif", ".tiff"), ("image/tiff",), Animation.STILL,
-                   Transparency.ALPHA)
+HEIF = ImageFormat(
+    "HEIF", (".heic", ".heif"), ("image/heic", "image/heif"), Animation.STILL, Transparency.ALPHA
+)
+TIFF = ImageFormat("TIFF", (".tif", ".tiff"), ("image/tiff",), Animation.STILL, Transparency.ALPHA)
 # Pillow writes an RGBA BMP as 32-bit BI_RGB, whose fourth byte is reserved:
 # readers, Pillow included, show it opaque.
 BMP = ImageFormat("BMP", (".bmp",), ("image/bmp",), Animation.STILL, Transparency.NONE)
@@ -138,8 +138,7 @@ def animated_format(path):
                 return GIF if _gif_animation(f) is Animation.ANIMATED else None
     except OSError:
         return None
-    if len(head) < 21 or head[0:4] != b"RIFF" or head[8:12] != b"WEBP" \
-            or head[12:16] != b"VP8X":
+    if len(head) < 21 or head[0:4] != b"RIFF" or head[8:12] != b"WEBP" or head[12:16] != b"VP8X":
         return None
     return WEBP if head[20] & _WEBP_ANIMATION_FLAG else None
 
@@ -175,8 +174,8 @@ def _gif_animation(f):
 
     Only the block sizes are read: each image's data is skipped, never decoded.
     """
-    f.seek(10)                                  # signature, then screen width and height
-    screen = f.read(3)                          # flags, background colour, aspect
+    f.seek(10)  # signature, then screen width and height
+    screen = f.read(3)  # flags, background colour, aspect
     if len(screen) < 3:
         return Animation.STILL
     _skip_colour_table(f, screen[0])
@@ -186,18 +185,18 @@ def _gif_animation(f):
         if not block or block[0] == _GIF_TRAILER:
             return Animation.STILL
         if block[0] == _GIF_EXTENSION:
-            f.seek(1, os.SEEK_CUR)              # its label
+            f.seek(1, os.SEEK_CUR)  # its label
         elif block[0] == _GIF_IMAGE:
             images += 1
             if images == 2:
                 return Animation.ANIMATED
-            descriptor = f.read(9)              # position, size, then flags
+            descriptor = f.read(9)  # position, size, then flags
             if len(descriptor) < 9:
                 return Animation.STILL
             _skip_colour_table(f, descriptor[8])
-            f.seek(1, os.SEEK_CUR)              # the LZW code size
+            f.seek(1, os.SEEK_CUR)  # the LZW code size
         else:
-            return Animation.STILL              # not a GIF block: damaged
+            return Animation.STILL  # not a GIF block: damaged
         if not _skip_sub_blocks(f):
             return Animation.STILL
 
@@ -228,9 +227,9 @@ def default_save_format(source_path, choices):
 class SuffixChange(Enum):
     """What save_target did to the name typed in the save dialog."""
 
-    KEPT = "kept"            # its suffix names one of the choices
-    ADDED = "added"          # no image suffix: the default's was appended
-    REPLACED = "replaced"    # an image format this result can't be saved as
+    KEPT = "kept"  # its suffix names one of the choices
+    ADDED = "added"  # no image suffix: the default's was appended
+    REPLACED = "replaced"  # an image format this result can't be saved as
 
 
 @dataclass(frozen=True)
@@ -238,7 +237,7 @@ class SaveTarget:
     path: str
     format: ImageFormat
     change: SuffixChange
-    typed: Optional[ImageFormat]     # the format the typed suffix named
+    typed: ImageFormat | None  # the format the typed suffix named
 
 
 def save_target(path, choices, default):

@@ -4,6 +4,7 @@ The window's capture-phase handler (app.Window._capture_escape) runs on a small
 stand-in window around a real Segment page, since building the app's window
 starts a worker. The driver's UI run proves the key's real route.
 """
+
 from __future__ import annotations
 
 import enum
@@ -32,10 +33,10 @@ from test_segment_page_gtk import HEIGHT, WIDTH, Host  # noqa: E402
 class Where(enum.Enum):
     """What else is going on when Esc comes."""
 
-    NOTHING = "nothing"          # Segment, a find out: Esc is the page's
-    DIALOG = "dialog"            # a dialog open: Esc closes it, as ever
-    TEXT_FIELD = "text field"    # typing: Esc is the field's
-    SINGLE = "single"            # another tab: its own Esc
+    NOTHING = "nothing"  # Segment, a find out: Esc is the page's
+    DIALOG = "dialog"  # a dialog open: Esc closes it, as ever
+    TEXT_FIELD = "text field"  # typing: Esc is the field's
+    SINGLE = "single"  # another tab: its own Esc
 
 
 class Stack:
@@ -67,24 +68,29 @@ class Window(Adw.Window):
         return self.field
 
 
-@pytest.mark.parametrize("where, cancels", [
-    (Where.NOTHING, True),
-    (Where.DIALOG, False),
-    (Where.TEXT_FIELD, False),
-    (Where.SINGLE, False),
-], ids=["segment", "dialog-open", "typing", "other-tab"])
+@pytest.mark.parametrize(
+    "where, cancels",
+    [
+        (Where.NOTHING, True),
+        (Where.DIALOG, False),
+        (Where.TEXT_FIELD, False),
+        (Where.SINGLE, False),
+    ],
+    ids=["segment", "dialog-open", "typing", "other-tab"],
+)
 def test_one_esc_on_segment_stops_the_find_even_with_a_toast_up(tmp_path, where, cancels):
     host = Host(str(tmp_path))
     page = SegmentPage(host)
     page.restore()
     window = Window(page, where)
-    window.toasts.add_toast(Adw.Toast(title="Segment changed", button_label="What's new",
-                                      timeout=0))
+    window.toasts.add_toast(
+        Adw.Toast(title="Segment changed", button_label="What's new", timeout=0)
+    )
     window.present()
     pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
     page.show_source(pixbuf)
     page.page_shown(Visibility.SHOWN)
-    page.binding.find_here((1.5, 0.5))                      # out, waiting for the model
+    page.binding.find_here((1.5, 0.5))  # out, waiting for the model
     assert page.binding.escape_meaning() is Escape.FINDS
     handled = window._capture_escape(Gdk.KEY_Escape, 0)
     meaning = page.binding.escape_meaning()

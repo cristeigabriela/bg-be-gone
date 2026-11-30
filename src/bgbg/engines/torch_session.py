@@ -3,6 +3,7 @@
 ``TorchSession`` mimics a rembg session: ``rembg.remove(img, session=...)``
 calls ``predict(img)`` and gets a list with one 'L' mask.
 """
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -77,7 +78,7 @@ class TorchSession:
         sd = torch.load(checkpoint, map_location="cpu", weights_only=True)
         # Checkpoints saved from torch.compile carry this prefix (BiRefNet's
         # utils.check_state_dict strips it the same way).
-        sd = {k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k: v for k, v in sd.items()}
+        sd = {k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k: v for k, v in sd.items()}
         net.load_state_dict(sd, strict=True)
         self.net = net.eval().to(self.device, self.dtype)
         self._mean = torch.tensor(_MEAN, device=self.device).view(1, 3, 1, 1)

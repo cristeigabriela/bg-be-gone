@@ -5,6 +5,7 @@ takes SamSession's prepared image and its unpadded prompts, and answers with
 the logits and scores ONNX Runtime's would. fp32 throughout: in fp16,
 Segment everything on SAM 2.1 Tiny found 11 of the 12 objects fp32 found.
 """
+
 import enum
 
 import numpy as np
@@ -67,8 +68,8 @@ def check_device():
 class EncoderAt(enum.Enum):
     """Where a backend's image encoder is."""
 
-    DEVICE = "device"                 # on the GPU, ready to encode
-    SYSTEM_MEMORY = "system memory"   # moved off it to make room
+    DEVICE = "device"  # on the GPU, ready to encode
+    SYSTEM_MEMORY = "system memory"  # moved off it to make room
 
 
 class _TorchSam:
@@ -152,7 +153,8 @@ class TorchSam2(_TorchSam):
     def decode(self, coords, labels, prior=None):
         mask_input = None if prior is None else self._tensor(prior)
         logits, scores = self.model.decode(
-            self._features, self._tensor(coords), self._tensor(labels, torch.int32), mask_input)
+            self._features, self._tensor(coords), self._tensor(labels, torch.int32), mask_input
+        )
         return logits.float().cpu().numpy(), scores.float().cpu().numpy()
 
 
@@ -187,8 +189,12 @@ class TorchMobileSam(_TorchSam):
         clicks = ~corners
         mask_input = None if prior is None else self._tensor(prior)
         logits, scores = self.model.decode(
-            self._embedding, self._tensor(coords[:, clicks]), self._tensor(labels[:, clicks]),
-            box=box, mask_input=mask_input)
+            self._embedding,
+            self._tensor(coords[:, clicks]),
+            self._tensor(labels[:, clicks]),
+            box=box,
+            mask_input=mask_input,
+        )
         return logits.float().cpu().numpy(), scores.float().cpu().numpy()
 
 

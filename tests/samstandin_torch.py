@@ -8,6 +8,7 @@ Sam2Image's decoder lays them out.
 
 Needs PyTorch: import it after pytest.importorskip("torch").
 """
+
 import numpy as np
 import torch
 
@@ -21,14 +22,17 @@ class FakeSam2(torch.nn.Module):
 
     def __init__(self, decoder, counts):
         super().__init__()
-        self.image_encoder = torch.nn.Identity()      # what release_encoder moves
+        self.image_encoder = torch.nn.Identity()  # what release_encoder moves
         self.decoder = decoder
         self.counts = counts
 
     def encode(self, image):
         self.counts.encoder_runs += 1
-        return (torch.zeros(1, 256, 64, 64), torch.zeros(1, 32, 256, 256),
-                torch.zeros(1, 64, 128, 128))
+        return (
+            torch.zeros(1, 256, 64, 64),
+            torch.zeros(1, 32, 256, 256),
+            torch.zeros(1, 64, 128, 128),
+        )
 
     def decode(self, features, coords, labels, mask_input=None):
         prompts = coords.shape[0]
@@ -36,8 +40,9 @@ class FakeSam2(torch.nn.Module):
         feeds = {
             "point_coords": coords.numpy(),
             "point_labels": labels.numpy().astype(np.float32),
-            "mask_input": (mask_input.numpy() if has_mask
-                           else np.zeros((prompts, 1, 256, 256), np.float32)),
+            "mask_input": (
+                mask_input.numpy() if has_mask else np.zeros((prompts, 1, 256, 256), np.float32)
+            ),
             "has_mask_input": np.full((prompts,), 1.0 if has_mask else 0.0, np.float32),
         }
         logits, scores = self.decoder.run(None, feeds)

@@ -5,6 +5,7 @@ reports (rows, drafts, finds, markers, mode, widget rectangles, frame times),
 never on pixels, and wait on that state rather than for fixed times: on a busy
 machine a find can take seconds, and a GPU's first model load minutes.
 """
+
 from __future__ import annotations
 
 import enum
@@ -103,8 +104,9 @@ def test_more_clicks_refine_a_draft_and_ctrl_z_takes_one_back(app):
     seg.draft_at(RED)
     seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "the first point")
     seg.draft_at(PURPLE)
-    seg.wait_for(lambda: prompts(seg) == 2, KEY_TIMEOUT_S,
-                 "a second click adding a point to the same draft")
+    seg.wait_for(
+        lambda: prompts(seg) == 2, KEY_TIMEOUT_S, "a second click adding a point to the same draft"
+    )
     seg.session.key("z", mods=["ctrl"])
 
     seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "Ctrl+Z taking the last point back")
@@ -115,12 +117,14 @@ def test_escape_while_the_model_loads_drops_the_find_and_the_next_click_works(ap
     seg = app()
     seg.open_on(Page.SEGMENT)
 
-    seg.find_at(RED)                 # the first find loads the model: it waits
-    seg.wait_for(lambda: "PENDING" in statuses(seg), KEY_TIMEOUT_S,
-                 "the find waiting for the model")
+    seg.find_at(RED)  # the first find loads the model: it waits
+    seg.wait_for(
+        lambda: "PENDING" in statuses(seg), KEY_TIMEOUT_S, "the find waiting for the model"
+    )
     seg.session.key("Escape")
-    seg.wait_for(lambda: "PENDING" not in statuses(seg), KEY_TIMEOUT_S,
-                 "Esc dropping the waiting find")
+    seg.wait_for(
+        lambda: "PENDING" not in statuses(seg), KEY_TIMEOUT_S, "Esc dropping the waiting find"
+    )
     seg.wait_model()
     seg.find_at(BLUE)
 
@@ -131,7 +135,7 @@ def test_finds_left_pending_finish_after_leaving_and_coming_back(app):
     seg = app()
     seg.open_on(Page.SEGMENT)
 
-    seg.find_at(RED)                 # both wait for the model to load
+    seg.find_at(RED)  # both wait for the model to load
     seg.find_at(YELLOW)
     seg.switch_to(Page.SINGLE)
     seg.wait_for(lambda: seg.state()["page"] == Page.SINGLE.value, KEY_TIMEOUT_S, "Single")
@@ -171,18 +175,21 @@ def test_cancel_leaves_combine(app):
 
     seg.session.action("seg.combine")
     seg.wait_for(lambda: seg.segment()["combine"] is not None, KEY_TIMEOUT_S, "Combine opening")
-    seg.quiet()                      # Combine's bar has crossfaded in: Cancel takes the click
+    seg.quiet()  # Combine's bar has crossfaded in: Cancel takes the click
     seg.session.click({"widget": {"type": "GtkButton", "text": "Cancel"}})
     landed = [e.get("widget") for e in seg.session.seen if e["type"] == "button-press"]
 
-    seg.wait_for(lambda: seg.segment()["combine"] is None, KEY_TIMEOUT_S,
-                 f"Cancel leaving Combine (the click landed on {landed})")
+    seg.wait_for(
+        lambda: seg.segment()["combine"] is None,
+        KEY_TIMEOUT_S,
+        f"Cancel leaving Combine (the click landed on {landed})",
+    )
 
 
 def test_the_hover_badge_stays_on_one_side_of_the_pointer(app):
     seg = app()
     seg.open_on(Page.SEGMENT)
-    seg.find_at(RED)                 # loads the model: the badge shows only after
+    seg.find_at(RED)  # loads the model: the badge shows only after
     seg.wait_rows(1)
     seg.settle()
 
@@ -195,7 +202,7 @@ def test_the_hover_badge_stays_on_one_side_of_the_pointer(app):
             left = badge[0]["client"][0]
             sides.append("right" if left > point[0] else "left")
 
-    changes = sum(1 for a, b in zip(sides, sides[1:]) if a != b)
+    changes = sum(1 for a, b in zip(sides, sides[1:], strict=False) if a != b)
     assert len(sides) > 10, "the badge showed while the pointer crossed the photo"
     assert changes <= BADGE_SIDE_CHANGES, f"the badge jumped sides: {sides}"
 
@@ -216,14 +223,15 @@ def test_the_sidebar_is_as_wide_on_every_page(app):
 def test_find_all_shimmers_while_it_scans(app):
     seg = app()
     seg.open_on(Page.SEGMENT)
-    seg.find_at(GREEN)               # the model loads here, not during the scan
+    seg.find_at(GREEN)  # the model loads here, not during the scan
     seg.wait_rows(1)
     seg.settle()
 
     seg.session.record_start("find-all", capture="times")
     seg.session.click({"widget": {"type": "AdwButtonContent", "text": "Find all objects"}})
-    scanning = seg.wait_for(lambda: seg.segment().get("scanning"), KEY_TIMEOUT_S,
-                            "Find all scanning")
+    scanning = seg.wait_for(
+        lambda: seg.segment().get("scanning"), KEY_TIMEOUT_S, "Find all scanning"
+    )
     seg.wait_for(lambda: not seg.segment().get("scanning"), 300.0, "Find all ending")
     report = seg.session.record_stop()
 
@@ -251,7 +259,7 @@ def test_undo_and_redo_take_a_find_back_and_forth(app):
 def test_a_box_drag_on_a_small_image_never_stalls_a_frame(app):
     seg = app()
     seg.open_on(Page.SEGMENT)
-    seg.find_at(BACKGROUND)          # the model loads before the drag
+    seg.find_at(BACKGROUND)  # the model loads before the drag
     seg.wait_model()
     seg.settle()
 
@@ -259,11 +267,13 @@ def test_a_box_drag_on_a_small_image_never_stalls_a_frame(app):
     seg.drag_box(BLUE_BOX, ms=800)
     report = seg.session.record_stop()
 
-    moves = [event["t_us"] for event in seg.session.inputs
-             if event["label"].startswith("drag")]
+    moves = [event["t_us"] for event in seg.session.inputs if event["label"].startswith("drag")]
     start = moves[0] + DRAG_WARMUP_MS * 1000
-    during = [frame for frame in report["frames"]
-              if start <= frame["frame_us"] <= moves[-1] and "gap_ms" in frame]
+    during = [
+        frame
+        for frame in report["frames"]
+        if start <= frame["frame_us"] <= moves[-1] and "gap_ms" in frame
+    ]
     late = [d for d in report["summary"]["input_delivery"] if d["late"]]
     assert not late, f"the driver delivered the drag late, so its frames say nothing: {late}"
     assert during, "frames were painted during the drag"
@@ -274,27 +284,33 @@ def test_a_box_drag_on_a_small_image_never_stalls_a_frame(app):
 class When(enum.Enum):
     """When the click comes, after the image opens."""
 
-    AT_ONCE = "at once"          # before the window has settled
-    SETTLED = "settled"          # after the worker is idle
+    AT_ONCE = "at once"  # before the window has settled
+    SETTLED = "settled"  # after the worker is idle
 
 
 def presses_land_on(seg, pixel) -> list[str]:
     """The widgets GTK gave a click's press to, from the driver's record of what it saw."""
     x, y = seg.session.point({"image": pixel})
-    events = [{"kind": "mods", "held": []},
-              {"kind": "move", "at": [x, y], "after_ms": 30},
-              {"kind": "down", "button": "left", "at": [x, y], "after_ms": 60},
-              {"kind": "up", "button": "left", "at": [x, y], "after_ms": 40}]
+    events = [
+        {"kind": "mods", "held": []},
+        {"kind": "move", "at": [x, y], "after_ms": 30},
+        {"kind": "down", "button": "left", "at": [x, y], "after_ms": 60},
+        {"kind": "up", "button": "left", "at": [x, y], "after_ms": 40},
+    ]
     seen = seg.client.request("input", events=events)["seen"]
     return [entry["widget"] for entry in seen if entry["type"] == "button-press"]
 
 
-@pytest.mark.parametrize("size, when", [
-    ((1460, 845), When.AT_ONCE),     # her window: the list overlays below 1200 px of page
-    ((1460, 845), When.SETTLED),
-    ((1300, 820), When.AT_ONCE),     # the driver's default size, narrower still
-    ((1920, 1032), When.AT_ONCE),    # wide enough to dock: the list shows, beside Source
-], ids=["1460-at-once", "1460-settled", "1300-at-once", "1920-at-once"])
+@pytest.mark.parametrize(
+    "size, when",
+    [
+        ((1460, 845), When.AT_ONCE),  # her window: the list overlays below 1200 px of page
+        ((1460, 845), When.SETTLED),
+        ((1300, 820), When.AT_ONCE),  # the driver's default size, narrower still
+        ((1920, 1032), When.AT_ONCE),  # wide enough to dock: the list shows, beside Source
+    ],
+    ids=["1460-at-once", "1460-settled", "1300-at-once", "1920-at-once"],
+)
 def test_the_objects_list_never_opens_over_source_unasked(app, size, when):
     seg = app(size=size)
     seg.open_on(Page.SEGMENT)

@@ -16,6 +16,7 @@ tests/test_formats.py.
 
 Run with `uv run tests/testdata/make_apng_fixture.py`.
 """
+
 import struct
 import zlib
 from pathlib import Path
@@ -41,24 +42,29 @@ def frame(x, colour=(40, 70, 120)):
 
 
 def chunk(kind, data):
-    return struct.pack(">I", len(data)) + kind + data + struct.pack(
-        ">I", zlib.crc32(kind + data))
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
 
 def main():
     first, second = frame(4), frame(28)
-    first.save(HERE / "animated.png", save_all=True, append_images=[second],
-               duration=200, loop=0)
+    first.save(HERE / "animated.png", save_all=True, append_images=[second], duration=200, loop=0)
 
     poster = frame(16, colour=(170, 30, 30))
-    poster.save(HERE / "poster.apng", format="PNG", save_all=True,
-                append_images=[first, second], default_image=True,
-                duration=POSTER_DURATIONS, loop=POSTER_LOOP)
+    poster.save(
+        HERE / "poster.apng",
+        format="PNG",
+        save_all=True,
+        append_images=[first, second],
+        default_image=True,
+        duration=POSTER_DURATIONS,
+        loop=POSTER_LOOP,
+    )
 
     data = (HERE / "animated.png").read_bytes()
     texts = b"".join(chunk(b"tEXt", b"note\x00%d" % i) for i in range(TEXT_CHUNKS))
     (HERE / "late-actl.png").write_bytes(
-        data[:_SIGNATURE_AND_IHDR] + texts + data[_SIGNATURE_AND_IHDR:])
+        data[:_SIGNATURE_AND_IHDR] + texts + data[_SIGNATURE_AND_IHDR:]
+    )
 
     huge = struct.pack(">I", BAD_LENGTH) + b"tEXt" + b"note\x00cut short"
     (HERE / "bad-length.png").write_bytes(data[:_SIGNATURE_AND_IHDR] + huge)

@@ -17,6 +17,7 @@ viewer plays once and stops on the last frame.
 
 Run with `uv run tests/testdata/make_gif_fixture.py`.
 """
+
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -39,13 +40,13 @@ def frame(colour):
 def main():
     frames = [frame(c) for c in DISCS]
     whole = HERE / "animated.gif"
-    frames[0].save(whole, save_all=True, append_images=frames[1:], duration=DURATIONS,
-                   loop=LOOP)
+    frames[0].save(whole, save_all=True, append_images=frames[1:], duration=DURATIONS, loop=LOOP)
     data = whole.read_bytes()
     (HERE / "broken-frame.gif").write_bytes(data[:-CUT_BYTES])
     # No loop argument: Pillow then writes no loop extension.
-    frames[0].save(HERE / "once.gif", save_all=True, append_images=frames[1:2],
-                   duration=DURATIONS[:2])
+    frames[0].save(
+        HERE / "once.gif", save_all=True, append_images=frames[1:2], duration=DURATIONS[:2]
+    )
 
 
 if __name__ == "__main__":

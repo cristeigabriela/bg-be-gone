@@ -6,6 +6,7 @@ Before each frames request runs, it prints a bare JSON number, then writes
 text with no newline, once through Python and once through the C runtime's
 fd 1, as a native library would. None of it may reach the replies' pipe.
 """
+
 import os
 import sys
 

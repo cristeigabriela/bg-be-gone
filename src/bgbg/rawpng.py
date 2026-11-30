@@ -9,6 +9,7 @@ unfiltered (filter type 0), which costs some size and saves the time a
 filter takes in pure Python; reading undoes every filter, so a PNG another
 program wrote reads too.
 """
+
 from __future__ import annotations
 
 import enum
@@ -56,31 +57,44 @@ class Image:
         return self.width * self.layout.channels
 
     def row(self, y: int) -> bytes:
-        return self.pixels[y * self.stride:(y + 1) * self.stride]
+        return self.pixels[y * self.stride : (y + 1) * self.stride]
 
 
 def _chunk(kind: bytes, data: bytes) -> bytes:
-    return (struct.pack(">I", len(data)) + kind + data
-            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    return (
+        struct.pack(">I", len(data))
+        + kind
+        + data
+        + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    )
 
 
 def encode(image: Image, speed: Speed = Speed.FAST) -> bytes:
     """``image`` as PNG file bytes."""
     stride = image.stride
-    rows = b"".join(b"\x00" + image.pixels[y * stride:(y + 1) * stride]
-                    for y in range(image.height))
+    rows = b"".join(
+        b"\x00" + image.pixels[y * stride : (y + 1) * stride] for y in range(image.height)
+    )
     header = struct.pack(">IIBBBBB", image.width, image.height, 8, image.layout.value, 0, 0, 0)
-    return (_SIGNATURE + _chunk(b"IHDR", header)
-            + _chunk(b"IDAT", zlib.compress(rows, int(speed))) + _chunk(b"IEND", b""))
+    return (
+        _SIGNATURE
+        + _chunk(b"IHDR", header)
+        + _chunk(b"IDAT", zlib.compress(rows, int(speed)))
+        + _chunk(b"IEND", b"")
+    )
 
 
 def from_rows(width: int, height: int, layout: Layout, data: bytes, stride: int) -> Image:
     """An Image from rows ``stride`` bytes apart, as GDK hands texture bytes over."""
     tight = width * layout.channels
     if stride == tight:
-        return Image(width, height, layout, bytes(data[:tight * height]))
-    return Image(width, height, layout,
-                 b"".join(data[y * stride:y * stride + tight] for y in range(height)))
+        return Image(width, height, layout, bytes(data[: tight * height]))
+    return Image(
+        width,
+        height,
+        layout,
+        b"".join(data[y * stride : y * stride + tight] for y in range(height)),
+    )
 
 
 def write(path: str | Path, image: Image, speed: Speed = Speed.FAST) -> None:
@@ -131,9 +145,9 @@ def decode(data: bytes) -> Image:
     header = None
     compressed = []
     while pos < len(data):
-        (length,) = struct.unpack(">I", data[pos:pos + 4])
-        kind = data[pos + 4:pos + 8]
-        body = data[pos + 8:pos + 8 + length]
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        kind = data[pos + 4 : pos + 8]
+        body = data[pos + 8 : pos + 8 + length]
         pos += 12 + length
         if kind == b"IHDR":
             header = struct.unpack(">IIBBBBB", body)
@@ -156,7 +170,7 @@ def decode(data: bytes) -> Image:
     previous = bytes(stride)
     for y in range(height):
         start = y * (stride + 1)
-        line = bytearray(raw[start + 1:start + 1 + stride])
+        line = bytearray(raw[start + 1 : start + 1 + stride])
         _unfilter(raw[start], line, previous, layout.channels)
         out += line
         previous = bytes(line)

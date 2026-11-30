@@ -1,4 +1,5 @@
 """Which engine the settings pick: the app setting, BGBG_ENGINE, then the profile."""
+
 import json
 import shutil
 from pathlib import Path
@@ -22,11 +23,15 @@ ENGINE_DATA = Path(__file__).parent / "testdata" / "engine"
 @pytest.fixture
 def layers(tmp_path):
     """resolve() over fixture files by name; None stands for a file that isn't there."""
+
     def run(setting=None, env="", profile=None):
         def path(name):
             return str(ENGINE_DATA / name if name else tmp_path / "absent.json")
-        return resolve(settings_path=path(setting), environ={"BGBG_ENGINE": env},
-                       profile_path=path(profile))
+
+        return resolve(
+            settings_path=path(setting), environ={"BGBG_ENGINE": env}, profile_path=path(profile)
+        )
+
     return run
 
 
@@ -46,8 +51,9 @@ def layers(tmp_path):
 )
 def test_the_profile_picks_the_engine_when_nothing_else_does(layers, profile, expected):
     choice = layers(profile=profile)
-    assert (choice.engine, choice.source) == (expected, Source.PROFILE), \
+    assert (choice.engine, choice.source) == (expected, Source.PROFILE), (
         "with no setting and no BGBG_ENGINE, the installer's profile decides"
+    )
     assert choice.problems == (), "a valid profile is not a problem"
 
 
@@ -63,8 +69,9 @@ def test_the_profile_picks_the_engine_when_nothing_else_does(layers, profile, ex
 )
 def test_without_an_engine_anywhere_or_pytorch_it_is_onnx_runtime(layers, profile):
     choice = layers(profile=profile)
-    assert (choice.engine, choice.source) == (Engine.ORT, Source.DEFAULT), \
+    assert (choice.engine, choice.source) == (Engine.ORT, Source.DEFAULT), (
         "nothing names an engine, so the worker keeps the engine it has always used"
+    )
     assert choice.problems == (), "an absent profile or key is normal, not a problem to log"
 
 
@@ -90,15 +97,26 @@ def test_without_an_engine_anywhere_or_pytorch_it_is_onnx_runtime(layers, profil
         # The list's key holding one string.
         ("profile-engines-string.json", UnknownEngineError),
     ],
-    ids=["not json", "not an object", "not utf-8", "unknown engine", "engine not a string",
-         "unknown engine in the list", "empty list", "auto in the list", "list not a list"],
+    ids=[
+        "not json",
+        "not an object",
+        "not utf-8",
+        "unknown engine",
+        "engine not a string",
+        "unknown engine in the list",
+        "empty list",
+        "auto in the list",
+        "list not a list",
+    ],
 )
 def test_a_broken_profile_means_onnx_runtime_and_is_reported(layers, profile, problem):
     choice = layers(profile=profile)
-    assert (choice.engine, choice.source) == (Engine.ORT, Source.DEFAULT), \
+    assert (choice.engine, choice.source) == (Engine.ORT, Source.DEFAULT), (
         "a profile that can't be used must not stop the worker from starting"
-    assert [type(p) for p in choice.problems] == [problem], \
+    )
+    assert [type(p) for p in choice.problems] == [problem], (
         "the worker logs why the profile was skipped"
+    )
     assert choice.problems[0].source is Source.PROFILE, "the problem names the profile"
 
 
@@ -118,38 +136,51 @@ def test_a_broken_profile_means_onnx_runtime_and_is_reported(layers, profile, pr
         # The environment is read the way people type it.
         (None, " Torch ", None, (Engine.TORCH, Source.ENV)),
     ],
-    ids=["setting beats env", "setting beats profile", "auto setting defers to env",
-         "env beats profile", "auto env defers to profile", "env ignores case and spaces"],
+    ids=[
+        "setting beats env",
+        "setting beats profile",
+        "auto setting defers to env",
+        "env beats profile",
+        "auto env defers to profile",
+        "env ignores case and spaces",
+    ],
 )
 def test_the_first_layer_with_an_opinion_wins(layers, setting, env, profile, expected):
     choice = layers(setting=setting, env=env, profile=profile)
-    assert (choice.engine, choice.source) == expected, \
+    assert (choice.engine, choice.source) == expected, (
         "precedence is the in-app setting, then BGBG_ENGINE, then the profile"
+    )
 
 
 def test_json_nested_too_deep_to_parse_is_an_unreadable_profile(tmp_path):
     """json raises RecursionError here, not ValueError; it must not reach the worker."""
     deep = tmp_path / "profile.json"
     deep.write_text("[" * 100_000)  # generated: far past any recursion limit
-    choice = resolve(settings_path=str(tmp_path / "absent.json"), environ={},
-                     profile_path=str(deep))
+    choice = resolve(
+        settings_path=str(tmp_path / "absent.json"), environ={}, profile_path=str(deep)
+    )
     assert choice.engine is Engine.ORT, "the worker still starts on ONNX Runtime"
-    assert [type(p) for p in choice.problems] == [UnreadableSettingError], \
+    assert [type(p) for p in choice.problems] == [UnreadableSettingError], (
         "and the profile is reported as unreadable"
+    )
 
 
 def test_bgbg_profile_points_at_another_profile(tmp_path):
     """Packagers and tests can name the profile, as BGBG_GPU_ENV names gpu.env."""
-    choice = resolve(settings_path=str(tmp_path / "absent.json"),
-                     environ={"BGBG_PROFILE": str(ENGINE_DATA / "profile-torch.json")})
-    assert (choice.engine, choice.source) == (Engine.TORCH, Source.PROFILE), \
+    choice = resolve(
+        settings_path=str(tmp_path / "absent.json"),
+        environ={"BGBG_PROFILE": str(ENGINE_DATA / "profile-torch.json")},
+    )
+    assert (choice.engine, choice.source) == (Engine.TORCH, Source.PROFILE), (
         "the profile BGBG_PROFILE names is the one read"
+    )
 
 
 def test_a_broken_layer_hands_the_choice_to_the_next_one(layers):
     choice = layers(env="cuda", profile="profile-torch.json")
-    assert (choice.engine, choice.source) == (Engine.TORCH, Source.PROFILE), \
+    assert (choice.engine, choice.source) == (Engine.TORCH, Source.PROFILE), (
         "an unusable BGBG_ENGINE has no opinion, so the profile still decides"
+    )
     assert [p.source for p in choice.problems] == [Source.ENV], "and the bad value is reported"
 
 
@@ -162,8 +193,9 @@ def test_the_engine_setting_is_saved_without_losing_other_settings(tmp_path):
     save_setting(Engine.TORCH, str(path))
     assert read_setting(str(path)) is Engine.TORCH, "the row shows what it saved"
     choice = resolve(settings_path=str(path), environ={}, profile_path=str(tmp_path / "none.json"))
-    assert (choice.engine, choice.source) == (Engine.TORCH, Source.SETTING), \
+    assert (choice.engine, choice.source) == (Engine.TORCH, Source.SETTING), (
         "the saved setting is the first layer resolve() reads"
+    )
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["theme"] == "dark", "other keys are kept"
 
@@ -179,15 +211,23 @@ def test_the_engine_setting_is_saved_without_losing_other_settings(tmp_path):
 )
 def test_with_nothing_named_pytorch_is_preferred_when_installed(tmp_path, profile):
     path = str(ENGINE_DATA / profile) if profile else str(tmp_path / "absent.json")
-    choice = resolve(settings_path=str(tmp_path / "absent.json"), environ={},
-                     profile_path=path, pytorch=PyTorch.USABLE)
-    assert (choice.engine, choice.source) == (Engine.TORCH, Source.DEFAULT), \
+    choice = resolve(
+        settings_path=str(tmp_path / "absent.json"),
+        environ={},
+        profile_path=path,
+        pytorch=PyTorch.USABLE,
+    )
+    assert (choice.engine, choice.source) == (Engine.TORCH, Source.DEFAULT), (
         "Automatic prefers PyTorch; ONNX Runtime is the fallback"
+    )
 
 
 def test_a_profile_without_pytorch_still_wins_over_the_preference(tmp_path):
     """The installer put ONNX Runtime alone in; a torch found anyway isn't one it vouched for."""
-    choice = resolve(settings_path=str(tmp_path / "absent.json"), environ={},
-                     profile_path=str(ENGINE_DATA / "profile-engines-ort.json"),
-                     pytorch=PyTorch.USABLE)
+    choice = resolve(
+        settings_path=str(tmp_path / "absent.json"),
+        environ={},
+        profile_path=str(ENGINE_DATA / "profile-engines-ort.json"),
+        pytorch=PyTorch.USABLE,
+    )
     assert (choice.engine, choice.source) == (Engine.ORT, Source.PROFILE)

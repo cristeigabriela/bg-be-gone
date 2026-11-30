@@ -1,0 +1,5 @@
+# Commits that only reformat code, which git blame skips: GitHub reads this
+# file, and locally: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# Format with ruff the files no work in flight is changing
+eeb0433c39a4c1a4bc1d693375a8adc6a6f1b154

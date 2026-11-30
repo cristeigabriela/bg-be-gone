@@ -8,13 +8,14 @@ Thumbnails decode on a small thread pool, at thumbnail size, and come back
 to the main loop in batches (Thumbnails). A format GdkPixbuf can't decode
 (HEIC, AVIF, WebP on Windows) is shrunk by the worker instead.
 """
+
 import collections
 import concurrent.futures
 import enum
 import os
 import threading
 from dataclasses import dataclass
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
@@ -32,8 +33,8 @@ class Selection(enum.Enum):
 class TileState(enum.Enum):
     """Where an image is in the current or last run."""
 
-    IDLE = "idle"            # not in a run
-    QUEUED = "queued"        # in the run, not reached yet
+    IDLE = "idle"  # not in a run
+    QUEUED = "queued"  # in the run, not reached yet
     WORKING = "working"
     DONE = "done"
     FAILED = "failed"
@@ -49,7 +50,7 @@ class Face(enum.Enum):
 class Thumb(enum.Enum):
     """What a thumbnail request answers instead of a picture."""
 
-    BROKEN = "broken"        # neither GdkPixbuf nor the worker could read it
+    BROKEN = "broken"  # neither GdkPixbuf nor the worker could read it
 
 
 class Editing(enum.Enum):
@@ -78,12 +79,12 @@ class GalleryItem(GObject.Object):
         self.animation = animation
         self.selection = Selection.KEPT
         self.state = TileState.IDLE
-        self.frame = None            # WORKING on an animation: (frame, of frames)
-        self.message = None          # FAILED: why
-        self.output = None           # DONE: the file written
-        self.result_thumb = None     # DONE: the worker's small PNG of the result
+        self.frame = None  # WORKING on an animation: (frame, of frames)
+        self.message = None  # FAILED: why
+        self.output = None  # DONE: the file written
+        self.result_thumb = None  # DONE: the worker's small PNG of the result
         self.face = Face.SOURCE
-        self.broken = set()          # the faces neither GdkPixbuf nor the worker could read
+        self.broken = set()  # the faces neither GdkPixbuf nor the worker could read
 
     def picture_path(self, face):
         """The file a face's thumbnail is decoded from, or None (no result yet)."""
@@ -116,9 +117,9 @@ class Thumbnails:
     callback per batch of results, not one per image.
     """
 
-    SIDE = 256               # longest side of a thumbnail, in pixels
-    CACHE_SIZE = 160         # textures kept, most recently used first
-    WORKER_IN_FLIGHT = 2     # worker conversions at once: a run waits behind them
+    SIDE = 256  # longest side of a thumbnail, in pixels
+    CACHE_SIZE = 160  # textures kept, most recently used first
+    WORKER_IN_FLIGHT = 2  # worker conversions at once: a run waits behind them
 
     def __init__(self, tmpdir, worker_convert):
         """`worker_convert(path, out_png, side, done)` asks the worker for a PNG
@@ -126,8 +127,9 @@ class Thumbnails:
         self._tmpdir = tmpdir
         self._worker_convert = worker_convert
         self._pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=2, thread_name_prefix="bgbg-thumbs")
-        self._cache = collections.OrderedDict()     # path -> (mtime_ns, texture)
+            max_workers=2, thread_name_prefix="bgbg-thumbs"
+        )
+        self._cache = collections.OrderedDict()  # path -> (mtime_ns, texture)
         self.generation = 0
         self._futures = set()
         self._lock = threading.Lock()
@@ -138,7 +140,7 @@ class Thumbnails:
         self._waiting = collections.deque()
         self._in_flight = 0
         self._queue = WorkerQueue.OPEN
-        self._made = 0                              # worker PNGs so far, to name each one
+        self._made = 0  # worker PNGs so far, to name each one
 
     def new_generation(self):
         """A new folder: drop everything still queued for the old one."""
@@ -190,12 +192,14 @@ class Thumbnails:
                     _remove_quietly(source)
                 return
             with self._lock:
-                self._results.append(_Decoded(generation, path, mtime, apply, fallback,
-                                              source, f.result()))
+                self._results.append(
+                    _Decoded(generation, path, mtime, apply, fallback, source, f.result())
+                )
                 if self._drain_scheduled:
                     return
                 self._drain_scheduled = True
             GLib.idle_add(self._drain, priority=GLib.PRIORITY_DEFAULT)
+
         future.add_done_callback(finished)
 
     def _decode(self, path):
@@ -235,8 +239,11 @@ class Thumbnails:
 
     # ---- the worker, for formats GdkPixbuf can't read ----
     def _next_worker_job(self):
-        while (self._queue is WorkerQueue.OPEN and self._waiting
-               and self._in_flight < self.WORKER_IN_FLIGHT):
+        while (
+            self._queue is WorkerQueue.OPEN
+            and self._waiting
+            and self._in_flight < self.WORKER_IN_FLIGHT
+        ):
             job = self._waiting.popleft()
             generation, path, mtime, apply = job
             if generation != self.generation:
@@ -253,10 +260,11 @@ class Thumbnails:
                 else:
                     _remove_quietly(out)
                     if outcome is Conversion.LOST:
-                        self._waiting.appendleft(job)     # asked again once a worker is up
+                        self._waiting.appendleft(job)  # asked again once a worker is up
                     elif generation == self.generation:
                         apply(Thumb.BROKEN)
                 self._next_worker_job()
+
             self._worker_convert(path, out, self.SIDE, converted)
 
 
@@ -265,19 +273,19 @@ class _Decoded:
     """A decode the pool finished, on its way to the main loop."""
 
     generation: int
-    path: str                # the image the thumbnail is of
+    path: str  # the image the thumbnail is of
     mtime: int
     apply: Callable
     fallback: "Fallback"
-    source: Optional[str]    # the worker's PNG that was decoded, deleted after
-    texture: Optional[Gdk.Texture]   # None: GdkPixbuf couldn't read it
+    source: str | None  # the worker's PNG that was decoded, deleted after
+    texture: Gdk.Texture | None  # None: GdkPixbuf couldn't read it
 
 
 class Fallback(enum.Enum):
     """What a decode that GdkPixbuf can't do tries next."""
 
-    WORKER = "worker"        # ask the worker for a PNG
-    NONE = "none"            # it was the worker's PNG: show the broken picture
+    WORKER = "worker"  # ask the worker for a PNG
+    NONE = "none"  # it was the worker's PNG: show the broken picture
 
 
 class WorkerQueue(enum.Enum):
@@ -291,8 +299,8 @@ class Conversion(enum.Enum):
     """How a worker conversion for a thumbnail ended."""
 
     DONE = "done"
-    FAILED = "failed"        # the worker can't read it either
-    LOST = "lost"            # the worker went away before answering
+    FAILED = "failed"  # the worker can't read it either
+    LOST = "lost"  # the worker went away before answering
 
 
 def _remove_quietly(path):
@@ -309,8 +317,7 @@ _TILE_MIN_SIDE, _TILE_NATURAL_SIDE = 130, 168
 
 def _square(child):
     """A grid cell: a square as wide as the grid's column."""
-    return AspectBin(child, ratio=1.0, min_width=_TILE_MIN_SIDE,
-                     natural_width=_TILE_NATURAL_SIDE)
+    return AspectBin(child, ratio=1.0, min_width=_TILE_MIN_SIDE, natural_width=_TILE_NATURAL_SIDE)
 
 
 class _Tile(Gtk.Overlay):
@@ -400,7 +407,7 @@ class _Tile(Gtk.Overlay):
         self._textures.clear()
         self._asked.clear()
         self._picture.set_paintable(None)
-        self._spinner.set_visible(False)        # a hidden spinner doesn't animate
+        self._spinner.set_visible(False)  # a hidden spinner doesn't animate
 
     def _texture(self, item, face):
         """The face's texture, if this tile holds it for the file the face
@@ -424,8 +431,9 @@ class _Tile(Gtk.Overlay):
                 item.broken.add(face)
             else:
                 self._textures[face] = (path, texture)
-            if not self._syncing:           # a cache hit answers inside sync()
+            if not self._syncing:  # a cache hit answers inside sync()
                 self.sync()
+
         self._gallery.thumbnails.request(path, apply)
         held = self._textures.get(face)
         return held[1] if held is not None else None
@@ -452,11 +460,13 @@ class _Tile(Gtk.Overlay):
         # A dimmed picture would let it show through.
         self._placeholder.set_visible(shown is None)
         self._placeholder.set_from_icon_name(
-            "image-missing-symbolic" if face in item.broken else "image-x-generic-symbolic")
+            "image-missing-symbolic" if face in item.broken else "image-x-generic-symbolic"
+        )
         self._flip.set_visible(item.state is TileState.DONE)
         self._flip.set_active(face is Face.RESULT)
-        self._flip.set_tooltip_text("Show the original" if face is Face.RESULT
-                                    else "Show the result")
+        self._flip.set_tooltip_text(
+            "Show the original" if face is Face.RESULT else "Show the result"
+        )
         self._show_state(item)
         self.set_tooltip_text(_tooltip(item))
         self._syncing = False
@@ -481,7 +491,8 @@ class _Tile(Gtk.Overlay):
         if self._syncing or self._item is None:
             return
         self._gallery.set_selection(
-            self._item, Selection.KEPT if check.get_active() else Selection.LEFT_OUT)
+            self._item, Selection.KEPT if check.get_active() else Selection.LEFT_OUT
+        )
 
     def _on_flip(self, button):
         if self._syncing or self._item is None:
@@ -505,8 +516,11 @@ def _tooltip(item):
     if item.state is TileState.QUEUED:
         lines.append("Waiting its turn")
     elif item.state is TileState.WORKING:
-        lines.append("Removing the background…" if item.frame is None
-                     else "Removing the background: frame %d of %d" % item.frame)
+        lines.append(
+            "Removing the background…"
+            if item.frame is None
+            else "Removing the background: frame %d of %d" % item.frame
+        )
     elif item.state is TileState.DONE:
         lines.append("Done: " + os.path.basename(item.output or ""))
     elif item.state is TileState.FAILED:
@@ -555,12 +569,12 @@ class Gallery:
     `on_changed()` runs on the main thread whenever the selection changes.
     """
 
-    PAGE = 20                # tiles revealed at once
+    PAGE = 20  # tiles revealed at once
 
     def __init__(self, thumbnails, on_changed):
         self._thumbs = thumbnails
         self._on_changed = on_changed
-        self.items = []                      # every image of the folder, in order
+        self.items = []  # every image of the folder, in order
         self.editing = Editing.OPEN
         self._by_path = {}
         self._shown = 0
@@ -594,10 +608,12 @@ class Gallery:
         self._reveal(self.PAGE)
 
     def _reveal(self, count):
-        new = self.items[self._shown:self._shown + count]
+        new = self.items[self._shown : self._shown + count]
         self._shown += len(new)
-        if self._store.get_n_items() and self._store.get_item(
-                self._store.get_n_items() - 1) is self._more:
+        if (
+            self._store.get_n_items()
+            and self._store.get_item(self._store.get_n_items() - 1) is self._more
+        ):
             self._store.remove(self._store.get_n_items() - 1)
         self._store.splice(self._store.get_n_items(), 0, new)
         self._more.remaining = len(self.items) - self._shown
@@ -669,5 +685,6 @@ class Gallery:
         if isinstance(item, MoreItem):
             self.show_more()
         else:
-            self.set_selection(item, Selection.LEFT_OUT if item.selection is Selection.KEPT
-                               else Selection.KEPT)
+            self.set_selection(
+                item, Selection.LEFT_OUT if item.selection is Selection.KEPT else Selection.KEPT
+            )

@@ -8,6 +8,7 @@ doesn't know.
 
 Standard library only, so the frontend and the worker can both import it.
 """
+
 import json
 import os
 import tempfile
@@ -84,8 +85,9 @@ def update(path=None, **values):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             # A temp file of this write's own, so no other writer truncates it.
-            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.",
-                                       suffix=".tmp")
+            fd, tmp = tempfile.mkstemp(
+                dir=os.path.dirname(path), prefix=".settings.", suffix=".tmp"
+            )
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, sort_keys=True)
             os.replace(tmp, path)
@@ -125,7 +127,7 @@ class Writer:
         self._delay_s = delay_s
         self._on_error = on_error or (lambda err: None)
         self._pending = {}
-        self._due = 0.0                # when the pending values are written, monotonic
+        self._due = 0.0  # when the pending values are written, monotonic
         self._writing = False
         self._closed = False
         self._changed = threading.Condition()

@@ -5,6 +5,7 @@ These drive the marker file only; nothing here starts GTK. A marker names
 the process that wrote it by pid and start time, so "a start that has
 exited" is a pid with a start time no running process has.
 """
+
 import os
 import subprocess
 import sys
@@ -12,15 +13,16 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32",
-                                reason="Direct Composition is Windows-only")
+# A raise, which pyright reads as the end of the module off Windows; it reads
+# pytest.skip() as a call that returns.
+if sys.platform != "win32":
+    raise pytest.skip.Exception("Direct Composition is Windows-only", allow_module_level=True)
 
-if sys.platform == "win32":
-    from plat import wincompose
-    from plat.wincompose import Renderer
+from plat import wincompose  # noqa: E402
+from plat.wincompose import Renderer  # noqa: E402
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "bgbg"
-EXITED_START = f"{os.getpid()} 1"   # this pid, but not this process's start time
+EXITED_START = f"{os.getpid()} 1"  # this pid, but not this process's start time
 
 
 @pytest.fixture
@@ -43,12 +45,14 @@ def test_a_first_start_asks_for_direct_composition(marker, clean_env):
     choice = wincompose.choose_renderer(str(marker))
     assert choice.renderer is Renderer.DCOMP, "no earlier start went wrong"
     assert "dcomp" in os.environ["GDK_DEBUG"].split(","), "GTK reads the opt-in from GDK_DEBUG"
-    assert marker.read_text(encoding="utf-8") == wincompose._this_start(), \
+    assert marker.read_text(encoding="utf-8") == wincompose._this_start(), (
         "the start is marked as this process's"
+    )
 
 
 def test_a_start_that_never_showed_a_window_makes_the_next_one_use_cairo(
-        marker, clean_env, monkeypatch):
+    marker, clean_env, monkeypatch
+):
     plant(marker, EXITED_START)
     monkeypatch.setenv("GDK_DEBUG", "misc,dcomp")
     monkeypatch.setenv("GSK_RENDERER", "gl")
@@ -64,14 +68,15 @@ def test_the_start_after_a_cairo_fallback_tries_the_gpu_again(marker, clean_env)
     plant(marker, EXITED_START)
     wincompose.choose_renderer(str(marker))
     os.environ.pop("GSK_RENDERER")
-    assert wincompose.choose_renderer(str(marker)).renderer is Renderer.DCOMP, \
+    assert wincompose.choose_renderer(str(marker)).renderer is Renderer.DCOMP, (
         "a driver update may have fixed it, so the fallback lasts one start"
+    )
 
 
 def test_a_start_still_in_flight_is_left_to_finish(marker, clean_env):
     """Two starts before the first frame: the second must not take the first's
     mark, or a crash of the first would go unnoticed."""
-    plant(marker, wincompose._this_start())   # a running process wrote it
+    plant(marker, wincompose._this_start())  # a running process wrote it
     choice = wincompose.choose_renderer(str(marker))
     assert choice.renderer is Renderer.DCOMP, "nothing went wrong yet"
     assert marker.read_text(encoding="utf-8") == wincompose._this_start(), "its mark stays"
@@ -86,8 +91,9 @@ def test_a_shown_window_clears_the_marker(marker, clean_env):
 def test_another_process_s_marker_is_left_alone(marker, clean_env):
     plant(marker, EXITED_START)
     wincompose.start_confirmed(str(marker))
-    assert marker.read_text(encoding="utf-8") == EXITED_START, \
+    assert marker.read_text(encoding="utf-8") == EXITED_START, (
         "only the start that wrote it clears it"
+    )
 
 
 def test_a_start_that_dies_before_its_first_frame_keeps_its_marker(marker, tmp_path):
@@ -99,6 +105,8 @@ def test_a_start_that_dies_before_its_first_frame_keeps_its_marker(marker, tmp_p
         f"sys.path.insert(0, {str(SRC)!r})\n"
         "from plat import wincompose\n"
         f"wincompose.choose_renderer({str(marker)!r})\n"
-        "raise SystemExit('renderer error during start-up')\n", encoding="utf-8")
+        "raise SystemExit('renderer error during start-up')\n",
+        encoding="utf-8",
+    )
     subprocess.run([sys.executable, str(script)], capture_output=True, timeout=60)
     assert marker.exists(), "the next start must fall back to Cairo"

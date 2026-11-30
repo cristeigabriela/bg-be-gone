@@ -8,7 +8,6 @@ imported. This package itself imports nothing heavy, so the frontend can
 use it too.
 """
 
-
 import enum
 
 
@@ -19,8 +18,8 @@ class EngineError(Exception):
 class TorchModel(enum.Enum):
     """The models PyTorch runs, each behind a start-up check of its own."""
 
-    BIREFNET = "birefnet"    # background removal
-    SAM = "sam"              # Segment
+    BIREFNET = "birefnet"  # background removal
+    SAM = "sam"  # Segment
 
 
 class Precision(enum.Enum):
@@ -39,4 +38,4 @@ class HalfPrecision(enum.Enum):
     """Whether this worker's GPU computes BiRefNet in half precision correctly."""
 
     USABLE = "usable"
-    UNUSABLE = "unusable"    # its check or a result came out non-finite: full until restart
+    UNUSABLE = "unusable"  # its check or a result came out non-finite: full until restart

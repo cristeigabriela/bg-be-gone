@@ -1,4 +1,5 @@
 """rawpng: PNG files from raw pixel rows and back, standard library only."""
+
 import struct
 import zlib
 
@@ -7,7 +8,7 @@ import rawpng
 
 def test_png_round_trip(tmp_path):
     pixels = bytes(range(256)) * 3
-    image = rawpng.Image(16, 16, rawpng.Layout.RGB, pixels[:16 * 16 * 3])
+    image = rawpng.Image(16, 16, rawpng.Layout.RGB, pixels[: 16 * 16 * 3])
     rawpng.write(tmp_path / "a.png", image)
 
     assert rawpng.read(tmp_path / "a.png") == image
@@ -32,17 +33,30 @@ def test_png_from_another_writer_reads_with_every_filter():
         for i, value in enumerate(want):
             left = want[i - 4] if i >= 4 else 0
             up, corner = previous[i], previous[i - 4] if i >= 4 else 0
-            predictor = {0: 0, 1: left, 2: up, 3: (left + up) >> 1,
-                         4: rawpng._paeth(left, up, corner)}[kind]
+            predictor = {
+                0: 0,
+                1: left,
+                2: up,
+                3: (left + up) >> 1,
+                4: rawpng._paeth(left, up, corner),
+            }[kind]
             line.append((value - predictor) & 0xFF)
         rows.append(bytes([kind]) + bytes(line))
         previous = want
 
     def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(
-            ">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+        return (
+            struct.pack(">I", len(body))
+            + kind
+            + body
+            + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+        )
 
-    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, 5, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+    data = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, 5, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(b"".join(rows)))
+        + chunk(b"IEND", b"")
+    )
 
     assert rawpng.decode(data).pixels == want * 5
