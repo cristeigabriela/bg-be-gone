@@ -187,6 +187,15 @@ class Switch(Enum):
     STAY = "stay"
 
 
+class Notice(Enum):
+    """Whether a recorded step still says so when its change lands off screen."""
+
+    # A toast with Show, when no view shows any of an object's change.
+    OFF_SCREEN = "off screen"
+    # The step's own toast says it already: bulk and destructive steps, and an Apply asked first.
+    SAID = "said"
+
+
 class ApplyAnswer(Enum):
     """The answer to Apply's question about changes off screen."""
 
@@ -203,6 +212,14 @@ class AskApply:
     off_screen: OffScreen
     heading: str
     body: str
+
+
+@dataclass(frozen=True)
+class OffScreenNotice:
+    """A step changed objects where no view shows: the toast's text, and where Show goes."""
+
+    text: str
+    box: Bounds
 
 
 class Mark(Enum):
@@ -389,6 +406,7 @@ class SegmentBinding:
     ``on_brush`` runs when only the stroke being dragged shows more of the
     photo's edges (stroke_shown): the canvas redraws, nothing else.
 
+    ``on_off_screen`` toasts a step whose change no view shows, and
     ``on_ask_apply`` asks before an edit's Apply changes objects off screen;
     ``on_screen`` says which source rectangles the views show now.
     """
@@ -402,6 +420,7 @@ class SegmentBinding:
                  start_png: Callable[[HitMask, Alpha | None], str | None] = lambda m, a: None,
                  on_draft: Callable[[], None] = lambda: None,
                  on_brush: Callable[[], None] = lambda: None,
+                 on_off_screen: Callable[[OffScreenNotice], None] = lambda notice: None,
                  on_ask_apply: Callable[[AskApply], None] = lambda question: None,
                  ) -> None:
         self.session = session
@@ -416,6 +435,7 @@ class SegmentBinding:
         self._start_png = start_png
         self._on_draft = on_draft
         self._on_brush = on_brush
+        self._on_off_screen = on_off_screen
         self._on_ask_apply = on_ask_apply
         # The source rectangles, (left, top, right, bottom), that the views show now.
         self.on_screen: Callable[[], tuple[Bounds, ...]] = self._whole_photo
@@ -952,24 +972,38 @@ class SegmentBinding:
         elif isinstance(action, CutTarget):
             self.teaching.used(Hint.CTRL_CUTS)
 
-    def _recorded(self, slot: Slot, label: str) -> None:
+    def _recorded(self, slot: Slot, label: str, notice: Notice = Notice.OFF_SCREEN) -> None:
         self._steps[slot.seq] = label
         self._undone.clear()
         self._changed()
+        history = self.session.history
+        if notice is Notice.OFF_SCREEN and slot.status is Status.DONE and \
+                history.slots and history.slots[-1] is slot:
+            self._tell_off_screen(history.before(slot), self.document)
 
-    def _record(self, command: Command, label: str) -> Slot | None:
+    def _record(self, command: Command, label: str,
+                notice: Notice = Notice.OFF_SCREEN) -> Slot | None:
         try:
             slot = self.session.record(command)
         except SegmentDocumentError as error:
             self._on_notice(words.refusal(getattr(error, "refusal", Refusal.TARGET_CHANGED)))
             return None
-        self._recorded(slot, label)
+        self._recorded(slot, label, notice)
         return slot
 
     # ---------- changes off screen ----------
     def _whole_photo(self) -> tuple[Bounds, ...]:
         """Until the page says otherwise, every pixel is on screen: nothing is said."""
         return ((0, 0, self.document.width, self.document.height),)
+
+    def _tell_off_screen(self, before: Document, after: Document) -> None:
+        """Toast, with Show, when a step changed objects none of whose change is on screen."""
+        hidden = off_screen(result_changes(before, after), self.on_screen())
+        if hidden is None:
+            return
+        parts = [words.name(after if ident in after.rows else before, ident)
+                 for ident in hidden.rows]
+        self._on_off_screen(OffScreenNotice(words.off_screen(parts), hidden.box))
 
     def previewed(self) -> Document:
         """The document Result shows: the one in history, with the open edit's preview in place."""
@@ -1037,14 +1071,15 @@ class SegmentBinding:
         history = self.session.history
         pairs = tuple((history.allocate_id(), base) for base in bases)
         label = f"Cut {words.name(self.document, cutter)} from all kept objects"
-        slot = self._record(Command(lambda d: d.cut_all(pairs, cutter), (cutter, *bases)), label)
+        slot = self._record(Command(lambda d: d.cut_all(pairs, cutter), (cutter, *bases)), label,
+                            Notice.SAID)
         if slot is not None:
             self._on_toast(label, Undo.OFFERED)
         return slot
 
     def delete(self, row: int) -> Slot | None:
         label = words.delete_step(self.document, row)
-        slot = self._record(Command(lambda d: d.delete(row), (row,)), label)
+        slot = self._record(Command(lambda d: d.delete(row), (row,)), label, Notice.SAID)
         if slot is not None:
             self._on_toast(label.replace("Delete", "Deleted", 1), Undo.OFFERED)
         return slot
@@ -1059,7 +1094,7 @@ class SegmentBinding:
     def keep_all_wholes(self) -> Slot | None:
         """The list menu's Keep all wholes, through the document's own rule."""
         before = set(self.document.contributors())
-        slot = self._record(Command(Document.keep_wholes), "Keep all wholes")
+        slot = self._record(Command(Document.keep_wholes), "Keep all wholes", Notice.SAID)
         if slot is not None:
             count = len(set(self.document.contributors()) - before)
             self._on_toast(words.kept_wholes(count), Undo.OFFERED)
@@ -1071,7 +1106,7 @@ class SegmentBinding:
                     if self.document.eye(ident) is Eye.ON)
         if not count:
             return None
-        slot = self._record(Command(Document.keep_none), "Keep none")
+        slot = self._record(Command(Document.keep_none), "Keep none", Notice.SAID)
         if slot is not None:
             self._on_toast(words.kept_none(count), Undo.OFFERED)
         return slot
@@ -1156,11 +1191,15 @@ class SegmentBinding:
         ticket = self.jobs.owns(rid) if isinstance(rid, int) else None
         history = self.session.history
         slot = history.active(ticket) if ticket is not None else None
-        rows, kept = set(self.document.rows), set(self.document.contributors())
+        before = self.document
+        rows, kept = set(before.rows), set(before.contributors())
         outcome = self.jobs.reply(msg)
         if outcome is Outcome.APPLIED and slot is not None and isinstance(slot.intent, PendingFind):
             self._found(slot, rows, kept)
         self._on_change()
+        if outcome is Outcome.APPLIED:
+            # A find lands later than its click: the view may have moved on since.
+            self._tell_off_screen(before, self.document)
         return outcome
 
     def _found(self, slot: Slot, rows: set[int], kept: set[int]) -> None:
@@ -1227,8 +1266,10 @@ class SegmentBinding:
         choice = self.choice()
         if choice is None:
             return Outcome.IGNORED
+        before = self.document
         outcome = self.session.choose(choice[0], use)
         self._changed()
+        self._tell_off_screen(before, self.document)
         return outcome
 
     # ---------- Esc, undo, leaving ----------
@@ -1747,7 +1788,8 @@ class SegmentBinding:
         self.asking = None
         self.session.publish()
         if slots:
-            self._recorded(slots[-1], label)
+            # Seen, or asked about: nothing more to say.
+            self._recorded(slots[-1], label, Notice.SAID)
         self.teaching.used(Hint.EDIT_SHAPE)
         return outcome
 

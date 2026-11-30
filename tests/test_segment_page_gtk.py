@@ -85,6 +85,8 @@ class Toast:
     """An Adw.Toast, as far as the page uses one: it can be dismissed."""
 
     title: str
+    button: str = ""
+    clicked: object = None
     dismissed: bool = False
 
     def dismiss(self):
@@ -107,6 +109,8 @@ class Host:
     abandoned: list = field(default_factory=list)
     settings: dict = field(default_factory=dict)
     toasts: list = field(default_factory=list)
+    # Every Toast the page showed, with its button, in order.
+    shown: list = field(default_factory=list)
     saved: list = field(default_factory=list)
     footer: object = None
     sam: Sam = Sam.READY
@@ -161,7 +165,9 @@ class Host:
 
     def toast(self, text, button="", clicked=None):
         self.toasts.append(text)
-        return Toast(text)
+        toast = Toast(text, button, clicked)
+        self.shown.append(toast)
+        return toast
 
     def open_help(self):
         pass
@@ -801,3 +807,85 @@ def test_the_segment_changed_toast_goes_when_segment_does(tmp_path):
     assert toast is not None and toast.title == CHANGED_TOAST
     page.page_shown(Visibility.HIDDEN)                # to Single or Batch
     assert toast.dismissed, "it's about Segment: it doesn't follow onto another page"
+
+
+def zoomed_to_the_middle(page):
+    """Source zoomed 4x on the photo's middle, so its top row (where the strips are) is off it.
+
+    Result is hidden, as the narrow switcher hides it while Source shows.
+    """
+    page.result.box.set_visible(False)
+    spin(lambda: page.canvas.visible_region() is not None
+         and not page.result.view.get_mapped())
+    page.canvas.zoom = 4.0
+    region = page.canvas.visible_region()
+    assert region[1] > 0, "the top row is off screen"
+    return region
+
+
+def test_an_empty_result_beside_a_zoomed_source_shows_the_change(page, tmp_path):
+    page, host = page
+    _, shirt = found_all(page, host, tmp_path)
+    spin(lambda: page.canvas.visible_region() is not None and page.result.view.get_mapped())
+    page.canvas.zoom = 4.0
+    page.binding.set_eye(shirt, Eye.ON)
+    assert shown_toasts(host, "Show") == [], "Result's first render comes in fitted: it shows"
+
+
+def test_a_zoomed_result_beside_a_zoomed_source_doesnt_show_the_change(page, tmp_path):
+    page, host = page
+    _, shirt = found_all(page, host, tmp_path)
+    picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+    page.result.view.set_pixbuf(picture)
+    spin(lambda: page.canvas.visible_region() is not None
+         and page.result.view.visible_region() is not None)
+    page.canvas.zoom = page.result.view.zoom = 4.0
+    page.binding.set_eye(shirt, Eye.ON)
+    assert len(shown_toasts(host, "Show")) == 1, "neither pane shows the top row"
+
+
+def shown_toasts(host, button):
+    return [toast for toast in host.shown if toast.button == button]
+
+
+def test_a_keep_off_screen_toasts_and_show_brings_it_into_view(page, tmp_path):
+    page, host = page
+    _, shirt = found_all(page, host, tmp_path)
+    zoomed_to_the_middle(page)
+    page.binding.set_eye(shirt, Eye.ON)
+    name = page.binding.document.rows[shirt].name
+    (toast,) = shown_toasts(host, "Show")
+    assert toast.title == f"{name} changed off screen"
+    toast.clicked()
+    left, top, right, bottom = page.canvas.visible_region()
+    assert left <= 10 and top == 0 and right >= 20, "Show brought Shirt's row into Source"
+    assert page.canvas.zoom > 1.0, "the change fits zoomed in: Show only panned"
+
+
+def test_a_keep_on_screen_says_nothing(page, tmp_path):
+    page, host = page
+    _, shirt = found_all(page, host, tmp_path)
+    spin(lambda: page.canvas.visible_region() == (0, 0, WIDTH, HEIGHT))
+    page.binding.set_eye(shirt, Eye.ON)
+    assert shown_toasts(host, "Show") == [], "Source shows the whole photo"
+
+
+def test_a_newer_off_screen_toast_replaces_the_last(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    zoomed_to_the_middle(page)
+    page.binding.set_eye(shirt, Eye.ON)
+    page.binding.set_eye(shirt, Eye.OFF)
+    first, second = shown_toasts(host, "Show")
+    assert first.dismissed and not second.dismissed, "toasts replace each other, never stack"
+
+
+def test_an_off_screen_toast_waits_out_a_pan(page, tmp_path):
+    page, host = page
+    _, shirt = found_all(page, host, tmp_path)
+    zoomed_to_the_middle(page)
+    page.canvas._begin_pan()                     # a middle-drag starts
+    page.binding.set_eye(shirt, Eye.ON)
+    assert shown_toasts(host, "Show") == [], "nothing pops up mid-drag"
+    page.canvas._end_pan()
+    assert len(shown_toasts(host, "Show")) == 1, "said once the pan rests"

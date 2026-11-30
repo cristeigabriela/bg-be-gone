@@ -322,6 +322,11 @@ def _few(parts: Sequence[str]) -> str:
     return " and ".join(parts)
 
 
+def off_screen(parts: Sequence[str]) -> str:
+    """The toast for a change no view shows: "Cat changed off screen"."""
+    return f"{_few(parts)} changed off screen"
+
+
 def apply_off_screen(edited: str, parts: Sequence[str]) -> tuple[str, str]:
     """Apply's question when the edit changes objects off screen: (heading, body)."""
     return (f"Editing {edited} also changes {_few(parts)}",

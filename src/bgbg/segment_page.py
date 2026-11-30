@@ -41,6 +41,7 @@ from segment_binding import (
     Hover,
     Mark,
     Marker,
+    OffScreenNotice,
     Question,
     SegmentBinding,
     Switch,
@@ -49,7 +50,7 @@ from segment_binding import (
     strokes_on,
 )
 from segment_brush import SnapJob, Snaps
-from segment_canvas import BoxDecode, Scene, SegmentCanvas
+from segment_canvas import BoxDecode, Hand, Scene, SegmentCanvas
 from segment_controller import (
     CutTarget,
     Output,
@@ -505,6 +506,10 @@ class SegmentPage:
         self._chips: list[Gtk.Widget] = []
         self._menu_source = (0.0, 0.0)
         self._undo_toast: tuple[Any, int] | None = None
+        # The off-screen toast up now: a newer one replaces it, never stacks.
+        self._off_screen_toast: Any = None
+        # One that came mid-press or mid-pan: said once the hand is free.
+        self._held_notice: OffScreenNotice | None = None
         self._thumbs: dict[tuple[int, int, int, int], Gdk.Texture] = {}
         self._shown = Visibility.HIDDEN
         # "Segment changed", while it's up: it's about Segment, so it goes when Segment does.
@@ -901,7 +906,7 @@ class SegmentPage:
         self.canvas = SegmentCanvas()
         self.canvas.on_hover = self._on_hover
         self.canvas.on_menu = self._on_menu
-        self.canvas.on_view = self._place_chips
+        self.canvas.on_view = self._view_moved
         self.canvas.on_key = self._on_canvas_key
         self.canvas.on_released = self._on_released
         frame = Gtk.Frame(vexpand=True)
@@ -1172,12 +1177,14 @@ class SegmentPage:
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
             start_png=self._asset_png, on_draft=self._draft_changed,
             on_brush=self.canvas.queue_draw,
+            on_off_screen=self._off_screen,
             on_ask_apply=self._ask_apply)
         self.binding.on_screen = self._on_screen
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
         self._notice = ""
+        self._held_notice = None
         self._show_list(Image.OPEN)
         self._changed()
 
@@ -1338,6 +1345,11 @@ class SegmentPage:
         if result is not None:
             self.canvas.scene = self._scene()
         self.canvas.queue_draw()
+        self._say_held()
+
+    def _view_moved(self) -> None:
+        self._place_chips()
+        self._say_held()
 
     def _on_canvas_key(self, keyval: int, state: Gdk.ModifierType) -> bool:
         binding = self.binding
@@ -2128,6 +2140,22 @@ class SegmentPage:
         shown = tuple(region for view in self._shown_views()
                       if (region := view.visible_region()) is not None)
         return shown or (whole,)
+
+    def _off_screen(self, notice: OffScreenNotice) -> None:
+        self._held_notice = notice
+        self._say_held()
+
+    def _say_held(self) -> None:
+        """Toast the newest off-screen change, once no press or pan is under way."""
+        notice = self._held_notice
+        if notice is None or self.canvas.hand is Hand.BUSY:
+            return
+        self._held_notice = None
+        if self._off_screen_toast is not None:
+            self._off_screen_toast.dismiss()
+        box = notice.box
+        self._off_screen_toast = self.host.toast(notice.text, "Show",
+                                                 lambda: self._show_region(box))
 
     def _show_region(self, box: Bounds) -> None:
         """Show: bring a change into Source and Result, panning and zooming out only as needed."""
