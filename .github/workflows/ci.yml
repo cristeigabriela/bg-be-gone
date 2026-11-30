@@ -404,15 +404,11 @@ jobs:
           & $py -c "import sys; sys.path.insert(0, 'src/bgbg'); import segmentation; print(segmentation.ensure_model('mobile'))"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # A hidden desktop needs an interactive session (window station WinSta0),
-      # and has that session's screen size, which a big window may not fit.
-      # Printed for reading a failed run.
-      - name: The runner's session and screen
+      # A hidden desktop has its session's screen size, 1024x768 on a runner,
+      # and the suite's windows (up to 1920x1032) must fit in its work area.
+      - name: A screen the suite's windows fit
         shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.Windows.Forms
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          "Session $((Get-Process -Id $PID).SessionId), interactive: $([Environment]::UserInteractive), screen: $($screen.Width)x$($screen.Height)"
+        run: ./tools/set-screen-size.ps1 -Width 1920 -Height 1080
 
       # Every instance links the models in from one drive: the pytest folder
       # stays beside them, in the runner's temp folder. The suite takes about
