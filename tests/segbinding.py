@@ -89,6 +89,21 @@ def click(binding: SegmentBinding, x: int, keys: Keys = Keys.PLAIN):
     return binding.release(at(x), at(x))
 
 
+def find_at(binding: SegmentBinding, x: int, keys: Keys = Keys.PLAIN):
+    """A click where it finds, then Keep: the find goes out, as one Undo step."""
+    click(binding, x, keys)
+    assert binding.find_draft is not None, "a click that finds opens a draft first"
+    return binding.keep_draft()
+
+
+def drag(binding: SegmentBinding, start: tuple[float, float], end: tuple[float, float],
+         keys: Keys = Keys.PLAIN):
+    """A press at ``start``, one motion and a release at ``end``; widget and source pixels alike."""
+    binding.press(start, start, keys)
+    binding.drag(end, end)
+    return binding.release(end, end)
+
+
 def kept_person() -> Document:
     document = person_scene()
     document.set_eye(PERSON, Eye.ON)

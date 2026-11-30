@@ -7,7 +7,20 @@ from __future__ import annotations
 
 import pytest
 
-from segbinding import Clock, FakeWork, at, bind, click, failed, found, kept_person, record
+import segment_words as words
+from segbinding import (
+    Clock,
+    FakeWork,
+    at,
+    bind,
+    click,
+    drag,
+    failed,
+    find_at,
+    found,
+    kept_person,
+    record,
+)
 from segment_binding import (
     Escape,
     Mark,
@@ -16,7 +29,6 @@ from segment_binding import (
 )
 from segment_controller import (
     CutTarget,
-    Find,
     Keys,
     SegmentSession,
     SetEye,
@@ -25,9 +37,11 @@ from segment_document import (
     Document,
     Eye,
     Loss,
+    PointSign,
+    Prompt,
 )
 from segment_hints import Hint, Teaching
-from segment_history import Slot
+from segment_history import Outcome, Rejected, Slot
 from segment_rows import Look, project
 from segscene import (
     ON_POCKET,
@@ -91,18 +105,255 @@ def test_a_press_is_frozen_and_the_release_never_picks_another_target():
     assert eyes(binding.document) == ()
 
 
-def test_a_160_by_8_drag_is_a_box_and_11_by_11_stays_a_click():
-    document = Document(400, 40)
-    binding, work = bind(document)
-    binding.press((10.0, 10.0), (10.0, 10.0))
-    assert binding.drag((170.0, 18.0), (170.0, 18.0)) == Find((10, 10), None, (10, 10, 170, 18))
-    binding.release((170.0, 18.0), (170.0, 18.0))
+def test_a_160_by_8_drag_makes_a_draft_that_finds_nothing_yet():
+    binding, work = bind(Document(400, 40))
+    drag(binding, (10, 10), (170, 18))
+    assert binding.find_draft.box == (10, 10, 170, 18)
+    assert work.finds == [], "a dragged box waits for Keep: no find goes out on release"
+    assert binding.session.history.slots == [], "and nothing is in history to undo"
+
+
+def test_an_11_by_11_drag_stays_a_click_whose_draft_has_one_point():
+    binding, _ = bind(Document(400, 40))
+    drag(binding, (10, 10), (21, 21))
+    assert binding.find_draft.box is None, "11 x 11 is a click"
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 10, 10),), "a ＋ at the press"
+
+
+def test_a_click_on_nothing_opens_a_draft_and_keep_finds_it_as_one_undo_step(tmp_path):
+    binding, work = bind(Document(32, 1))
+    click(binding, 5)
+    assert work.finds == [] and binding.session.history.slots == [], "the click only previews"
+    assert binding.escape_meaning() is Escape.DRAFT
+    binding.keep_draft()
+    (rid, find), = work.finds
+    assert find["points"] == [[5.5, 0.5, 1]] and "box" not in find
+    found(binding, rid, record(tmp_path, "cup", 4, 3))
+    assert len(binding.document.rows) == 1
+    assert binding.undo_label() == "Find object"
+    binding.undo()
+    assert binding.document.rows == {}, "one Undo takes the kept object back out"
+
+
+def test_a_click_on_a_found_object_still_keeps_it_at_once():
+    binding, _ = bind(person_scene())
+    click(binding, PERSON_ONLY)
+    assert binding.find_draft is None, "a known object needs no preview: the click keeps it"
+    assert eyes(binding.document) == (PERSON,)
+
+
+@pytest.mark.parametrize(("keys", "sign", "label"), [
+    # A plain click adds to the new object: seg_refine's label 1.
+    pytest.param(Keys.PLAIN, PointSign.PLUS, 1, id="click-adds-plus"),
+    # Ctrl-click takes a part away, as in Edit shape: label 0.
+    pytest.param(Keys.CTRL, PointSign.MINUS, 0, id="ctrl-click-adds-minus"),
+])
+def test_more_clicks_refine_the_draft_and_keep_sends_every_point(keys, sign, label):
+    binding, work = bind(person_scene())
+    binding.arm_new_find()                      # N: a fresh find, even over Person
+    click(binding, PERSON_ONLY)
+    click(binding, 20, keys)                    # on Person: refines the draft, keeps nothing
+    assert eyes(binding.document) == ()
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, PERSON_ONLY, 0),
+                                          Prompt(sign, 20, 0))
+    binding.keep_draft()
     (_, find), = work.finds
-    assert find["box"] == [10, 10, 170, 18]
-    binding.press((10.0, 10.0), (10.0, 10.0))
-    binding.drag((21.0, 21.0), (21.0, 21.0))
-    binding.release((21.0, 21.0), (21.0, 21.0))
-    assert work.finds[-1][1]["points"] == [[10, 10, 1]], "11 x 11 is a click: a find at the press"
+    assert [point[2] for point in find["points"]] == [1, label]
+
+
+def test_a_click_on_a_drafts_point_removes_it_and_the_last_one_drops_the_draft():
+    binding, _ = bind(Document(32, 1))
+    click(binding, 5)
+    click(binding, 25)
+    click(binding, 25)                          # on its own ＋: the point goes
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 5, 0),)
+    click(binding, 5)
+    assert binding.find_draft is None, "with no point and no box, nothing is left to find"
+
+
+def test_a_box_dragged_on_a_click_draft_joins_its_points():
+    binding, work = bind(Document(400, 40))
+    click(binding, 50)
+    drag(binding, (10, 5), (170, 38))
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 50, 0),)
+    assert binding.find_draft.box == (10, 5, 170, 38)
+    binding.keep_draft()
+    (_, find), = work.finds
+    assert find["points"] == [[50.5, 0.5, 1]] and find["box"] == [10, 5, 170, 38]
+
+
+def test_keep_finds_the_box_as_one_undo_step(tmp_path):
+    binding, work = bind(Document(400, 40))
+    drag(binding, (10, 10), (170, 18))
+    binding.keep_draft()
+    (rid, find), = work.finds
+    assert find["box"] == [10, 10, 170, 18] and "points" not in find
+    assert binding.find_draft is None
+    found(binding, rid, record(tmp_path, "boxed", 10, 160))
+    assert len(binding.document.rows) == 1
+    assert binding.undo_label() == "Find in box"
+    binding.undo()
+    assert binding.document.rows == {}, "one Undo takes the kept box's object back out"
+
+
+# A draft tall enough to have an inside away from its handles: they sit at
+# x 10, 90, 170 and y 5, 21.5, 38, and reach 10 px.
+TALL_FROM, TALL_TO = (10, 5), (170, 38)
+
+
+@pytest.mark.parametrize(("grab", "to", "box"), [
+    # The bottom-right corner handle moves both of its edges.
+    pytest.param((170, 38), (200, 39), (10, 5, 200, 39), id="corner-resizes"),
+    # The right edge's handle moves only that edge, wherever the pointer goes up or down.
+    pytest.param((170, 21), (120, 39), (10, 5, 120, 38), id="edge-resizes-one-side"),
+    # Inside, away from the handles, the whole box moves, held inside the photo (40 high).
+    pytest.param((50, 21), (70, 30), (30, 7, 190, 40), id="inside-moves"),
+    # Outside the box, a drag draws a new box in its place.
+    pytest.param((200, 20), (300, 39), (200, 20, 300, 39), id="outside-draws-a-new-box"),
+])
+def test_a_drafts_handles_resize_it_and_its_inside_moves_it(grab, to, box):
+    binding, work = bind(Document(400, 40))
+    drag(binding, TALL_FROM, TALL_TO)
+    drag(binding, grab, to)
+    assert binding.find_draft.box == box
+    assert work.finds == [], "adjusting the box finds nothing until Keep"
+
+
+def test_a_still_press_inside_the_box_adds_a_point_and_moves_nothing():
+    binding, _ = bind(Document(400, 40))
+    drag(binding, TALL_FROM, TALL_TO)
+    drag(binding, (50, 21), (52, 22))           # a hand's tremor, not a move
+    assert binding.find_draft.box == (10, 5, 170, 38), "the box stays where it was"
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 52, 22),), (
+        "the press was a click: it adds a point where it let go")
+
+
+def test_a_double_click_on_a_draft_adds_one_point_not_two():
+    binding, _ = bind(Document(32, 1))
+    click(binding, 5)
+    binding.press(at(20), at(20), count=1)
+    binding.release(at(20), at(20))
+    binding.press(at(20), at(20), count=2)
+    binding.release(at(20), at(20))
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 5, 0),
+                                          Prompt(PointSign.PLUS, 20, 0)), (
+        "the second press would otherwise take back the point the first one added")
+
+
+def test_a_handle_grabbed_again_right_after_a_release_still_resizes():
+    binding, _ = bind(Document(400, 40))
+    drag(binding, TALL_FROM, TALL_TO)
+    binding.press(TALL_TO, TALL_TO, count=2)    # within the double-click time of the release
+    binding.drag((200, 39), (200, 39))
+    binding.release((200, 39), (200, 39))
+    assert binding.find_draft.box == (10, 5, 200, 39)
+
+
+@pytest.mark.parametrize("drop", [
+    pytest.param(lambda binding: binding.escape(), id="esc"),
+    pytest.param(lambda binding: binding.discard_draft(), id="discard-button"),
+])
+def test_esc_and_discard_drop_the_draft_and_find_nothing(drop):
+    binding, work = bind(Document(400, 40))
+    drag(binding, (10, 10), (170, 18))
+    assert binding.escape_meaning() is Escape.DRAFT
+    drop(binding)
+    assert binding.find_draft is None
+    assert work.finds == [] and binding.session.history.slots == []
+
+
+def test_a_ctrl_drag_makes_a_cut_draft_and_keep_cuts_from_its_base():
+    binding, work = bind(kept_person())
+    drag(binding, (PERSON_ONLY, 0), (20, 5), Keys.CTRL)
+    assert binding.find_draft.base == PERSON
+    assert words.draft_keep(binding.document, binding.find_draft.base) == "Cut from Person"
+    binding.keep_draft()
+    (_, find), = work.finds
+    assert find["box"] == [PERSON_ONLY, 0, 20, 1]
+    assert binding.session.history.slots[-1].intent.request.base == PERSON
+    assert binding.undo_label() == "Cut a found object from Person"
+
+
+def test_keep_after_the_cut_base_was_unkept_cuts_nothing():
+    binding, work = bind(kept_person())
+    drag(binding, (PERSON_ONLY, 0), (20, 5), Keys.CTRL)
+    binding.set_eye(PERSON, Eye.OFF)            # its row's eye, while the draft waits
+    assert isinstance(binding.keep_draft(), Rejected)
+    assert work.finds == [], "nothing is left to cut from"
+
+
+def test_a_decode_for_an_older_draft_is_dropped():
+    binding, _ = bind(Document(400, 40))
+    drag(binding, TALL_FROM, TALL_TO)
+    first = binding.find_draft.revision
+    drag(binding, TALL_TO, (200, 39))
+    outline = (((10.0, 5.0), (200.0, 5.0), (200.0, 39.0)),)
+    assert binding.draft_decoded(first, outline) is Outcome.IGNORED
+    assert binding.find_draft.outline == () and binding.find_draft.decoding
+    assert binding.draft_decoded(binding.find_draft.revision, outline) is Outcome.APPLIED
+    assert binding.find_draft.outline == outline and not binding.find_draft.decoding
+
+
+def test_ctrl_z_in_a_draft_takes_back_its_last_point_and_redo_brings_it_back():
+    binding, _ = bind(Document(32, 1))
+    click(binding, 5)
+    click(binding, 20)
+    assert binding.undo_label() == "new object step"
+    binding.undo()
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 5, 0),)
+    assert binding.redo_label() == "new object step"
+    binding.redo()
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 5, 0),
+                                          Prompt(PointSign.PLUS, 20, 0))
+    assert binding.redo_label() is None, "nothing left to redo in the draft"
+
+
+def test_ctrl_z_in_a_draft_takes_back_a_resized_box():
+    binding, _ = bind(Document(400, 40))
+    drag(binding, TALL_FROM, TALL_TO)
+    drag(binding, TALL_TO, (200, 39))
+    binding.undo()
+    assert binding.find_draft.box == (10, 5, 170, 38)
+    assert binding.find_draft.decoding, "the box it came back to is decoded again"
+
+
+def test_a_new_draft_step_after_ctrl_z_leaves_nothing_to_redo():
+    binding, _ = bind(Document(32, 1))
+    click(binding, 5)
+    click(binding, 20)
+    binding.undo()
+    click(binding, 25)
+    binding.redo()
+    assert binding.find_draft.prompts == (Prompt(PointSign.PLUS, 5, 0),
+                                          Prompt(PointSign.PLUS, 25, 0)), (
+        "the point taken back can't come over the new one")
+
+
+def test_ctrl_z_on_a_drafts_only_point_drops_it_and_leaves_page_history_alone():
+    binding, work = bind(person_scene())
+    click(binding, PERSON_ONLY)                 # keeps Person: a page step
+    binding.arm_new_find()
+    click(binding, 20)                          # a fresh find on Person: a draft
+    binding.undo()
+    assert binding.find_draft is None, "its only point went, so nothing is left to find"
+    assert eyes(binding.document) == (PERSON,), "the page's own step stays"
+    assert work.finds == []
+    binding.undo()
+    assert eyes(binding.document) == (), "with no draft open, Ctrl+Z undoes page history"
+
+
+def test_drafting_rebuilds_nothing_but_the_draft():
+    changes, drafts = [], []
+    work = FakeWork()
+    binding = SegmentBinding(SegmentSession(Document(400, 40)), work, work, Teaching(), Clock(),
+                             on_change=lambda: changes.append(1),
+                             on_draft=lambda: drafts.append(1))
+    drag(binding, TALL_FROM, TALL_TO)
+    drag(binding, TALL_TO, (200, 39))
+    click(binding, 300)
+    binding.discard_draft()
+    assert changes == [], "a draft changes no document: the scene, list and Result stay"
+    assert len(drafts) == 4, "made, resized, a point, discarded: the draft redraws for each"
 
 
 def test_a_double_click_is_one_click():
@@ -172,7 +423,7 @@ def test_keep_all_wholes_is_the_documents_rule_and_toasts_the_count():
 
 def test_a_failed_find_shows_why_and_retry_is_a_new_attempt():
     binding, work = bind(Document(32, 1))
-    click(binding, 5)
+    find_at(binding, 5)
     (rid, _), = work.finds
     failed(binding, rid, "Couldn't download SAM 2.1 Large")
     (marker,) = binding.markers()
@@ -183,7 +434,7 @@ def test_a_failed_find_shows_why_and_retry_is_a_new_attempt():
 
 def test_a_find_that_finds_nothing_says_so_and_leaves_no_undo_step(tmp_path):
     binding, work = bind(Document(32, 1))
-    click(binding, 5)
+    find_at(binding, 5)
     (rid, _), = work.finds
     found(binding, rid, None)
     (marker,) = binding.markers()
@@ -193,7 +444,7 @@ def test_a_find_that_finds_nothing_says_so_and_leaves_no_undo_step(tmp_path):
 
 def test_a_ctrl_find_that_finds_its_base_again_leaves_no_undo_step(tmp_path):
     binding, work = bind(kept_person())
-    click(binding, PERSON_ONLY, Keys.CTRL)       # no part below: SAM is asked for one
+    find_at(binding, PERSON_ONLY, Keys.CTRL)     # no part below: SAM is asked for one
     (rid, _), = work.finds
     assert binding.session.history.slots[-1].intent.request.base == PERSON
     found(binding, rid, record(tmp_path, "person-again", 0, 24))
@@ -227,7 +478,7 @@ def test_the_badge_shrinks_only_after_enough_keeps_and_unkeeps(keeps):
 
 def test_sams_other_shapes_stay_for_objects_here_and_one_can_replace_the_row(tmp_path):
     binding, work = bind(Document(32, 1))
-    click(binding, 5)
+    find_at(binding, 5)
     (rid, _), = work.finds
     small, large = record(tmp_path, "cup", 4, 3), record(tmp_path, "cup-and-saucer", 2, 9)
     binding.reply({"type": "seg_found", "best_index": 0, "id": rid, "candidates": [
@@ -249,6 +500,7 @@ def test_a_box_find_still_out_keeps_its_box_on_screen_with_its_number_inside():
     binding.press((10.0, 10.0), (10.0, 10.0))
     binding.drag((170.0, 30.0), (170.0, 30.0))
     binding.release((170.0, 30.0), (170.0, 30.0))
+    binding.keep_draft()
     assert binding.pending_boxes() == (((10, 10, 170, 30), Mark.PENDING),), \
         "the box stays drawn while its object is found"
     (marker,) = binding.markers()
