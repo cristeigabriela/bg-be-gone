@@ -25,6 +25,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -33,6 +34,7 @@ from segment_document import (
     SEAM_REACH,
     SEAM_TOTAL,
     SEAM_WEIGHTS,
+    Loss,
 )
 from segment_recipe import (
     Asset,
@@ -40,6 +42,7 @@ from segment_recipe import (
     Photo,
     Recipe,
     RecipeError,
+    RecipeFormatError,
 )
 
 BAND_ROWS = 256
@@ -341,3 +344,61 @@ def render_alpha(recipe: Recipe, crops: Crops, cancel: threading.Event | None = 
         left, top, right, bottom = region
         alpha[top:bottom, left:right] = result_alpha(recipe, region, crops)
     return alpha
+
+
+@dataclass(frozen=True)
+class EffectTile:
+    """What an action does to Result over one rectangle: Document.effect_at, pixel by pixel.
+
+    ``loss`` holds a Loss value a pixel; ``kept_by`` the rows that still
+    keep, somewhere in the rectangle, a pixel the action takes from another
+    row, in Result's order.
+    """
+
+    loss: np.ndarray
+    kept_by: tuple[int, ...]
+
+
+def effect_tile(current: Recipe, proposed: Recipe, region: Region, crops: Crops) -> EffectTile:
+    """The effect of turning ``current`` into ``proposed``, over one rectangle."""
+    if (current.width, current.height) != (proposed.width, proposed.height):
+        raise RecipeFormatError("the two recipes are for photos of different sizes")
+    old, new = _Band(current, crops, region), _Band(proposed, crops, region)
+    before, after = old.result(), new.result()
+    loss = np.full(before.shape, Loss.NONE.value, np.uint8)
+    loss[after < before] = Loss.THINNED.value
+    loss[(before > 0) & (after == 0)] = Loss.REMOVED.value
+    was, now = current.result, proposed.result
+    taken = np.zeros(before.shape, bool)
+    for ident in was:
+        then = old.value(ident)[old.inner]
+        taken |= new.value(ident)[new.inner] < then if ident in now else then > 0
+    taken &= after > 0
+    scale = new.scale()
+    if isinstance(scale, np.ndarray):
+        scale = scale[new.inner]
+    kept_by = tuple(
+        ident for ident in now if ident in was and np.any(
+            taken & (new.value(ident)[new.inner] == old.value(ident)[old.inner])
+            & (np.rint(scale * new.value(ident)[new.inner]) == after)))
+    return EffectTile(loss, kept_by)
+
+
+def render_effect(current: Recipe, proposed: Recipe, crops: Crops, region: Region,
+                  cancel: threading.Event | None = None, rows: int = BAND_ROWS) -> EffectTile:
+    """An action's effect over a rectangle of the photo, ``rows`` rows at a time.
+
+    Raises:
+        RenderCanceled: ``cancel`` was set between two bands.
+    """
+    left, top, right, bottom = region
+    loss = np.empty((bottom - top, right - left), np.uint8)
+    kept: set[int] = set()
+    for band_top in range(top, bottom, rows):
+        if cancel is not None and cancel.is_set():
+            raise RenderCanceled()
+        band_bottom = min(bottom, band_top + rows)
+        tile = effect_tile(current, proposed, (left, band_top, right, band_bottom), crops)
+        loss[band_top - top:band_bottom - top] = tile.loss
+        kept.update(tile.kept_by)
+    return EffectTile(loss, tuple(ident for ident in proposed.result if ident in kept))

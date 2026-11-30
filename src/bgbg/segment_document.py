@@ -95,6 +95,37 @@ class Refusal(Enum):
     NOTHING_FOUND = "Nothing found"
 
 
+class Loss(Enum):
+    """What an action does to one pixel of Result. The value is its byte in a hatch tile."""
+
+    # Result keeps its alpha there: no hatch.
+    NONE = 0
+    # A soft edge loses some of its alpha, and keeps the rest.
+    THINNED = 1
+    # The pixel leaves Result.
+    REMOVED = 2
+
+
+@dataclass(frozen=True)
+class Effect:
+    """What an action would do to one pixel of Result: its alpha before and after.
+
+    ``kept_by`` names the rows that still keep the pixel at its new alpha,
+    though the action takes another row's coverage away there: the badge's
+    "still kept by Shirt". Empty where nothing was taken.
+    """
+
+    before: int
+    after: int
+    kept_by: tuple[int, ...] = ()
+
+    @property
+    def loss(self) -> Loss:
+        if self.before and not self.after:
+            return Loss.REMOVED
+        return Loss.THINNED if self.after < self.before else Loss.NONE
+
+
 class SegmentDocumentError(ValueError):
     """Base for every failure a Segment document, its history or its controller raises."""
 
@@ -894,6 +925,25 @@ class Document:
         coverage = max((value(i) for i in contributors), default=0.)
         coverage = max(coverage, self._seam(x, y, skip)(contributors, value))
         return round(self._scale(x, y) * coverage)
+
+    def effect_at(self, proposed: Document, x: int, y: int) -> Effect:
+        """What turning this document into ``proposed`` does to Result at one pixel.
+
+        The hatch shows only pixels that really leave Result or thin: where
+        another kept row still covers a pixel the action takes from its
+        base, the pixel keeps its alpha and names that row instead.
+        """
+        before, after = self.result(x, y), proposed.result(x, y)
+        was, now = self.contributors(), proposed.contributors()
+        old, new = self._pixel_values(x, y), proposed._pixel_values(x, y)
+        taken = any(new(ident) < old(ident) if ident in now else old(ident) > 0
+                    for ident in was)
+        if not taken or not after:
+            return Effect(before, after)
+        scale = proposed._scale(x, y)
+        kept_by = tuple(ident for ident in now if ident in was and new(ident) == old(ident)
+                        and round(scale * new(ident)) == after)
+        return Effect(before, after, kept_by)
 
     def restore_at(self, x: int, y: int) -> tuple[int, tuple[int, ...]] | None:
         """The put-back a plain click makes at a pixel cuts made empty: (base, cut ids).

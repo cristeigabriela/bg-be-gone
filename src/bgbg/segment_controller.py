@@ -357,6 +357,29 @@ class Controller:
         return Blocked(Refusal.TARGET_CHANGED)
 
 
+PREVIEW_CUT = -1
+"""The id a cut gets in a preview of the cut, before the history allocates its own."""
+
+
+def proposed(document: Document, action: Action | AddCut) -> Document | None:
+    """The document as ``action`` would leave it, for its hatch and its "still kept by".
+
+    None for an action whose shape only the worker can tell (a find), or a
+    Blocked one. Compare the two with Document.effect_at, or render both
+    recipes' effect (segment_render.render_effect) for the hatch.
+
+    Raises:
+        CutRefusedError: the document changed since the action was resolved.
+    """
+    if isinstance(action, CutTarget):
+        action = action.bind(PREVIEW_CUT)
+    if not isinstance(action, (SetEye, AddCut, Restore)):
+        return None
+    after = document.clone()
+    action.apply(after)
+    return after
+
+
 class MissingCutIdError(SegmentDocumentError):
     def __init__(self, base: int) -> None:
         super().__init__(f"a find cut from {base} needs a reserved cut id")

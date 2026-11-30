@@ -16,13 +16,16 @@ from segment_controller import (
     SegmentSession,
     SetEye,
     found,
+    proposed,
 )
 from segment_document import (
     OPAQUE,
     WHOLE_PHOTO,
     Chosen,
     Document,
+    Effect,
     Eye,
+    Loss,
     MaskAsset,
     PointSign,
     Prompt,
@@ -35,11 +38,17 @@ from segment_history import (
     Rejected,
 )
 from segscene import (
+    HAT,
+    HAT_CUT,
+    KEPT_SHIRT,
+    LOGO,
+    LOGO_CUT,
     PERSON,
     POCKET,
     SHIRT,
     SHIRT_ONLY,
     eyes,
+    hat_and_logo_scene,
     person_scene,
     piece,
     samples,
@@ -282,3 +291,31 @@ def test_cancelling_a_scan_releases_a_waiting_ctrl_pick_with_no_base(person):
     assert session.cancel(scan) is Outcome.APPLIED
     assert wait.answer == Rejected(Refusal.NOTHING_TO_CUT)
     assert session.pointer.doc.order == [1, 2, 3, 4], "the cancelled scan left the list alone"
+
+
+@pytest.fixture
+def uncut_hat():
+    """The Hat and Logo scene before its cuts: Person and, at x = 1, Shirt kept."""
+    document = hat_and_logo_scene()
+    document.restore(PERSON, (HAT_CUT, LOGO_CUT))
+    return document
+
+
+@pytest.mark.parametrize(("x", "effect"), [
+    # Hat covers Person there, and nothing else is kept: the pixel goes.
+    pytest.param(0, Effect(OPAQUE, 0), id="removed"),
+    # Shirt is kept there too: no hatch, and the badge says who keeps it.
+    pytest.param(1, Effect(OPAQUE, OPAQUE, (KEPT_SHIRT,)), id="still-kept-by-shirt"),
+    # Hat's half-soft edge halves Person's: hatched as thinned, not removed.
+    pytest.param(2, Effect(192, 96), id="thinned"),
+])
+def test_a_cuts_hatch_covers_only_what_really_leaves_result(uncut_hat, x, effect):
+    after = proposed(uncut_hat, CutTarget(PERSON, HAT, Chosen.BY_HAND))
+    assert uncut_hat.effect_at(after, x, 0) == effect
+
+
+def test_a_second_cut_over_pixels_already_gone_hatches_nothing_new(uncut_hat):
+    """Hat already took x = 3 out, so cutting Logo there too takes nothing more."""
+    uncut_hat.add_cut(HAT_CUT, PERSON, HAT)
+    after = proposed(uncut_hat, CutTarget(PERSON, LOGO, Chosen.BY_HAND))
+    assert [uncut_hat.effect_at(after, x, 0).loss for x in range(4)] == [Loss.NONE] * 4

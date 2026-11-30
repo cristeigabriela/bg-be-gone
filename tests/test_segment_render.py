@@ -14,10 +14,12 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageFilter
 
+from segment_controller import Action, CutTarget, Restore, SetEye, proposed
 from segment_document import (
     OPAQUE,
     WHOLE_PHOTO,
     Alpha,
+    Chosen,
     CombineError,
     CutRefusedError,
     Document,
@@ -31,8 +33,12 @@ from segment_render import (
     BAND_ROWS,
     Crops,
     render_alpha,
+    render_effect,
 )
 from segscene import (
+    HAT,
+    HAT_CUT,
+    LOGO_CUT,
     PERSON,
     POCKET,
     SHIRT,
@@ -220,3 +226,80 @@ def test_whole_photo_renders_with_no_mask_file(tmp_path):
     document.set_eye(WHOLE_PHOTO, Eye.ON)
     assert rendered(document, tmp_path) == [[OPAQUE] * 5] * 3
     assert list(tmp_path.iterdir()) == [], "Whole photo is every pixel, not a stored mask"
+
+
+def scalar_effect(document: Document, after: Document) -> tuple[list[list[int]], tuple[int, ...]]:
+    """Document.effect_at at every pixel: the loss bytes, and every row named as still keeping."""
+    effects = [[document.effect_at(after, x, y) for x in range(document.width)]
+               for y in range(document.height)]
+    kept = {ident for row in effects for effect in row for ident in effect.kept_by}
+    return ([[effect.loss.value for effect in row] for row in effects],
+            tuple(ident for ident in after.contributors() if ident in kept))
+
+
+def tiled_effect(document: Document, after: Document, folder: Path,
+                 rows: int = BAND_ROWS) -> tuple[list[list[int]], tuple[int, ...]]:
+    assets = AssetStore(folder)
+    tile = render_effect(compile_recipe(document, assets), compile_recipe(after, assets),
+                         Crops(), (0, 0, document.width, document.height), rows=rows)
+    loss: list[list[int]] = tile.loss.tolist()
+    return loss, tile.kept_by
+
+
+def cut_hat_from_person() -> tuple[Document, Document]:
+    document = hat_and_logo_scene()
+    document.restore(PERSON, (HAT_CUT, LOGO_CUT))
+    return document, proposed(document, CutTarget(PERSON, HAT, Chosen.BY_HAND))
+
+
+def random_action(seed: int) -> tuple[Document, Document]:
+    """A random scene, and what a random keep, un-keep, cut or put-back would leave."""
+    document = random_scene(seed)
+    rng = random.Random(-seed)
+    rows = list(document.rows)
+    kept = [WHOLE_PHOTO, *rows] if document.photo is Eye.ON else rows
+    bases = [ident for ident in kept if document.eye(ident) is Eye.ON]
+    actions: list[Action] = [SetEye(ident, Eye.OFF if document.eye(ident) is Eye.ON else Eye.ON)
+                             for ident in rows]
+    actions += [CutTarget(base, cutter, Chosen.BY_HAND) for base in bases for cutter in rows
+                if document.cut_refusal(base, cutter, Chosen.BY_HAND) is None]
+    actions += [Restore(cut.base, (relation,)) for relation, cut in document.cuts.items()]
+    after = proposed(document, rng.choice(actions))
+    assert after is not None
+    return document, after
+
+
+EFFECTS: dict[str, Callable[[], tuple[Document, Document]]] = {
+    # Removed, thinned, and still kept by Shirt, in four pixels.
+    "cut-hat-from-person": cut_hat_from_person,
+    **{f"random-{seed}": (lambda seed=seed: random_action(seed)) for seed in range(1, 13)},
+}
+
+
+@pytest.mark.parametrize("change", EFFECTS.values(), ids=EFFECTS.keys())
+def test_the_tiled_hatch_is_the_scalar_effect_at_every_pixel(change, tmp_path):
+    document, after = change()
+    assert tiled_effect(document, after, tmp_path, rows=4) == scalar_effect(document, after), (
+        "the hatch drawn must be the one the badge describes")
+
+
+PUT_BACKS: dict[str, Callable[[], Document]] = {
+    # Put Hat back at x = 0; Hat and Logo both at x = 3.
+    "hat-and-logo": hat_and_logo_scene,
+    **{f"random-{seed}": (lambda seed=seed: random_scene(seed)) for seed in range(1, 13)},
+}
+
+
+@pytest.mark.parametrize("scene", PUT_BACKS.values(), ids=PUT_BACKS.keys())
+def test_a_put_back_shows_its_pixel_in_the_tiled_render(scene, tmp_path):
+    """A click that promises to put a pixel back must make the render show it."""
+    document = scene()
+    now = rendered(document, tmp_path)
+    for y in range(document.height):
+        for x in range(document.width):
+            restore = document.restore_at(x, y)
+            if restore is None:
+                continue
+            after = proposed(document, Restore(*restore))
+            assert now[y][x] == 0 and rendered(after, tmp_path)[y][x] > 0, (
+                f"putting {restore} back shows ({x}, {y})")
