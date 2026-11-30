@@ -123,3 +123,38 @@ def test_a_failed_write_reaches_on_error_and_leaves_the_file_alone(tmp_path):
     )
     assert path.read_bytes() == (FIXTURES / "broken.json").read_bytes(), "the file is untouched"
     assert [p.name for p in tmp_path.iterdir()] == ["settings.json"], "no temp file is left"
+
+
+@pytest.mark.parametrize(
+    "value, restored",
+    [
+        # The smallest side the window comes back at.
+        pytest.param(200, 200, id="smallest"),
+        # The largest.
+        pytest.param(16384, 16384, id="largest"),
+        # One under the smallest: not a size to restore.
+        pytest.param(199, None, id="too-small"),
+        # One over the largest.
+        pytest.param(16385, None, id="too-large"),
+        # JSON's true is an int to Python, but no width.
+        pytest.param(True, None, id="bool"),
+        # Hand-edited as text.
+        pytest.param("800", None, id="string"),
+    ],
+)
+def test_only_a_sane_remembered_window_side_is_restored(value, restored):
+    assert settings.window_dimension(value) == restored, "a bad size falls back to the default"
+
+
+def test_a_remembered_folder_is_restored_only_while_it_exists(tmp_path):
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(b"")
+    assert settings.existing_folder(str(tmp_path)) == str(tmp_path), "a folder that's there"
+    assert settings.existing_folder(str(photo)) is None, "a file is no folder"
+    assert settings.existing_folder(str(tmp_path / "gone")) is None, "one deleted since"
+
+
+def test_a_remembered_folder_that_cant_be_a_path_is_ignored():
+    """A NUL makes os.path.isdir raise, which must not keep the window from opening."""
+    assert settings.existing_folder("C:/pho\x00tos") is None, "not a path at all"
+    assert settings.existing_folder(["/photos"]) is None, "not even text"

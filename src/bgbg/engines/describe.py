@@ -109,3 +109,13 @@ def engine_row_subtitle(report: EngineReport) -> str:
     if report.picked is Engine.TORCH:
         name += f" on {report.detail}" if report.start is TorchStart.READY else ", starting"
     return f"{lead}{name}, because {report.why}" if report.why else lead + name
+
+
+# ONNX Runtime's providers, as the window names them.
+PROVIDER_LABELS = {
+    "CUDAExecutionProvider": "NVIDIA (CUDA)",
+    "ROCMExecutionProvider": "AMD (ROCm)",
+    "MIGraphXExecutionProvider": "AMD (MIGraphX)",
+    "DmlExecutionProvider": "DirectML",
+    "CPUExecutionProvider": "CPU",
+}

@@ -15,6 +15,9 @@ import onnxruntime as ort
 import plat
 from engines import EngineError
 
+# Kept here too, for the worker: describe holds the one table the window shares.
+from engines.describe import PROVIDER_LABELS as PROVIDER_LABELS
+
 # Background removal is optional (a segmentation-only install ships without it).
 try:
     from rembg import remove  # noqa: F401  (the worker runs jobs through it)
@@ -33,13 +36,6 @@ PROVIDER_ORDER = [
     "DmlExecutionProvider",
     "CPUExecutionProvider",
 ]
-PROVIDER_LABELS = {
-    "CUDAExecutionProvider": "NVIDIA (CUDA)",
-    "ROCMExecutionProvider": "AMD (ROCm)",
-    "MIGraphXExecutionProvider": "AMD (MIGraphX)",
-    "DmlExecutionProvider": "DirectML",
-    "CPUExecutionProvider": "CPU",
-}
 
 # HEURISTIC conv-algo search skips onnxruntime's default EXHAUSTIVE benchmark.
 # EXHAUSTIVE re-runs on every process's first inference (no on-disk cache), so it

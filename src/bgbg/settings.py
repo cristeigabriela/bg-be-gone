@@ -184,3 +184,26 @@ class Writer:
     def _due_now(self):
         """Whether waiting values should be written now; called with the condition held."""
         return bool(self._pending) and time.monotonic() >= self._due
+
+
+# A remembered window side outside this range is not a size to restore.
+_MIN_WINDOW_SIDE, _MAX_WINDOW_SIDE = 200, 16384
+
+
+def window_dimension(value):
+    """A remembered window width or height, or None when it isn't a sane one."""
+    if (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and _MIN_WINDOW_SIDE <= value <= _MAX_WINDOW_SIDE
+    ):
+        return value
+    return None
+
+
+def existing_folder(value):
+    """A remembered folder, or None when it isn't a path to one that exists."""
+    try:
+        return value if isinstance(value, str) and os.path.isdir(value) else None
+    except ValueError:  # a path with a NUL in it
+        return None
