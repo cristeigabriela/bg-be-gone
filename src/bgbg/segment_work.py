@@ -1,0 +1,70 @@
+"""Edit shape's and a dragged box's worker requests, which the Segment page sends itself.
+
+The rest of the page's model work has an owner of its own:
+  - finds and Find all: segment_jobs.SegmentJobs, one request per attempt
+  - Result and the cut hatch: segment_controller.Renders, through seg_render
+  - alpha matting: segment_matte.LiveMatting, one seg_matte at a time
+
+Plain Python: the page sends what these build, and hands back what the
+worker answers.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
+
+from segment_document import PointSign
+from segment_history import EditRequest
+
+# A worker request or reply: one line of JSON.
+Message = Mapping[str, Any]
+
+# seg_refine's point labels: 1 keeps the region around a point, 0 takes it away.
+_LABELS = {PointSign.PLUS: 1, PointSign.MINUS: 0}
+
+
+class Work(Protocol):
+    """What the binding asks of the worker besides finds; the page sends each as a request."""
+
+    def request_edit(self, request: EditRequest, start: str | None, after: str | None) -> None:
+        """Decode an edit's draft; answer with SegmentBinding.edited.
+
+        ``start`` is the object's starting mask PNG, ``after`` the full decode
+        before this one, which a corrective click starts from.
+        """
+
+    def cancel(self, job: object) -> None:
+        """Stop an edit decode (by its EditRequest); its reply is dropped."""
+
+
+def draft_request(box: Sequence[float]) -> dict[str, Any]:
+    """A quick seg_refine while a box is dragged: the outline labelled Draft."""
+    return {"op": "seg_refine", "box": list(box), "draft": True}
+
+
+def edit_request(request: EditRequest, start: str | None, after: str | None) -> dict[str, Any]:
+    """seg_refine for one revision of an edit: every prompt, replayed from the starting mask.
+
+    With ``after``, the decode before this one, a corrective click (the same
+    box and clicks, and more clicks) starts from that decode instead.
+    """
+    draft = request.draft
+    out: dict[str, Any] = {
+        "op": "seg_refine",
+        "points": [[p.x + 0.5, p.y + 0.5, _LABELS[p.sign]] for p in draft.prompts],
+    }
+    if draft.box is not None:
+        out["box"] = list(draft.box)
+    if start:
+        out["mask"] = start
+    if after:
+        out["after"] = after
+    return out
+
+
+def record_of(reply: Message) -> dict[str, Any] | None:
+    """A full seg_mask reply as a publish_mask record (hit and alpha), or None without one."""
+    if reply.get("draft") or "hit" not in reply or "alpha" not in reply:
+        return None
+    return {"hit": reply["hit"], "alpha": reply["alpha"], "mask": reply["mask"],
+            "contour": reply.get("contour") or []}

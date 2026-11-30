@@ -487,6 +487,9 @@ def found(document: Document, request: Find, row: Row,
     action = Found(request, row, existing=None, relation=relation)
     exact = document.matches(row.mask, seed)
     near = []
+    if exact and exact[0] == request.base:
+        # A Ctrl find that found its base again: the base is never its own cut.
+        return Blocked(Refusal.NO_SEPARATE_SHAPE)
     if exact:
         action = replace(action, existing=exact[0])
     else:

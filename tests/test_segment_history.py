@@ -237,3 +237,14 @@ def test_discard_rejects_late_edit_results_and_leaves_page_undo_alone():
     assert edit.show_preview(first, "late") is Outcome.IGNORED
     assert edit.full(first, Command(Document.keep_none)) is Outcome.IGNORED
     assert history.undo() is None, "the edit never reached page history"
+
+
+def test_a_find_that_changed_nothing_can_leave_history_but_a_done_one_cannot():
+    history = scene(piece(CAT, 0, 1))
+    empty = history.reserve(PendingFind("nothing here"))
+    history.finish(history.ticket(empty), Empty.NOTHING_FOUND)
+    kept = history.record(Command(lambda d: d.set_eye(CAT, Eye.ON), (CAT,)))
+    assert history.forget(kept) is Outcome.IGNORED, "a step that did something stays"
+    assert history.forget(empty) is Outcome.APPLIED
+    assert history.slots == [kept], "Undo never names the find that found nothing"
+    assert history.document.eye(CAT) is Eye.ON

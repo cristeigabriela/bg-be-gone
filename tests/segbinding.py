@@ -1,0 +1,104 @@
+"""Fakes for driving SegmentBinding as the canvas and the list do, without GTK or a worker."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from segment_binding import SegmentBinding
+from segment_controller import Keys, SegmentSession
+from segment_document import Document, Eye
+from segment_hints import Teaching
+from segscene import PERSON, person_scene, piece
+
+
+@dataclass
+class FakeWork:
+    """The worker's side of the binding: what SegmentJobs sends, and Edit shape's decodes.
+
+    It is both the jobs' Link (requests by id) and the binding's Work (edits).
+    """
+
+    sent: dict = field(default_factory=dict)        # request id -> request
+    stopped: list = field(default_factory=list)     # request ids canceled
+    edits: list = field(default_factory=list)       # (EditRequest, start PNG, after PNG)
+    canceled: list = field(default_factory=list)    # edit decodes canceled
+    _next: int = 1
+
+    def send(self, req):
+        rid, self._next = self._next, self._next + 1
+        self.sent[rid] = req
+        return rid
+
+    def cancel(self, job):
+        (self.stopped if isinstance(job, int) else self.canceled).append(job)
+
+    def request_edit(self, request, start, after):
+        self.edits.append((request, start, after))
+
+    def requests(self, op):
+        """(request id, request) of every request with this op, in the order sent."""
+        return [(rid, req) for rid, req in self.sent.items() if req["op"] == op]
+
+    @property
+    def finds(self):
+        return self.requests("seg_refine")
+
+    @property
+    def scans(self):
+        return self.requests("seg_everything")
+
+
+@dataclass
+class Clock:
+    now: float = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def bind(document: Document, start_png=lambda mask, alpha: None
+         ) -> tuple[SegmentBinding, FakeWork]:
+    """A binding over `document`; `start_png` names a shape's mask PNG, as the page's assets do."""
+    work = FakeWork()
+    binding = SegmentBinding(SegmentSession(document), work, work, Teaching(), Clock(),
+                             start_png=start_png)
+    return binding, work
+
+
+def found(binding: SegmentBinding, rid: int, record: dict | None):
+    """The worker's seg_found for find `rid`: one candidate, or none when it found nothing."""
+    candidates = [{**record, "output": 0, "score": 0.9}] if record else []
+    return binding.reply({"type": "seg_found", "candidates": candidates,
+                          "best_index": 0 if record else None, "id": rid})
+
+
+def failed(binding: SegmentBinding, rid: int, message: str):
+    return binding.reply({"type": "error", "message": message, "id": rid})
+
+
+def at(x: int) -> tuple[float, float]:
+    """A source position in the middle of pixel (x, 0); widget pixels are the same here."""
+    return x + 0.5, 0.5
+
+
+def click(binding: SegmentBinding, x: int, keys: Keys = Keys.PLAIN):
+    binding.press(at(x), at(x), keys)
+    return binding.release(at(x), at(x))
+
+
+def kept_person() -> Document:
+    document = person_scene()
+    document.set_eye(PERSON, Eye.ON)
+    return document
+
+
+def record(tmp_path, name: str, x: int, width: int) -> dict:
+    """A publish_mask record for a strip, as the worker writes one."""
+    mask = piece(0, x, width).mask
+    box = [mask.x, mask.y, mask.width, mask.height]
+    hit = tmp_path / f"{name}.bits"
+    hit.write_bytes(mask.bits)
+    alpha = tmp_path / f"{name}.alpha8"
+    alpha.write_bytes(bytes([255]) * width)
+    return {"hit": {"path": str(hit), "box": box, "stride": mask.stride, "area": mask.area},
+            "alpha": {"path": str(alpha) if width else None, "box": box if width else [0] * 4},
+            "mask": str(tmp_path / f"{name}.png")}

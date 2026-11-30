@@ -1,0 +1,748 @@
+"""The Segment page's Source canvas: input to SegmentBinding, and what it promises drawn.
+
+It is an ImageView for loading, zoom, pan and the checkerboard, with its own
+input handlers. A press, a drag and a release go to the binding as they
+happen; the canvas never decides what a click does.
+
+What it draws, never by colour alone:
+  kept             a still, solid outline; everything else dims once something is kept
+  the click target marching ants for about a second, then a still two-tone dash
+  a settled cut    short dots and a "−" glyph
+  a cut's effect   a diagonal hatch over exactly the pixels that leave Result
+  peek             hairlines around the other objects under the pointer
+  suggestions      faint neutral hairlines
+
+Outlines are drawn from each mask's own pixels, offset by a screen-pixel
+width, so they stay exact at every zoom and need no traced contour.
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any
+
+from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk
+
+import segment_paint as paint
+from segment_binding import Hover, Marker, Peek, SegmentBinding, Tool
+from segment_controller import Keys
+from segment_document import WHOLE_PHOTO, Eye, PointSign, Shape
+from segment_words import COMPACT_REST_MS
+from segment_geometry import HitMask
+from viewer import ImageView
+
+ANTS_MS = 1000.0
+"""Marching ants move this long on a new target, then hold still."""
+
+ANT_SPEED_PX = 30.0
+"""How fast the ants march, in screen pixels a second."""
+
+DOUBLE_CLICK_FALLBACK_MS = 400
+DOUBLE_CLICK_FALLBACK_PX = 5
+
+TEXTURE_BUDGET = 512 * 1024 * 1024
+"""Bytes of mask textures kept; the least recently drawn go first."""
+
+class Line(Enum):
+    """How an outline is drawn: each state has its own shape, never only a colour."""
+
+    # Kept: still and solid, with a dark edge so it reads on any photo.
+    KEPT = "kept"
+    # Peek and suggestions: a thin line in the colour given.
+    HAIRLINE = "hairline"
+    # The click target: two-tone dashes that march for a second, then hold.
+    ANTS = "ants"
+    # A settled cut: short dots.
+    DOTS = "dots"
+
+
+class Handles(Enum):
+    SHOWN = "shown"
+    HIDDEN = "hidden"
+
+
+class _Button(Enum):
+    UP = "up"
+    DOWN = "down"
+
+
+ANT_PERIOD_PX = 14.0
+"""One dash and its gap, along the diagonal, in screen pixels."""
+DOT_PERIOD_PX = 5.0
+HATCH_PERIOD_PX = 7.0
+POINT_RADIUS_PX = 7.0
+"""An Edit shape point's marker; the one under the pointer is drawn larger."""
+POINT_SELECTED_RADIUS_PX = 9.0
+HANDLE_PX = 9.0
+PILL_PAD_PX = 5.0
+DIAGONAL = math.sqrt(0.5)
+"""Each of the outline's 8 offsets is this far along both axes, for the diagonal ones."""
+
+# Screen-pixel widths of each line style.
+_LINE_PX = {Line.KEPT: 2.0, Line.ANTS: 2.5, Line.HAIRLINE: 1.0, Line.DOTS: 2.0}
+
+
+def _rgba(r: float, g: float, b: float, a: float = 1.0) -> Gdk.RGBA:
+    colour = Gdk.RGBA()
+    colour.red, colour.green, colour.blue, colour.alpha = r, g, b, a
+    return colour
+
+
+_LIGHT = _rgba(1.0, 1.0, 1.0)
+_DARK = _rgba(0.08, 0.09, 0.11)
+_ACCENT = _rgba(0.11, 0.44, 0.82)     # blue for the target: "good", never green
+_DIM = _rgba(0.0, 0.0, 0.0, 0.55)
+_HAIR = _rgba(1.0, 1.0, 1.0, 0.55)
+_FAINT = _rgba(1.0, 1.0, 1.0, 0.22)
+_HATCH = _rgba(1.0, 1.0, 1.0, 0.85)
+_EDIT_TINT = _rgba(0.11, 0.44, 0.82, 0.35)
+_CLEAR = _rgba(0.0, 0.0, 0.0, 0.0)
+
+
+def _animations_on() -> bool:
+    settings = Gtk.Settings.get_default()
+    return settings is None or bool(settings.get_property("gtk-enable-animations"))
+
+
+def _stop(offset: float, colour: Gdk.RGBA) -> Gsk.ColorStop:
+    stop = Gsk.ColorStop()
+    stop.offset = offset
+    stop.color = colour
+    return stop
+
+
+def _stripes(first: Gdk.RGBA, second: Gdk.RGBA, share: float = 0.5) -> list[Gsk.ColorStop]:
+    return [_stop(0.0, first), _stop(share, first), _stop(share, second), _stop(1.0, second)]
+
+
+@dataclass(frozen=True)
+class Scene:
+    """What the canvas draws besides the pointer's own promise."""
+
+    kept: tuple[HitMask, ...] = ()
+    kept_union: HitMask | None = None
+    cuts: tuple[HitMask, ...] = ()
+    suggestions: tuple[HitMask, ...] = ()
+    choice: HitMask | None = None
+    edit: HitMask | None = None
+
+
+class SegmentCanvas(ImageView):
+    """Source, for the redesigned page. ``binding`` is set by the page before input arrives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Not one of ImageView's old modes: only its loading, zoom and drawing apply.
+        self._seg_mode = "pick"
+        self.binding: SegmentBinding | None = None
+        # The page's hooks: the badge moved or changed; a context menu; a view change.
+        self.on_hover: Callable[[Hover | None, float, float], None] = lambda h, x, y: None
+        self.on_menu: Callable[[float, float, tuple[float, float]], None] = lambda x, y, s: None
+        self.on_view: Callable[[], None] = lambda: None
+        self.on_key: Callable[[int, Gdk.ModifierType], bool] = lambda key, state: False
+        self.on_released: Callable[[object], None] = lambda result: None
+        self.on_dragged: Callable[[object], None] = lambda action: None
+        # A box drag's draft decode: the worker's small mask PNG, drawn over the photo.
+        self.draft: Any = None
+        # The cut's hatch the worker rendered: an A8 texture, and its box (x, y, w, h).
+        self.hatch: tuple[Any, tuple[int, int, int, int]] | None = None
+        self.scene = Scene()
+        self.hover_state: Hover | None = None
+        self.highlight: tuple[HitMask, ...] = ()
+        self.markers: tuple[Marker, ...] = ()
+        self.peek_ms = 1600.0
+        self._textures: dict[HitMask, Any] = {}
+        self._texture_bytes = 0
+        self._keys = Keys.PLAIN
+        self._pointer: tuple[float, float] | None = None
+        self._moved_at = 0
+        self._rest_timer = 0
+        self._peek_timer = 0
+        self._peek_state = Peek.WAITING
+        self._ants_t0: int | None = None
+        self._ant_phase = 0.0
+        self._ants_tick = 0
+        self._pan_from: tuple[float, float] | None = None
+        self._button = _Button.UP
+        self._last_release: tuple[int, float, float] | None = None
+        self._box_now: tuple[float, float] | None = None
+
+        self._install_input()
+
+    @property
+    def pointer_position(self) -> tuple[float, float] | None:
+        """Where the pointer is over the canvas, in widget pixels; None outside it."""
+        return self._pointer
+
+    # ---------- input ----------
+    def _install_input(self) -> None:
+        primary = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
+        primary.connect("drag-begin", self._on_press)
+        primary.connect("drag-update", self._on_drag)
+        primary.connect("drag-end", self._on_release)
+        self.add_controller(primary)
+        middle = Gtk.GestureDrag(button=Gdk.BUTTON_MIDDLE)
+        middle.connect("drag-begin", lambda g, x, y: self._begin_pan())
+        middle.connect("drag-update", lambda g, dx, dy: self._pan_to(dx, dy))
+        middle.connect("drag-end", lambda g, dx, dy: self._end_pan())
+        self.add_controller(middle)
+
+    # ImageView connected these on its own controllers; the page's behaviour replaces them.
+    def _on_primary_pressed(self, *_: object) -> None:
+        return None
+
+    def _on_primary_released(self, *_: object) -> None:
+        return None
+
+    def _on_drag_begin(self, *_: object) -> None:
+        return None
+
+    def _on_drag_update(self, *_: object) -> None:
+        return None
+
+    def _on_drag_end(self, *_: object) -> None:
+        return None
+
+    def _on_tick(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
+        return GLib.SOURCE_REMOVE
+
+    def _start_anim(self) -> None:
+        return None
+
+    def _box_mode(self) -> bool:
+        return False
+
+    def _on_right_click(self, gesture: Gtk.GestureClick, n_press: int, x: float,
+                        y: float) -> None:
+        source = self.widget_to_image(x, y)
+        if source is not None and self.binding is not None:
+            self.on_menu(x, y, source)
+
+    def _keys_of(self, state: Gdk.ModifierType) -> Keys:
+        return Keys.CTRL if state & Gdk.ModifierType.CONTROL_MASK else Keys.PLAIN
+
+    def _event_keys(self, gesture: Gtk.EventController) -> Keys:
+        return self._keys_of(gesture.get_current_event_state())
+
+    def _count(self, x: float, y: float) -> int:
+        """1 for a press, 2 for a double-click's second press (it does nothing)."""
+        settings = Gtk.Settings.get_default()
+        delay = DOUBLE_CLICK_FALLBACK_MS
+        reach = DOUBLE_CLICK_FALLBACK_PX
+        if settings is not None:
+            delay = settings.get_property("gtk-double-click-time")
+            reach = settings.get_property("gtk-double-click-distance")
+        last = self._last_release
+        now = GLib.get_monotonic_time() // 1000
+        if last is not None and now - last[0] <= delay and \
+                math.hypot(x - last[1], y - last[2]) <= reach:
+            return 2
+        return 1
+
+    def _on_press(self, gesture: Gtk.GestureDrag, x: float, y: float) -> None:
+        self.grab_focus()
+        if self._space_down:
+            self._begin_pan()
+            return
+        source = self.widget_to_image(x, y)
+        if source is None or self.binding is None:
+            return
+        self._button = _Button.DOWN
+        self.binding.press((x, y), source, self._event_keys(gesture), self._count(x, y))
+        self._refresh((x, y), source)
+
+    def _on_drag(self, gesture: Gtk.GestureDrag, dx: float, dy: float) -> None:
+        if self._pan_from is not None:
+            self._pan_to(dx, dy)
+            return
+        ok, x0, y0 = gesture.get_start_point()
+        if not ok or self._button is _Button.UP or self.binding is None:
+            return
+        x, y = x0 + dx, y0 + dy
+        source = self.widget_to_image(x, y)
+        if source is None:
+            return
+        self.on_dragged(self.binding.drag((x, y), source))
+        self._box_now = source if self.binding.dragging_box() or self._editing_drag() else None
+        self._refresh((x, y), source)
+
+    def _editing_drag(self) -> bool:
+        binding = self.binding
+        return binding is not None and binding.editing is not None
+
+    def _on_release(self, gesture: Gtk.GestureDrag, dx: float, dy: float) -> None:
+        if self._pan_from is not None:
+            self._end_pan()
+            return
+        ok, x0, y0 = gesture.get_start_point()
+        if not ok or self._button is _Button.UP or self.binding is None:
+            return
+        self._button = _Button.UP
+        self._box_now = None
+        x, y = x0 + dx, y0 + dy
+        source = self.widget_to_image(x, y) or (0.0, 0.0)
+        count = self._count(x0, y0)
+        result = self.binding.release((x, y), source, count)
+        self._last_release = (GLib.get_monotonic_time() // 1000, x, y)
+        self.on_released(result)
+        self._refresh((x, y), source)
+
+    def _begin_pan(self) -> None:
+        self._pan_from = (self.ox, self.oy)
+        self.set_cursor(self._grab_cursor)
+        self.on_hover(None, 0.0, 0.0)          # the badge hides while panning
+        if self.binding is not None:
+            self.binding.panned()
+
+    def _pan_to(self, dx: float, dy: float) -> None:
+        if self._pan_from is None:
+            return
+        self.ox, self.oy = self._pan_from[0] + dx, self._pan_from[1] + dy
+        self.queue_draw()
+        self.on_view()
+
+    def _end_pan(self) -> None:
+        self._pan_from = None
+        self.set_cursor(self._grab_cursor if self._space_down else None)
+
+    def _on_motion(self, ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        self._px, self._py = x, y
+        self._keys = self._keys_of(ctrl.get_current_event_state())
+        if self._pan_from is not None or self._space_down:
+            return
+        source = self.widget_to_image(x, y)
+        if source is None:
+            return
+        moved = self._pointer is None or math.hypot(x - self._pointer[0], y - self._pointer[1]) > 0
+        self._pointer = (x, y)
+        if moved:
+            self._restart_rest()
+        if self._button is _Button.UP:
+            self._refresh((x, y), source)
+
+    def _restart_rest(self) -> None:
+        self._moved_at = GLib.get_monotonic_time()
+        self._peek_state = Peek.WAITING
+        for timer in (self._rest_timer, self._peek_timer):
+            if timer:
+                GLib.source_remove(timer)
+        self._rest_timer = GLib.timeout_add(COMPACT_REST_MS, self._rested)
+        self._peek_timer = 0
+        if self.peek_ms >= 0:
+            self._peek_timer = GLib.timeout_add(int(self.peek_ms), self._peek_shown)
+
+    def _rested(self) -> bool:
+        self._rest_timer = 0
+        self.rehover()
+        return GLib.SOURCE_REMOVE
+
+    def _peek_shown(self) -> bool:
+        self._peek_timer = 0
+        self._peek_state = Peek.SHOWN
+        self.rehover()
+        return GLib.SOURCE_REMOVE
+
+    def rehover(self) -> None:
+        """Ask again what the pointer promises: after a rest, a key, or a change of the scene."""
+        if self._pointer is None or self._button is _Button.DOWN:
+            return
+        source = self.widget_to_image(*self._pointer)
+        if source is not None:
+            self._refresh(self._pointer, source)
+
+    def _refresh(self, widget: tuple[float, float], source: tuple[float, float]) -> None:
+        binding = self.binding
+        if binding is None or self.pixbuf is None:
+            return
+        rested = (GLib.get_monotonic_time() - self._moved_at) / 1000.0
+        hover = binding.hover(widget, source, self._keys, rested, self._peek_state)
+        if self.hover_state is None or hover.target != self.hover_state.target:
+            self._start_ants()
+        self.hover_state = hover
+        if binding.editing is not None:
+            tip = binding.edit_hover(source)
+            self.set_tooltip_text(tip or None)
+            tool = binding.tool_now(self._keys)
+            self.set_cursor_from_name("crosshair" if tool is Tool.POINTS else "none")
+        elif not self._space_down:
+            self.set_cursor(None)
+            self.set_tooltip_text(None)
+        self.on_hover(hover, *widget)
+        self.queue_draw()
+
+    def _on_leave(self, ctrl: Gtk.EventControllerMotion) -> None:
+        self._pointer = None
+        if self.binding is not None:
+            self.binding.leave()
+        self.hover_state = None
+        self.on_hover(None, 0.0, 0.0)
+        self.queue_draw()
+
+    def _on_scroll(self, ctrl: Gtk.EventControllerScroll, dx: float, dy: float) -> bool:
+        if self.pixbuf is None or self.binding is None:
+            return False
+        state = ctrl.get_current_event_state()
+        if state & Gdk.ModifierType.SHIFT_MASK:
+            source = self.widget_to_image(self._px, self._py)
+            if source is not None and dy:
+                self.binding.walk((self._px, self._py), source, 1 if dy > 0 else -1)
+                self._refresh((self._px, self._py), source)
+            return True
+        was_fit = self.zoom <= 1.0
+        self._zoom_at(1.0 / 1.1 if dy > 0 else 1.1, self._px, self._py)
+        if was_fit and self.zoom > 1.0:
+            self.binding.zoomed_past_window()
+        self.on_view()
+        self.rehover()
+        return True
+
+    def _on_key_pressed(self, ctrl: Gtk.EventControllerKey, keyval: int, keycode: int,
+                        state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_space:
+            if not self._space_down:
+                self._space_down = True
+                self.set_cursor(self._grab_cursor)
+                self.on_hover(None, 0.0, 0.0)
+            return True
+        if keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+            self._keys = Keys.CTRL           # Ctrl before the press: the badge switches now
+            self.rehover()
+            return False
+        if keyval in (Gdk.KEY_Up, Gdk.KEY_Down) and self.binding is not None \
+                and self._pointer is not None and self.binding.editing is None:
+            source = self.widget_to_image(*self._pointer)
+            if source is not None:
+                self.binding.walk(self._pointer, source, -1 if keyval == Gdk.KEY_Up else 1)
+                self.rehover()
+            return True
+        return self.on_key(keyval, state)
+
+    def _on_key_released(self, ctrl: Gtk.EventControllerKey, keyval: int, keycode: int,
+                         state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_space:
+            self._space_down = False
+            self.set_cursor(None)
+            self.rehover()
+            return True
+        if keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
+            self._keys = Keys.PLAIN
+            self.rehover()
+        return False
+
+    # ---------- the ants' second of motion ----------
+    def _start_ants(self) -> None:
+        self._ant_phase = 0.0
+        if not _animations_on():
+            self._ants_t0 = None
+            return
+        self._ants_t0 = None
+        if not self._ants_tick:
+            self._ants_tick = self.add_tick_callback(self._tick_ants)
+
+    def _tick_ants(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
+        now = clock.get_frame_time()
+        if self._ants_t0 is None:
+            self._ants_t0 = now
+        elapsed = (now - self._ants_t0) / 1000.0
+        self._ant_phase = min(elapsed, ANTS_MS) / 1000.0 * ANT_SPEED_PX
+        self.queue_draw()
+        if elapsed >= ANTS_MS:
+            # Settled: the canvas stops redrawing when the pointer does.
+            self._ants_tick = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    # ---------- textures ----------
+    def texture(self, mask: HitMask) -> Any:
+        """A mask's A8 texture, in its own box; made once and kept while it's drawn."""
+        texture = self._textures.pop(mask, None)
+        if texture is None:
+            if not mask.width or not mask.height:
+                return None
+            data = GLib.Bytes.new(paint.expand(mask))
+            texture = Gdk.MemoryTexture.new(mask.width, mask.height, Gdk.MemoryFormat.A8,
+                                            data, mask.width)
+            self._texture_bytes += mask.width * mask.height
+            while self._texture_bytes > TEXTURE_BUDGET and self._textures:
+                old = next(iter(self._textures))
+                self._textures.pop(old)
+                self._texture_bytes -= old.width * old.height
+        self._textures[mask] = texture   # newest last: least recently drawn go first
+        return texture
+
+    def forget_textures(self) -> None:
+        self._textures.clear()
+        self._texture_bytes = 0
+
+    # ---------- drawing, in source pixels ----------
+    def _snapshot_seg(self, snapshot: Gtk.Snapshot, rect: Graphene.Rect, scale: float) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        binding.scale = scale
+        scene = self.scene
+        if scene.kept_union is not None and scene.kept_union.area:
+            self._dim_outside(snapshot, scene.kept_union, rect)
+        elif binding.document.photo is Eye.ON:
+            pass                              # Whole photo kept: nothing is outside
+        editing = binding.editing
+        if editing is None:
+            for mask in scene.suggestions:
+                self._ring(snapshot, mask, scale, Line.HAIRLINE, _FAINT)
+            for mask in scene.kept:
+                self._ring(snapshot, mask, scale, Line.KEPT)
+            for mask in scene.cuts:
+                self._ring(snapshot, mask, scale, Line.DOTS)
+            for mask in self.highlight:
+                self._ring(snapshot, mask, scale, Line.ANTS)
+            hover = self.hover_state
+            if hover is not None:
+                document = binding.document
+                for ident in hover.peek:
+                    if ident in document.geometry.masks:
+                        self._ring(snapshot, document.hard(ident, Shape.AFTER_CUTS), scale,
+                                   Line.HAIRLINE, _HAIR)
+                if self.hatch is not None:
+                    self._hatch(snapshot, *self.hatch, scale)
+                for ident in hover.target:
+                    if ident != WHOLE_PHOTO and ident in document.rows:
+                        self._ring(snapshot, document.hard(ident, Shape.AFTER_CUTS), scale,
+                                   Line.ANTS)
+            if scene.choice is not None:
+                self._ring(snapshot, scene.choice, scale, Line.ANTS)
+            if self.draft is not None:
+                snapshot.push_mask(Gsk.MaskMode.LUMINANCE)
+                snapshot.append_texture(self.draft, rect)
+                snapshot.pop()
+                snapshot.append_color(_EDIT_TINT, rect)
+                snapshot.pop()
+        else:
+            if scene.edit is not None:
+                self._tint_mask(snapshot, scene.edit, _EDIT_TINT)
+                self._ring(snapshot, scene.edit, scale, Line.ANTS)
+            stroke = binding.stroke_preview()
+            if stroke is not None:
+                document = binding.document
+                painted = paint.stroke_mask(stroke, document.width, document.height)
+                colour = _EDIT_TINT if stroke.sign is paint.PaintSign.IN else _DIM
+                self._tint_mask(snapshot, painted, colour)
+
+    def _bounds(self, mask: HitMask, grow: float = 0.0) -> Graphene.Rect:
+        return Graphene.Rect().init(mask.x - grow, mask.y - grow, mask.width + 2 * grow,
+                                    mask.height + 2 * grow)
+
+    def _dim_outside(self, snapshot: Gtk.Snapshot, kept: HitMask, rect: Graphene.Rect) -> None:
+        texture = self.texture(kept)
+        if texture is None:
+            return
+        snapshot.push_mask(Gsk.MaskMode.INVERTED_ALPHA)
+        snapshot.append_texture(texture, self._bounds(kept))
+        snapshot.pop()
+        snapshot.append_color(_DIM, rect)
+        snapshot.pop()
+
+    def _tint_mask(self, snapshot: Gtk.Snapshot, mask: HitMask, colour: Gdk.RGBA) -> None:
+        texture = self.texture(mask)
+        if texture is None:
+            return
+        bounds = self._bounds(mask)
+        snapshot.push_mask(Gsk.MaskMode.ALPHA)
+        snapshot.append_texture(texture, bounds)
+        snapshot.pop()
+        snapshot.append_color(colour, bounds)
+        snapshot.pop()
+
+    def _hatch(self, snapshot: Gtk.Snapshot, texture: Any, box: tuple[int, int, int, int],
+               scale: float) -> None:
+        """Diagonal stripes over exactly the pixels a cut takes out; lighter where it thins."""
+        x, y, width, height = box
+        bounds = Graphene.Rect().init(x, y, width, height)
+        period = HATCH_PERIOD_PX / scale
+        snapshot.push_mask(Gsk.MaskMode.ALPHA)
+        snapshot.append_texture(texture, bounds)
+        snapshot.pop()
+        start = Graphene.Point().init(x, y)
+        end = Graphene.Point().init(x + period, y + period)
+        snapshot.append_repeating_linear_gradient(bounds, start, end,
+                                                  _stripes(_HATCH, _CLEAR, 0.3))
+        snapshot.pop()
+
+    def _ring(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, line: Line,
+              colour: Gdk.RGBA = _LIGHT) -> None:
+        """An outline just outside a mask's pixels, never over them, in ``line``'s style."""
+        texture = self.texture(mask)
+        if texture is None:
+            return
+        reach = _LINE_PX[line] / scale
+        near = reach * DIAGONAL
+        bounds = self._bounds(mask)
+        grown = self._bounds(mask, reach + 1.0 / scale)
+        snapshot.push_mask(Gsk.MaskMode.INVERTED_ALPHA)
+        snapshot.append_texture(texture, bounds)
+        snapshot.pop()
+        snapshot.push_mask(Gsk.MaskMode.ALPHA)
+        # The mask shifted 8 ways, minus the mask itself, is a ring around it.
+        for dx, dy in ((reach, 0.0), (-reach, 0.0), (0.0, reach), (0.0, -reach),
+                       (near, near), (-near, -near), (near, -near), (-near, near)):
+            snapshot.append_texture(texture, Graphene.Rect().init(
+                mask.x + dx, mask.y + dy, mask.width, mask.height))
+        snapshot.pop()
+        if line in (Line.ANTS, Line.DOTS):
+            ants = line is Line.ANTS
+            period = (ANT_PERIOD_PX if ants else DOT_PERIOD_PX) / scale
+            phase = self._ant_phase / scale if ants else 0.0
+            start = Graphene.Point().init(mask.x + phase, mask.y)
+            end = Graphene.Point().init(mask.x + phase + period, mask.y + period)
+            # Ants: blue and white dashes. Dots: white dots with clear gaps between.
+            stops = (_stripes(_ACCENT, _LIGHT) if ants else _stripes(_LIGHT, _CLEAR, 0.45))
+            snapshot.append_repeating_linear_gradient(grown, start, end, stops)
+        else:
+            if line is Line.KEPT:
+                snapshot.append_color(_DARK, grown)
+            snapshot.append_color(colour, grown)
+        snapshot.pop()
+        snapshot.pop()
+
+    # ---------- drawing, in widget pixels ----------
+    def _snapshot_tag(self, snapshot: Gtk.Snapshot, w: int, h: int) -> None:
+        binding = self.binding
+        if binding is None or self.pixbuf is None:
+            return
+        if binding.editing is None:
+            for mask in self.scene.cuts:
+                self._glyph(snapshot, "−", *paint.centre(mask))
+            for marker in self.markers:
+                if marker.number:
+                    self._numbered(snapshot, marker)
+            box = self._dragged_box()
+            if box is not None:
+                self._draw_box(snapshot, box, Handles.HIDDEN, label="Draft")
+            return
+        draft = binding.editing.draft
+        if draft.box is not None:
+            preview = binding.edit_box_preview(self._box_now) if self._box_now else None
+            self._draw_box(snapshot, preview or draft.box, Handles.SHOWN)
+        elif self._box_now is not None:
+            preview = binding.edit_box_preview(self._box_now)
+            if preview is not None:
+                self._draw_box(snapshot, preview, Handles.HIDDEN)
+        for index, prompt in enumerate(draft.prompts):
+            radius = (POINT_SELECTED_RADIUS_PX if index == binding.editing.selected
+                      else POINT_RADIUS_PX)
+            self._point(snapshot, prompt.sign, prompt.x + 0.5, prompt.y + 0.5, radius)
+        if self._pointer is not None and binding.tool_now(self._keys) is not Tool.POINTS:
+            self._brush_ring(snapshot, binding)
+
+    def _dragged_box(self) -> tuple[int, int, int, int] | None:
+        binding = self.binding
+        press = binding.pointer.press if binding is not None else None
+        if binding is None or press is None or self._box_now is None \
+                or not binding.dragging_box():
+            return None
+        x0, y0 = press.point
+        x1, y1 = self._box_now
+        return (min(x0, int(x1)), min(y0, int(y1)), max(x0, int(x1)), max(y0, int(y1)))
+
+    def _glyph(self, snapshot: Gtk.Snapshot, text: str, ix: float, iy: float) -> None:
+        at = self.image_to_widget(ix, iy)
+        if at is None:
+            return
+        self._pill(snapshot, text, at[0], at[1])
+
+    def _pill(self, snapshot: Gtk.Snapshot, text: str, cx: float, cy: float,
+              ring: Gdk.RGBA | None = None) -> None:
+        layout = self.create_pango_layout(text)
+        tw, th = layout.get_pixel_size()
+        pad = PILL_PAD_PX
+        width, height = max(tw + 2 * pad, th + 2), th + 2
+        rect = Graphene.Rect().init(cx - width / 2, cy - height / 2, width, height)
+        rounded = Gsk.RoundedRect()
+        rounded.init_from_rect(rect, height / 2)
+        snapshot.push_rounded_clip(rounded)
+        snapshot.append_color(_rgba(0.0, 0.0, 0.0, 0.72), rect)
+        snapshot.pop()
+        if ring is not None:
+            snapshot.append_border(rounded, [1.5] * 4, [ring] * 4)
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(cx - tw / 2, cy - th / 2))
+        snapshot.append_layout(layout, _LIGHT)
+        snapshot.restore()
+
+    def _numbered(self, snapshot: Gtk.Snapshot, marker: Marker) -> None:
+        at = self.image_to_widget(marker.point[0] + 0.5, marker.point[1] + 0.5)
+        if at is not None:
+            self._pill(snapshot, str(marker.number), at[0], at[1], ring=_ACCENT)
+
+    def _point(self, snapshot: Gtk.Snapshot, sign: PointSign, ix: float, iy: float,
+               size: float) -> None:
+        """＋ points as a filled disc, − points as a diamond: told apart by shape."""
+        at = self.image_to_widget(ix, iy)
+        if at is None:
+            return
+        x, y = at
+        builder = Gsk.PathBuilder.new()
+        if sign is PointSign.PLUS:
+            builder.add_circle(Graphene.Point().init(x, y), size)
+        else:
+            builder.move_to(x, y - size - 1)
+            builder.line_to(x + size + 1, y)
+            builder.line_to(x, y + size + 1)
+            builder.line_to(x - size - 1, y)
+            builder.close()
+        path = builder.to_path()
+        snapshot.append_fill(path, Gsk.FillRule.WINDING,
+                             _ACCENT if sign is PointSign.PLUS else _DARK)
+        snapshot.append_stroke(path, Gsk.Stroke.new(2.0), _LIGHT)
+        layout = self.create_pango_layout("＋" if sign is PointSign.PLUS else "−")
+        tw, th = layout.get_pixel_size()
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(x - tw / 2, y - th / 2))
+        snapshot.append_layout(layout, _LIGHT)
+        snapshot.restore()
+
+    def _draw_box(self, snapshot: Gtk.Snapshot, box: Iterable[float], handles: Handles,
+                  label: str = "") -> None:
+        x0, y0, x1, y1 = box
+        a = self.image_to_widget(x0, y0)
+        b = self.image_to_widget(x1, y1)
+        if a is None or b is None:
+            return
+        left, top = min(a[0], b[0]), min(a[1], b[1])
+        rect = Graphene.Rect().init(left, top, abs(b[0] - a[0]), abs(b[1] - a[1]))
+        builder = Gsk.PathBuilder.new()
+        builder.add_rect(rect)
+        path = builder.to_path()
+        dashed = Gsk.Stroke.new(1.5)
+        dashed.set_dash([6.0, 4.0])
+        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
+        snapshot.append_stroke(path, dashed, _LIGHT)
+        if handles is Handles.SHOWN:
+            for hx in (x0, (x0 + x1) / 2, x1):
+                for hy in (y0, (y0 + y1) / 2, y1):
+                    if hx == (x0 + x1) / 2 and hy == (y0 + y1) / 2:
+                        continue
+                    at = self.image_to_widget(hx, hy)
+                    if at is not None:
+                        half = HANDLE_PX / 2
+                        square = Graphene.Rect().init(at[0] - half, at[1] - half,
+                                                      HANDLE_PX, HANDLE_PX)
+                        snapshot.append_color(_LIGHT, square)
+        if label:
+            self._pill(snapshot, label, left + 24, top - 10)
+
+    def _brush_ring(self, snapshot: Gtk.Snapshot, binding: SegmentBinding) -> None:
+        """A ring at the brush size, with ＋ or −: Ctrl shows Paint out."""
+        editing = binding.editing
+        if editing is None or self._pointer is None:
+            return
+        x, y = self._pointer
+        radius = max(2.0, editing.radius * binding.scale)
+        builder = Gsk.PathBuilder.new()
+        builder.add_circle(Graphene.Point().init(x, y), radius)
+        path = builder.to_path()
+        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
+        snapshot.append_stroke(path, Gsk.Stroke.new(1.5), _LIGHT)
+        sign = "−" if binding.tool_now(self._keys) is Tool.PAINT_OUT else "＋"
+        self._pill(snapshot, sign, x + radius * 0.71 + 8, y - radius * 0.71 - 8)

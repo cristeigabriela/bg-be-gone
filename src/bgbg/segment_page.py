@@ -1,0 +1,2335 @@
+"""The Segment page: one canvas, one Objects list, and Result.
+
+The window (app.py) owns the worker and every request sent to it; this page
+reaches it only through SegmentHost. What each input does is decided in
+segment_binding, so the canvas and the list run the very same actions.
+
+Top to bottom: a banner only for "Model work paused · Resume"; the action
+bar, which crossfades to Edit shape's tools or Combine's bar; then the
+Objects list beside Source, and Result. In a narrow window the list slides
+over Source, and narrower still Source and Result become a switcher.
+
+Model work has one owner per kind:
+  - finds and Find all: segment_jobs.SegmentJobs, through the binding
+  - Result, Save and a cut's hatch: segment_controller.Renders (seg_render)
+  - alpha matting: segment_matte.LiveMatting, one seg_matte at a time
+  - Edit shape's decodes: segment_work's requests
+"""
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
+from typing import Any, Protocol
+
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
+
+import offmain
+import segment_paint as paint
+import segment_words as words
+from segment_binding import (
+    Escape,
+    Held,
+    Hover,
+    Mark,
+    Marker,
+    Question,
+    SegmentBinding,
+    Switch,
+    Tool,
+    Undo,
+    strokes_on,
+)
+from segment_canvas import Scene, SegmentCanvas
+from segment_controller import (
+    CutTarget,
+    Output,
+    Purpose,
+    RenderChange,
+    Rendered,
+    Renders,
+    RenderTicket,
+    SegmentSession,
+)
+from segment_document import OPAQUE, WHOLE_PHOTO, Alpha, Document, Eye, Loss, Row, Shape
+from segment_geometry import HitMask
+from segment_hints import (
+    CHANGED_BUTTON,
+    CHANGED_TOAST,
+    SETTINGS_KEY,
+    STRIP_TEXT,
+    Teaching,
+)
+from segment_history import EditRequest
+from segment_jobs import NO_WORKER
+from segment_matte import (
+    Edges,
+    Failed,
+    LiveMatting,
+    MatteAsset,
+    MatteJob,
+    MattePlan,
+    MatteWorkerError,
+    Matting,
+    ResultRevision,
+    SaveReady,
+    SaveWaiting,
+)
+from segment_recipe import AssetStore, compile_recipe
+from segment_rows import CutState, Kind, ListRow, Look, inside, path_to, project
+from segment_work import (
+    draft_request,
+    edit_request,
+    record_of,
+)
+
+_log = logging.getLogger("bgbg")
+
+LIST_WIDTH = 220
+"""The Objects list's width, in px."""
+
+# The spec's ~1000 px and ~700 px are window widths. These are the page's own:
+# the window's 360 px settings sidebar sits beside it.
+OVERLAY_BELOW_PX = 820
+"""Narrower than this, the list slides over Source instead of docking."""
+SWITCHER_BELOW_PX = 580
+"""Narrower than this, Source and Result become a switcher."""
+
+RENDER_DELAY_MS = 150
+"""Result follows a change once the changes rest this long."""
+
+DRAFT_DELAY_MS = 60
+"""While a box is dragged, how long it rests before its draft decode goes out."""
+
+NOTE_MS = 4000
+"""How long "Nothing found here · try a box" stays at its click."""
+
+TEACHING_SAVE_MS = 1500
+
+THUMB_PX = 28
+
+PAUSED_OPACITY = 0.55
+"""A paused cut's row is dimmed, besides its "Paused · Dog hidden" subtitle."""
+
+# The replies that end one of the page's requests.
+_ENDS = {"seg_mask", "seg_found", "seg_objects", "seg_rendered", "seg_effect", "seg_matte",
+         "seg_canceled", "error"}
+
+BLUR_BACKGROUND = "blur"
+"""seg_render's "bg" for the photo itself, blurred (background.py)."""
+
+THINNED_HATCH = 120
+"""A soft edge a cut only thins hatches this opaque; a pixel it removes, fully."""
+
+# A hatch tile's bytes, one segment_document.Loss a pixel, as alpha.
+_HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPAQUE}.get(byte, 0)
+                     for byte in range(256))
+
+BADGE_GAP_PX = 16
+"""The badge's distance from the pointer, so it never covers the pixel aimed at."""
+
+# Show overlapping objects after: label, setting value, milliseconds (-1 never).
+PEEK_DELAYS = (("Quick", "quick", 800), ("Normal", "normal", 1600),
+               ("Relaxed", "relaxed", 2600), ("Never", "never", -1))
+POINTER_LABELS = (("Auto", words.Labels.AUTO), ("Always full", words.Labels.ALWAYS_FULL))
+
+CSS = """
+.seg-row-hot { background: alpha(@accent_bg_color, 0.18); border-radius: 6px; }
+.seg-strip { background: alpha(black, 0.72); color: white; border-radius: 999px;
+             padding: 4px 6px 4px 14px; }
+.seg-chip { background: alpha(black, 0.78); color: white; border-radius: 999px;
+            padding: 2px 4px 2px 10px; font-size: 0.86em; }
+.seg-badge { background: alpha(black, 0.78); color: white; border-radius: 12px;
+             padding: 4px 11px; font-size: 0.86em;
+             box-shadow: 0 3px 10px alpha(black, 0.35); }
+.seg-badge .hint { opacity: 0.72; font-size: 0.92em; }
+.seg-glyph { font-weight: 700; min-width: 16px; }
+"""
+
+
+class SegmentHost(Protocol):
+    """What the page needs from the window; app.Window provides it."""
+
+    tmpdir: str
+
+    def send_segment(self, request: dict[str, Any]) -> int:
+        """Send a request whose replies go to SegmentPage.on_reply; its id, or -1."""
+
+    def abandon_segment(self, rids: Sequence[int]) -> None:
+        """Stop these requests; their late replies are dropped."""
+
+    def ensure_seg_loaded(self, ready: Callable[[], None],
+                          failed: Callable[[str], None]) -> None:
+        """Load SAM for the open image, then ready(); failed(why) if it can't."""
+
+    def segment_input(self) -> str | None:
+        """The file the masks are made from, which seg_render reads; None until there is one."""
+
+    def output_settings(self) -> tuple[str, int, Matting]:
+        """(background, blur strength, alpha matting) for Result and Save."""
+
+    def output_button(self) -> Gtk.Widget: ...
+
+    def result_view(self) -> Any:
+        """A Result panel: .box to show, .view an ImageView, .add_tool(widget)."""
+
+    def save_segment(self, path: str, background: str) -> None:
+        """Offer the rendered result at ``path`` in the Save dialog."""
+
+    def seg_detail(self) -> int | None:
+        """Find all's points per side, or None for the worker's default."""
+
+    def setting(self, key: str) -> Any: ...
+
+    def remember(self, **values: Any) -> None: ...
+
+    def toast(self, text: str, button: str = "",
+              clicked: Callable[[], None] | None = None) -> Any:
+        """Show a toast; with ``button``, clicked() runs on it. Returns the Adw.Toast."""
+
+    def open_help(self) -> None: ...
+
+    def set_footer_extra(self, widget: Gtk.Widget | None) -> None:
+        """Put ``widget`` in the window footer beside the status, or take it out."""
+
+    def set_matting(self, matting: Matting) -> None:
+        """Turn the sidebar's Alpha matting switch on or off."""
+
+    def seg_cleanup(self) -> Mapping[str, Any]:
+        """The fields every find, scan and decode carries for Clean up specks and holes."""
+
+
+class Visibility(Enum):
+    """Whether the Segment page is the one shown."""
+
+    SHOWN = "shown"
+    HIDDEN = "hidden"
+
+
+class _Load(Enum):
+    """Whether the page waits for the model to load."""
+
+    IDLE = "idle"
+    LOADING = "loading"
+
+
+class _Input(Enum):
+    """Whether Result waits for an input file, which loading the model makes."""
+
+    READY = "ready"
+    WAITING = "waiting"
+
+
+class _Rebuild(Enum):
+    """Whether the list's model is being replaced, when rows going away collapse."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+
+
+class _Width(Enum):
+    WIDE = "wide"
+    NARROW = "narrow"
+
+
+class _Branch(Enum):
+    EXPANDED = "expanded"
+    COLLAPSED = "collapsed"
+
+
+class _Kind(Enum):
+    """What one of the page's worker requests is for."""
+
+    EDIT = "edit"
+    DRAFT = "draft"
+    RENDER = "render"
+    HATCH = "hatch"
+    MATTE = "matte"
+
+
+@dataclass(frozen=True)
+class _Job:
+    kind: _Kind
+    key: object = None
+
+
+class _Item(GObject.Object):
+    """One Objects list row, as the list model holds it; ``row`` changes, the item stays."""
+
+    __gtype_name__ = "BgbgSegmentRowItem"
+    revision = GObject.Property(type=int, default=0)
+
+    def __init__(self, row: ListRow) -> None:
+        super().__init__()
+        self.row = row
+
+
+class _Session(SegmentSession):
+    """SegmentSession whose geometry is worked out away from the GTK thread.
+
+    The pointer keeps the last prepared document until the newest is ready.
+    """
+
+    def __init__(self, document: Document, ready: Callable[[], None]) -> None:
+        self._ready = ready
+        self._published = 0
+        super().__init__(document)
+
+    def publish(self) -> None:
+        document = self.history.document
+        self._published += 1
+        published = self._published
+
+        def done(result: object) -> None:
+            if isinstance(result, Exception):
+                _log.error("working out Segment's geometry failed", exc_info=result)
+                return
+            if published == self._published:
+                self.pointer.doc = document
+                self._ready()
+
+        offmain.run(document.prepare, done)
+
+
+def _structure(rows: Sequence[ListRow]) -> tuple[object, ...]:
+    return tuple((row.key, _structure(row.children)) for row in rows)
+
+
+class SegmentPage:
+    """The Segment page for whatever image is open; ``widget`` goes in the window's stack."""
+
+    def __init__(self, host: SegmentHost) -> None:
+        self.host = host
+        self.status = Gtk.Label(label="Open an image, then click what you want to keep.")
+        # The remembered values come in restore(), once the window has read them.
+        self.teaching = Teaching()
+        self._peek_index = 1
+        self.binding: SegmentBinding | None = None
+        self.session: _Session | None = None
+        self._pixbuf: GdkPixbuf.Pixbuf | None = None
+        self._jobs: dict[int, _Job] = {}
+        self._queue: list[tuple[object, Callable[[], None]]] = []
+        self._load = _Load.IDLE
+        # A mask the worker found -> its soft PNG and the soft edge that PNG holds.
+        self._assets: dict[HitMask, tuple[str, Any]] = {}
+        self._written: dict[object, str] = {}
+        self._files = 0
+        self._render_timer = 0
+        self._input = _Input.READY
+        # The open image's Result and matting (show_source makes them).
+        self._folder: str | None = None
+        self._images = 0
+        self._store: AssetStore | None = None
+        self._renders: Renders | None = None
+        self._live: LiveMatting | None = None
+        self._plan: MattePlan | None = None
+        self._mattes: dict[str, Alpha] = {}
+        self._revisions: dict[RenderTicket, ResultRevision] = {}
+        self._link = _Link(self)
+        self._draft_timer = 0
+        self._draft_box: tuple[float, float, float, float] | None = None
+        self._notice = ""
+        self._model_text = ""
+        self._hover: Hover | None = None
+        self._scan_progress = (0, 0)
+        self._teach_timer = 0
+        self._collapsed: set[tuple[str, int]] = set()
+        self._rebuild = _Rebuild.IDLE
+        self._items: dict[tuple[str, int], _Item] = {}
+        self._row_widgets: dict[tuple[str, int], Gtk.Widget] = {}
+        self._hot: list[Gtk.Widget] = []
+        self._row_parts: dict[tuple[str, int], dict[str, Any]] = {}
+        self._nearest: list[dict[str, Any]] = []
+        self._hot_target: int | None = None
+        self._shape: tuple[object, ...] = ()
+        self._chips: list[Gtk.Widget] = []
+        self._menu_source = (0.0, 0.0)
+        self._undo_toast: tuple[Any, int] | None = None
+        self._thumbs: dict[tuple[int, int, int, int], Gdk.Texture] = {}
+        self._shown = Visibility.HIDDEN
+        self._labels = words.Labels.AUTO
+        self._peek_row: Adw.ComboRow | None = None
+        self._labels_row: Adw.ComboRow | None = None
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.widget = self._build()
+        self._sync()
+
+    # ---------- building ----------
+    def _build(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(page, "set_margin_" + side)(10)
+        self._actions = self._build_actions()
+        page.insert_action_group("seg", self._actions)
+
+        self.banner = Adw.Banner(title="Model work paused", button_label="Resume")
+        self.banner.connect("button-clicked", lambda *_: self._resume())
+        page.append(self.banner)
+
+        self.bars = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                              transition_duration=180)
+        self.bars.add_named(self._build_pick_bar(), "pick")
+        self.bars.add_named(self._build_edit_bar(), "edit")
+        self.bars.add_named(self._build_combine_bar(), "combine")
+        page.append(self.bars)
+
+        self.split = Adw.OverlaySplitView(sidebar_width_unit=Adw.LengthUnit.PX,
+                                          min_sidebar_width=LIST_WIDTH,
+                                          max_sidebar_width=LIST_WIDTH + 60)
+        self.split.set_sidebar(self._build_list())
+        self.split.set_content(self._build_views())
+        # The list opens on first launch where it fits; after that it remembers you.
+        self.split.set_show_sidebar(True)
+        self.list_btn.bind_property("active", self.split, "show-sidebar",
+                                    GObject.BindingFlags.BIDIRECTIONAL
+                                    | GObject.BindingFlags.SYNC_CREATE)
+        bin_ = Adw.BreakpointBin()
+        bin_.set_size_request(360, 320)
+        bin_.set_vexpand(True)
+        bin_.set_child(self.split)
+        overlay = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse(f"max-width: {OVERLAY_BELOW_PX}px"))
+        overlay.add_setter(self.split, "collapsed", True)
+        bin_.add_breakpoint(overlay)
+        narrow = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse(f"max-width: {SWITCHER_BELOW_PX}px"))
+        narrow.add_setter(self.split, "collapsed", True)
+        narrow.add_setter(self.switcher, "visible", True)
+        narrow.add_setter(self.edit_tools, "visible", False)
+        narrow.add_setter(self.edit_tools_menu, "visible", True)
+        narrow.connect("apply", lambda *_: self._narrow(_Width.NARROW))
+        narrow.connect("unapply", lambda *_: self._narrow(_Width.WIDE))
+        bin_.add_breakpoint(narrow)
+        page.append(bin_)
+        return page
+
+    def _build_actions(self) -> Gio.SimpleActionGroup:
+        group = Gio.SimpleActionGroup()
+        int_type = GLib.VariantType.new("x")
+        pair = GLib.VariantType.new("(xx)")
+
+        def add(name: str, callback: Callable[..., None],
+                parameter: GLib.VariantType | None = None) -> None:
+            action = Gio.SimpleAction.new(name, parameter)
+            action.connect("activate", lambda _a, value: callback(
+                value.unpack() if value is not None else None))
+            group.add_action(action)
+
+        add("keep", lambda ident: self._bound(lambda b: b.set_eye(ident, Eye.ON)), int_type)
+        add("unkeep", lambda ident: self._bound(lambda b: b.set_eye(ident, Eye.OFF)), int_type)
+        add("edit", lambda ident: self.edit(ident), int_type)
+        add("delete", lambda ident: self._bound(lambda b: b.delete(ident)), int_type)
+        add("separate", lambda ident: self._bound(lambda b: b.separate(ident)), int_type)
+        add("rename", lambda ident: self._rename(ident), int_type)
+        add("show", lambda ident: self._show_in_list(("object", ident)), int_type)
+        add("cut-from", lambda value: self._bound(lambda b: b.cut_from(*value)), pair)
+        add("cut-from-all", lambda ident: self._bound(lambda b: b.cut_from_all(ident)), int_type)
+        add("use-alternate", lambda value: self._use_alternate(*value), pair)
+        add("find-here", lambda _: self._bound(lambda b: b.find_here(self._menu_source)))
+        add("keep-wholes", lambda _: self._bound(lambda b: b.keep_all_wholes()))
+        add("keep-none", lambda _: self._bound(lambda b: b.keep_none()))
+        add("combine", lambda _: self._bound(lambda b: b.start_combine()))
+        add("expand-all", lambda _: self._expand_all(_Branch.EXPANDED))
+        add("collapse-all", lambda _: self._expand_all(_Branch.COLLAPSED))
+        add("remove-box", lambda _: self._bound(lambda b: b.remove_box()))
+        add("brush-smaller", lambda _: self._bound(lambda b: b.brush(-1)))
+        add("brush-bigger", lambda _: self._bound(lambda b: b.brush(1)))
+        tool = Gio.SimpleAction.new_stateful("tool", GLib.VariantType.new("s"),
+                                             GLib.Variant("s", Tool.POINTS.value))
+        tool.connect("activate", lambda _a, value: self._set_tool(Tool(value.unpack())))
+        group.add_action(tool)
+        return group
+
+    def _build_pick_bar(self) -> Gtk.Widget:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("action-bar")
+        self.list_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic")
+        self.list_btn.set_tooltip_text("Objects list")
+        self.list_btn.add_css_class("flat")
+        bar.append(self.list_btn)
+        self.find_all_btn = Gtk.Button()
+        self.find_all_content = Adw.ButtonContent(icon_name="edit-select-all-symbolic",
+                                                  label="Find all objects")
+        self.find_all_btn.set_child(self.find_all_content)
+        self.find_all_btn.add_css_class("suggested-action")
+        self.find_all_btn.add_css_class("pill")
+        self.find_all_btn.set_tooltip_text("Find every object, as unticked suggestions "
+                                           "· Ctrl+Return")
+        self.find_all_btn.connect("clicked", lambda *_: self.find_all())
+        bar.append(self.find_all_btn)
+        self.find_cancel_btn = Gtk.Button(label="Cancel")
+        self.find_cancel_btn.add_css_class("pill")
+        self.find_cancel_btn.set_tooltip_text("Stop Find all; the list stays as it was · Esc")
+        self.find_cancel_btn.connect("clicked", lambda *_: self.escape())
+        bar.append(self.find_cancel_btn)
+        self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic")
+        self.undo_btn.add_css_class("flat")
+        self.undo_btn.connect("clicked", lambda *_: self.undo())
+        self.redo_btn = Gtk.Button(icon_name="edit-redo-symbolic")
+        self.redo_btn.add_css_class("flat")
+        self.redo_btn.connect("clicked", lambda *_: self.redo())
+        bar.append(self.undo_btn)
+        bar.append(self.redo_btn)
+        spacer = Gtk.Box(hexpand=True)
+        bar.append(spacer)
+        self.waiting_lbl = Gtk.Label()
+        self.waiting_lbl.add_css_class("dim-label")
+        self.waiting_lbl.set_ellipsize(3)
+        bar.append(self.waiting_lbl)
+        self.save_btn = Gtk.Button()
+        self.save_btn.set_child(Adw.ButtonContent(icon_name="document-save-symbolic",
+                                                  label="Save…"))
+        self.save_btn.add_css_class("pill")
+        self.save_btn.set_tooltip_text("Save what Result shows · Ctrl+S")
+        self.save_btn.connect("clicked", lambda *_: self.save())
+        bar.append(self.save_btn)
+        return bar
+
+    def _build_edit_bar(self) -> Gtk.Widget:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("action-bar")
+        self.editing_lbl = Gtk.Label()
+        self.editing_lbl.add_css_class("heading")
+        bar.append(self.editing_lbl)
+        self.edit_tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.tool_group = Adw.ToggleGroup()
+        for tool, label, key in ((Tool.POINTS, "Points", "1"), (Tool.PAINT_IN, "Paint in", "2"),
+                                 (Tool.PAINT_OUT, "Paint out", "3")):
+            toggle = Adw.Toggle(name=tool.value, label=label,
+                                tooltip=f"{label} · {key}" + (" · Ctrl paints out"
+                                                              if tool is Tool.PAINT_IN else ""))
+            self.tool_group.add(toggle)
+        self.tool_group.set_active_name(Tool.POINTS.value)
+        self.tool_group.connect("notify::active-name", lambda *_: self._set_tool(
+            Tool(self.tool_group.get_active_name() or Tool.POINTS.value)))
+        self.edit_tools.append(self.tool_group)
+        smaller = Gtk.Button(icon_name="list-remove-symbolic", tooltip_text="Smaller brush · [")
+        smaller.add_css_class("flat")
+        smaller.connect("clicked", lambda *_: self._bound(lambda b: b.brush(-1)))
+        bigger = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Bigger brush · ]")
+        bigger.add_css_class("flat")
+        bigger.connect("clicked", lambda *_: self._bound(lambda b: b.brush(1)))
+        self.brush_lbl = Gtk.Label()
+        self.brush_lbl.add_css_class("numeric")
+        for widget in (smaller, self.brush_lbl, bigger):
+            self.edit_tools.append(widget)
+        more = Gio.Menu()
+        item = Gio.MenuItem.new("Remove box", "seg.remove-box")
+        more.append_item(item)
+        self.edit_more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=more)
+        self.edit_more.add_css_class("flat")
+        self.edit_tools.append(self.edit_more)
+        bar.append(self.edit_tools)
+        tools = Gio.Menu()
+        for tool, label in ((Tool.POINTS, "Points"), (Tool.PAINT_IN, "Paint in"),
+                            (Tool.PAINT_OUT, "Paint out")):
+            entry = Gio.MenuItem.new(label, None)
+            entry.set_action_and_target_value("seg.tool", GLib.Variant("s", tool.value))
+            tools.append_item(entry)
+        sizes = Gio.Menu()
+        sizes.append("Smaller brush", "seg.brush-smaller")
+        sizes.append("Bigger brush", "seg.brush-bigger")
+        sizes.append("Remove box", "seg.remove-box")
+        tools.append_section(None, sizes)
+        self.edit_tools_menu = Gtk.MenuButton(icon_name="applications-graphics-symbolic",
+                                              menu_model=tools, visible=False)
+        self.edit_tools_menu.set_tooltip_text("Tools")
+        bar.append(self.edit_tools_menu)
+        bar.append(Gtk.Box(hexpand=True))
+        discard = Gtk.Button(label="Discard", tooltip_text="Leave the object as it was · Esc")
+        discard.add_css_class("pill")
+        discard.connect("clicked", lambda *_: self._bound(lambda b: b.discard_edit()))
+        apply = Gtk.Button(label="Apply", tooltip_text="Keep the new shape · Enter")
+        apply.add_css_class("pill")
+        apply.add_css_class("suggested-action")
+        apply.connect("clicked", lambda *_: self._bound(lambda b: b.apply_edit()))
+        bar.append(discard)
+        bar.append(apply)
+        return bar
+
+    def _build_combine_bar(self) -> Gtk.Widget:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("action-bar")
+        self.combine_lbl = Gtk.Label()
+        self.combine_lbl.add_css_class("heading")
+        bar.append(self.combine_lbl)
+        hint = Gtk.Label(label="Tick kept objects in the list, or click them")
+        hint.add_css_class("dim-label")
+        bar.append(hint)
+        bar.append(Gtk.Box(hexpand=True))
+        cancel = Gtk.Button(label="Cancel", tooltip_text="Esc")
+        cancel.add_css_class("pill")
+        cancel.connect("clicked", lambda *_: self._bound(lambda b: b.cancel_combine()))
+        self.combine_btn = Gtk.Button(label="Combine")
+        self.combine_btn.add_css_class("pill")
+        self.combine_btn.add_css_class("suggested-action")
+        self.combine_btn.connect("clicked", lambda *_: self._bound(lambda b: b.finish_combine()))
+        bar.append(cancel)
+        bar.append(self.combine_btn)
+        return bar
+
+    def _build_list(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        box.set_margin_end(8)
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        title = Gtk.Label(label="Objects", xalign=0, hexpand=True)
+        title.add_css_class("heading")
+        header.append(title)
+        menu = Gio.Menu()
+        section = Gio.Menu()
+        section.append_item(self._menu_item("Keep all wholes", "seg.keep-wholes"))
+        section.append_item(self._menu_item("Keep none", "seg.keep-none", "<Control><Shift>a"))
+        section.append_item(self._menu_item("Combine…", "seg.combine"))
+        menu.append_section(None, section)
+        view = Gio.Menu()
+        view.append("Expand all", "seg.expand-all")
+        view.append("Collapse all", "seg.collapse-all")
+        menu.append_section(None, view)
+        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu)
+        more.add_css_class("flat")
+        more.set_tooltip_text("Objects list menu")
+        header.append(more)
+        box.append(header)
+
+        self.store = Gio.ListStore(item_type=_Item)
+        # Every row is its own item (no passthrough), and every parent starts expanded.
+        passthrough, autoexpand = False, True
+        self.tree = Gtk.TreeListModel.new(self.store, passthrough, autoexpand, self._children)
+        selection = Gtk.NoSelection(model=self.tree)
+        factory = Gtk.SignalListItemFactory()
+        factory.connect("setup", self._setup_row)
+        factory.connect("bind", self._bind_row)
+        factory.connect("unbind", self._unbind_row)
+        self.listview = Gtk.ListView(model=selection, factory=factory)
+        self.listview.set_single_click_activate(False)
+        self.listview.connect("activate", self._on_row_activate)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_list_key)
+        self.listview.add_controller(keys)
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        scroller.set_child(self.listview)
+        box.append(scroller)
+        return box
+
+    def _build_views(self) -> Gtk.Widget:
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.switcher = Adw.ToggleGroup(visible=False, halign=Gtk.Align.CENTER)
+        self.switcher.add(Adw.Toggle(name="source", label="Source"))
+        self.result_toggle = Adw.Toggle(name="result", label="Result")
+        self.switcher.add(self.result_toggle)
+        self.switcher.set_active_name("source")
+        self.switcher.connect("notify::active-name", lambda *_: self._narrow(
+            _Width.NARROW if self.switcher.get_visible() else _Width.WIDE))
+        content.append(self.switcher)
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, wide_handle=True,
+                               vexpand=True)
+        self.paned.add_css_class("card-split")
+        self.paned.set_start_child(self._build_source())
+        self.result = self.host.result_view()
+        self.result.add_tool(self.host.output_button())
+        self.result_state = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.result_state_lbl = Gtk.Label()
+        self.result_state_lbl.add_css_class("dim-label")
+        self.result_state.append(self.result_state_lbl)
+        self.edges_btn = Gtk.Button(label="Cancel")
+        self.edges_btn.add_css_class("flat")
+        self.edges_btn.connect("clicked", lambda *_: self._edges_button())
+        self.edges_off_btn = Gtk.Button(label="Turn off matting")
+        self.edges_off_btn.add_css_class("flat")
+        self.edges_off_btn.connect("clicked", lambda *_: self._matting_off())
+        self.result_state.append(self.edges_btn)
+        self.result_state.append(self.edges_off_btn)
+        self.result.add_tool(self.result_state)
+        self.paned.set_end_child(self.result.box)
+        self.paned.set_resize_start_child(True)
+        self.paned.set_resize_end_child(True)
+        self._centring = self.paned.connect("notify::max-position", self._center_paned)
+        content.append(self.paned)
+        return content
+
+    def _center_paned(self, paned: Gtk.Paned, *_: object) -> None:
+        maximum = paned.get_property("max-position")
+        if maximum > 0:
+            # Once: after that, the divider stays where it's dragged.
+            paned.set_position(maximum // 2)
+            paned.disconnect(self._centring)
+
+    def _build_source(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True)
+        header = Gtk.CenterBox()
+        title = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        label = Gtk.Label(label="Source")
+        label.add_css_class("panel-title")
+        title.append(label)
+        self.new_find_lbl = Gtk.Label(label="New find", visible=False)
+        self.new_find_lbl.add_css_class("accent")
+        title.append(self.new_find_lbl)
+        header.set_start_widget(title)
+        reset = Gtk.Button(icon_name="zoom-fit-best-symbolic", tooltip_text="Fit")
+        reset.add_css_class("flat")
+        reset.connect("clicked", lambda *_: self.canvas.reset_view())
+        header.set_end_widget(reset)
+        box.append(header)
+        self.canvas = SegmentCanvas()
+        self.canvas.on_hover = self._on_hover
+        self.canvas.on_menu = self._on_menu
+        self.canvas.on_view = self._place_chips
+        self.canvas.on_key = self._on_canvas_key
+        self.canvas.on_released = self._on_released
+        self.canvas.on_dragged = self._dragged
+        frame = Gtk.Frame(vexpand=True)
+        frame.add_css_class("view-frame")
+        frame.set_child(self.canvas)
+        self.source_overlay = Gtk.Overlay()
+        self.source_overlay.set_child(frame)
+        self.placeholder = Gtk.Label(label="Drop an image here")
+        self.placeholder.add_css_class("empty-title")
+        self.placeholder.set_can_target(False)
+        self.source_overlay.add_overlay(self.placeholder)
+        strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        strip.add_css_class("seg-strip")
+        strip.append(Gtk.Label(label=STRIP_TEXT))
+        close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide")
+        close.add_css_class("flat")
+        close.add_css_class("circular")
+        close.connect("clicked", lambda *_: self._finish_strip())
+        strip.append(close)
+        self.strip = Gtk.Revealer(child=strip, halign=Gtk.Align.CENTER, valign=Gtk.Align.START,
+                                  transition_type=Gtk.RevealerTransitionType.CROSSFADE)
+        self.strip.set_margin_top(10)
+        self.source_overlay.add_overlay(self.strip)
+        self.badge = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1,
+                             halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
+        self.badge.add_css_class("seg-badge")
+        self.badge.set_can_target(False)
+        self.badge_lbl = Gtk.Label(xalign=0)
+        self.hint_lbl = Gtk.Label(xalign=0, visible=False)
+        self.hint_lbl.add_css_class("hint")
+        self.badge.append(self.badge_lbl)
+        self.badge.append(self.hint_lbl)
+        self.source_overlay.add_overlay(self.badge)
+        self.menu = Gtk.PopoverMenu(has_arrow=False)
+        self.menu.set_parent(self.canvas)
+        self.menu.connect("show", lambda *_: self.badge.set_visible(False))
+        box.append(self.source_overlay)
+        self.source_box = box
+        return box
+
+    def _narrow(self, width: _Width) -> None:
+        """In a narrow page, Source and Result take turns, by the switcher."""
+        result = self.switcher.get_active_name() == "result"
+        self.source_box.set_visible(width is _Width.WIDE or not result)
+        self.result.box.set_visible(width is _Width.WIDE or result)
+
+    @staticmethod
+    def _menu_item(label: str, action: str, accel: str = "",
+                   target: GLib.Variant | None = None) -> Gio.MenuItem:
+        """A menu entry with its key printed beside it."""
+        item = Gio.MenuItem.new(label, None)
+        if target is None:
+            item.set_detailed_action(action)
+        else:
+            item.set_action_and_target_value(action, target)
+        if accel:
+            item.set_attribute_value("accel", GLib.Variant("s", accel))
+        return item
+
+    # ---------- settings ----------
+    def restore(self) -> None:
+        """Put back what was remembered; then remember each change."""
+        self.teaching = Teaching.load(self.host.setting(SETTINGS_KEY))
+        self.split.set_show_sidebar(self.host.setting("segment_list_shown") is not False)
+        self.split.connect("notify::show-sidebar", lambda *_: self._list_shown())
+        peek = self.host.setting("segment_peek")
+        self._peek_index = next((i for i, d in enumerate(PEEK_DELAYS) if d[1] == peek), 1)
+        labels = self.host.setting("segment_labels")
+        self._labels = next((v for _, v in POINTER_LABELS if v.value == labels),
+                            words.Labels.AUTO)
+        self.canvas.peek_ms = PEEK_DELAYS[self._peek_index][2]
+        for row, index in ((self._peek_row, self._peek_index),
+                           (self._labels_row, next(i for i, p in enumerate(POINTER_LABELS)
+                                                   if p[1] is self._labels))):
+            if row is not None:
+                row.set_selected(index)
+        self._sync()
+
+    def settings_rows(self, group: Adw.PreferencesGroup, focus_row: Gtk.Widget,
+                      detail_row: Adw.ComboRow, alpha_row: Adw.ActionRow) -> None:
+        """Segment's sidebar rows: the old focus speed becomes "Show overlapping objects after"."""
+        focus_row.set_visible(False)
+        detail_row.set_subtitle("For Find all objects")
+        alpha_row.set_subtitle("Refine edges live, including hair and fur")
+        peek = Adw.ComboRow(title="Show overlapping objects after",
+                            model=Gtk.StringList.new([d[0] for d in PEEK_DELAYS]))
+        peek.set_selected(self._peek_index)
+        self._peek_row = peek
+        peek.connect("notify::selected", lambda row, _: self._set_peek(row.get_selected()))
+        group.add(peek)
+        labels = Adw.ComboRow(title="Pointer labels",
+                              model=Gtk.StringList.new([p[0] for p in POINTER_LABELS]))
+        labels.set_selected(next(i for i, p in enumerate(POINTER_LABELS) if p[1] is self._labels))
+        self._labels_row = labels
+        labels.connect("notify::selected", lambda row, _: self._set_labels(row.get_selected()))
+        group.add(labels)
+
+    def _list_shown(self) -> None:
+        """Remember the list open or closed, but not when a narrow window closes it."""
+        if not self.split.get_collapsed():
+            self.host.remember(segment_list_shown=self.split.get_show_sidebar())
+
+    def _set_peek(self, index: int) -> None:
+        self._peek_index = index
+        self.canvas.peek_ms = PEEK_DELAYS[index][2]
+        self.host.remember(segment_peek=PEEK_DELAYS[index][1])
+
+    def _set_labels(self, index: int) -> None:
+        self._labels = POINTER_LABELS[index][1]
+        if self.binding is not None:
+            self.binding.labels = self._labels
+        self.host.remember(segment_labels=self._labels.value)
+
+    def help_group(self) -> Adw.PreferencesGroup:
+        """F1 Help's Segment section: the target order with its glyphs, every gesture, the tips."""
+        group = Adw.PreferencesGroup(
+            title="Segment objects",
+            description="The Segment tab. The badge by the pointer says what a click will do.")
+        rows = (
+            ("↩", "Put back", "A click on a hole a cut left puts that cut back."),
+            ("○", "Un-keep", "A click inside a kept object takes the largest one out, whole."),
+            ("＋", "Keep", "A click on a found object keeps it; on nothing, finds one there."),
+            ("−", "Cut · Ctrl-click", "Cuts the next object down out of the kept one under it."),
+            ("▭", "Drag a box", "Finds the object inside it and keeps it; Ctrl-drag cuts it."),
+            ("◆", "Shift+scroll · Up/Down", "Walk through the objects under the pointer."),
+            ("✎", "E · Enter on a row", "Edit shape: points, a box, Paint in and Paint out."),
+            ("N", "N", "The next click or box is a fresh find, even over known objects."),
+            ("⋯", "Right-click", "Objects here, Find object here, Cut from, Edit shape, "
+                                 "Delete, Show in list, Fit, 100%."),
+            ("✋", "Space+drag · middle-drag", "Pan. Scroll zooms."),
+            ("⎋", "Esc", "New find or a choice first, then the edit, then a running job."),
+            ("⌘", "Ctrl+Return · Ctrl+Z · Ctrl+Shift+Z",
+             "Find all objects · undo · redo, naming each step."),
+        )
+        for glyph, title, subtitle in rows:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(title),
+                                subtitle=GLib.markup_escape_text(subtitle))
+            label = Gtk.Label(label=glyph)
+            label.add_css_class("seg-glyph")
+            row.add_prefix(label)
+            group.add(row)
+        tips = Adw.ActionRow(title="Tips", subtitle="Hints on the badge retire once you've used "
+                                                    "what they teach.")
+        hide = Gtk.Button(label="Hide tips", valign=Gtk.Align.CENTER)
+        hide.connect("clicked", lambda *_: self._hide_tips())
+        again = Gtk.Button(label="Show hints again", valign=Gtk.Align.CENTER)
+        again.connect("clicked", lambda *_: self._show_hints_again())
+        tips.add_suffix(hide)
+        tips.add_suffix(again)
+        group.add(tips)
+        return group
+
+    def _hide_tips(self) -> None:
+        self.teaching.hide_tips()
+        self._save_teaching()
+        self._sync()
+
+    def _show_hints_again(self) -> None:
+        self.teaching.show_again()
+        self._save_teaching()
+        self._sync()
+
+    def _save_teaching(self) -> None:
+        if self._teach_timer:
+            return
+
+        def save() -> bool:
+            self._teach_timer = 0
+            self.host.remember(**{SETTINGS_KEY: self.teaching.save()})
+            return GLib.SOURCE_REMOVE
+        self._teach_timer = GLib.timeout_add(TEACHING_SAVE_MS, save)
+
+    # ---------- the window's calls ----------
+    def show_source(self, pixbuf: GdkPixbuf.Pixbuf | None) -> None:
+        """A new image: a fresh document and history; what was found for the last one goes."""
+        if self.binding is not None:
+            self.binding.close()
+        if self._renders is not None:
+            self._renders.close()
+        self._abandon(list(self._jobs))
+        self._link = _Link(self)
+        self._queue.clear()
+        self._load = _Load.IDLE
+        self._assets.clear()
+        self._written.clear()
+        self._thumbs.clear()
+        self._collapsed.clear()
+        self._mattes.clear()
+        self._revisions.clear()
+        self._renders = self._store = self._live = self._plan = None
+        self.canvas.forget_textures()
+        self.canvas.hatch = None
+        self.result.view.clear()
+        self._pixbuf = pixbuf
+        if pixbuf is None:
+            self.binding = self.session = None
+            self.canvas.binding = None
+            self.canvas.clear()
+            self._sync()
+            return
+        document = Document(pixbuf.get_width(), pixbuf.get_height(), _source_alpha(pixbuf))
+        self._images += 1
+        self._folder = os.path.join(self.host.tmpdir, "segment-page", f"image-{self._images}")
+        crops = os.path.join(self._folder, "crops")
+        os.makedirs(crops, exist_ok=True)
+        self._store = AssetStore(Path(crops))
+        _bg, _blur, matting = self.host.output_settings()
+        self._live = LiveMatting(object(), matting)
+        self.session = _Session(document, self._prepared)
+        self.binding = SegmentBinding(
+            self.session, self._link, self, self.teaching,
+            lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
+            on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
+            start_png=self._asset_png)
+        self.binding.labels = self._labels
+        self.canvas.binding = self.binding
+        self.canvas.show_still(pixbuf)
+        self._notice = ""
+        self._changed()
+
+    def page_shown(self, visibility: Visibility) -> None:
+        """Segment came into view, or went out of it: unfinished model work pauses."""
+        if visibility is self._shown:
+            return
+        self._shown = visibility
+        if visibility is Visibility.SHOWN:
+            if self.teaching.take_toast():
+                self.host.toast(CHANGED_TOAST, CHANGED_BUTTON, self.host.open_help)
+                self._save_teaching()
+            self._sync()
+            return
+        self._load = _Load.IDLE
+        # Result needs no model: its render goes on; a box's draft is for a drag that's over.
+        self._abandon([rid for rid, job in self._jobs.items() if job.kind is _Kind.DRAFT])
+        if self.binding is not None:
+            self.binding.leave_page()
+        self.host.set_footer_extra(None)
+
+    def model_status(self, text: str) -> None:
+        """The window's word on loading the model, while this page waits for it."""
+        if self._load is _Load.LOADING and text:
+            self._model_text = text
+            self._sync_status()
+
+    def requests_lost(self) -> None:
+        """The worker went: nothing will answer what's out."""
+        lost = dict(self._jobs)
+        self._jobs.clear()
+        self._link.lost()
+        self._load_failed("The background process stopped.")
+        if self.binding is not None:
+            self.binding.worker_lost()
+        if self._live is not None:
+            self._live.lost()
+        for job in lost.values():
+            if job.kind is not _Kind.MATTE:
+                self._fail(job, "The background process stopped.")
+        self._schedule_render()
+
+    def output_changed(self) -> None:
+        """A background setting or alpha matting changed: Result follows."""
+        if self._live is not None:
+            _bg, _blur, matting = self.host.output_settings()
+            if matting is not self._live.matting:
+                job = self._live.switch(matting)
+                if job is not None:
+                    self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
+                    self._live.lost()
+        self._schedule_render()
+
+    # ---------- keys the window hands on ----------
+    def find_all(self) -> bool:
+        if self.binding is None:
+            return False
+        detail = self.host.seg_detail()
+        self.binding.find_all({"points_per_side": detail} if detail else {})
+        return True
+
+    def escape(self) -> bool:
+        if self.binding is None:
+            return False
+        if self.binding.escape() is Escape.NOTHING:
+            return False
+        self._sync()
+        return True
+
+    def confirm(self) -> bool:
+        """Enter: apply the edit."""
+        if self.binding is None or self.binding.editing is None:
+            return False
+        self.binding.apply_edit()
+        return True
+
+    def undo(self) -> bool:
+        if self.binding is None:
+            return False
+        self.binding.undo()
+        return True
+
+    def redo(self) -> bool:
+        if self.binding is None:
+            return False
+        self.binding.redo()
+        return True
+
+    def keep_none(self) -> bool:
+        if self.binding is None:
+            return False
+        self.binding.keep_none()
+        return True
+
+    def can_save(self) -> bool:
+        return self.binding is not None and not self._waiting()
+
+    def edit(self, ident: int) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        question = binding.begin_edit(ident)
+        if question is not None:
+            self._ask_switch(question)
+        else:
+            self.canvas.grab_focus()
+
+    # ---------- the canvas ----------
+    def _on_hover(self, hover: Hover | None, x: float, y: float) -> None:
+        self._hover = hover
+        if hover is not None:
+            self._ask_hatch(hover)
+        else:
+            self._clear_hatch()
+        if hover is None or hover.badge is None or self.binding is None:
+            self.badge.set_visible(False)
+            self._highlight_row(None)
+            self._sync_status()
+            return
+        text = hover.badge.line(hover.size)
+        self.badge_lbl.set_text(text)
+        hint = hover.hint.value if hover.hint is not None else ""
+        self.hint_lbl.set_text(hint)
+        self.hint_lbl.set_visible(bool(hint))
+        # Beside the pointer, never over the pixel it aims at; flipped left near the edge.
+        _minimum, natural, _b, _c = self.badge.measure(Gtk.Orientation.HORIZONTAL, -1)
+        left = x + BADGE_GAP_PX + natural > self.canvas.get_width()
+        self.badge.set_margin_start(max(4, int(x - BADGE_GAP_PX - natural if left
+                                               else x + BADGE_GAP_PX)))
+        self.badge.set_margin_top(max(4, int(y + BADGE_GAP_PX)))
+        self.badge.set_visible(True)
+        self._save_teaching()
+        target = hover.target[0] if hover.target else None
+        self._highlight_row(target)
+        self._sync_status()
+
+    def _on_released(self, result: object) -> None:
+        self._abandon([rid for rid, job in self._jobs.items() if job.kind is _Kind.DRAFT])
+        self._draft_box = None
+        self.canvas.draft = None
+        self.canvas.scene = self._scene()
+        self.canvas.queue_draw()
+
+    def _on_canvas_key(self, keyval: int, state: Gdk.ModifierType) -> bool:
+        binding = self.binding
+        if binding is None or state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK):
+            return False
+        pointer = self.canvas.pointer_position
+        if binding.editing is not None:
+            tools = {Gdk.KEY_1: Tool.POINTS, Gdk.KEY_2: Tool.PAINT_IN, Gdk.KEY_3: Tool.PAINT_OUT}
+            if keyval in tools:
+                self._set_tool(tools[keyval])
+                return True
+            if keyval == Gdk.KEY_bracketleft:
+                binding.brush(-1)
+                return True
+            if keyval == Gdk.KEY_bracketright:
+                binding.brush(1)
+                return True
+            if keyval == Gdk.KEY_Delete:
+                return binding.remove_selected_point()
+            return False
+        if keyval in (Gdk.KEY_e, Gdk.KEY_E) and pointer is not None:
+            source = self.canvas.widget_to_image(*pointer)
+            target = binding.edit_target_at(pointer, source) if source else None
+            if target is not None:
+                self.edit(target)
+                return True
+            return False
+        if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+            binding.arm_new_find()
+            self.canvas.rehover()
+            return True
+        if keyval == Gdk.KEY_Delete and self._hover is not None and self._hover.target:
+            target = self._hover.target[0]
+            if target != WHOLE_PHOTO:
+                binding.delete(target)
+                return True
+        return False
+
+    def _set_tool(self, tool: Tool) -> None:
+        self._bound(lambda b: b.set_tool(tool))
+        if self.tool_group.get_active_name() != tool.value:
+            self.tool_group.set_active_name(tool.value)
+        self._actions.lookup_action("tool").set_state(GLib.Variant("s", tool.value))
+
+    def _on_menu(self, x: float, y: float, source: tuple[float, float]) -> None:
+        """Right-click: Objects here, Find object here, the target's actions, then the view."""
+        binding = self.binding
+        if binding is None:
+            return
+        self._menu_source = source
+        document = binding.document
+        hover = binding.hover((x, y), source)
+        menu = Gio.Menu()
+        top = Gio.Menu()
+        here = Gio.Menu()
+        for ident in hover.stack:
+            # Each object with a preview of its own pixels.
+            entry = Gio.MenuItem.new_submenu(words.name(document, ident),
+                                             self._object_menu(ident))
+            preview = self._thumb_of(ident)
+            if preview is not None:
+                entry.set_icon(preview)
+            here.append_item(entry)
+        if hover.stack:
+            top.append_submenu("Objects here", here)
+        top.append_item(self._menu_item("Find object here", "seg.find-here", "n"))
+        menu.append_section(None, top)
+        target = hover.target[0] if hover.target else None
+        if target is not None and target in document.rows:
+            # The object the badge names: what a click here acts on.
+            actions = self._object_menu(target)
+            for index in range(actions.get_n_items()):
+                section = actions.get_item_link(index, Gio.MENU_LINK_SECTION)
+                if section is not None:
+                    menu.append_section(None, section)
+        view = Gio.Menu()
+        view.append("Fit", "view.fit")
+        view.append("100%", "view.actual")
+        view.append("Reset view", "view.reset")
+        menu.append_section(None, view)
+        self.menu.set_menu_model(menu)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        self.menu.set_pointing_to(rect)
+        self.menu.popup()
+
+    def _object_menu(self, ident: int) -> Gio.Menu:
+        """One object's actions, for the canvas menu and its row's ⋮."""
+        binding = self.binding
+        menu = Gio.Menu()
+        if binding is None:
+            return menu
+        document = binding.document
+        value = GLib.Variant("x", ident)
+        first = Gio.Menu()
+        if ident == WHOLE_PHOTO or ident in document.rows:
+            on = document.eye(ident) is Eye.ON
+            first.append_item(self._menu_item("Un-keep" if on else "Keep",
+                                              "seg.unkeep" if on else "seg.keep", "", value))
+        if ident != WHOLE_PHOTO:
+            bases = binding.cut_bases(ident)
+            if bases:
+                cut = Gio.Menu()
+                for base in bases:
+                    cut.append_item(self._menu_item(
+                        words.name(document, base), "seg.cut-from", "",
+                        GLib.Variant("(xx)", (base, ident))))
+                if len(bases) > 1:
+                    cut.append_item(self._menu_item("All kept objects", "seg.cut-from-all", "",
+                                                    value))
+                first.append_submenu("Cut from", cut)
+            first.append_item(self._menu_item("Edit shape", "seg.edit", "e", value))
+            first.append_item(self._menu_item("Rename…", "seg.rename", "", value))
+            if ident in document.groups:
+                first.append_item(self._menu_item("Separate", "seg.separate", "", value))
+        menu.append_section(None, first)
+        others = self._alternates_menu(ident)
+        if others.get_n_items():
+            menu.append_section("Other shapes SAM found", others)
+        last = Gio.Menu()
+        if ident != WHOLE_PHOTO:
+            last.append_item(self._menu_item("Show in list", "seg.show", "", value))
+            last.append_item(self._menu_item(words.delete_step(document, ident), "seg.delete",
+                                             "Delete", value))
+        menu.append_section(None, last)
+        return menu
+
+    def _alternates_menu(self, ident: int) -> Gio.Menu:
+        """The other masks the find that made a row gave, largest first, by how sure SAM was."""
+        menu = Gio.Menu()
+        binding = self.binding
+        if binding is None or ident not in binding.document.rows:
+            return menu
+        current = binding.document.rows[ident].asset
+        for index, candidate in enumerate(binding.alternates(ident)):
+            if current is not None and candidate.record["hit"]["path"] == current.hit:
+                continue                        # the shape the row has now
+            label = f"Shape {index + 1} · {round(100 * candidate.score)}% sure"
+            menu.append_item(self._menu_item(label, "seg.use-alternate", "",
+                                             GLib.Variant("(xx)", (ident, index))))
+        return menu
+
+    def _use_alternate(self, ident: int, index: int) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        candidates = binding.alternates(ident)
+        if 0 <= index < len(candidates):
+            self._remember_asset(candidates[index].record)
+            binding.use_alternate(ident, candidates[index])
+
+    # ---------- the list ----------
+    def _children(self, item: _Item) -> Gio.ListModel | None:
+        if not item.row.children:
+            return None
+        store = Gio.ListStore(item_type=_Item)
+        for child in item.row.children:
+            store.append(self._item(child))
+        return store
+
+    def _item(self, row: ListRow) -> _Item:
+        item = self._items.get(row.key)
+        if item is None:
+            item = self._items[row.key] = _Item(row)
+        else:
+            item.row = row
+        return item
+
+    def _setup_row(self, _factory: Gtk.SignalListItemFactory, cell: Gtk.ListItem) -> None:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        box.set_margin_top(2)
+        box.set_margin_bottom(2)
+        operand = Gtk.CheckButton(valign=Gtk.Align.CENTER, visible=False)
+        eye = Gtk.Button(valign=Gtk.Align.CENTER)
+        eye.add_css_class("flat")
+        eye.add_css_class("circular")
+        glyph = Gtk.Label(label=words.CUT, width_chars=3, visible=False)
+        glyph.add_css_class("seg-glyph")
+        expander = Gtk.TreeExpander(hexpand=True)
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
+        thumb.set_size_request(THUMB_PX, THUMB_PX)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
+                        hexpand=True)
+        name = Gtk.EditableLabel()
+        name.set_can_target(False)
+        subtitle = Gtk.Label(xalign=0, ellipsize=3)
+        subtitle.add_css_class("dim-label")
+        subtitle.add_css_class("caption")
+        texts.append(name)
+        texts.append(subtitle)
+        count = Gtk.Label()
+        count.add_css_class("dim-label")
+        count.add_css_class("caption")
+        # A group's emblem, beside its thumbnail: Combine made it, and Separate undoes it.
+        emblem = Gtk.Image(icon_name="view-paged-symbolic", visible=False,
+                           tooltip_text="Group")
+        inner.append(thumb)
+        inner.append(emblem)
+        inner.append(texts)
+        inner.append(count)
+        expander.set_child(inner)
+        put_back = Gtk.Button(label=words.PUT_BACK, valign=Gtk.Align.CENTER, visible=False)
+        put_back.add_css_class("flat")
+        more = Gtk.MenuButton(icon_name="view-more-symbolic", valign=Gtk.Align.CENTER)
+        more.add_css_class("flat")
+        for widget in (operand, eye, glyph, expander, put_back, more):
+            box.append(widget)
+        motion = Gtk.EventControllerMotion()
+        box.add_controller(motion)
+        cell.set_child(box)
+        cell.parts = {  # type: ignore[attr-defined]
+            "operand": operand, "eye": eye, "glyph": glyph, "expander": expander,
+            "thumb": thumb, "name": name, "subtitle": subtitle, "count": count,
+            "put_back": put_back, "more": more, "motion": motion, "handlers": [],
+            "emblem": emblem, "collapsed_text": "",
+        }
+
+    def _bind_row(self, _factory: Gtk.SignalListItemFactory, cell: Gtk.ListItem) -> None:
+        tree_row = cell.get_item()
+        item = tree_row.get_item()
+        parts = cell.parts  # type: ignore[attr-defined]
+        parts["expander"].set_list_row(tree_row)
+        handlers = parts["handlers"]
+        handlers.append((item, item.connect("notify::revision",
+                                            lambda *_: self._fill_row(cell, item))))
+        handlers.append((tree_row, tree_row.connect(
+            "notify::expanded", lambda r, _: self._expanded(item.row.key, r.get_expanded()))))
+        handlers.append((parts["eye"], parts["eye"].connect(
+            "clicked", lambda *_: self._eye_clicked(item.row))))
+        handlers.append((parts["put_back"], parts["put_back"].connect(
+            "clicked", lambda *_: self._put_back(item.row))))
+        handlers.append((parts["operand"], parts["operand"].connect(
+            "toggled", lambda check: self._operand(item.row, check))))
+        handlers.append((parts["motion"], parts["motion"].connect(
+            "enter", lambda *_: self._row_hover(item.row))))
+        handlers.append((parts["motion"], parts["motion"].connect(
+            "leave", lambda *_: self._row_hover(None))))
+        handlers.append((parts["name"], parts["name"].connect(
+            "notify::editing", lambda label, _: self._renamed(item.row, label))))
+        parts["more"].set_create_popup_func(lambda button: button.set_menu_model(
+            self._object_menu(item.row.ident)))
+        self._row_widgets[item.row.key] = cell.get_child()
+        self._row_parts[item.row.key] = parts
+        self._fill_row(cell, item)
+
+    def _unbind_row(self, _factory: Gtk.SignalListItemFactory, cell: Gtk.ListItem) -> None:
+        parts = cell.parts  # type: ignore[attr-defined]
+        for source, handler in parts["handlers"]:
+            source.disconnect(handler)
+        parts["handlers"].clear()
+        for key, widget in list(self._row_widgets.items()):
+            if widget is cell.get_child():
+                del self._row_widgets[key]
+                self._row_parts.pop(key, None)
+
+    def _fill_row(self, cell: Gtk.ListItem, item: _Item) -> None:
+        parts = cell.parts  # type: ignore[attr-defined]
+        row = item.row
+        binding = self.binding
+        cut = row.kind is Kind.CUT
+        parts["eye"].set_visible(not cut)
+        parts["glyph"].set_visible(cut)
+        eye = parts["eye"]
+        icon = {Look.OPEN: "view-reveal-symbolic", Look.STRUCK: "view-conceal-symbolic",
+                Look.RETURNS: "insert-link-symbolic"}.get(row.look, "view-conceal-symbolic")
+        eye.set_icon_name(icon)
+        state = {Look.OPEN: "Kept: in the result", Look.STRUCK: "Not kept",
+                 Look.RETURNS: f"Off · {row.tooltip}"}.get(row.look, "")
+        eye.set_tooltip_text(state)
+        eye.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.name}: {state}"])
+        parts["name"].set_text(row.name)
+        parts["subtitle"].set_text(row.subtitle if row.look is not Look.RETURNS
+                                   else f"{row.subtitle} · {row.tooltip}")
+        tree_row = cell.get_item()
+        collapsed = bool(row.children) and not tree_row.get_expanded()
+        parts["collapsed_text"] = words.inside(inside(row)) if collapsed else ""
+        parts["count"].set_text(parts["collapsed_text"])
+        parts["emblem"].set_visible(row.kind is Kind.GROUP)
+        parts["put_back"].set_visible(cut)
+        parts["put_back"].set_tooltip_text(row.tooltip if cut else None)
+        combining = binding is not None and binding.combine is not None
+        operand = parts["operand"]
+        can = combining and binding is not None and binding.combinable(row.ident) and not cut
+        operand.set_visible(combining and row.kind is not Kind.PHOTO and not cut)
+        operand.set_sensitive(can)
+        operand.set_active(can and binding is not None
+                           and row.ident in (binding.combine or ()))
+        parts["more"].set_visible(not cut)
+        cell.get_child().set_opacity(PAUSED_OPACITY if row.cut_state is CutState.PAUSED
+                                     else 1.0)
+        parts["thumb"].set_paintable(self._thumb(row))
+
+    def _thumb(self, row: ListRow) -> Gdk.Texture | None:
+        return self._thumb_of(row.ident)
+
+    def _thumb_of(self, ident: int) -> Gdk.Texture | None:
+        """A small preview of an object's box of the photo."""
+        pixbuf, binding = self._pixbuf, self.binding
+        if pixbuf is None or binding is None:
+            return None
+        document = binding.document
+        if ident == WHOLE_PHOTO:
+            box = (0, 0, pixbuf.get_width(), pixbuf.get_height())
+        elif ident in document.rows:
+            mask = document.hard(ident)
+            if not mask.area:
+                return None
+            box = (mask.x, mask.y, mask.width, mask.height)
+        else:
+            return None
+        texture = self._thumbs.get(box)
+        if texture is None:
+            x, y, w, h = box
+            crop = pixbuf.new_subpixbuf(x, y, max(1, w), max(1, h))
+            side = max(w, h)
+            scale = (2 * THUMB_PX) / side if side else 1.0
+            small = crop.scale_simple(max(1, round(w * scale)), max(1, round(h * scale)),
+                                      GdkPixbuf.InterpType.BILINEAR)
+            texture = self._thumbs[box] = Gdk.Texture.new_for_pixbuf(small)
+        return texture
+
+    def _eye_clicked(self, row: ListRow) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        on = binding.document.eye(row.ident) is Eye.ON
+        binding.set_eye(row.ident, Eye.OFF if on else Eye.ON)
+
+    def _put_back(self, row: ListRow) -> None:
+        base, relation = row.base, row.relation
+        if base is not None and relation is not None:
+            self._bound(lambda b: b.put_back(base, relation))
+
+    def _operand(self, row: ListRow, check: Gtk.CheckButton) -> None:
+        binding = self.binding
+        if binding is None or binding.combine is None:
+            return
+        if (row.ident in binding.combine) != check.get_active():
+            binding.toggle_operand(row.ident)
+
+    def _row_hover(self, row: ListRow | None) -> None:
+        """A row outlines its object on the canvas."""
+        binding = self.binding
+        if binding is None:
+            return
+        if row is None or row.ident == WHOLE_PHOTO or row.ident not in binding.document.rows:
+            self.canvas.highlight = ()
+        else:
+            self.canvas.highlight = (binding.document.hard(row.ident, Shape.AFTER_CUTS),)
+        self.canvas.queue_draw()
+
+    def _highlight_row(self, ident: int | None) -> None:
+        """The canvas lights the target's row, or its nearest visible ancestor, never scrolling."""
+        if ident == self._hot_target and ident is not None:
+            return              # the same target as the last motion: nothing to redo
+        self._hot_target = ident
+        for widget in self._hot:
+            widget.remove_css_class("seg-row-hot")
+        self._hot = []
+        for parts in self._nearest:
+            parts["count"].set_text(parts["collapsed_text"])
+        self._nearest = []
+        if ident is None:
+            return
+        rows = project(self.binding.document) if self.binding is not None else ()
+        path = path_to(rows, ("object", ident))
+        for row in reversed(path):
+            widget = self._row_widgets.get(row.key)
+            if widget is not None and widget.get_mapped():
+                widget.add_css_class("seg-row-hot")
+                self._hot.append(widget)
+                hidden_by = self._row_parts.get(row.key)
+                if row.key != ("object", ident) and hidden_by is not None \
+                        and self.binding is not None:
+                    # Inside a collapsed branch: "› Pocket" on the row that hides it.
+                    hidden_by["count"].set_text(words.nearest(self.binding.document, ident))
+                    self._nearest.append(hidden_by)
+                return
+
+    def _expanded(self, key: tuple[str, int], expanded: bool) -> None:
+        if self._rebuild is _Rebuild.RUNNING:
+            return              # rows going away collapse; that's no choice of anyone's
+        if expanded:
+            self._collapsed.discard(key)
+        else:
+            self._collapsed.add(key)
+        item = self._items.get(key)
+        if item is not None:
+            item.revision += 1
+
+    def _expand_all(self, branch: _Branch) -> None:
+        for index in range(self.tree.get_n_items()):
+            tree_row = self.tree.get_row(index)
+            if tree_row is not None and tree_row.is_expandable():
+                tree_row.set_expanded(branch is _Branch.EXPANDED)
+
+    def _on_row_activate(self, _view: Gtk.ListView, position: int) -> None:
+        """Enter on a row: Edit shape."""
+        tree_row = self.tree.get_row(position)
+        if tree_row is None:
+            return
+        row = tree_row.get_item().row
+        if row.kind in (Kind.OBJECT, Kind.GROUP):
+            self.edit(row.ident)
+
+    def _on_list_key(self, _ctrl: Gtk.EventControllerKey, keyval: int, _code: int,
+                     state: Gdk.ModifierType) -> bool:
+        if keyval in (Gdk.KEY_e, Gdk.KEY_E) and not state & Gdk.ModifierType.CONTROL_MASK:
+            focus = self.listview.get_focus_child()
+            for key, widget in self._row_widgets.items():
+                if focus is not None and (widget is focus or widget.is_ancestor(focus)
+                                          or focus.is_ancestor(widget)):
+                    if key[0] == "object":
+                        self.edit(key[1])
+                        return True
+        return False
+
+    def _show_in_list(self, key: tuple[str, int]) -> None:
+        """Show in list: open the branch, and scroll to the row."""
+        self.split.set_show_sidebar(True)
+        binding = self.binding
+        if binding is None:
+            return
+        path = path_to(project(binding.document), key)
+        for row in path[:-1]:
+            self._collapsed.discard(row.key)
+        for index in range(self.tree.get_n_items()):
+            tree_row = self.tree.get_row(index)
+            if tree_row is None:
+                continue
+            row = tree_row.get_item().row
+            if row in path[:-1] and not tree_row.get_expanded():
+                tree_row.set_expanded(True)
+            if row.key == key:
+                self.listview.scroll_to(index, Gtk.ListScrollFlags.FOCUS, None)
+                return
+
+    def _rename(self, ident: int) -> None:
+        widget = self._row_widgets.get(("object", ident))
+        if widget is None:
+            self._show_in_list(("object", ident))
+            widget = self._row_widgets.get(("object", ident))
+        if widget is None:
+            return
+        label = next((w for w in _descendants(widget) if isinstance(w, Gtk.EditableLabel)), None)
+        if label is not None:
+            label.set_can_target(True)
+            label.start_editing()
+
+    def _renamed(self, row: ListRow, label: Gtk.EditableLabel) -> None:
+        if label.get_editing():
+            return
+        label.set_can_target(False)
+        self._bound(lambda b: b.rename(row.ident, label.get_text()))
+
+    def _refresh_list(self) -> None:
+        self._hot_target = None             # rows may be new widgets: light them again
+        binding = self.binding
+        rows = project(binding.document) if binding is not None else ()
+        shape = _structure(rows)
+        if shape != self._shape:
+            self._shape = shape
+            keys = {row.key for top in rows for row in top.walk()}
+            self._items = {key: item for key, item in self._items.items() if key in keys}
+            self._rebuild = _Rebuild.RUNNING
+            try:
+                self.store.splice(0, self.store.get_n_items(), [self._item(row) for row in rows])
+                # Every nested row shows, but a branch someone collapsed stays collapsed.
+                index = 0
+                while index < self.tree.get_n_items():
+                    tree_row = self.tree.get_row(index)
+                    if tree_row is not None and tree_row.get_item().row.key in self._collapsed:
+                        tree_row.set_expanded(False)
+                    index += 1
+            finally:
+                self._rebuild = _Rebuild.IDLE
+            return
+        for top in rows:
+            for row in top.walk():
+                item = self._item(row)
+                item.revision += 1
+
+    # ---------- what changes everywhere ----------
+    def _bound(self, act: Callable[[SegmentBinding], object]) -> None:
+        if self.binding is not None:
+            act(self.binding)
+
+    def _prepared(self) -> None:
+        """The pointer's document has its geometry: the canvas draws it and hit-tests it."""
+        self._sync()
+
+    def _changed(self) -> None:
+        self._sync()
+        self._schedule_render()
+        self._save_teaching()
+
+    def _sync(self) -> None:
+        binding = self.binding
+        has_image = binding is not None
+        self.placeholder.set_visible(not has_image)
+        editing = binding.editing if binding is not None else None
+        combining = binding is not None and binding.combine is not None
+        self.bars.set_visible_child_name("edit" if editing else "combine" if combining
+                                         else "pick")
+        if binding is None:
+            for widget in (self.find_all_btn, self.undo_btn, self.redo_btn, self.save_btn):
+                widget.set_sensitive(False)
+            self.find_cancel_btn.set_visible(False)
+            self.waiting_lbl.set_text("")
+            self.banner.set_revealed(False)
+            self.strip.set_reveal_child(False)
+            self._refresh_list()
+            self._sync_status()
+            return
+        scanning = binding.scanning() is not None
+        self.find_all_btn.set_sensitive(not scanning and editing is None)
+        self.find_all_content.set_label(words.finding(*self._scan_progress) if scanning
+                                        else "Find all objects")
+        self.find_cancel_btn.set_visible(scanning)
+        undo, redo = binding.undo_label(), binding.redo_label()
+        self.undo_btn.set_sensitive(undo is not None)
+        self.undo_btn.set_tooltip_text(words.undo_tooltip(undo))
+        self.redo_btn.set_sensitive(redo is not None)
+        self.redo_btn.set_tooltip_text(words.redo_tooltip(redo))
+        waiting = self._waiting()
+        self.waiting_lbl.set_text(waiting)
+        self.save_btn.set_sensitive(not waiting)
+        self.banner.set_revealed(binding.held is Held.PAUSED)
+        self.strip.set_reveal_child(self.teaching.show_strip())
+        self.new_find_lbl.set_visible(binding.pointer.armed.value == "new find")
+        if editing is not None:
+            self.editing_lbl.set_text(words.editing(binding.document, editing.target))
+            self.brush_lbl.set_text(f"{round(editing.radius * 2)} px")
+            self.edit_tools.set_sensitive(True)
+        if combining:
+            count = len(binding.combine or ())
+            self.combine_lbl.set_text(words.combine_bar(count))
+            self.combine_btn.set_sensitive(count >= 2)
+        self.canvas.scene = self._scene()
+        self.canvas.markers = binding.markers()
+        self.canvas.queue_draw()
+        self._refresh_list()
+        self._place_chips()
+        self._sync_result_state()
+        self._sync_choice()
+        self._sync_status()
+        self.canvas.rehover()
+
+    def _waiting(self) -> str:
+        """Why Save waits, said beside it; empty when it can save."""
+        binding = self.binding
+        if binding is None:
+            return words.Waiting.NOTHING_KEPT.value
+        waiting = binding.waiting()
+        if waiting is not words.Waiting.NOTHING:
+            return waiting.value
+        state = self._save_state()
+        if state is None or isinstance(state, SaveReady):
+            return ""
+        progress = state.progress
+        if progress is not None and progress.total:
+            return f"{state.reason.value} {progress.done} / {progress.total}"
+        return state.reason.value
+
+    def _scene(self) -> Scene:
+        binding = self.binding
+        if binding is None:
+            return Scene()
+        document = binding.pointer.doc
+        kept = []
+        for ident in document.contributors():
+            if ident != WHOLE_PHOTO and ident in document.rows:
+                kept.append(document.hard(ident, Shape.AFTER_CUTS))
+        union = None
+        if kept and document.photo is not Eye.ON:
+            union = paint.union(kept)
+        cuts = tuple(paint.intersect(document.hard(cut.cutter, Shape.AFTER_CUTS),
+                                     document.hard(cut.base) if cut.base != WHOLE_PHOTO
+                                     else document.hard(cut.cutter, Shape.AFTER_CUTS))
+                     for cut in document.cuts.values()
+                     if document.eye(cut.base) is Eye.ON and cut.cutter in document.rows)
+        suggestions = tuple(document.hard(ident) for ident in document.geometry.order
+                            if document.eye(ident) is Eye.OFF)
+        choice = binding.choice()
+        editing = binding.editing
+        return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, suggestions=suggestions,
+                     choice=choice[1].separate.row.mask if choice else None,
+                     edit=editing.preview[0] if editing and editing.preview else None)
+
+    def _sync_status(self) -> None:
+        """The footer: what the pointer would do, or the page's state, then what Esc does."""
+        binding = self.binding
+        if binding is None:
+            self.status.set_text("Open an image, then click what you want to keep.")
+            return
+        hover = self._hover
+        if self._load is _Load.LOADING and self._model_text:
+            state = self._model_text
+        elif binding.editing is not None:
+            state = "Click adds ＋, Ctrl-click adds −, drag draws a box · Enter applies"
+        elif hover is not None and hover.badge is not None:
+            state = hover.badge.line()
+        elif self._notice:
+            state = self._notice
+        else:
+            state = "Click an object to keep it, or drag a box around it"
+        meaning = binding.escape_meaning()
+        self.status.set_text(f"{state} · {meaning.value}" if meaning.value else state)
+
+    def _set_notice(self, text: str) -> None:
+        self._notice = text
+        self._sync_status()
+
+    def _toast(self, text: str, undo: Undo) -> None:
+        """A bulk, destructive or off-screen outcome; Undo only while it's still the next undo."""
+        binding = self.binding
+        if binding is None:
+            return
+        slots = binding.session.history.slots
+        seq = slots[-1].seq if slots else -1
+
+        def undo_it() -> None:
+            current = self.binding
+            if current is not None and current.session.history.slots and \
+                    current.session.history.slots[-1].seq == seq:
+                current.undo()
+
+        if self._undo_toast is not None:
+            self._undo_toast[0].dismiss()
+        offered = undo is Undo.OFFERED
+        toast = self.host.toast(text, "Undo" if offered else "", undo_it if offered else None)
+        self._undo_toast = (toast, seq) if offered and toast is not None else None
+
+    def _finish_strip(self) -> None:
+        self.teaching.finish_strip()
+        self._save_teaching()
+        self._sync()
+
+    def _sync_choice(self) -> None:
+        """Resolve re-find, in the footer while a Replace / Keep separate choice is open."""
+        binding = self.binding
+        choice = binding.choice() if binding is not None else None
+        if binding is None or choice is None:
+            self.host.set_footer_extra(None)
+            return
+        _slot, match = choice
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        label = Gtk.Label(label="Found again:")
+        label.add_css_class("dim-label")
+        box.append(label)
+        document = binding.document
+        for ident in match.existing:
+            replace = Gtk.Button(label=f"Replace {words.name(document, ident)}")
+            replace.add_css_class("flat")
+            replace.connect("clicked", lambda *_, i=ident: self._bound(lambda b: b.choose(i)))
+            box.append(replace)
+        separate = Gtk.Button(label="Keep separate")
+        separate.add_css_class("flat")
+        new = match.separate.row.id
+        separate.connect("clicked", lambda *_: self._bound(lambda b: b.choose(new)))
+        box.append(separate)
+        self.host.set_footer_extra(box)
+
+    def _ask_switch(self, question: Question) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        document = binding.document
+        dialog = Adw.AlertDialog(
+            heading=f"Apply the changes to {words.name(document, question.current)}?",
+            body=f"You're editing {words.name(document, question.current)}. Apply or discard "
+                 f"its changes before editing {words.name(document, question.wanted)}.")
+        dialog.add_response("stay", "Stay")
+        dialog.add_response("discard", "Discard")
+        dialog.add_response("apply", "Apply")
+        dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("apply", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("stay")
+        dialog.set_close_response("stay")
+        dialog.connect("response", lambda _d, response: self._bound(
+            lambda b: b.resolve_switch(question, Switch(response))))
+        dialog.present(self.widget)
+
+    # ---------- chips: failed and noted finds ----------
+    def _place_chips(self) -> None:
+        for chip in self._chips:
+            self.source_overlay.remove_overlay(chip)
+        self._chips = []
+        binding = self.binding
+        if binding is None:
+            return
+        for marker in binding.markers():
+            if marker.mark in (Mark.PENDING,):
+                continue
+            at = self.canvas.image_to_widget(marker.point[0] + 0.5, marker.point[1] + 0.5)
+            if at is None:
+                continue
+            chip = self._chip(marker)
+            chip.set_margin_start(max(4, int(at[0] + 14)))
+            chip.set_margin_top(max(4, int(at[1] - 12)))
+            self.source_overlay.add_overlay(chip)
+            self._chips.append(chip)
+
+    def _chip(self, marker: Marker) -> Gtk.Widget:
+        chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4,
+                       halign=Gtk.Align.START, valign=Gtk.Align.START)
+        chip.add_css_class("seg-chip")
+        text = marker.text or {Mark.PAUSED: "Paused", Mark.WAITING: "Waiting"}.get(
+            marker.mark, "")
+        chip.append(Gtk.Label(label=f"{marker.number} · {text}" if marker.number else text))
+        if marker.mark is Mark.FAILED:
+            retry = Gtk.Button(label="Retry")
+            retry.add_css_class("flat")
+            retry.connect("clicked", lambda *_: self._bound(lambda b: b.retry(marker.seq)))
+            chip.append(retry)
+        else:
+            chip.set_can_target(False)
+        if marker.mark is Mark.NOTE:
+            def dismiss() -> bool:
+                self._bound(lambda b: b.dismiss(marker.seq))
+                return GLib.SOURCE_REMOVE
+            GLib.timeout_add(NOTE_MS, dismiss)
+        return chip
+
+    # ---------- the worker ----------
+    def request_edit(self, request: EditRequest, start: str | None, after: str | None) -> None:
+        """segment_work.Work: one revision of Edit shape, from the starting mask PNG."""
+        def send(path: str | None) -> None:
+            def go() -> None:
+                fields = {**self.host.seg_cleanup(), **edit_request(request, path, after)}
+                self._send(fields, _Job(_Kind.EDIT, request))
+            self._when_loaded(request, go)
+        if start is not None:
+            send(start)
+            return
+        mask, alpha = request.start.mask, request.start.alpha
+        self._write_png(("start", mask, alpha), lambda: paint.full_alpha(
+            mask, alpha, *self._size()), send)
+
+    def cancel(self, job: object) -> None:
+        """segment_work.Work: stop an edit's decode."""
+        self._queue = [(key, run) for key, run in self._queue if key != job]
+        self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
+
+    def _size(self) -> tuple[int, int]:
+        binding = self.binding
+        return (binding.document.width, binding.document.height) if binding else (0, 0)
+
+    def _when_loaded(self, key: object, run: Callable[[], None]) -> None:
+        """Run `run` once SAM is loaded for this image: at once when it is."""
+        self._queue.append((key, run))
+        if self._load is _Load.LOADING:
+            return
+        self._load = _Load.LOADING
+        self._model_text = ""
+        self.host.ensure_seg_loaded(self._loaded, self._load_failed)
+
+    def _loaded(self) -> None:
+        self._load = _Load.IDLE
+        self._model_text = ""
+        queue, self._queue = self._queue, []
+        for _key, run in queue:
+            run()
+        self.model_ready()
+        self._sync_status()
+
+    def _load_failed(self, text: str) -> None:
+        self._load = _Load.IDLE
+        self._model_text = ""
+        queue, self._queue = self._queue, []
+        self._link.failed(text)
+        for key, _run in queue:
+            if isinstance(key, EditRequest) and self.binding is not None:
+                self.binding.edit_failed(key, text)
+
+    def _send(self, request: dict[str, Any], job: _Job) -> int:
+        rid = self.host.send_segment(request)
+        if rid < 0:
+            self._fail(job, "The background process isn't running.")
+            return rid
+        self._jobs[rid] = job
+        return rid
+
+    def _abandon(self, rids: Sequence[int]) -> None:
+        rids = [rid for rid in rids if rid in self._jobs]
+        for rid in rids:
+            del self._jobs[rid]
+        if rids:
+            self.host.abandon_segment(rids)
+
+    def _fail(self, job: _Job, text: str) -> None:
+        binding = self.binding
+        if binding is None:
+            return
+        if job.kind is _Kind.EDIT and isinstance(job.key, EditRequest):
+            binding.edit_failed(job.key, text)
+        elif job.kind is _Kind.MATTE and isinstance(job.key, MatteJob) and self._live is not None:
+            self._live.answer(job.key, Failed(MatteWorkerError(text)))
+            self._schedule_render()
+        elif job.kind in (_Kind.RENDER, _Kind.HATCH) and self._renders is not None \
+                and isinstance(job.key, RenderTicket):
+            self._renders.finish(job.key, {"type": "error", "message": text})
+            self._set_notice(text)
+
+    def on_reply(self, rid: int, reply: Mapping[str, Any]) -> None:
+        """A reply to one of the page's requests; the window passes every one on."""
+        kind = reply.get("type")
+        finding = self._link.owned(rid)
+        if finding is not None:
+            self._found_reply(finding, rid, reply)
+            return
+        job = self._jobs.get(rid)
+        if job is None:
+            return
+        if kind in _ENDS:
+            del self._jobs[rid]
+        binding = self.binding
+        if binding is None:
+            return
+        if job.kind is _Kind.EDIT and isinstance(job.key, EditRequest):
+            if kind == "error":
+                binding.edit_failed(job.key, str(reply.get("message", "")))
+            elif kind == "seg_mask":
+                record = record_of(reply)
+                if record is not None:
+                    self._remember_asset(record)
+                    binding.edited(job.key, record)
+        elif job.kind is _Kind.DRAFT and kind == "seg_mask":
+            self._draft_shown(reply)
+        elif job.kind is _Kind.MATTE and isinstance(job.key, MatteJob) and kind in _ENDS:
+            self._matted(job.key, reply)
+        elif job.kind is _Kind.RENDER and isinstance(job.key, RenderTicket) and kind in _ENDS:
+            self._rendered(job.key, reply)
+        elif job.kind is _Kind.HATCH and isinstance(job.key, RenderTicket) and kind in _ENDS:
+            self._hatched(job.key, reply)
+
+    def _found_reply(self, finding: int, rid: int, reply: Mapping[str, Any]) -> None:
+        """A find's or Find all's reply: progress, or its last reply for SegmentJobs."""
+        kind = reply.get("type")
+        if kind == "seg_progress":
+            if reply.get("phase") == "points":
+                self._scan_progress = (int(reply.get("done", 0)), int(reply.get("total", 0)))
+                self.find_all_content.set_label(words.finding(*self._scan_progress))
+            return
+        if kind not in _ENDS:
+            return
+        self._link.ended(rid)
+        for record in reply.get("candidates") or reply.get("objects") or ():
+            self._remember_asset(record)
+        if self.binding is not None:
+            self.binding.reply({**reply, "id": finding})
+
+    def _remember_asset(self, record: Mapping[str, Any]) -> None:
+        """A decode the worker published: its crops are files Result's recipe names as they are."""
+        try:
+            row = Row.from_record(0, "", record)
+        except (KeyError, OSError, ValueError) as error:
+            _log.warning("can't read a Segment mask: %s", error)
+            return
+        if record.get("mask"):
+            self._assets[row.mask] = (record["mask"], row.alpha)
+        asset = row.asset
+        if self._store is not None and asset is not None:
+            self._store.adopt(row.mask, asset.hit)
+            if row.alpha is not None and asset.alpha:
+                self._store.adopt(row.alpha, asset.alpha)
+
+    def _asset_png(self, mask: HitMask, alpha: Any) -> str | None:
+        asset = self._assets.get(mask)
+        return asset[0] if asset is not None and asset[1] == alpha else None
+
+    # ---------- box drafts ----------
+    def _dragged(self, action: object) -> None:
+        """While a box is dragged: its draft decode, at most one out, newest first."""
+        binding = self.binding
+        box = getattr(action, "box", None)
+        if binding is None or box is None or not binding.dragging_box():
+            return
+        self._draft_box = box
+        if self._draft_timer:
+            return
+        self._draft_timer = GLib.timeout_add(DRAFT_DELAY_MS, self._send_draft)
+
+    def _send_draft(self) -> bool:
+        self._draft_timer = 0
+        binding = self.binding
+        if binding is None or not binding.dragging_box():
+            return GLib.SOURCE_REMOVE
+        if any(job.kind is _Kind.DRAFT for job in self._jobs.values()):
+            self._draft_timer = GLib.timeout_add(DRAFT_DELAY_MS, self._send_draft)
+            return GLib.SOURCE_REMOVE
+        box = self._draft_box
+        if box is not None and box[2] > box[0] and box[3] > box[1]:
+            def go() -> None:
+                self._send({**self.host.seg_cleanup(), **draft_request(box)}, _Job(_Kind.DRAFT))
+            self._when_loaded(None, go)
+        return GLib.SOURCE_REMOVE
+
+    def _draft_shown(self, reply: Mapping[str, Any]) -> None:
+        binding = self.binding
+        if binding is None or not binding.dragging_box():
+            return
+        try:
+            texture = Gdk.Texture.new_from_filename(reply["mask"])
+        except GLib.Error:
+            return
+        self.canvas.draft = texture
+        self.canvas.queue_draw()
+
+    # ---------- the cut's hatch ----------
+    def _clear_hatch(self) -> None:
+        if self.canvas.hatch is not None:
+            self.canvas.hatch = None
+            self.canvas.queue_draw()
+
+    def _ask_hatch(self, hover: Hover) -> None:
+        """The hatch of the cut the badge names: rendered by the worker, exact and soft."""
+        binding, renders = self.binding, self._renders
+        after, action = hover.proposed, hover.action
+        if binding is None or renders is None or after is None \
+                or not isinstance(action, CutTarget):
+            self._clear_hatch()
+            return
+        cutter = binding.pointer.doc.hard(action.cutter, Shape.AFTER_CUTS)
+        box = (cutter.x, cutter.y, cutter.width, cutter.height)
+        self._apply(renders.hatch(binding.pointer.doc, after, box), _Kind.HATCH)
+
+    def _hatched(self, ticket: RenderTicket, reply: Mapping[str, Any]) -> None:
+        renders = self._renders
+        if renders is None or renders.finish(ticket, reply) is not Rendered.SHOWN:
+            return
+        x, y, width, height = (int(value) for value in reply["box"])
+        try:
+            with open(ticket.output, "rb") as stream:
+                losses = stream.read()
+        except OSError as error:
+            _log.warning("can't read a Segment hatch: %s", error)
+            return
+        if not width or not height or len(losses) != width * height:
+            self.canvas.hatch = None
+        else:
+            texture = Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.A8,
+                                            GLib.Bytes.new(losses.translate(_HATCH_ALPHA)),
+                                            width)
+            self.canvas.hatch = (texture, (x, y, width, height))
+        self.canvas.queue_draw()
+
+    # ---------- Result ----------
+    def _schedule_render(self) -> None:
+        if self._render_timer:
+            GLib.source_remove(self._render_timer)
+        self._render_timer = GLib.timeout_add(RENDER_DELAY_MS, self._render)
+
+    def _render_document(self) -> Document | None:
+        """The document Result shows: the one in history, with the edit's preview in place."""
+        binding = self.binding
+        if binding is None:
+            return None
+        editing = binding.editing
+        if editing is None or editing.preview is None:
+            return binding.document
+        preview = binding.document.clone()
+        mask, alpha = editing.preview
+        preview.replace(editing.target, mask, alpha, editing.asset)
+        return preview
+
+    def _ensure_renders(self) -> Renders | None:
+        """The image's Renders, once there is an input file for the worker to read."""
+        if self._renders is None and self._store is not None and self._folder is not None:
+            source = self.host.segment_input()
+            if source is None:
+                return None
+            renders_folder = os.path.join(self._folder, "renders")
+            os.makedirs(renders_folder, exist_ok=True)
+            self._renders = Renders(Path(renders_folder), source, self._store)
+        return self._renders
+
+    def _render(self) -> bool:
+        """Result, through seg_render, with every matte solved so far: a revision per change."""
+        self._render_timer = 0
+        binding, live = self.binding, self._live
+        document = self._render_document()
+        if binding is None or live is None or document is None:
+            return GLib.SOURCE_REMOVE
+        renders = self._ensure_renders()
+        if renders is None:
+            self._input = _Input.WAITING      # loading the model makes the input file
+            return GLib.SOURCE_REMOVE
+        self._plan = plan = live.plan(document, binding.editing_shape())
+        self._next_matte(plan)
+        if not document.contributors():
+            self.result.view.clear()
+            self._sync()
+            return GLib.SOURCE_REMOVE
+        scene = self._scene_key(document)
+        wanted = live.want(live.revision(plan, scene))
+        if wanted is None:
+            self._sync()
+            return GLib.SOURCE_REMOVE
+        mattes = {row: plan.solved[key] for row, key in wanted.mattes if key is not None}
+        change = renders.result(document, self._output(), self._alpha_of(document, mattes))
+        self._apply(change, _Kind.RENDER, wanted)
+        if change.send is None:
+            # The same Result is on screen already: it is this revision's.
+            shown = renders.shown(Purpose.RESULT)
+            if shown is not None and renders.current(shown):
+                live.rendered(wanted, shown.output)
+        self._sync()
+        return GLib.SOURCE_REMOVE
+
+    def _output(self) -> Output:
+        bg, blur, _matting = self.host.output_settings()
+        # The strength matters only for a blurred background; elsewhere it'd re-render for nothing.
+        return Output(bg, blur if bg == BLUR_BACKGROUND else None)
+
+    def _scene_key(self, document: Document) -> object:
+        """What a Result revision shows besides its mattes: its recipe, with SAM's edges."""
+        assert self._store is not None
+        return compile_recipe(document, self._store).digest, self._output()
+
+    def _alpha_of(self, document: Document,
+                  mattes: Mapping[int, MatteAsset]) -> Callable[[Row], Alpha | None]:
+        """Each row's soft edge for Result: its matte with its strokes replayed, else its own."""
+        width, height = document.width, document.height
+
+        def alpha_of(row: Row) -> Alpha | None:
+            matte = mattes.get(row.id)
+            if matte is None:
+                return row.alpha             # SAM's edge, with Edit shape's strokes in it
+            solved = self._matte_alpha(matte)
+            return strokes_on(row, solved, width, height)
+        return alpha_of
+
+    def _matte_alpha(self, matte: MatteAsset) -> Alpha | None:
+        """A solved matte's soft edge, read once; the recipe names its file as it is."""
+        if matte.path is None:
+            return Alpha(0, 0, 0, 0, b"")       # a matte with no pixels: nothing of the edge
+        alpha = self._mattes.get(matte.path)
+        if alpha is None:
+            with open(matte.path, "rb") as stream:
+                alpha = Alpha(*matte.box, stream.read())
+            self._mattes[matte.path] = alpha
+            if self._store is not None:
+                self._store.adopt(alpha, matte.path)
+        return alpha
+
+    def _apply(self, change: RenderChange, kind: _Kind,
+               revision: ResultRevision | None = None) -> None:
+        """Send a render a change asks for, and stop the one it supersedes."""
+        if change.cancel is not None:
+            self._abandon([rid for rid, job in self._jobs.items() if job.key == change.cancel])
+        if change.send is not None:
+            ticket = change.send.ticket
+            if revision is not None:
+                self._revisions[ticket] = revision
+            self._send(dict(change.send.request), _Job(kind, ticket))
+
+    def _rendered(self, ticket: RenderTicket, reply: Mapping[str, Any]) -> None:
+        renders, live = self._renders, self._live
+        revision = self._revisions.pop(ticket, None)
+        if renders is None or live is None:
+            return
+        outcome = renders.finish(ticket, reply)
+        if outcome is Rendered.FAILED:
+            self._set_notice(str(reply.get("message") or "Couldn't update the result"))
+        if outcome is not Rendered.SHOWN:
+            self._sync()
+            return
+        if revision is not None:
+            live.rendered(revision, ticket.output)
+
+        def shown(loaded: object) -> None:
+            if not renders.current(ticket):
+                return                       # a newer render took its place meanwhile
+            self._sync()
+        self.result.view.load_file_async(ticket.output, transform=_keep_transform(),
+                                         done=shown)
+        self._sync()
+
+    def _next_matte(self, plan: MattePlan) -> None:
+        """Send the next edge to solve: one at a time, so a decode can go between them."""
+        live = self._live
+        source = self.host.segment_input()
+        if live is None or source is None:
+            return
+        job = live.next_job(plan)
+        if job is not None:
+            if self._send(job.request(source), _Job(_Kind.MATTE, job)) < 0:
+                live.lost()
+
+    def _matted(self, job: MatteJob, reply: Mapping[str, Any]) -> None:
+        live = self._live
+        if live is None:
+            return
+        live.answer(job, job.answer(reply))
+        self._schedule_render()
+
+    def _sync_result_state(self) -> None:
+        binding, live, plan = self.binding, self._live, self._plan
+        status = live.status(plan) if live is not None and plan is not None else None
+        edges = status.edges if status is not None else Edges.OFF
+        if binding is not None and binding.editing is not None:
+            text = binding.edit_preview_text()
+        elif status is not None and edges is Edges.FINISHING:
+            text = words.finishing_edges(status.progress.done, status.progress.total)
+        else:
+            text = {Edges.PAUSED: "Edges unfinished",
+                    Edges.FAILED: "Couldn't finish edges"}.get(edges, "")
+        self.result_state_lbl.set_text(text)
+        self.edges_btn.set_visible(edges in (Edges.FINISHING, Edges.PAUSED, Edges.FAILED))
+        self.edges_btn.set_label({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
+            edges, "Cancel"))
+        self.edges_off_btn.set_visible(edges is Edges.PAUSED)
+        self.result_toggle.set_label("Result • Preview edit" if binding is not None
+                                     and binding.editing is not None else "Result")
+
+    def _edges_button(self) -> None:
+        """Finishing edges' Cancel; then Resume, or Retry after a failure."""
+        live = self._live
+        if live is None:
+            return
+        status = live.status(self._plan) if self._plan is not None else None
+        if status is not None and status.edges in (Edges.PAUSED, Edges.FAILED):
+            live.resume()
+        else:
+            job = live.cancel()
+            if job is not None:
+                self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
+                live.lost()
+        self._schedule_render()
+        self._sync()
+
+    def _matting_off(self) -> None:
+        """Edges unfinished's Turn off matting: the sidebar switch's own state."""
+        self.host.set_matting(Matting.OFF)
+
+    def _save_state(self) -> SaveReady | SaveWaiting | None:
+        """What Save would write now, or why it waits (segment_matte)."""
+        binding, live = self.binding, self._live
+        document = self._render_document()
+        if binding is None or live is None or document is None or self._store is None:
+            return None
+        plan = self._plan or live.plan(document, binding.editing_shape())
+        return live.save(document, plan, self._scene_key(document), binding.editing_shape())
+
+    def save(self) -> bool:
+        """Save writes exactly what Result shows: the final render on screen."""
+        state = self._save_state()
+        if not isinstance(state, SaveReady) or not self.can_save():
+            return False
+        bg, _blur, _matting = self.host.output_settings()
+        # A copy: a newer render may delete the shown file while the Save dialog is open.
+        self._files += 1
+        copy = os.path.join(self.host.tmpdir, f"segment-save-{self._files}.png")
+        shutil.copyfile(state.artifact, copy)
+        self.host.save_segment(copy, bg)
+        return True
+
+    def model_ready(self) -> None:
+        """The model loaded, so there's an input file: a Result waiting for one renders now."""
+        if self._input is _Input.WAITING:
+            self._input = _Input.READY
+            self._schedule_render()
+
+    def _resume(self) -> None:
+        self._bound(lambda b: b.resume())
+
+    def _write_png(self, key: object, pixels: Callable[[], bytes],
+                   then: Callable[[str | None], None]) -> None:
+        """Write a full-size mask PNG off the GTK thread, once per shape, then then(path)."""
+        path = self._written.get(key)
+        if path is not None and os.path.exists(path):
+            then(path)
+            return
+        width, height = self._size()
+        folder = os.path.join(self.host.tmpdir, "segment-page")
+        self._files += 1
+        path = os.path.join(folder, f"start-{self._files}.png")
+
+        def work() -> str:
+            os.makedirs(folder, exist_ok=True)
+            with open(path, "wb") as stream:
+                stream.write(paint.gray_png(pixels(), width, height))
+            return path
+
+        def done(result: object) -> None:
+            if isinstance(result, Exception):
+                _log.error("writing a Segment mask failed", exc_info=result)
+                then(None)
+                return
+            self._written[key] = path
+            then(path)
+
+        offmain.run(work, done)
+
+
+class _Link:
+    """SegmentJobs' Link to the worker, which waits for SAM to load first.
+
+    A find or Find all needs the model, which may still be loading: its
+    request gets an id of this link's own at once, and goes to the worker
+    once the model is there. Replies carry the worker's id, translated back.
+    """
+
+    def __init__(self, page: SegmentPage) -> None:
+        self._page = page
+        self._next = 1
+        self._waiting: dict[int, dict[str, Any]] = {}
+        self._sent: dict[int, int] = {}          # the worker's id -> this link's
+        self._refused: set[int] = set()
+
+    def send(self, req: Mapping[str, Any]) -> int:
+        ident, self._next = self._next, self._next + 1
+        self._waiting[ident] = dict(req)
+        self._page._when_loaded(_Link, self.flush)
+        if ident in self._refused:
+            self._refused.discard(ident)
+            return NO_WORKER
+        return ident
+
+    def cancel(self, ident: int) -> None:
+        if self._waiting.pop(ident, None) is not None:
+            return
+        for rid, mine in list(self._sent.items()):
+            if mine == ident:
+                del self._sent[rid]
+                self._page.host.abandon_segment([rid])
+
+    def flush(self) -> None:
+        """The model is loaded: send what waited for it."""
+        waiting, self._waiting = self._waiting, {}
+        for ident, req in waiting.items():
+            rid = self._page.host.send_segment(req)
+            if rid < 0:
+                self._refused.add(ident)
+                self._fail(ident, "The background process isn't running.")
+            else:
+                self._sent[rid] = ident
+
+    def failed(self, text: str) -> None:
+        """The model won't load: every find waiting for it fails, with why."""
+        waiting, self._waiting = self._waiting, {}
+        for ident in waiting:
+            self._fail(ident, text)
+
+    def _fail(self, ident: int, text: str) -> None:
+        binding = self._page.binding
+        if binding is not None and binding.owns(ident):
+            binding.reply({"type": "error", "message": text, "id": ident})
+
+    def owned(self, rid: int) -> int | None:
+        """This link's id for a worker request it sent, while its reply is wanted."""
+        return self._sent.get(rid)
+
+    def ended(self, rid: int) -> None:
+        self._sent.pop(rid, None)
+
+    def lost(self) -> None:
+        """The worker went: nothing it was sent will answer."""
+        self._sent.clear()
+
+
+def _source_alpha(pixbuf: GdkPixbuf.Pixbuf) -> Alpha | None:
+    """The photo's own transparency, which Result never exceeds; None for an opaque photo."""
+    if not pixbuf.get_has_alpha():
+        return None
+    width, height = pixbuf.get_width(), pixbuf.get_height()
+    stride, channels = pixbuf.get_rowstride(), pixbuf.get_n_channels()
+    data = pixbuf.get_pixels()
+    alpha = b"".join(data[row * stride + channels - 1:row * stride + width * channels:channels]
+                     for row in range(height))
+    if alpha.count(255) == len(alpha):
+        return None
+    return Alpha(0, 0, width, height, alpha)
+
+
+def _keep_transform() -> Any:
+    from viewer import Transform
+    return Transform.KEEP
+
+
+def _descendants(widget: Gtk.Widget) -> list[Gtk.Widget]:
+    out = []
+    child = widget.get_first_child()
+    while child is not None:
+        out.append(child)
+        out.extend(_descendants(child))
+        child = child.get_next_sibling()
+    return out
