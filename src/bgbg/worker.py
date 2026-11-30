@@ -47,7 +47,11 @@ Requests (one JSON object per line on stdin):
       # alpha matting solves each object's edge again, in a band around it.
       # Answers seg_matte; needs no SAM model loaded.
   {"op":"seg_extract","masks":[P,...]|"mask":P|"ids":[...],"input":P,"bg":BG,
-   "blur":int,"output":P,"id":N}             # needs no model loaded
+   "blur":int,"output":P,"matte":bool?,"id":N}   # needs no model loaded
+      # matte: each mask's edge is solved again by alpha matting first, as
+      # seg_matte does, with seg_progress "matte" for each one it solves; a
+      # mask already solved for this image is reused. A cancel stops it
+      # between objects.
   {"op":"seg_cancel","id":N}                 # the same as cancel
   {"op":"engine_status","id":N}              # waits for PyTorch's start-up, if any
   {"op":"engine_status","engine":"torch","id":N}   # PyTorch's own state, whatever settings say
@@ -1351,6 +1355,11 @@ _SEG_REPORT_S = 0.1
 # known: {mask PNG: seg.KnownObject} for this image, so an edit of the objects
 # reads only the PNGs it hasn't seen.
 _seg = None
+# Masks already solved by alpha matting, for one image:
+# {(input, its stamp): {(mask PNG, its stamp): seg.save_alpha's dict}}.
+# Turning matting off and on again, or the preview then Save, reuses them.
+# It lives apart from _seg so it serves a worker that never loaded SAM.
+_mattes = {}
 
 
 class _Canceled(Exception):
@@ -1674,39 +1683,94 @@ def handle_seg_matte(req):
     objects.
     """
     rid = req.get("id")
-    src = req.get("input")
-    if _seg is not None and (src is None or src == _seg["input"]):
-        image, maskdir = _seg["image"], _seg["maskdir"]
-    elif src:
-        image = open_image(src).convert("RGB")
-        maskdir = os.path.dirname(req["masks"][0])
-    else:
-        _require_seg(rid)
-        return
     paths = list(req["masks"])
+    picture = _seg_picture(req.get("input"), paths, rid)
+    if picture is None:
+        return
     t = time.time()
-    results = []
-    for i, path in enumerate(paths):
-        if _cancel.is_set():
-            out({"type": "seg_canceled", "id": rid})
-            return
-        out({"type": "seg_progress", "phase": "matte", "done": i, "total": len(paths),
-             "id": rid})
-        alpha = seg.refine_matte(image, seg.load_union([path]))
-        saved = seg.save_alpha(alpha, os.path.join(maskdir, f"matte{rid}_{i}.png"))
-        results.append({"source": path, **saved})
-    if _cancel.is_set():
+    results = _matted(picture, paths, rid)
+    if results is None:
         out({"type": "seg_canceled", "id": rid})
         return
-    out({"type": "seg_progress", "phase": "matte", "done": len(paths), "total": len(paths),
-         "id": rid})
     out({"type": "seg_matte", "masks": results, "seconds": round(time.time() - t, 2),
          "id": rid})
 
 
+@dataclass(frozen=True)
+class _SegPicture:
+    """The picture Segment's masks were made from, and where its masks go."""
+
+    image: Image.Image
+    input: str          # its file, which names it in _mattes
+    maskdir: str
+
+
+def _seg_picture(src, paths, rid):
+    """The picture at `src` (the loaded one when it's that, or `src` is None),
+    or None after telling the window there is none."""
+    if _seg is not None and (src is None or src == _seg["input"]):
+        return _SegPicture(_seg["image"], _seg["input"], _seg["maskdir"])
+    if src:
+        return _SegPicture(open_image(src).convert("RGB"), src, os.path.dirname(paths[0]))
+    _require_seg(rid)
+    return None
+
+
+def _stamp_or_none(path):
+    """_file_stamp as a key, or None for a file that's gone (an input the window deleted)."""
+    try:
+        stamp = _file_stamp(path)
+    except FileNotFoundError:
+        return None
+    return stamp["size"], stamp["mtime_ns"]
+
+
+def _matted(picture, paths, rid):
+    """Each mask in `paths` with its edge solved again by alpha matting (see
+    seg.refine_matte), as [{"source", "mask", "bbox", "contour"}]; None when a
+    cancel came first.
+
+    A mask already solved for this picture is reused, so only the others
+    take time: about 0.2 s each on a 700 px photo, 3.7 s on a 4K one. Each of
+    those gets a seg_progress "matte" before it, and one more at the end.
+    """
+    image_key = (picture.input, _stamp_or_none(picture.input))
+    if image_key not in _mattes:
+        _mattes.clear()                    # another picture's are no use any more
+        _mattes[image_key] = {}
+    book = _mattes[image_key]
+
+    def solved(key):
+        saved = book.get(key)
+        return saved if saved is not None and os.path.exists(saved["mask"]) else None
+
+    keys = [(path, _stamp_or_none(path)) for path in paths]
+    todo = sum(1 for key in keys if solved(key) is None)
+    done = 0
+    results = []
+    for i, (path, key) in enumerate(zip(paths, keys)):
+        if _cancel.is_set():
+            return None
+        saved = solved(key)
+        if saved is None:
+            out({"type": "seg_progress", "phase": "matte", "done": done, "total": todo,
+                 "id": rid})
+            alpha = seg.refine_matte(picture.image, seg.load_union([path]))
+            saved = seg.save_alpha(alpha, os.path.join(picture.maskdir, f"matte{rid}_{i}.png"))
+            book[key] = saved
+            done += 1
+        results.append({"source": path, **saved})
+    if _cancel.is_set():
+        return None
+    if todo:
+        out({"type": "seg_progress", "phase": "matte", "done": todo, "total": todo, "id": rid})
+    return results
+
+
 def handle_seg_extract(req):
-    """Composite the given masks of an image. Needs no model: after an unload,
-    or in a restarted worker, the window still has its masks and the image."""
+    """Composite the given masks of an image, each solved by alpha matting first
+    with "matte". Needs no model: after an unload, or in a restarted worker,
+    the window still has its masks and the image."""
     rid = req.get("id")
     dst = req["output"]
     bg = req.get("bg", "transparent")
@@ -1724,17 +1788,18 @@ def handle_seg_extract(req):
         out({"type": "error", "message": "Nothing selected to extract.",
              "id": rid})
         return
-    src = req.get("input")
-    if _seg is not None and (src is None or src == _seg["input"]):
-        image = _seg["image"]
-    elif src:
-        image = open_image(src).convert("RGB")
-    else:
-        _require_seg(rid)
+    picture = _seg_picture(req.get("input"), paths, rid)
+    if picture is None:
         return
     t = time.time()
+    if req.get("matte"):
+        matted = _matted(picture, paths, rid)
+        if matted is None:
+            out({"type": "seg_canceled", "id": rid})
+            return
+        paths = [m["mask"] for m in matted]
     alpha = seg.load_union(paths)
-    seg.composite_extract(image, alpha, bg, dst, blur=blur)
+    seg.composite_extract(picture.image, alpha, bg, dst, blur=blur)
     out({"type": "seg_extracted", "output": dst,
          "seconds": round(time.time() - t, 2), "id": rid})
 
