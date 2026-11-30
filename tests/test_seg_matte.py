@@ -67,6 +67,35 @@ def test_a_mask_with_nothing_sure_on_one_side_stays_as_it_was(mask):
     assert np.array_equal(out, mask), "the mask comes back as SAM had it"
 
 
+@pytest.fixture
+def wire(tmp_path):
+    """A one-pixel diagonal 40 px long, as SAM might find a cable: (hard mask, its feather)."""
+    hard = np.zeros((SIZE[1], SIZE[0]), bool)
+    for i in range(40):
+        hard[60 + i, 80 + i] = True
+    path = str(tmp_path / "wire.png")
+    seg.save_mask(hard, path)
+    feathered = np.asarray(Image.open(path).convert("L"))
+    assert feathered.max() < 128, "the case: the feather leaves the whole wire under half"
+    return hard, feathered
+
+
+def test_a_wire_the_feather_leaves_under_half_mattes_to_its_feather(wire):
+    """SAM quality #9: the thresholded feather was empty, and so was its matte."""
+    _, feathered = wire
+    out = seg.refine_matte(Image.new("RGB", SIZE), feathered, says(0.5))
+    assert np.array_equal(out, feathered), "nothing to learn from: it stays as SAM had it"
+
+
+def test_matting_sams_hard_wire_keeps_its_feather(wire):
+    """The redesigned page mattes SAM's hard mask, which a one-pixel wire is still in."""
+    hard, feathered = wire
+    solve = says(0.5)
+    out = seg.matte_edge(Image.new("RGB", SIZE), hard, feathered, solve)
+    assert solve.calls == 0 and np.array_equal(out, feathered), (
+        "a wire thinner than the band has no sure inside, so its feather is its matte")
+
+
 def test_a_soft_edge_comes_out_soft():
     """A white square on black, its edge blurred over 8 px; SAM cut it hard."""
     pytest.importorskip("pymatting")

@@ -578,11 +578,20 @@ def refine_matte(image, alpha, solve=_closed_form):
     Returns:
         uint8 HxW alpha; only the band around SAM's edge differs from SAM's.
     """
-    sam = np.asarray(alpha) >= 128
+    return matte_edge(image, np.asarray(alpha) >= 128, alpha, solve)
+
+
+def matte_edge(image, sam, alpha, solve=_closed_form):
+    """refine_matte, given SAM's hard mask ``sam`` (bool HxW) and its soft ``alpha``.
+
+    Where the matting has nothing to learn from, the soft mask comes back as
+    it is. That includes a one-pixel wire the feather left under 128 when
+    ``sam`` was thresholded from it: its matte is its feather, never empty.
+    """
     layer = Layer.of(sam)
-    out = np.zeros(sam.shape, np.uint8)
     if layer.area == 0:
-        return out
+        return np.array(alpha, np.uint8)
+    out = np.zeros(sam.shape, np.uint8)
     x0, y0, x1, y1 = matte_crop(layer.bbox, image.size)
     crop, sam_crop = image.crop((x0, y0, x1, y1)), sam[y0:y1, x0:x1]
     band = max(_MATTE_BAND_MIN, round(MATTE_BAND * max(layer.bbox[2:])))
