@@ -2461,7 +2461,7 @@ class Window(Adw.ApplicationWindow):
         """Hand the worker a file of what `view` shows, then call send(path).
 
         The source file itself when the worker can read it, it is a still, and
-        it isn't rotated or flipped; otherwise a PNG encoded on a background
+        Generate's isn't rotated or flipped; otherwise a PNG encoded on a background
         thread. Encoding a 4K photo on the UI thread froze the window for ~3 s
         before each run.
 
@@ -2470,11 +2470,15 @@ class Window(Adw.ApplicationWindow):
         a file of its own, so a late one can't overwrite a newer job's input.
         """
         src = self.source_path
-        if (src and not view.is_transformed() and formats.is_readable(src)
+        # Segment's model always sees the source unrotated: its clicks, boxes
+        # and masks are in unrotated pixels. An image rotated for it would send
+        # clicks to the wrong pixels, or into the padding.
+        transformed = prep is Prep.SINGLE and view.is_transformed()
+        if (src and not transformed and formats.is_readable(src)
                 and self._source_animation is formats.Animation.STILL):
             send(src)
             return
-        pixbuf = view.export_pixbuf()
+        pixbuf = view.export_pixbuf() if transformed else view.pixbuf
         self._inputs_made += 1
         dst = os.path.join(self.tmpdir, "input-%d.png" % self._inputs_made)
         self._encoded_inputs.add(dst)
