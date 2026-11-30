@@ -945,24 +945,17 @@ def _first_frame(path):
         return _plain(im).convert("RGBA")
 
 
-def _batch_file(req, src, stem, still_fmt, outdir, taken, on_frame):
-    """Cut out one batch file and publish its result.
+def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
+    """Cut out one animated batch file, format `animated`, and publish it.
 
-    A still is written in `still_fmt`. An animation is written in its own
-    format, every frame kept, with `on_frame(done, total)` before its first
-    frame and after each.
+    It is written in its own format, every frame kept, with
+    `on_frame(done, total)` before its first frame and after each. A still
+    goes through _batch_still and _StillWrites instead.
 
     Returns (the published path, its suffix, a function giving the picture
     its thumbnail shows), or None when a cancel came between frames.
     """
     bg = req.get("bg", "transparent")
-    animated = _animation_format(src)
-    if animated is None:
-        result = _batch_render(req["model"], req.get("id"), src, req.get("alpha", False), bg,
-                               req.get("blur", background.STRENGTH_DEFAULT))
-        dst = _publish_result(lambda part: save_image(result, part), outdir, stem,
-                              still_fmt.suffix, taken)
-        return dst, still_fmt.suffix, lambda: result
     suffix = formats.result_suffix(src, animated)
     framedir = tempfile.mkdtemp(prefix="bgbg-batch-frames-")
     try:
@@ -974,6 +967,50 @@ def _batch_file(req, src, stem, still_fmt, outdir, taken, on_frame):
     finally:
         shutil.rmtree(framedir, ignore_errors=True)
     return dst, suffix, lambda: _first_frame(dst)
+
+
+def _batch_still(req, src):
+    """A still batch file's result, in memory: the slow part, the model."""
+    return _batch_render(req["model"], req.get("id"), src, req.get("alpha", False),
+                         req.get("bg", "transparent"),
+                         req.get("blur", background.STRENGTH_DEFAULT))
+
+
+def _publish_still(result, outdir, stem, still_fmt, taken):
+    """Write a still batch result in `still_fmt`; its published path."""
+    return _publish_result(lambda part: save_image(result, part), outdir, stem,
+                           still_fmt.suffix, taken)
+
+
+class _StillWrites:
+    """A batch's still results, written on a thread while the next file's model runs.
+
+    Writing took 1.8 s of a 4K file's 2.7 s on the CPU (u2netp), most of it
+    the PNG. One write is out at a time, so at most two results are in
+    memory: the one being written and the one just made.
+
+    Each write sends its file's "done" (or "failed") reply itself, so the
+    next file's "working" can come first. The worker thread waits for the
+    last write before any reply that ends the run.
+    """
+
+    def __init__(self):
+        self._thread = None
+        self.renamed = 0               # results written under a numbered name
+        self.failed = []               # [(file number, {"name", "message"})]
+
+    def start(self, write):
+        """Run `write()` on a thread of its own, once the write before it is done."""
+        self.wait()
+        # A daemon: one waiting on _writing, which an exit holds, must not hold up the exit.
+        self._thread = threading.Thread(target=write, name="batch-write", daemon=True)
+        self._thread.start()
+
+    def wait(self):
+        """Wait until the write that's out, if any, is done."""
+        if self._thread is not None:
+            self._thread.join()
+            self._thread = None
 
 
 # Held from a result's part file being made until the part has its real name
@@ -1082,13 +1119,46 @@ def handle_batch(req):
         os.makedirs(thumbs, exist_ok=True)
     get_session(req["model"], rid)         # load + emit the device message
     taken = batchnames.taken_by(files)     # a source is never an output
-    renamed = 0                            # results written under a numbered name
-    failed = []                            # [{"name", "message"}], in order
+    writes = _StillWrites()
     t = time.time()
+
+    def fail(i, f, name, e):
+        """File `i` failed: say so, and go on with the run."""
+        print(f"batch: {f} failed:", file=sys.stderr)
+        traceback.print_exc()             # it's called while `e` is handled
+        sys.stderr.flush()
+        message = describe_error(e, {"input": f})
+        writes.failed.append((i, {"name": name, "message": message}))
+        out({"type": "batch_file", "input": f, "name": name, "state": "failed",
+             "message": message, "id": rid})
+
+    def finish(i, f, name, stem, written):
+        """File `i` is published: its thumbnail and its "done" reply."""
+        dst, suffix, shown = written
+        if os.path.basename(dst) != stem + suffix:
+            writes.renamed += 1
+        done = {"type": "batch_file", "input": f, "name": name, "state": "done",
+                "output": dst, "id": rid}
+        if thumbs:
+            done["thumb"] = _write_batch_thumb(shown(), thumbs, i, bg)
+        out(done)
+
+    def write_still(i, f, name, stem, result):
+        try:
+            dst = _publish_still(result, outdir, stem, fmt, taken)
+        except Exception as e:  # noqa: BLE001 - reported per file, run goes on
+            fail(i, f, name, e)
+            return
+        finish(i, f, name, stem, (dst, fmt.suffix, lambda: result))
+
+    def canceled(i):
+        writes.wait()                      # file i - 1's write ends first
+        out({"type": "canceled", "scope": "batch", "done": i - 1,
+             "total": total, "id": rid})
+
     for i, f in enumerate(files, 1):
         if _cancel.is_set():               # stop before starting the next file
-            out({"type": "canceled", "scope": "batch", "done": i - 1,
-                 "total": total, "id": rid})
+            canceled(i)
             return
         name = os.path.basename(f)
         out({"type": "progress", "done": i - 1, "total": total, "name": name, "id": rid})
@@ -1103,34 +1173,29 @@ def handle_batch(req):
         # One file that can't be read must not cost the rest of the run.
         try:
             stem = batchnames.stem_for(pattern, f, i)
-            written = _batch_file(req, f, stem, fmt, outdir, taken, on_frame)
+            animated = _animation_format(f)
+            if animated is None:
+                result = _batch_still(req, f)
+                writes.start(functools.partial(write_still, i, f, name, stem, result))
+                continue
+            writes.wait()                  # an animation writes itself, after the still before it
+            written = _batch_animation_file(req, f, animated, stem, outdir, taken, on_frame)
         except _Canceled:
+            writes.wait()
             raise                          # a cancel that stopped a model download
         except Exception as e:  # noqa: BLE001 - reported per file, run goes on
-            print(f"batch: {f} failed:", file=sys.stderr)
-            traceback.print_exc()
-            sys.stderr.flush()
-            message = describe_error(e, {"input": f})
-            failed.append({"name": name, "message": message})
-            out({"type": "batch_file", "input": f, "name": name, "state": "failed",
-                 "message": message, "id": rid})
+            fail(i, f, name, e)
             continue
         if written is None:                # a cancel between an animation's frames
-            out({"type": "canceled", "scope": "batch", "done": i - 1,
-                 "total": total, "id": rid})
+            canceled(i)
             return
-        dst, suffix, shown = written
-        if os.path.basename(dst) != stem + suffix:
-            renamed += 1
-        done = {"type": "batch_file", "input": f, "name": name, "state": "done",
-                "output": dst, "id": rid}
-        if thumbs:
-            done["thumb"] = _write_batch_thumb(shown(), thumbs, i, bg)
-        out(done)
+        finish(i, f, name, stem, written)
+    writes.wait()
+    failed = [entry for _, entry in sorted(writes.failed, key=lambda item: item[0])]
     out({"type": "progress", "done": total, "total": total, "name": "",
          "id": rid})
     out({"type": "done_batch", "count": total - len(failed), "total": total,
-         "failed": failed, "renamed": renamed,
+         "failed": failed, "renamed": writes.renamed,
          "device": _last_device,
          "seconds": round(time.time() - t, 1), "outdir": outdir, "id": rid})
 
