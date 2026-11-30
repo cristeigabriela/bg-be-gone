@@ -23,8 +23,10 @@ What runs, each optional (--paths):
 Run it with any Python that has Pillow; the worker's own is simplest.
 
 With --engine torch, a worker that won't run the models on PyTorch is
-stopped before any job, and so is one that falls back to ONNX Runtime
-mid-run: that's a run not to record, not a slow one.
+stopped before any job. The worker runs with BGBG_STRICT_ENGINE=1, so a
+model PyTorch can't run fails its job instead of moving to ONNX Runtime:
+that's a run not to record, not a slow one. A worker from before that
+switch is stopped at its fallback notice instead.
 
 Results go to --out (a scratch folder by default), so two runs can be
 compared file by file. The worker gets its own LOCALAPPDATA there unless
@@ -241,7 +243,9 @@ def _stay_on_torch(model, args):
     then kills the worker at once (Worker.close(kill=True)).
 
     Not a slow run to record: on DirectML, birefnet-general peaks at about
-    10 GB of VRAM, which a shared desktop GPU may not have to spare.
+    10 GB of VRAM, which a shared desktop GPU may not have to spare. A
+    worker with BGBG_STRICT_ENGINE fails the job instead; this watch is for
+    one from before that switch, such as a "before" run's.
     """
     def watch(m):
         if args.engine != "torch" or not model.startswith("birefnet"):
@@ -399,6 +403,8 @@ def main(argv=None):
     env["PYTHONUTF8"] = "1"
     if args.engine != "auto":
         env["BGBG_ENGINE"] = args.engine
+    if args.engine == "torch":
+        env["BGBG_STRICT_ENGINE"] = "1"
 
     info = {"head": _git_head(args.repo), "image": os.path.basename(args.image),
             "size": "%dx%d" % _image_size(args.image), "python": args.python,

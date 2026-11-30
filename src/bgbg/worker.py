@@ -200,6 +200,26 @@ _sam_torch_notified = False  # ...and why it doesn't run SAM
 _engine_why = None          # why _engine was picked, in a few words (see _settle_engine)
 
 
+class Fallback(enum.Enum):
+    """What happens to a model that PyTorch, the engine chosen, can't run."""
+
+    ONNX_RUNTIME = "onnx-runtime"   # it runs on ONNX Runtime instead, with a notice
+    REFUSED = "refused"             # its job fails: BGBG_STRICT_ENGINE=1
+
+
+# For benchmarks only, with no setting in the window: a run that times
+# PyTorch must never time ONNX Runtime by mistake. On DirectML, BiRefNet's
+# fallback session alone peaks at about 10 GB of VRAM.
+STRICT_ENGINE_ENV = "BGBG_STRICT_ENGINE"
+_fallback = Fallback.REFUSED if os.environ.get(STRICT_ENGINE_ENV) == "1" else Fallback.ONNX_RUNTIME
+
+
+def _fall_back(model, reason):
+    """PyTorch can't run `model`: raise FallbackRefusedError under BGBG_STRICT_ENGINE."""
+    if _fallback is Fallback.REFUSED:
+        raise FallbackRefusedError(model, reason)
+
+
 # One reply at a time on stdout: the PyTorch start-up's watcher writes from a
 # thread of its own (see _apply_engine_choice).
 _out_lock = threading.Lock()
@@ -243,6 +263,7 @@ def _torch_session(model, req_id):
             return session
     else:
         reason = _torch.why_not(TorchModel.BIREFNET)
+    _fall_back(model, reason)
     if not _torch_notified:
         _torch_notified = True
         _notice(f"The PyTorch engine can't run this: {reason}. Using ONNX Runtime.", req_id)
@@ -500,6 +521,18 @@ class UnknownBatchFormatError(WorkerError, ValueError):
         self.key = key
         self.user_message = ("bg-be-gone can't write a batch as %r: it writes PNG, WebP or JPEG."
                              % key)
+
+
+class FallbackRefusedError(WorkerError):
+    """BGBG_STRICT_ENGINE is set, and PyTorch can't run a model it was chosen for."""
+
+    def __init__(self, model, reason):
+        super().__init__(f"{model} won't move to onnx runtime, as {STRICT_ENGINE_ENV} "
+                         f"is set: {reason}")
+        self.model = model
+        self.reason = reason
+        self.user_message = (f"The PyTorch engine can't run {model}: {reason}. "
+                             f"{STRICT_ENGINE_ENV} is set, so it doesn't use ONNX Runtime.")
 
 
 class TransparentJpegError(WorkerError, ValueError):
@@ -1602,6 +1635,7 @@ def _sam_on_torch(rid):
         return {}
     _torch.wait()
     if not _torch.runs(TorchModel.SAM):
+        _fall_back("Segment's models", _torch.why_not(TorchModel.SAM))
         if not _sam_torch_notified:
             _sam_torch_notified = True
             _notice(f"The PyTorch engine can't run Segment's models: "
@@ -1615,6 +1649,7 @@ def _sam_on_torch(rid):
             raise seg.SegModelArchiveError(err.fname, str(err)) from err
 
     def failed(rung, exc):
+        _fall_back(seg.MODELS[rung]["label"], f"{type(exc).__name__}: {exc}")
         _notice(f"The PyTorch engine can't run {seg.MODELS[rung]['label']} "
                 f"({type(exc).__name__}: {exc}). Using ONNX Runtime.", rid)
 

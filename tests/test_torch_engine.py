@@ -326,6 +326,37 @@ def test_sam_without_its_kernels_leaves_birefnet_on_pytorch(checks_worker):
     assert "no sam kernels" in w.log_text(), "and the user hears why"
 
 
+def strict_checks_worker(start_worker, torch_env, fails):
+    """checks_worker's stand-in, with BGBG_STRICT_ENGINE=1: no fallback to ONNX Runtime."""
+    env = dict(torch_env, BGBG_TEST_TORCH_GPU="1", BGBG_TEST_TORCH_FAILS=fails.value,
+               BGBG_STRICT_ENGINE="1")
+    command = [sys.executable, str(TESTDATA / "torch_checks_worker.py"), str(WORKER.parent)]
+    return start_worker(env, command=command)
+
+
+def test_a_strict_engine_fails_a_birefnet_job_pytorch_cant_run(start_worker, torch_env, tmp_path):
+    """A benchmark of PyTorch must never time ONNX Runtime: the job fails instead."""
+    w = strict_checks_worker(start_worker, torch_env, Fails.BIREFNET)
+    out = tmp_path / "cutout.png"
+    reply, seen = w.ask({"op": "single", "model": "u2netp", "id": 3,
+                         "input": str(TESTDATA / "subject.png"), "output": str(out)},
+                        until={"done_single", "error"})
+    assert reply["type"] == "error" and "BGBG_STRICT_ENGINE" in reply["message"], \
+        "the job fails, and says the switch is why"
+    assert not out.exists(), "nothing ran the model"
+    assert not [r for r in seen if r.get("type") == "device"], "no ONNX Runtime session was made"
+
+
+def test_a_strict_engine_fails_a_segment_load_pytorch_cant_run(start_worker, torch_env):
+    w = strict_checks_worker(start_worker, torch_env, Fails.SAM)
+    reply, _ = w.ask({"op": "seg_load", "input": str(TESTDATA / "subject.png")},
+                     until={"seg_ready", "error"})
+    assert reply["type"] == "error" and "BGBG_STRICT_ENGINE" in reply["message"], \
+        "Segment's load fails rather than run SAM on ONNX Runtime"
+    assert w.ask({"op": "probe"}, until={"probe"})[0]["offered"] == [], \
+        "no SAM session was picked at all"
+
+
 def test_automatic_names_the_switch_that_stopped_pytorch(start_worker, torch_env):
     """PyTorch is installed: the Engine row must not say it isn't."""
     w = start_worker(dict(torch_env, BGBG_NO_TORCH="1"))
