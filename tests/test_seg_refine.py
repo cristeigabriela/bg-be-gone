@@ -241,3 +241,18 @@ def test_each_candidate_loses_its_specks_as_decode_cleans_its_best(engine):
     assert all(not session.full_mask(c)[14, 374] for c in candidates), \
         "the speck is cleaned out of every candidate, grown or not"
     assert all(session.full_mask(c)[120, 200] for c in candidates), "the object stays"
+
+
+@ENGINES
+def test_a_box_over_an_unsure_patch_finds_candidates_without_holes(engine):
+    """A box over a drawing once found an object full of see-through dots.
+
+    The box is (64, 32)-(192, 160) in 256-space. SAM is unsure over
+    (100, 60)-(140, 100) inside it: x 156-219 and y 94-156 in image px,
+    and the test checks just inside that.
+    """
+    session, _ = encoded_on(engine, unsure=(100, 60, 140, 100))
+    candidates = session.decode_candidates(box=(100, 50, 300, 250))
+    for candidate in candidates:
+        assert session.full_mask(candidate)[94:156, 157:218].all(), \
+            f"candidate {candidate.output}: an unsure patch inside the object leaves no hole"

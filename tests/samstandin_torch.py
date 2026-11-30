@@ -47,12 +47,12 @@ class FakeSam2(torch.nn.Module):
         return outputs[:, 1:], torch.from_numpy(scores)
 
 
-def session(counts=None):
+def session(unsure=None, counts=None):
     """A SamSession for SAM 2.1 on the PyTorch engine, on the CPU; returns (session, Counts).
 
-    Encode before decoding.
+    `unsure` is samstandin.session's. Encode before decoding.
     """
     counts = counts or samstandin.Counts()
-    decoder = samstandin.FakeDecoder(counts, "sam2")
+    decoder = samstandin.FakeDecoder(counts, "sam2", unsure=unsure)
     backend = torch_sam.TorchSam2(FakeSam2(decoder, counts), device="cpu")
     return seg.SamSession("tiny", "sam2", backend), counts

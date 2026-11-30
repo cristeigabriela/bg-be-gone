@@ -397,8 +397,8 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
 #
 # All three are 0 (off) by default there, and count pixels; SAM 2's video
 # predictor fills holes up to 8 low-res px. Here the cleanup is on, and sized
-# to the image and the object instead. Parts and holes are 8-connected, as
-# Meta's.
+# to the image and the object instead. Parts are 8-connected, as Meta's, and
+# holes 4-connected (see _components).
 #
 # A part is a speck below the larger of these two shares:
 SPECK_SHARE_OF_OBJECT = 0.02     # of the object's largest part
@@ -423,16 +423,24 @@ class Cleanup(enum.Enum):
     OFF = "off"
 
 
-def _components(mask):
-    """The 8-connected parts of a bool array: (labels, sizes), label 0 outside.
+def _components(mask, connectivity):
+    """The parts of a bool array, 4- or 8-connected: (labels, sizes), label 0 outside.
 
-    8-connected, as Meta's SAM labels them (utils/amg.py's
-    remove_small_regions), for parts and holes alike. 4-connected, a strand
-    one pixel wide running diagonally (a cable, a strap, a whisker) falls
-    apart at every step, and its pieces go as specks: all 29 cells of one
-    such strand on a 256x144 frame.
+    clean_logits labels the object's parts 8-connected, as Meta's
+    remove_small_regions does (utils/amg.py). 4-connected, a strand one cell
+    wide running diagonally (a cable, a strap, a whisker) falls apart at
+    every step, and its pieces go as specks: all 29 cells of one such strand
+    on a 256x144 frame.
+
+    It labels holes 4-connected. Two hole cells that touch only at a corner
+    are two holes once the logits are scaled up, unless they outweigh the
+    two object cells at that corner.
+
+    Where SAM is unsure, its logits alternate in a 2x2 checker. 8-connected,
+    the checker's holes made one gap that reached the outside, so none was
+    filled: on a box over a cat's head, SAM 2.1 Large's best mask kept 69 holes.
     """
-    labels, count = _label(mask, connectivity=8)
+    labels, count = _label(mask, connectivity=connectivity)
     sizes = np.bincount(labels.reshape(-1), minlength=count + 1).astype(np.int64)
     sizes[0] = 0                                 # the outside is no part
     return labels, sizes
@@ -461,7 +469,7 @@ def clean_logits(low, keep=(), cut=(), box=None):
     def under(labels, points):
         return {int(labels[min(int(y), h - 1), min(int(x), w - 1)]) for x, y in points}
 
-    parts, sizes = _components(low > 0)
+    parts, sizes = _components(low > 0, connectivity=8)
     clicked = under(parts, keep)
     candidates = set(range(1, len(sizes)))
     if box is not None:
@@ -473,7 +481,7 @@ def clean_logits(low, keep=(), cut=(), box=None):
         floor = max(SPECK_SHARE_OF_OBJECT * sizes[largest], SPECK_SHARE_OF_IMAGE * low.size)
         candidates = {k for k in candidates if sizes[k] >= floor or k == largest or k in clicked}
     low[np.isin(parts, sorted(set(range(1, len(sizes))) - candidates))] = -_CLEAN_LOGIT
-    gaps, sizes = _components(~(low > 0))
+    gaps, sizes = _components(~(low > 0), connectivity=4)
     outside = set(np.unique(np.concatenate([gaps[0], gaps[-1], gaps[:, 0], gaps[:, -1]])))
     meant = outside | under(gaps, cut)
     floor = PINHOLE_SHARE_OF_IMAGE * low.size
