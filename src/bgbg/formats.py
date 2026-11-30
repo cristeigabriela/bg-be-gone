@@ -96,15 +96,6 @@ def save_formats(alpha):
     return (PNG, WEBP, JPEG)
 
 
-# What a batch writes, by the key its request and the settings file name it with.
-BATCH_OUTPUTS = {"png": PNG, "webp": WEBP, "jpeg": JPEG}
-
-
-def batch_output_key(fmt):
-    """The key BATCH_OUTPUTS names `fmt` by."""
-    return next(key for key, value in BATCH_OUTPUTS.items() if value is fmt)
-
-
 # libwebp's ANIMATION_FLAG, in the flags byte of an extended (VP8X) header.
 _WEBP_ANIMATION_FLAG = 0x02
 # The PNG signature, and the chunks that settle it: the APNG spec puts acTL
@@ -159,13 +150,6 @@ def result_suffix(path, fmt):
     (".apng" stays ".apng", ".jpeg" stays ".jpeg"), else the format's."""
     suffix = os.path.splitext(path)[1].lower()
     return suffix if suffix in fmt.suffixes else fmt.suffix
-
-
-def output_suffix(path, still):
-    """The suffix a batch writes `path`'s result under: `still`'s, unless
-    the file animates, which keeps its own format."""
-    animated = animated_format(path)
-    return still.suffix if animated is None else result_suffix(path, animated)
 
 
 def _png_animates(f):

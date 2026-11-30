@@ -18,9 +18,11 @@ from typing import Optional, Protocol
 from gi.repository import Adw, Gdk, GLib, Gtk
 
 import background
+import batchformat
 import batchnames
 import formats
 import offmain
+from batchformat import BatchFormat
 from gallery import (Conversion, Editing, Gallery, Selection, Thumbnails, TileState,
                      WorkerQueue)
 from widgets import AspectBin, action_bar, pill_button, primary_button
@@ -37,7 +39,7 @@ _PATTERN_HINT = ("<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> i
                  "overwritten.</small>")
 # Failed files a summary lists by name, so the dialog fits on screen.
 _MAX_LISTED = 15
-# The Output card's width: room for [PNG | WebP | JPEG] beside its row title.
+# The Output card's width: room for [Original | PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
 # The preview's shape, the art's 720x480, and the narrowest it asks to be: it
 # takes the card's width, so it never widens the card itself.
@@ -112,6 +114,9 @@ class Cancel(enum.Enum):
     NOT_OFFERED = "not_offered"
 
 
+_ORIGINAL_TOOLTIP = ("Each image keeps its own format, or becomes PNG when that can't "
+                     "hold the result")
+
 # Colours offered beside the custom colour button: (tooltip, "#rrggbb").
 SWATCHES = (("White", "#ffffff"), ("Black", "#000000"), ("Green screen", "#00b140"))
 
@@ -123,7 +128,8 @@ class _ExampleAsk:
 
     source: str              # the run's first image, or a stand-in name
     stem: str                # its result's name, before a number or suffix
-    still: formats.ImageFormat   # what a still is written as; an animation keeps its own
+    choice: BatchFormat      # what a run writes stills as; an animation keeps its own
+    alpha: formats.Alpha
     outdir: Optional[str]
     sources: tuple           # the run's images: their names are taken too
 
@@ -135,7 +141,7 @@ class Output:
     background: Background
     colour: str              # "#rrggbb", for Background.COLOUR
     blur: int
-    chosen: formats.ImageFormat   # the format picked; `format` is what is written
+    chosen: BatchFormat      # the format picked; `format` is what is written
 
     @property
     def bg(self):
@@ -156,9 +162,7 @@ class Output:
     def format(self):
         """The chosen format, or PNG while it can't keep the transparency
         (JPEG with Remove). The choice comes back with a flat background."""
-        if self.chosen in formats.save_formats(self.alpha):
-            return self.chosen
-        return formats.PNG
+        return batchformat.written_choice(self.chosen, self.alpha)
 
     def look(self):
         """What the preview depends on: the format doesn't show on it."""
@@ -166,7 +170,7 @@ class Output:
 
 
 DEFAULT_OUTPUT = Output(Background.REMOVE, "#ffffff", background.STRENGTH_DEFAULT,
-                        formats.PNG)
+                        BatchFormat.ORIGINAL)
 
 
 def _hex(rgba):
@@ -187,8 +191,7 @@ def _restored_output(setting):
     if not (isinstance(blur, (int, float)) and not isinstance(blur, bool) and math.isfinite(blur)):
         blur = d.blur
     blur = int(min(max(blur, background.STRENGTH_MIN), background.STRENGTH_MAX))
-    chosen = formats.BATCH_OUTPUTS.get(setting("batch_format"), d.chosen)
-    return Output(behind, colour, blur, chosen)
+    return Output(behind, colour, blur, batchformat.restored_choice(setting))
 
 
 def scan_folder(folder):
@@ -409,6 +412,8 @@ class BatchPage:
         self._run = Run.IDLE
         self._runs = 0                     # runs so far, to name each one's thumbnail folder
         self._last_outdir = None           # where the last run wrote
+        # Each finished file's (source format, batchformat.Reason), this run.
+        self._run_reasons = []
         self._thumb_jobs = {}              # request id -> done(ok)
         self._cancel = Cancel.NOT_OFFERED
         self._out = DEFAULT_OUTPUT
@@ -572,8 +577,11 @@ class BatchPage:
 
         self.format_row = Adw.ActionRow(title="Format")
         self.format_toggle = Adw.ToggleGroup(valign=Gtk.Align.CENTER)
-        for key, fmt in formats.BATCH_OUTPUTS.items():
-            self.format_toggle.add(Adw.Toggle(name=key, label=fmt.name))
+        for choice in BatchFormat:
+            toggle = Adw.Toggle(name=choice.value, label=batchformat.label(choice))
+            if choice is BatchFormat.ORIGINAL:
+                toggle.set_tooltip(_ORIGINAL_TOOLTIP)
+            self.format_toggle.add(toggle)
         self.format_row.add_suffix(self.format_toggle)
         rows.append(self.format_row)
         card.append(rows)
@@ -638,14 +646,15 @@ class BatchPage:
         rgba = Gdk.RGBA()
         rgba.parse(out.colour)
         self.colour_btn.set_rgba(rgba)
-        self.format_toggle.set_active_name(formats.batch_output_key(out.chosen))
+        self.format_toggle.set_active_name(out.chosen.value)
         self._chosen = out.chosen
         self._out = out
 
     def _on_format_picked(self):
         """The person picked a format: the one kept, whatever the background."""
-        self._chosen = formats.BATCH_OUTPUTS.get(self.format_toggle.get_active_name(),
-                                                 formats.PNG)
+        picked = self.format_toggle.get_active_name()
+        self._chosen = next((c for c in BatchFormat if c.value == picked),
+                            DEFAULT_OUTPUT.chosen)
         self._on_output_changed()
 
     def _read_output(self):
@@ -672,28 +681,40 @@ class BatchPage:
         # Enabled before it's shown, and disabled only once it isn't: the group
         # won't show a disabled toggle, and picks another itself if the shown
         # one is disabled.
-        jpeg = self.format_toggle.get_toggle_by_name(formats.batch_output_key(formats.JPEG))
+        jpeg = self.format_toggle.get_toggle_by_name(BatchFormat.JPEG.value)
         flat = out.alpha is formats.Alpha.FLATTENED
         if flat:
             jpeg.set_enabled(True)
-        shown = formats.batch_output_key(out.format)
+        shown = out.format.value
         if self.format_toggle.get_active_name() != shown:
             # Showing what a run writes isn't the person picking a format.
             with self.format_toggle.handler_block(self._format_handler):
                 self.format_toggle.set_active_name(shown)
         if not flat:
             jpeg.set_enabled(False)
-        if out.format is not out.chosen:
-            self.format_hint.set_text("JPEG can't keep a transparent background, so this "
-                                      "writes PNG. Pick Blur or Colour to write JPEG.")
-        else:
-            self.format_hint.set_text("")
-        self.format_hint.set_visible(out.format is not out.chosen)
         self._host.remember(batch_background=out.background.value, batch_colour=out.colour,
                             batch_blur_strength=out.blur,
-                            batch_format=formats.batch_output_key(out.chosen))
+                            **batchformat.format_settings(out.chosen))
         self.preview.show(out)
+        self._update_format_hint()
         self._update_example()
+
+    def _update_format_hint(self) -> None:
+        """Say what the Format row can't do as asked: JPEG while the result
+        is transparent, or, with Original, the selected stills that become PNG."""
+        out = self._out
+        if out.format is not out.chosen:
+            hint = ("JPEG can't keep a transparent background, so this writes PNG. "
+                    "Pick Blur or Colour to write JPEG.")
+        elif out.chosen is BatchFormat.ORIGINAL:
+            targets = (batchformat.still_target(item.path, out.chosen, out.alpha)
+                       for item in self.gallery.selected()
+                       if item.animation is formats.Animation.STILL)
+            hint = batchformat.changes_note((t.source, t.reason) for t in targets)
+        else:
+            hint = ""
+        self.format_hint.set_text(hint)
+        self.format_hint.set_visible(bool(hint))
 
     def _set_colour(self, colour):
         rgba = Gdk.RGBA()
@@ -800,7 +821,8 @@ class BatchPage:
 
     def _update_example(self):
         """'cat.jpg → cat_nobg.png' for the run's first image, with the name the
-        run would give it now, taken names and all.
+        run would give it now, taken names and all, and why its format
+        changed, if it did: '(JPEG has no transparency)'.
 
         Finding that name asks the disk about each taken one, which on a
         network share is slow, so it's done off the UI thread: one lookup at
@@ -814,7 +836,8 @@ class BatchPage:
         source = selected[0].path if selected else "photo.jpg"
         self._example_wanted = _ExampleAsk(
             source, batchnames.stem_for(self._pattern(), source, 1),
-            self._out.format, self.output, tuple(item.path for item in selected))
+            self._out.format, self._out.alpha, self.output,
+            tuple(item.path for item in selected))
         if self._example_resolving is None:
             self._resolve_example()
 
@@ -825,13 +848,13 @@ class BatchPage:
 
         def resolve():
             # Read from the file, as the run decides: an animation keeps its format.
-            plain = ask.stem + formats.output_suffix(ask.source, ask.still)
+            target = batchformat.batch_target(ask.source, ask.choice, ask.alpha)
+            plain = ask.stem + target.suffix
             if not ask.outdir:
-                return plain, plain
+                return target, plain, plain
             taken = batchnames.taken_by(ask.sources)
-            suffix = plain[len(ask.stem):]
-            return plain, os.path.basename(batchnames.first_free(ask.outdir, ask.stem, suffix,
-                                                                 taken))
+            return target, plain, os.path.basename(
+                batchnames.first_free(ask.outdir, ask.stem, target.suffix, taken))
 
         def resolved(result):
             if self._example_wanted is not ask:
@@ -840,10 +863,14 @@ class BatchPage:
             self._example_resolving = None
             if isinstance(result, Exception):
                 _log.warning("can't name the example's result", exc_info=result)
-                plain = name = ask.stem + ask.still.suffix
+                target = batchformat.still_target(ask.source, ask.choice, ask.alpha)
+                plain = name = ask.stem + target.suffix
             else:
-                plain, name = result
-            self.example.set_text("%s → %s" % (os.path.basename(ask.source), name))
+                target, plain, name = result
+            text = "%s → %s" % (os.path.basename(ask.source), name)
+            if target.note:
+                text += " (%s)" % target.note
+            self.example.set_text(text)
             self.example.set_tooltip_text(
                 None if name == plain else "%s is taken, so the result gets a number." % plain)
         offmain.run(resolve, resolved)
@@ -857,6 +884,7 @@ class BatchPage:
         self.run_btn.get_child().set_label(
             "Run batch on %d of %d" % (selected, total) if self.gallery.items
             else "Run batch")
+        self._update_format_hint()
         self._update_example()
         self._sync()
 
@@ -877,8 +905,9 @@ class BatchPage:
             "op": "batch", "input_dir": self._scanned, "output_dir": self.output,
             "files": [item.path for item in selected], "model": self._host.batch_model(),
             "alpha": self._host.batch_matting() is Matting.ON, "bg": out.bg, "blur": out.blur,
-            "format": formats.batch_output_key(out.format), "pattern": self._pattern(),
+            "format": out.format.value, "pattern": self._pattern(),
             "thumbs": os.path.join(self._host.tmpdir, "batch-run-%d" % self._runs)}
+        self._run_reasons = []
         for item in self.gallery.items:
             item.state = TileState.QUEUED if item.selection is Selection.KEPT \
                 else TileState.IDLE
@@ -910,6 +939,9 @@ class BatchPage:
         if item.state is TileState.DONE:
             item.output = msg.get("output")
             item.result_thumb = msg.get("thumb")
+            reason = next((r for r in batchformat.Reason if r.value == msg.get("reason")), None)
+            if reason is not None:
+                self._run_reasons.append((formats.format_of(item.path), reason))
         item.changed()
 
     def on_done(self, msg):
@@ -953,7 +985,7 @@ class BatchPage:
                                       and self._cancel is Cancel.OFFERED)
 
     def _summarise(self, msg):
-        """Say how the run went; list what failed."""
+        """Say how the run went, and which results became PNG; list what failed."""
         failed = msg["failed"]
         parts = ["%d done" % msg["count"]]
         if failed:
@@ -961,11 +993,19 @@ class BatchPage:
         summary = ", ".join(parts)
         if msg["renamed"]:
             summary += " (%d numbered, so nothing was overwritten)" % msg["renamed"]
-        self.status.set_text("%s in %.1fs → %s" % (summary, msg["seconds"], msg["outdir"]))
+        status = "%s in %.1fs → %s" % (summary, msg["seconds"], msg["outdir"])
+        toast = "Batch finished: " + summary
+        changed = batchformat.changes_note(self._run_reasons)
+        if changed:
+            # After the folder's path, a dot would read as part of it.
+            status += " · " + changed
+            toast += ". " + changed
+        self.status.set_text(status)
         if not failed:
-            self._host.toast("Batch finished: " + summary)
+            self._host.toast(toast)
             return
-        lines = ["Failed:"]
+        lines = [changed, ""] if changed else []
+        lines.append("Failed:")
         lines += ["%s: %s" % (e["name"], e["message"]) for e in failed[:_MAX_LISTED]]
         if len(failed) > _MAX_LISTED:
             lines.append("…and %d more; the log has them all." % (len(failed) - _MAX_LISTED))
