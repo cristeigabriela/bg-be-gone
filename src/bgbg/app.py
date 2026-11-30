@@ -1853,6 +1853,8 @@ class Window(Adw.ApplicationWindow):
         if kept.animation is None:
             self._live_made += 1
             req["output"] = os.path.join(self.tmpdir, "live-%d.png" % self._live_made)
+            # The result panel draws its own checkerboard behind a still.
+            req["preview"] = False
         else:
             self._animations_made += 1
             req["output"] = os.path.join(
@@ -3758,7 +3760,9 @@ class Window(Adw.ApplicationWindow):
             self._send_job(Job.SINGLE, {
                 "op": "single", "input": inp, "output": out,
                 "model": model, "alpha": alpha, "bg": bg, "blur": blur,
-                "keep_dir": kept.folder},
+                "keep_dir": kept.folder,
+                # The result panel draws its own checkerboard behind a still.
+                "preview": False},
                 alpha=_alpha_of(bg), input=inp, kept=kept)
 
         def failed(e):

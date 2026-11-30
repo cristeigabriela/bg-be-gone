@@ -19,6 +19,7 @@ numpy); masks are exchanged as PNG files on disk.
 """
 import os
 import enum
+import math
 import zlib
 import json
 import colorsys
@@ -27,7 +28,6 @@ import zipfile
 import tempfile
 import urllib.error
 import urllib.request
-from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -327,10 +327,17 @@ def _stability(logit, offset=1.0):
 
 
 def _bbox(mask):
-    ys, xs = np.where(mask)
-    if xs.size == 0:
+    """The (x, y, w, h) box around a mask's set pixels; (0, 0, 0, 0) for none.
+
+    From which rows and columns have any: np.where's coordinate lists take
+    0.1 s on a 4K mask, and up to 225 MB on a dense one.
+    """
+    rows = np.flatnonzero(mask.any(axis=1))
+    if rows.size == 0:
         return (0, 0, 0, 0)
-    return int(xs.min()), int(ys.min()), int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1)
+    cols = np.flatnonzero(mask.any(axis=0))
+    return (int(cols[0]), int(rows[0]), int(cols[-1] - cols[0] + 1),
+            int(rows[-1] - rows[0] + 1))
 
 
 def _iou(a, b):
@@ -1235,11 +1242,40 @@ def _obj_color(cx, cy):
     return (int(r * 255), int(g * 255), int(b * 255))
 
 
+def _as_l(mask):
+    """A bool mask as 0 and 255 bytes, for an "L" image.
+
+    Straight to uint8: np.where(mask, 255, 0) makes an int64 array first,
+    118 MB for a 4K photo.
+    """
+    return np.where(mask, np.uint8(255), np.uint8(0))
+
+
+def _blur_reach(feather):
+    """How far, in px, GaussianBlur(feather) carries a pixel: its three box
+    blurs reach about one radius each, plus their rounding; at least 16."""
+    return max(16, math.ceil(3 * feather) + 4)
+
+
 def _save_soft(mask, path, feather):
-    """Write a mask as a soft-edged (anti-aliased) L PNG."""
-    im = Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), "L")
-    if feather > 0:
-        im = im.filter(ImageFilter.GaussianBlur(feather))
+    """Write a mask as a soft-edged (anti-aliased) L PNG.
+
+    Only the object's box, grown by the blur's reach, is blurred: the rest
+    is 0 and blurs to 0, so the PNG is the same as the whole image blurred,
+    at a fraction of the cost (12 objects at 4K: 0.7 s, against 4.5 s).
+    """
+    if feather <= 0:
+        Image.fromarray(_as_l(mask), "L").save(path)
+        return
+    h, w = mask.shape
+    x, y, bw, bh = _bbox(mask)
+    im = Image.new("L", (w, h), 0)
+    if bw:
+        pad = _blur_reach(feather)
+        x0, y0 = max(0, x - pad), max(0, y - pad)
+        x1, y1 = min(w, x + bw + pad), min(h, y + bh + pad)
+        crop = Image.fromarray(_as_l(mask[y0:y1, x0:x1]), "L")
+        im.paste(crop.filter(ImageFilter.GaussianBlur(feather)), (x0, y0))
     im.save(path)
 
 
@@ -1314,29 +1350,61 @@ def _rdp(pts, eps):
 
 
 def _label(mask, connectivity=8):
-    """Label connected components (iterative BFS). Returns (labels, count)."""
-    H, W = mask.shape
-    lab = np.zeros((H, W), np.int32)
-    if connectivity == 8:
-        nbr = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
-    else:
-        nbr = ((-1, 0), (1, 0), (0, -1), (0, 1))
-    cur = 0
-    ys, xs = np.nonzero(mask)
-    for sy, sx in zip(ys.tolist(), xs.tolist()):
-        if lab[sy, sx]:
-            continue
-        cur += 1
-        dq = deque(((sy, sx),))
-        lab[sy, sx] = cur
-        while dq:
-            y, x = dq.popleft()
-            for dy, dx in nbr:
-                ny, nx = y + dy, x + dx
-                if 0 <= ny < H and 0 <= nx < W and mask[ny, nx] and not lab[ny, nx]:
-                    lab[ny, nx] = cur
-                    dq.append((ny, nx))
-    return lab, cur
+    """Label the connected parts of a bool array: (labels, count), label 0 outside.
+
+    `connectivity` is 8 (diagonal neighbours touch) or 4. Parts are numbered
+    from 1 in the order their first pixel comes in row-major order, as a
+    flood fill from each unlabelled pixel in turn would number them.
+
+    Union-find over row runs, as _components does: a run joins every run it
+    touches in the row below. A 480 px outline mask has a few thousand runs,
+    so this takes about 3 ms where a flood fill per pixel takes 0.16 s.
+    """
+    h, w = mask.shape
+    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
+    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
+    labels = np.zeros((h, w), np.int32)
+    n = len(run_x0)
+    if n == 0:
+        return labels, 0
+    # The runs below a run that it touches, for every run at once. Each run's
+    # columns as one sorted key, row * stride + column, so a search over all
+    # runs finds them in the next row only. With 8-connectivity a run also
+    # touches the runs that start or end one column past it, diagonally.
+    reach = 1 if connectivity == 8 else 0
+    stride = w + 2
+    starts = run_y * stride + run_x0
+    ends = run_y * stride + run_x1
+    below = (run_y + 1) * stride
+    first = np.searchsorted(ends, below + run_x0 - reach, side="right")
+    past = np.searchsorted(starts, below + run_x1 + reach, side="left")
+    counts = np.maximum(past - first, 0)
+    upper = np.repeat(np.arange(n), counts)
+    lower = np.repeat(first - (np.cumsum(counts) - counts), counts) + np.arange(counts.sum())
+    parent = list(range(n))
+
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for a, b in zip(upper.tolist(), lower.tolist()):
+        ra, rb = root(a), root(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    roots = np.array([root(i) for i in range(n)], np.int64)
+    # Runs come in row-major order, so a part's first run holds its first pixel.
+    _, first_run, part_of = np.unique(roots, return_index=True, return_inverse=True)
+    number = np.empty(len(first_run), np.int32)
+    number[np.argsort(first_run)] = np.arange(1, len(first_run) + 1, dtype=np.int32)
+    lengths = run_x1 - run_x0
+    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
+    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
+    labels.reshape(-1)[np.arange(lengths.sum()) + firsts] = np.repeat(
+        number[part_of.reshape(-1)], lengths)
+    return labels, len(first_run)
 
 
 # An object smaller than this many px gets no outline.
@@ -1355,30 +1423,32 @@ def contour(mask, epsilon=1.8, min_area=_OUTLINE_MIN_AREA, max_pts=500, max_dim=
     if max(H, W) > max_dim:
         sc = max_dim / max(H, W)
         sw, sh = max(1, round(W * sc)), max(1, round(H * sc))
-        small = np.asarray(Image.fromarray(
-            np.where(mask, 255, 0).astype(np.uint8)).resize(
+        small = np.asarray(Image.fromarray(_as_l(mask)).resize(
             (sw, sh), Image.NEAREST)) > 127
     else:
         small, sw, sh = mask, W, H
     up = W / sw                                  # small px -> original px
     small_min = max(8, int(min_area * (sw * sh) / (W * H)))
 
+    # Each part's size counted once, and a mask made only for the parts kept:
+    # a speckled mask has thousands of parts, and a mask and a count for each
+    # take 3 s on a fragmented 480 px one.
     regions = []
     lab, n = _label(small, 8)
+    sizes = np.bincount(lab.reshape(-1), minlength=n + 1)
     for k in range(1, n + 1):
-        comp = lab == k
-        if np.count_nonzero(comp) >= small_min:
-            regions.append(comp)
+        if sizes[k] >= small_min:
+            regions.append(lab == k)
     # holes = background components that don't touch the border
     blab, bn = _label(~small, 4)
+    sizes = np.bincount(blab.reshape(-1), minlength=bn + 1)
     border = (set(blab[0, :].tolist()) | set(blab[-1, :].tolist())
               | set(blab[:, 0].tolist()) | set(blab[:, -1].tolist()))
     for k in range(1, bn + 1):
         if k in border:
             continue
-        hole = blab == k
-        if np.count_nonzero(hole) >= max(6, small_min // 4):
-            regions.append(hole)
+        if sizes[k] >= max(6, small_min // 4):
+            regions.append(blab == k)
 
     polys = []
     for reg in regions:

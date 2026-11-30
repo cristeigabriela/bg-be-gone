@@ -12,7 +12,9 @@ can be absent — a segmentation-only install ships without rembg.
 
 Requests (one JSON object per line on stdin):
   {"op":"single","input":P,"output":P,"model":M,"alpha":bool,"bg":BG,"blur":S,
-   "keep_dir":D?,"id":N}                     # keep_dir: keep what recomposite needs
+   "keep_dir":D?,"preview":bool?,"id":N}     # keep_dir: keep what recomposite needs
+      # preview: false skips the checkered preview of a transparent result;
+      #   the reply's "preview" is then the output itself
   {"op":"batch","input_dir":D,"output_dir":D,"model":M,"alpha":bool,"bg":BG,
    "pattern":"{name}_nobg","id":N}
       # optional "format":"png|webp|jpeg": what each result is written as,
@@ -64,7 +66,7 @@ strength, 1-100, relative to the picture's size (background.py).
 Re-compositing a kept result onto another background, with no model, from
 the keep_dir its "single" or "gif" wrote:
   {"op":"recomposite","keep_dir":D,"output":P,"bg":BG,"blur":S,"alpha":bool?,
-   "id":N}                                  # a still
+   "preview":bool?,"id":N}                  # a still; preview as for "single"
   {"op":"recomposite","keep_dir":D,"input":P,"output":P,"bg":BG,"blur":S,
    "alpha":bool?,"rot":0..3,"fh":bool,"fv":bool,"id":N}
       # an animation: its source, as for "gif"
@@ -142,6 +144,7 @@ import functools  # noqa: E402
 import errno  # noqa: E402
 import time  # noqa: E402
 import queue  # noqa: E402
+import hashlib  # noqa: E402
 import shutil  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
@@ -666,12 +669,15 @@ def process_one(model, req_id, src, dst, alpha, bg, blur=background.STRENGTH_DEF
     alpha matting on or off, without the model.
     """
     img, mask, res = _cut_out(model, req_id, src, alpha)
+    kept = None
     if keep_dir:
         os.makedirs(keep_dir, exist_ok=True)
         img.save(os.path.join(keep_dir, _KEPT_PICTURE))
         mask.save(os.path.join(keep_dir, _KEPT_MASK))
-        res.save(_kept_cutout(keep_dir, alpha))
-    return _write_result(img, res, dst, bg, blur, want_preview)
+        kept = _kept_cutout(keep_dir, alpha)
+        res.save(kept)
+        _remember_own_cutout(kept)
+    return _write_result(img, res, dst, bg, blur, want_preview, encoded=kept)
 
 
 def _cut_out(model, req_id, src, alpha):
@@ -688,6 +694,17 @@ def _cut_out(model, req_id, src, alpha):
 # cut-out per frame. The mask is the model's, before any alpha matting.
 _KEPT_PICTURE = "picture.png"
 _KEPT_MASK = "mask.png"
+# The kept cut-outs this worker wrote itself, {absolute path: SHA-256 of the
+# file as written}: a background change back to transparent may copy one of
+# these, whose bytes are what a fresh save would write. Kept cut-outs from
+# elsewhere, such as the Batch page's preview art, are encoded again.
+_own_cutouts = {}
+
+
+def _remember_own_cutout(path):
+    """Note kept cut-out `path`, just written by this worker, as copyable."""
+    with open(path, "rb") as f:
+        _own_cutouts[os.path.abspath(path)] = hashlib.sha256(f.read()).digest()
 
 
 def _matted_suffix(alpha):
@@ -711,17 +728,35 @@ def _kept_cut(path, mask_path, picture, alpha):
     part = path + ".part"
     cut.save(part, format="PNG")
     os.replace(part, path)
+    _remember_own_cutout(path)
     return cut
 
 
-def _write_result(img, res, dst, bg, blur, want_preview):
+def _copies_to(src, dst):
+    """Whether `dst` may get a copy of PNG file `src` in place of a fresh save:
+    it's a PNG by name, as a save would make it, and not `src` itself."""
+    if formats.format_of(dst) is not formats.PNG:
+        return False
+    if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(dst)):
+        return False
+    return not (os.path.exists(dst) and os.path.samefile(src, dst))
+
+
+def _write_result(img, res, dst, bg, blur, want_preview, encoded=None):
     """Write cut-out `res` of picture `img` onto background `bg` at `dst`.
 
     Generate and a re-composite both write through here, so the same cut-out
     and settings give the same file. Returns the preview's path (a checkered
     copy of a transparent result), `dst` itself, or None without a preview.
+
+    `encoded`, when given, is a PNG file `res.save()` just wrote: a
+    transparent PNG result is then a copy of it, the same bytes without a
+    second encode (1.4 s for a 4K photo).
     """
-    _composite(img, res, bg, blur).save(dst)
+    if bg == "transparent" and encoded is not None and _copies_to(encoded, dst):
+        shutil.copyfile(encoded, dst)
+    else:
+        _composite(img, res, bg, blur).save(dst)
     if bg != "transparent":
         return dst if want_preview else None
     if not want_preview:
@@ -746,9 +781,12 @@ def handle_single(req):
     rid = req.get("id")
     get_session(req["model"], rid)         # load + emit the device message
     t = time.time()
+    # "preview": false skips the checkered copy of a transparent result: a
+    # frontend that draws its own checkerboard doesn't read it (2 s at 4K).
     preview = process_one(req["model"], rid, req["input"], req["output"],
                           req.get("alpha", False), req.get("bg", "transparent"),
-                          req.get("blur", background.STRENGTH_DEFAULT), want_preview=True,
+                          req.get("blur", background.STRENGTH_DEFAULT),
+                          want_preview=req.get("preview", True),
                           keep_dir=req.get("keep_dir"))
     if _cancel.is_set():                    # a single inference can't be stopped
         out({"type": "canceled", "scope": "single", "id": rid})   # mid-run; drop it
@@ -1336,12 +1374,44 @@ def handle_recomposite(req):
                                             _kept_frame_mask(folder, i), frame, alpha),
             "recomposited", "recomposite")
         return
-    img = Image.open(os.path.join(folder, _KEPT_PICTURE))
-    res = _kept_cut(_kept_cutout(folder, alpha), os.path.join(folder, _KEPT_MASK), img, alpha)
-    preview = _write_result(img, res, req["output"], req.get("bg", "transparent"),
-                            req.get("blur", background.STRENGTH_DEFAULT), want_preview=True)
-    out({"type": "recomposited", "output": req["output"], "preview": preview,
+    bg, dst = req.get("bg", "transparent"), req["output"]
+    want_preview = req.get("preview", True)       # as for "single"
+    kept = _kept_cutout(folder, alpha)
+    own = None
+    if bg == "transparent" and not want_preview and _copies_to(kept, dst):
+        own = _own_cutout_bytes(kept)
+    if own is not None:
+        # Back to transparent: the kept cut-out is that result already, as a
+        # fresh save would write it, so it's copied, not decoded and encoded.
+        with open(dst, "wb") as f:
+            f.write(own)
+        preview = None
+    else:
+        img = Image.open(os.path.join(folder, _KEPT_PICTURE))
+        res = _kept_cut(kept, os.path.join(folder, _KEPT_MASK), img, alpha)
+        preview = _write_result(img, res, dst, bg,
+                                req.get("blur", background.STRENGTH_DEFAULT), want_preview)
+    out({"type": "recomposited", "output": dst, "preview": preview or dst,
          "frames": 1, "id": rid})
+
+
+def _own_cutout_bytes(path):
+    """The bytes of kept cut-out `path` when this worker wrote it and it's
+    unchanged since (its SHA-256 then); else None.
+
+    A file written over since (say, a Generate onto a background whose
+    output was that name), cut short, or from elsewhere then takes the
+    decode and encode, which fails or converts as it always did.
+    """
+    digest = _own_cutouts.get(os.path.abspath(path))
+    if digest is None:
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return None
+    return data if hashlib.sha256(data).digest() == digest else None
 
 
 # ---------------------------------------------------------------------------
