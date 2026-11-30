@@ -36,6 +36,7 @@ from viewer import (  # noqa: E402
     BoxDecode,
     ImageView,
     Loaded,
+    Orientation,
     Transform,
     transform_pixbuf,
 )
@@ -2648,6 +2649,10 @@ class Window(Adw.ApplicationWindow):
         thread. Encoding a 4K photo on the UI thread froze the window for ~3 s
         before each run.
 
+        A photo the view turned upright by its EXIF Orientation goes as a PNG
+        to Segment too: Generate's worker path turns it the same way, but
+        Segment's reads the stored pixels, and its masks must match the view.
+
         An encode is tracked under `prep` from its start: a new image or a
         cancel drops it, and its file, and send never runs. Each encode writes
         a file of its own, so a late one can't overwrite a newer job's input.
@@ -2657,8 +2662,11 @@ class Window(Adw.ApplicationWindow):
         # and masks are in unrotated pixels. An image rotated for it would send
         # clicks to the wrong pixels, or into the padding.
         transformed = prep is Prep.SINGLE and view.is_transformed()
+        # The Source view decodes the file itself, so it knows; another view may show its decode.
+        turned = self.src_panel.view.orientation is Orientation.TURNED
+        read_alike = prep is Prep.SINGLE or not turned
         if (src and not transformed and formats.is_readable(src)
-                and self._source_animation is formats.Animation.STILL):
+                and self._source_animation is formats.Animation.STILL and read_alike):
             send(src)
             return
         pixbuf = view.export_pixbuf() if transformed else view.pixbuf
