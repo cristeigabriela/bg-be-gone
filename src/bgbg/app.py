@@ -46,6 +46,7 @@ from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
 from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
 from engines.describe import (  # noqa: E402  (standard library only)
+    PROVIDER_LABELS,
     ROW_PURPOSE,
     EngineReport,
     TorchStart,
@@ -459,13 +460,7 @@ SEG_FOCUS = [
     ("Normal", 1600),
     ("Relaxed", 2600),
 ]
-PROVIDER_LABELS = {
-    "CUDAExecutionProvider": "NVIDIA (CUDA)",
-    "ROCMExecutionProvider": "AMD (ROCm)",
-    "MIGraphXExecutionProvider": "AMD (MIGraphX)",
-    "DmlExecutionProvider": "DirectML",
-    "CPUExecutionProvider": "CPU",
-}
+
 
 
 
