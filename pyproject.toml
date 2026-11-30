@@ -77,3 +77,90 @@ ignore = [
 "tests/{test_seg_*,test_segment_*,test_recomposite,test_worker_cancel,test_gesture,samstandin,segscene}.py" = ["UP007", "UP035", "UP045", "B905"]
 "tests/testdata/standin_seg_worker.py" = ["UP007", "UP035", "UP045", "B905"]
 "tools/bench_worker.py" = ["UP007", "UP035", "UP045", "B905"]
+
+# Type checking, in CI too: every file not listed in `ignore` must pass.
+[tool.pyright]
+include = ["src/bgbg", "tests", "tools"]
+exclude = ["**/__pycache__"]
+ignore = [
+    # Upstream's files, as in ruff's extend-exclude.
+    "src/bgbg/birefnet/swin_v1.py",
+    "src/bgbg/sam2_image/backbone_utils.py",
+    "src/bgbg/sam2_image/hieradet.py",
+    "src/bgbg/sam2_image/image_encoder.py",
+    "src/bgbg/sam2_image/mask_decoder.py",
+    "src/bgbg/sam2_image/position_encoding.py",
+    "src/bgbg/sam2_image/prompt_encoder.py",
+    "src/bgbg/sam2_image/sam2_utils.py",
+    "src/bgbg/sam2_image/transformer.py",
+    "src/bgbg/mobilesam/common.py",
+    "src/bgbg/mobilesam/mask_decoder.py",
+    "src/bgbg/mobilesam/prompt_encoder.py",
+    "src/bgbg/mobilesam/tiny_vit_sam.py",
+    "src/bgbg/mobilesam/transformer.py",
+    # NOTE: files with errors still to fix (the count, when this list was made).
+    # Each leaves the list once it passes.
+    "src/bgbg/app.py",  # 61
+    "src/bgbg/automation.py",  # 39
+    "src/bgbg/batchformat.py",  # 3
+    "src/bgbg/batchpage.py",  # 19
+    "src/bgbg/engines/describe.py",  # 2
+    "src/bgbg/formats.py",  # 1
+    "src/bgbg/gallery.py",  # 4
+    "src/bgbg/modelinfo.py",  # 2
+    "src/bgbg/plat/windows.py",  # 1
+    "src/bgbg/segment_canvas.py",  # 5
+    "src/bgbg/segment_geometry.py",  # 1
+    "src/bgbg/segment_jobs.py",  # 1
+    "src/bgbg/segment_motion.py",  # 1
+    "src/bgbg/segment_page.py",  # 23
+    "src/bgbg/segmentation.py",  # 28
+    "src/bgbg/viewer.py",  # 30
+    "src/bgbg/widgets.py",  # 1
+    "src/bgbg/worker.py",  # 33
+    "tests/samstandin.py",  # 1
+    "tests/segbinding.py",  # 1
+    "tests/segscene.py",  # 1
+    "tests/test_app_escape_gtk.py",  # 3
+    "tests/test_automation_gtk.py",  # 5
+    "tests/test_background.py",  # 3
+    "tests/test_batch.py",  # 11
+    "tests/test_locks.py",  # 5
+    "tests/test_recomposite.py",  # 3
+    "tests/test_seg_clean.py",  # 1
+    "tests/test_seg_load_gtk.py",  # 2
+    "tests/test_seg_objects.py",  # 3
+    "tests/test_seg_refine.py",  # 1
+    "tests/test_seg_render_worker.py",  # 1
+    "tests/test_segment_binding.py",  # 19
+    "tests/test_segment_brush.py",  # 1
+    "tests/test_segment_canvas_gtk.py",  # 7
+    "tests/test_segment_controller.py",  # 12
+    "tests/test_segment_edit.py",  # 14
+    "tests/test_segment_history.py",  # 18
+    "tests/test_segment_jobs.py",  # 34
+    "tests/test_segment_page_gtk.py",  # 3
+    "tests/test_segment_paint.py",  # 2
+    "tests/test_segment_recipe.py",  # 2
+    "tests/test_segment_render.py",  # 3
+    "tests/test_segment_words.py",  # 4
+    "tests/test_segment_work.py",  # 1
+    "tests/test_segment_work_worker.py",  # 11
+    "tests/test_torch_engine.py",  # 1
+    "tests/test_worker.py",  # 18
+    "tests/testdata/half_precision_worker.py",  # 1
+    "tests/testdata/make_format_fixtures.py",  # 1
+    "tests/testdata/seg_reload_probe.py",  # 1
+    "tests/testdata/standin_seg_worker.py",  # 1
+    "tests/workerpipe.py",  # 5
+    "tools/bench_worker.py",  # 6
+    "tools/uidrive.py",  # 7
+]
+# The modules import each other by bare name, from src/bgbg (tests/conftest.py).
+extraPaths = ["src/bgbg", "tests"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
+# GTK's types come from pygobject-stubs; PyGObject itself needn't be installed.
+reportMissingModuleSource = "none"
+# The worker's heavy packages (onnxruntime, rembg, torch) needn't be installed to check.
+reportMissingImports = "warning"
