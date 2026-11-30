@@ -21,6 +21,8 @@ Switches:
   raises, as running out of VRAM would.
 - BGBG_TEST_DEVICE=cpu: the CPU stays a CPU, so SAM runs as on a machine
   without a GPU.
+- BGBG_TEST_FRINGE=x0,y0,x1,y1: SAM is unsure of the mask's edge in that
+  box, in 256-space (samstandin's fringe).
 
 A {"op":"probe"} request answers {"type":"probe"} with what was loaded and run.
 """
@@ -90,8 +92,11 @@ def pick(providers, gpu, want="auto", probe_image=None, on_step=None, on_progres
     gc.collect()
     alive_at_pick.append(sum(1 for ref in models if ref() is not None))
     family = os.environ.get("BGBG_TEST_FAMILY", "sam2")
+    fringe = os.environ.get("BGBG_TEST_FRINGE")
     session, _ = samstandin.session(family, decoder_inputs=inputs, counts=counts,
-                                    on_decode=lambda: hold_once("decode"))
+                                    on_decode=lambda: hold_once("decode"),
+                                    fringe=tuple(int(v) for v in fringe.split(","))
+                                    if fringe else None)
     models.append(weakref.ref(session))
     if os.environ.get("BGBG_TEST_FAIL_REENCODE"):
         session.encode = failing_second_encode(session.encode)

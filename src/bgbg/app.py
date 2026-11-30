@@ -2186,6 +2186,15 @@ class Window(Adw.ApplicationWindow):
                      "Turn off to keep tiny parts and real openings.")
         self.seg_cleanup_row.set_active(True)
         grp.add(self.seg_cleanup_row)
+        # Where SAM is unsure, its logits carry a 2x2 checker; at an object's
+        # edge that scales up to a dotted fringe. This row keeps the edge as SAM
+        # gave it (seg.Smoothing).
+        self.seg_smooth_row = Adw.SwitchRow(
+            title="Smooth edges",
+            subtitle="Evens out the dotted fringe where the model is unsure. "
+                     "Turn off to keep its edge exactly as found.")
+        self.seg_smooth_row.set_active(True)
+        grp.add(self.seg_smooth_row)
 
         # The engine runs SAM too: Single's Engine choice, shown here as well and
         # kept in step, so it's found where segmenting is set up.
@@ -2276,8 +2285,14 @@ class Window(Adw.ApplicationWindow):
         return SEG_DETAIL[self.seg_detail_row.get_selected()][1] or None
 
     def _seg_cleanup(self):
-        """The fields that tell a decode or a scan to keep its specks, when the row says so."""
-        return {} if self.seg_cleanup_row.get_active() else {"cleanup": False}
+        """The fields that tell a decode or a scan to keep its specks, or its edge
+        as SAM gave it, when the rows say so."""
+        fields = {}
+        if not self.seg_cleanup_row.get_active():
+            fields["cleanup"] = False
+        if not self.seg_smooth_row.get_active():
+            fields["smooth"] = False
+        return fields
 
     def _seg_mode(self):
         return self.seg_mode_toggle.get_active_name() or "everything"
