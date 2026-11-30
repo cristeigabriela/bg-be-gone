@@ -14,6 +14,17 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
 
+# The test body's report, for the app fixture to tell a failed test at teardown.
+_CALL_REPORT = pytest.StashKey[pytest.TestReport]()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    if report.when == "call":
+        item.stash[_CALL_REPORT] = report
+    return report
+
 
 def pytest_collection_modifyitems(config, items):
     here = Path(__file__).parent
@@ -48,7 +59,8 @@ def app(request, tmp_path):
 
     Each runs on a hidden desktop with posted input and Cairo drawing, and is
     closed after the test. Its session folder (screenshots, state dumps) is in
-    the test's tmp_path, kept for a look when the test fails.
+    the test's tmp_path, kept for a look when the test fails; a failed test
+    adds a screenshot and a state dump of where it stopped (``NNN-failed``).
     """
     import drive
 
@@ -70,5 +82,11 @@ def app(request, tmp_path):
         return instance
 
     yield start
+    report = request.node.stash.get(_CALL_REPORT, None)
+    failed = report is not None and report.failed
     for instance in started:
-        instance.close()
+        try:
+            if failed:
+                instance.save_last_look()
+        finally:
+            instance.close()

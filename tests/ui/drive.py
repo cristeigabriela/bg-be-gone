@@ -90,6 +90,16 @@ class App:
             instance, client, uidrive.Session(client, session), uidrive.WorkerLogWatch(instance)
         )
 
+    def save_last_look(self) -> None:
+        """Save a screenshot and a state dump of the window as a failed test left it."""
+        try:
+            self.session.screenshot("failed")
+            self.session.state("failed")
+        except (OSError, uidrive.UidriveError) as e:
+            # The app may have died, and that is the failure's own story: the
+            # session's earlier files and app.out still hold it.
+            print(f"no last look at {self.session.folder}: {e}", file=sys.stderr)
+
     def close(self) -> None:
         try:
             self.session.close()
