@@ -31,6 +31,7 @@ from segment_binding import Tool  # noqa: E402
 from segment_brush import SNAP_VERSION, coverage_reply  # noqa: E402
 from segment_controller import Keys  # noqa: E402
 from segment_document import Alpha, Eye  # noqa: E402
+from segment_hints import CHANGED_TOAST  # noqa: E402
 from segment_matte import MATTE_VERSION, Matting  # noqa: E402
 from segment_page import BADGE_GAP_PX, SegmentPage, Side, Visibility, badge_side  # noqa: E402
 from segment_paint import Edge  # noqa: E402
@@ -76,6 +77,17 @@ class Motion:
 
     def fade_out(self):
         self.bar.set_visible(False)
+
+
+@dataclass
+class Toast:
+    """An Adw.Toast, as far as the page uses one: it can be dismissed."""
+
+    title: str
+    dismissed: bool = False
+
+    def dismiss(self):
+        self.dismissed = True
 
 
 @dataclass
@@ -128,7 +140,7 @@ class Host:
 
     def toast(self, text, button="", clicked=None):
         self.toasts.append(text)
-        return None
+        return Toast(text)
 
     def open_help(self):
         pass
@@ -608,3 +620,14 @@ def test_a_finds_reply_reads_its_crop_files_off_the_gtk_thread(page, tmp_path, m
     found_all(page, host, tmp_path)
     assert readers, "the reply's crops were read"
     assert not any(readers), "reading a find's crops on the GTK thread held it 50-60 ms"
+
+
+def test_the_segment_changed_toast_goes_when_segment_does(tmp_path):
+    host = Host(str(tmp_path))
+    page = SegmentPage(host)
+    page.restore()
+    page.page_shown(Visibility.SHOWN)
+    toast = page._changed_toast
+    assert toast is not None and toast.title == CHANGED_TOAST
+    page.page_shown(Visibility.HIDDEN)                # to Single or Batch
+    assert toast.dismissed, "it's about Segment: it doesn't follow onto another page"
