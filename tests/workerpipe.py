@@ -3,6 +3,7 @@
 Shared by every test that drives the worker. Runs it on the interpreter running
 pytest, which needs the worker's CPU stack (rembg, onnxruntime, Pillow).
 """
+import enum
 import json
 import queue
 import subprocess
@@ -18,6 +19,13 @@ SUBJECT_PIXEL = (128, 128)
 BACKGROUND_PIXEL = (8, 8)
 # Generous: the first request may download the model.
 REPLY_TIMEOUT_S = 180
+
+
+class Matting(enum.Enum):
+    """The Alpha matting switch, which requests carry as a bool."""
+
+    ON = "on"
+    OFF = "off"
 
 
 class Worker:

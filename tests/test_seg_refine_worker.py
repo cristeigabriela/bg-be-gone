@@ -141,6 +141,23 @@ def test_a_cancel_stops_the_matting_between_objects(start, tmp_path):
     assert not (tmp_path / f"matte{rid}_1.png").exists(), "the second object isn't matted"
 
 
+def test_a_cancel_stops_a_matted_save_between_objects(start, tmp_path):
+    """Save selection with matting on mattes first; Esc stops it, and nothing is written."""
+    w = start(BGBG_TEST_HOLD="matte")
+    first, second = str(TESTDATA / "subject-mask.png"), str(tmp_path / "second-mask.png")
+    Image.open(first).transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(second)
+    out = tmp_path / "selection.png"
+    rid = w.send({"op": "seg_extract", "masks": [first, second], "bg": "transparent",
+                  "output": str(out), "matte": True})
+    while w.next_reply()["type"] != "probe_hold":
+        pass
+    w.write({"op": "cancel", "id": rid})
+    reply = w.next_reply()
+    assert (reply["type"], reply["id"]) == ("seg_canceled", rid), "it ends at the cancel"
+    assert not (tmp_path / f"matte{rid}_1.png").exists(), "the second object isn't matted"
+    assert not out.exists(), "nothing is saved"
+
+
 class Encoder(enum.Enum):
     """What SAM's encoder should do when another model loads."""
 
