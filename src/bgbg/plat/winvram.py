@@ -10,8 +10,13 @@ processes. DXGI's own per-process budget is not used for "free": on an RX
 import ctypes
 import ctypes.wintypes as wt
 import functools
+import sys
 import uuid
 from typing import NamedTuple
+
+# Said in a way type checkers read too: on another system ctypes has no WinDLL.
+if sys.platform != "win32":
+    raise ImportError("winvram reads DXGI: Windows only")
 
 
 class _GUID(ctypes.Structure):

@@ -28,7 +28,12 @@ import ctypes.wintypes as wt
 import enum
 import logging
 import os
+import sys
 from typing import NamedTuple
+
+# Said in a way type checkers read too: on another system ctypes has no WinDLL.
+if sys.platform != "win32":
+    raise ImportError("wincompose drives DWM: Windows only")
 
 # The marker file in the data folder: present while a dcomp start hasn't
 # shown its window yet. It holds the process id that wrote it.

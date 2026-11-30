@@ -13,13 +13,13 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(
-    sys.platform != "win32", reason="Direct Composition is Windows-only"
-)
+# A raise, which pyright reads as the end of the module off Windows; it reads
+# pytest.skip() as a call that returns.
+if sys.platform != "win32":
+    raise pytest.skip.Exception("Direct Composition is Windows-only", allow_module_level=True)
 
-if sys.platform == "win32":
-    from plat import wincompose
-    from plat.wincompose import Renderer
+from plat import wincompose  # noqa: E402
+from plat.wincompose import Renderer  # noqa: E402
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "bgbg"
 EXITED_START = f"{os.getpid()} 1"  # this pid, but not this process's start time

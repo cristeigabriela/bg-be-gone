@@ -119,7 +119,6 @@ def test_the_install_scripts_probe_gets_the_same_environment(dirs):
 NVIDIA_SMI = Path(__file__).parent / "testdata" / "nvidia-smi"
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="winvram reads DXGI")
 @pytest.mark.parametrize(
     "adapter, smi, expected",
     [
@@ -137,6 +136,9 @@ def test_the_nvidia_smi_fallback_measures_only_the_adapter_directml_uses(
 ):
     """When DXGI can't say how much is used, nvidia-smi's numbers count only
     for the card DirectML runs on; otherwise the VRAM is unknown."""
+    # A raise in the body, not a mark: pyright then skips the rest off Windows too.
+    if sys.platform != "win32":
+        raise pytest.skip.Exception("winvram reads DXGI")
     from plat import winvram
 
     monkeypatch.setattr(winvram, "probe", lambda: None)
