@@ -60,11 +60,15 @@ class Clock:
 
 
 def bind(document: Document, start_png=lambda mask, alpha: None,
-         on_notice=lambda text: None) -> tuple[SegmentBinding, FakeWork]:
-    """A binding over `document`; `start_png` names a shape's mask PNG, as the page's assets do."""
+         on_notice=lambda text: None, clock: Clock | None = None,
+         on_brush=lambda: None) -> tuple[SegmentBinding, FakeWork]:
+    """A binding over `document`; `start_png` names a shape's mask PNG, as the page's assets do.
+
+    `clock` is in milliseconds, as the page's; a test moves it on to space a drag's motions.
+    """
     work = FakeWork()
-    binding = SegmentBinding(SegmentSession(document), work, work, Teaching(), Clock(),
-                             on_notice=on_notice, start_png=start_png)
+    binding = SegmentBinding(SegmentSession(document), work, work, Teaching(), clock or Clock(),
+                             on_notice=on_notice, start_png=start_png, on_brush=on_brush)
     return binding, work
 
 

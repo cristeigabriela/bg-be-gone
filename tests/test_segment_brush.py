@@ -5,12 +5,13 @@ fake worker records each SnapJob and the test answers it, as the page would.
 """
 from __future__ import annotations
 
-from segbinding import at, bind
+import segment_paint as paint
+from segbinding import Clock, at, bind
 from segment_binding import Tool
 from segment_brush import Failed, Snapped, SnapWorkerError
 from segment_document import Alpha
 from segment_history import Outcome
-from segment_paint import Edge, PaintSign
+from segment_paint import Edge, PaintSign, Stroke, stroke_mask
 from segscene import SHIRT, person_scene
 
 # Shirt covers x = 3 to 17 of the 32 x 1 person scene. A stroke at x = 20, radius 3,
@@ -93,3 +94,136 @@ def test_an_undone_and_redone_stroke_paints_its_coverage_without_asking_again():
     assert work.snaps == [job], "the coverage is kept under the stroke"
     assert binding.apply_edit() is Outcome.APPLIED
     assert covered(binding) == list(range(3, FOLLOWED.stop))
+
+
+# ---------- a stroke snapped while it's dragged ----------
+
+# A drag from x = 2 to x = 28, a point every 2 pixels. At radius 3 a stretch is 12 pixels of
+# path, so stretches close at x = 14 (PATH[6]) and x = 26 (PATH[12]).
+PATH = tuple(at(x) for x in range(2, 29, 2))
+FIRST_CLOSES, SECOND_CLOSES = 6, 12
+# The fake photo's edge: the worker's coverage stops here.
+EDGE_AT = 20
+FRAME_MS = 16.0
+
+
+def followed(piece: Stroke) -> Alpha:
+    """What the worker answers for a stretch: its disc, up to EDGE_AT."""
+    disc = stroke_mask(piece, 32, 1)
+    return Alpha(disc.x, 0, disc.width, 1,
+                 bytes(255 if disc.x + k < EDGE_AT else 0 for k in range(disc.width)))
+
+
+def dragging(edge: Edge = Edge.FOLLOW, upto: int = len(PATH)):
+    """Shirt in Edit shape, a Paint in press at PATH[0] dragged through PATH[1:upto], a frame
+    apart."""
+    clock = Clock()
+    binding, work = bind(person_scene(), clock=clock)
+    binding.begin_edit(SHIRT)
+    binding.set_tool(Tool.PAINT_IN)
+    binding.editing.radius = RADIUS
+    binding.set_brush_edge(edge)
+    binding.press(PATH[0], PATH[0])
+    move(binding, clock, PATH[1:upto])
+    return binding, work, clock
+
+
+def move(binding, clock: Clock, points) -> None:
+    for point in points:
+        clock.now += FRAME_MS
+        binding.drag(point, point)
+
+
+def answer_all(binding, work, answered: set) -> None:
+    """Answer every job sent and not canceled, once each, as the worker would."""
+    for job in list(work.snaps):
+        if job.serial not in answered and job not in work.canceled:
+            answered.add(job.serial)
+            binding.snapped(job, Snapped(followed(job.stroke)))
+
+
+def shown_pixels(binding) -> list[int]:
+    """The pixels the canvas tints for the stroke being dragged."""
+    _sign, shown = binding.stroke_shown()
+    together = paint.union((*shown.kept, *shown.moving))
+    return [x for x in range(32) if together.covers(x, 0)]
+
+
+def test_a_dragged_stroke_asks_for_each_stretch_as_it_closes_before_its_release():
+    binding, work, _clock = dragging(upto=FIRST_CLOSES + 1)
+    first = Stroke(PaintSign.IN, RADIUS, PATH[:FIRST_CLOSES + 1])
+    assert first in [job.stroke for job in work.snaps], (
+        "the first stretch closed, so it goes to the worker while the stroke is still drawn")
+
+
+def test_a_dragged_stroke_shows_what_landed_and_its_disc_only_where_nothing_has():
+    binding, work, _clock = dragging(upto=FIRST_CLOSES + 1)
+    assert shown_pixels(binding) == list(range(0, 18)), "nothing landed yet: the disc"
+    answer_all(binding, work, set())
+    move(binding, _clock, PATH[FIRST_CLOSES + 1:FIRST_CLOSES + 2])
+    # The landed stretch stops at the edge; only the path drawn since shows its disc.
+    assert shown_pixels(binding) == list(range(0, 20)), (
+        "the first stretch landed: the photo's edge, not the disc, ends it")
+
+
+def test_the_open_stretch_has_one_request_out_and_a_closed_ones_answer_drops_it():
+    binding, work, clock = dragging(upto=4)
+    (tail,) = work.snaps
+    assert tail.stroke == Stroke(PaintSign.IN, RADIUS, PATH[:2]), (
+        "the first motion asks for the open stretch; the next wait for its answer")
+    move(binding, clock, PATH[4:FIRST_CLOSES + 1])
+    assert tail in work.canceled, "the stretch it was asked for closed: the old ask is moot"
+    assert binding.snapped(tail, Snapped(followed(tail.stroke))) is Outcome.IGNORED, (
+        "a stale answer for a stretch that closed since never shows")
+    assert shown_pixels(binding) == list(range(0, 18)), "the closed stretch shows its disc"
+
+
+def test_a_shift_drag_asks_nothing_and_shows_and_paints_its_whole_disc():
+    binding, work, _clock = dragging(Edge.EXACT)
+    assert work.snaps == [], "a whole-disc stroke needs no coverage"
+    assert shown_pixels(binding) == list(range(0, 32)), "every pixel of the disc, as it's drawn"
+    binding.release(PATH[-1], PATH[-1])
+    assert binding.apply_edit() is Outcome.APPLIED
+    assert covered(binding) == list(range(0, 32))
+
+
+def test_a_worker_restart_mid_drag_asks_the_next_worker_and_drops_the_old_answers():
+    binding, work, clock = dragging(upto=FIRST_CLOSES + 1)
+    first = Stroke(PaintSign.IN, RADIUS, PATH[:FIRST_CLOSES + 1])
+    (lost,) = [job for job in work.snaps if job.stroke == first]
+    binding.worker_lost()
+    again = [job for job in work.snaps if job.stroke == first and job != lost]
+    assert again, "the closed stretch goes to the next worker at once, before any motion"
+    assert binding.snapped(lost, Snapped(followed(first))) is Outcome.IGNORED, (
+        "an answer from the lost worker never shows")
+    move(binding, clock, PATH[FIRST_CLOSES + 1:])
+    binding.release(PATH[-1], PATH[-1])
+    answer_all(binding, work, {lost.serial})
+    assert binding.apply_edit() is Outcome.APPLIED
+    assert covered(binding) == list(range(0, EDGE_AT)), "the shirt grew up to the photo's edge"
+
+
+def test_after_the_release_the_stroke_shows_what_landed_until_the_rest_lands():
+    binding, work, _clock = dragging()
+    answered = set()
+    answer_all(binding, work, answered)
+    binding.release(PATH[-1], PATH[-1])
+    preview, _soft = binding.editing.preview
+    assert not preview.covers(EDGE_AT + 1, 0), (
+        "the landed stretches stop at the edge: no flash back to the whole disc there")
+    assert binding.apply_edit() is Outcome.IGNORED, "Apply waits for the last stretch"
+    answer_all(binding, work, answered)
+    assert binding.editing is None, "the last stretch came, so the waiting Apply went through"
+    assert covered(binding) == list(range(0, EDGE_AT))
+
+
+def test_a_released_strokes_coverage_is_its_stretches_merged():
+    binding, work, _clock = dragging()
+    answered = set()
+    answer_all(binding, work, answered)
+    binding.release(PATH[-1], PATH[-1])
+    answer_all(binding, work, answered)
+    stroke = Stroke(PaintSign.IN, RADIUS, (*PATH, PATH[-1]))
+    assert binding.snaps.coverage(stroke) == paint.merge(
+        followed(piece) for piece in paint.stretches(stroke)), (
+        "the stroke paints each stretch's answer, each pixel the most any gives it")

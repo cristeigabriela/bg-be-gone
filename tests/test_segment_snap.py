@@ -15,9 +15,12 @@ from PIL import Image
 
 import segment_paint as paint
 import segment_snap
+from segbinding import Clock, bind
+from segment_binding import Tool
 from segment_brush import SNAP_VERSION, SnapJob, Snapped
 from segment_document import Alpha, Document, Eye, Row
 from segment_geometry import HitMask
+from segment_history import Outcome
 from segment_paint import Edge, PaintSign, Stroke, stroke_mask
 from segment_recipe import AssetStore, compile_recipe
 from segment_render import Crops, render_alpha
@@ -111,6 +114,7 @@ def test_a_long_stroke_worked_out_in_stretches_matches_one_piece():
 # at radius 5 it closes several stretches before its release.
 DRAG = tuple((30.5 + 0.8 * k + 6.0 * np.sin(k / 4.0), 6.5 + 1.6 * k) for k in range(34))
 DRAG_RADIUS = 5.0
+FRAME_MS = 16.0     # the drag's motions come a frame apart, on the binding's clock
 
 
 @pytest.mark.parametrize(("path", "stroke"), [
@@ -130,6 +134,53 @@ def test_a_strokes_stretches_snapped_one_by_one_merge_to_its_whole_snap(path, st
     assert len(pieces) > 2, "the stroke is long enough to split"
     merged = paint.merge(segment_snap.snap(image, piece) for piece in pieces)
     assert merged == segment_snap.snap(image, stroke), "every byte as the whole stroke's snap"
+
+
+def answer_snaps(binding, work, image, answered: set) -> None:
+    """Answer every SnapJob sent and not canceled, once each, worked out in this process."""
+    for job in list(work.snaps):
+        if job.serial not in answered and job not in work.canceled:
+            answered.add(job.serial)
+            binding.snapped(job, Snapped(segment_snap.snap(image, job.stroke)))
+
+
+@pytest.mark.parametrize("sign", [PaintSign.IN, PaintSign.OUT], ids=["paint-in", "paint-out"])
+def test_a_stroke_snapped_while_dragged_applies_the_bytes_of_its_whole_snap(sign):
+    """Preview and Save paint the same bytes: those the worker's snap of the whole stroke gives.
+
+    The drag's answers come a frame late, as a worker's would; the release
+    leaves only the last stretch to work out.
+    """
+    image = picture(EDGE)
+    # An object over x = 20 to 39 of every row, with a soft column at its right side.
+    hard = HitMask.from_rows(20, 0, [[True] * 20] * 64)
+    edge = Alpha(20, 0, 20, 64, (bytes([255] * 19) + bytes([140])) * 64)
+    document = Document(96, 64)
+    document.add(Row(1, "Object", hard, Eye.ON, alpha=edge))
+    clock = Clock()
+    binding, work = bind(document, clock=clock)
+    binding.begin_edit(1)
+    binding.set_tool(Tool.PAINT_IN if sign is PaintSign.IN else Tool.PAINT_OUT)
+    binding.editing.radius = DRAG_RADIUS
+    binding.press(DRAG[0], DRAG[0])
+    answered: set = set()
+    for point in DRAG[1:]:
+        answer_snaps(binding, work, image, answered)
+        clock.now += FRAME_MS
+        binding.drag(point, point)
+    asked_while_dragging = len(work.snaps)
+    assert asked_while_dragging > len(paint.stretches(Stroke(sign, DRAG_RADIUS, DRAG))) - 1, (
+        "every closed stretch, and the open one, went out while the stroke was drawn")
+    answer_snaps(binding, work, image, answered)
+    binding.release(DRAG[-1], DRAG[-1])
+    assert len(work.snaps) - asked_while_dragging == 1, "only the last stretch is left at release"
+    answer_snaps(binding, work, image, answered)
+    assert binding.apply_edit() is Outcome.APPLIED
+    stroke = Stroke(sign, DRAG_RADIUS, (*DRAG, DRAG[-1]))
+    whole = segment_snap.snap(image, stroke)
+    expected = paint.paint(hard, edge, [stroke], 96, 64, lambda s: whole)
+    painted = binding.document.rows[1]
+    assert (painted.mask, painted.alpha) == expected, "every pixel the same as the whole snap's"
 
 
 def test_a_stroke_answers_over_the_pipe_with_the_same_bytes_as_in_process(worker):
