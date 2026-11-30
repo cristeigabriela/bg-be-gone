@@ -122,7 +122,7 @@ bg-be-gone has three pages: **Single**, **Batch** and **Segment**. Open an image
 - **Background:** transparent, a blur of the original, or a solid colour (white, black, green screen, or your own).
 - **Animations:** every frame is cut out, and the result saves in the source's format. GIF only has on/off transparency, so a transparent GIF gets hard edges; animated WebP keeps soft ones.
 - **The panels:** scroll to zoom, drag to pan, and right-click to rotate, flip or reset. Each side has its own view.
-- **Alpha matting**, under the model in the sidebar, gives cleaner edges, a little slower. Batch uses it too.
+- **Alpha matting**, under the model in the sidebar, gives cleaner edges, a little slower. Switching it changes the result on screen without running the model again. Batch uses it too.
 - **Any model:** pick **Custom model…** as the subject, and choose the model under it.
 
 ### Batch: a whole folder
@@ -144,7 +144,7 @@ Open an image, then pick a mode with the toggle under the buttons.
 - **Refine a found object:** double-click it, or select it and click **Refine**. Click to add a part, Ctrl-click to remove one, or drag a box. **Done** or Enter keeps the change, Ctrl+Z steps back, and Esc leaves the object as it was.
 - **Merge:** select several objects and click **Merge** to make them one.
 - **Click to select:** drag a box around an object, or click it. Drag the box's handles to adjust it, and click to add or Ctrl-click (or right-click) to remove a part. **Keep** adds the object to your selection and starts on the next one.
-- **Alpha matting** (the same setting as Single's, shown in Segment's sidebar too) softens the objects' edges for hair and fur. It solves the edge again in a thin band around SAM's, on Keep, Done and Save selection, and adds from a fraction of a second to a few seconds per object.
+- **Alpha matting** (the same setting as Single's, shown in Segment's sidebar too) softens the objects' edges for hair and fur. It solves the edge again in a thin band around SAM's, for every object in your selection, and the result panel shows it as Save selection writes it. Switching it applies to what you already picked, in both modes, and switching it off gives back SAM's own edges. It adds from a fraction of a second to a few seconds per object, once each.
 - **Hovering** highlights a whole object. Keep hovering to focus the part under the cursor; **Focus speed** sets how long that takes.
 - **Save selection** exports what you picked, with the same background options as Single.
 - **Your objects stay** when you switch modes or pages; leaving the page frees only the model. **Clear** is the one button that drops them.
