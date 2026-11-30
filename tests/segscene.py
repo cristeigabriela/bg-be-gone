@@ -1,6 +1,6 @@
-"""Small Segment scenes for the document, controller and history tests.
+"""Small Segment scenes for the document, controller, history and render tests.
 
-Every object is a strip one pixel high, so a pixel's stack reads off its x.
+Most objects are strips one pixel high, so a pixel's stack reads off its x.
 """
 from __future__ import annotations
 
@@ -80,6 +80,23 @@ def person_scene() -> Document:
     document.add(piece(SHIRT, 3, 15, name="Shirt"))
     document.add(piece(POCKET, 5, 3, name="Pocket"))
     document.add(piece(BUTTON, 10, 1, name="Button"))
+    return document
+
+
+# The Hat and Logo scene: a kept Person, with Hat and Logo cut out of it.
+HAT, LOGO, KEPT_SHIRT = 2, 3, 4
+HAT_CUT, LOGO_CUT = 10, 11
+
+
+def hat_and_logo_scene() -> Document:
+    """Person over 0-3, its edge soft at 2; Hat over 0-3, soft at 2; Logo at 3; Shirt kept at 1."""
+    document = Document(4, 1)
+    document.add(Row(PERSON, "Person", strip(0, 4), Eye.ON, alpha=soft(0, (255, 255, 192, 255))))
+    document.add(Row(HAT, "Hat", strip(0, 4), alpha=soft(0, (255, 255, 128, 255))))
+    document.add(piece(LOGO, 3, 1))
+    document.add(piece(KEPT_SHIRT, 1, 1, Eye.ON))
+    document.add_cut(HAT_CUT, PERSON, HAT)
+    document.add_cut(LOGO_CUT, PERSON, LOGO)
     return document
 
 
