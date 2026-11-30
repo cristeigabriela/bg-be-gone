@@ -299,7 +299,8 @@ def test_only_running_out_of_vram_steps_down_on_pytorch(sam, exc, steps_down):
 @pytest.mark.parametrize("free_mib, engine, rung", [
     # 6 GB free: Large on ONNX Runtime (gate about 4.3 GB)...
     pytest.param(6000, seg.Engine.ORT, "large", id="6gb-onnx"),
-    # ...but on PyTorch, whose batched grid peaks higher, Tiny (gate 5954 MiB).
+    # ...but on PyTorch on CUDA, or not started yet, whose figures predate
+    # batch 16 and expandable segments: Tiny (gate 5954 MiB).
     pytest.param(6000, seg.Engine.TORCH, "tiny", id="6gb-pytorch"),
     # Below Tiny's PyTorch gate: MobileSAM.
     pytest.param(5953, seg.Engine.TORCH, "mobile", id="below-tiny-pytorch"),
@@ -309,3 +310,25 @@ def test_only_running_out_of_vram_steps_down_on_pytorch(sam, exc, steps_down):
 ])
 def test_auto_picks_by_the_engines_own_vram_figures(free_mib, engine, rung):
     assert seg.rung_for_vram(free_mib, True, engine) == rung
+
+
+@pytest.mark.parametrize("free_mib, stack, rung", [
+    # Large's ROCm peak (2571 MiB) plus headroom: 3726 MiB.
+    pytest.param(3726, seg.TorchStack.ROCM, "large", id="large-fits-rocm"),
+    pytest.param(3725, seg.TorchStack.ROCM, "base_plus", id="just-short-rocm"),
+    # The same room on CUDA, never measured since: below even Tiny's 5954 MiB.
+    pytest.param(3726, seg.TorchStack.CUDA, "mobile", id="same-room-cuda"),
+    # Below Tiny's ROCm gate (1263 MiB plus headroom: 2091 MiB): MobileSAM.
+    pytest.param(2090, seg.TorchStack.ROCM, "mobile", id="below-tiny-rocm"),
+])
+def test_auto_on_pytorch_picks_by_the_figures_of_its_gpu_stack(free_mib, stack, rung):
+    assert seg.rung_for_vram(free_mib, True, seg.Engine.TORCH, stack) == rung, \
+        "ROCm's figures were measured again; CUDA keeps the higher ones"
+
+
+def test_auto_on_pytorch_on_rocm_picks_large_in_4_gb(sam, monkeypatch):
+    """The stack reaches the pick: on its old figures, 4 GB was only MobileSAM."""
+    monkeypatch.setattr(seg, "probe_vram", lambda: {"total": 12288, "free": 4000, "gpu": True})
+    pick = seg.auto_select_session(PROVIDERS, gpu=True, torch_stack=seg.TorchStack.ROCM,
+                                   **TorchLadder().kwargs())
+    assert (pick.engine, pick.rung, pick.mode) == (seg.Engine.TORCH, "large", "auto")
