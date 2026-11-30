@@ -14,9 +14,9 @@ import sys
 import uuid
 from typing import NamedTuple
 
-# Said in a way type checkers read too: on another system ctypes has no WinDLL.
-if sys.platform != "win32":
-    raise ImportError("winvram reads DXGI: Windows only")
+# The module imports anywhere, so its pure logic is tested on every system.
+# Each function that calls Win32 asserts Windows first: type checkers read
+# that, and skip the call off Windows, where ctypes has no WinDLL.
 
 
 class _GUID(ctypes.Structure):
@@ -73,11 +73,13 @@ class _PdhValue(ctypes.Structure):
 
 
 def _vcall(obj, slot, *argtypes):
+    assert sys.platform == "win32"
     vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
     return ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *argtypes)(vtbl[slot])
 
 
 def _release(obj):
+    assert sys.platform == "win32"
     vtbl = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
     ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[_SLOT_RELEASE])(obj)
 
@@ -105,6 +107,7 @@ def main_adapter():
     DirectML sessions run on it, so on a laptop with two GPUs both name the
     same one. Cached, since the adapters don't change while the app runs.
     """
+    assert sys.platform == "win32"
     factory = ctypes.c_void_p()
     if (
         ctypes.windll.dxgi.CreateDXGIFactory1(
@@ -140,6 +143,7 @@ def main_adapter():
 
 def _used_bytes(luid_low, luid_high):
     """Dedicated memory in use on that adapter, all processes, or None."""
+    assert sys.platform == "win32"
     pdh = ctypes.WinDLL("pdh")
     for fn in (
         "PdhOpenQueryW",
