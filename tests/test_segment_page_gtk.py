@@ -25,6 +25,7 @@ if not Gtk.init_check() or Gdk.Display.get_default() is None:
     pytest.skip("no display to build GTK widgets on", allow_module_level=True)
 Adw.init()
 
+from app import SegSupport, seg_settings_visible  # noqa: E402
 from segment_binding import Tool  # noqa: E402
 from segment_controller import Keys  # noqa: E402
 from segment_document import Eye  # noqa: E402
@@ -357,3 +358,17 @@ def test_resting_the_pointer_shows_the_peek_after_its_delay(page, tmp_path):
     canvas._restart_rest()                      # what each pointer motion does
     spin(lambda: canvas.hover_state is not None and canvas.hover_state.peek)
     assert canvas.hover_state.peek == (shirt,), "the other object under the pointer, outlined"
+
+
+@pytest.mark.parametrize(("page", "support", "shown"), [
+    # Before the worker's "ready": the group shows at once, not an empty sidebar.
+    ("segment", SegSupport.UNKNOWN, Visibility.SHOWN),
+    ("segment", SegSupport.AVAILABLE, Visibility.SHOWN),
+    # A worker without SAM: its tab hides, and so does the group.
+    ("segment", SegSupport.MISSING, Visibility.HIDDEN),
+    # Single keeps its own Model group, whatever the worker says.
+    ("single", SegSupport.UNKNOWN, Visibility.HIDDEN),
+], ids=["segment-before-ready", "segment-ready", "segment-without-sam", "single"])
+def test_segments_settings_show_on_its_page_before_the_worker_is_ready(page, support, shown):
+    visible = seg_settings_visible(page, support)
+    assert visible == (shown is Visibility.SHOWN), "only a worker that lacks SAM hides them"

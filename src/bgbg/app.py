@@ -219,6 +219,24 @@ class WorkerState(enum.Enum):
     DOWN = "down"      # failed to start or exited: nothing would answer
 
 
+class SegSupport(enum.Enum):
+    """Whether this install can segment, as the worker's "ready" says."""
+
+    UNKNOWN = "unknown"        # no "ready" yet: its rows show their defaults meanwhile
+    AVAILABLE = "available"
+    MISSING = "missing"        # a worker without SAM: the Segment tab hides
+
+
+def seg_settings_visible(page: str, support: SegSupport) -> bool:
+    """Whether the sidebar shows the Segmentation group, on the stack page named ``page``.
+
+    It shows at once on Segment, before the worker's "ready": an empty
+    sidebar there looked broken. Each row starts at a safe default, and
+    "ready" fills in the models the worker has.
+    """
+    return page == "segment" and support is not SegSupport.MISSING
+
+
 @dataclass
 class _PendingOpen:
     """A source the worker is decoding or probing before the app adopts it."""
@@ -1155,7 +1173,7 @@ class Window(Adw.ApplicationWindow):
         self.busy = False
         self._gpu_notified = False
         # segmentation state
-        self._seg_available = False
+        self._seg_support = SegSupport.UNKNOWN
         self._seg_models = []          # [{"rung","label"}] from the worker
         self.seg_loaded_for = None     # (source path, model asked for) the worker holds
         self.seg_pending = None        # callback to run once seg_ready arrives
@@ -2278,9 +2296,9 @@ class Window(Adw.ApplicationWindow):
             self.worker.send({"op": "unload", "scope": scope})
 
     def _sync_sidebar_page(self):
-        seg = self.stack.get_visible_child_name() == "segment"
-        self.model_grp.set_visible(not seg)
-        self.seg_grp.set_visible(seg and self._seg_available)
+        page = self.stack.get_visible_child_name()
+        self.model_grp.set_visible(page != "segment")
+        self.seg_grp.set_visible(seg_settings_visible(page, self._seg_support))
 
     def _accel_save(self):
         p = self.stack.get_visible_child_name()
@@ -4107,15 +4125,16 @@ class Window(Adw.ApplicationWindow):
                 # Installed is not proven: the first run says where it really ran.
                 self._set_device(provs[0],
                                  PROVIDER_LABELS.get(provs[0], provs[0]) + " · not used yet")
-            self._seg_available = bool(msg.get("seg"))
+            seg_available = bool(msg.get("seg"))
+            self._seg_support = SegSupport.AVAILABLE if seg_available else SegSupport.MISSING
             self._seg_models = msg.get("seg_models") or []
             self._apply_seg_models()
-            self.seg_page.set_property("visible", self._seg_available)
+            self.seg_page.set_property("visible", seg_available)
             if not msg.get("bgremove", True):
                 # Segmentation-only build: focus the Segment page.
                 self.single_page.set_property("visible", False)
                 self.batch_page.set_property("visible", False)
-                if self._seg_available:
+                if seg_available:
                     self.stack.set_visible_child_name("segment")
             self._sync_sidebar_page()
             self.batch.worker_ready()
