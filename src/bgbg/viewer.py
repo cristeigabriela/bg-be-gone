@@ -242,6 +242,8 @@ class ImageView(Gtk.Widget):
 
         self._c_light = _rgba(0.20, 0.20, 0.22)
         self._c_dark = _rgba(0.15, 0.15, 0.17)
+        self._checker_node = None        # Gsk.RenderNode of the checkerboard, or None
+        self._checker_size = None        # the (w, h) it was built for
 
         # ---- segmentation overlay state ----
         self._seg_mode = None            # None | "everything" | "point"
@@ -1350,15 +1352,26 @@ class ImageView(Gtk.Widget):
         return self._texture
 
     def _snapshot_checker(self, snapshot, w, h):
-        snapshot.append_color(self._c_light, Graphene.Rect().init(0, 0, w, h))
-        cols = int(w // _CELL) + 1
-        rows = int(h // _CELL) + 1
-        for j in range(rows):
-            for i in range(cols):
-                if (i + j) & 1:
-                    snapshot.append_color(
-                        self._c_dark,
-                        Graphene.Rect().init(i * _CELL, j * _CELL, _CELL, _CELL))
+        """The checkerboard under the image, built once per widget size.
+
+        Its cells are about a thousand nodes: appending them one by one took
+        7 ms of Python per frame at 1900x1000, and Segment animates at 60 fps.
+        """
+        if self._checker_size != (w, h):
+            cells = Gtk.Snapshot()
+            cells.append_color(self._c_light, Graphene.Rect().init(0, 0, w, h))
+            cols = int(w // _CELL) + 1
+            rows = int(h // _CELL) + 1
+            for j in range(rows):
+                for i in range(cols):
+                    if (i + j) & 1:
+                        cells.append_color(
+                            self._c_dark,
+                            Graphene.Rect().init(i * _CELL, j * _CELL, _CELL, _CELL))
+            self._checker_node = cells.to_node()    # None when the widget has no area
+            self._checker_size = (w, h)
+        if self._checker_node is not None:
+            snapshot.append_node(self._checker_node)
 
     def do_snapshot(self, snapshot):
         w, h = self.get_width(), self.get_height()
