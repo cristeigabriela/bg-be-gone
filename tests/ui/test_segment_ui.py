@@ -326,3 +326,46 @@ def test_the_objects_list_never_opens_over_source_unasked(app, size, when):
     landed = presses_land_on(seg, RED)
     on_canvas = bool(landed) and all("SegmentCanvas" in widget for widget in landed)
     assert on_canvas, f"a click on Source reaches the canvas, not an overlay: {landed}"
+
+
+# Every row's thumbnail tile, in logical pixels: segment_page.THUMB_PX.
+THUMB_PX = 32
+# The Objects list's hint while Whole photo is its only row: segment_page.LIST_HINT.
+LIST_HINT = "Click an object, or drag a box around it, to add it here"
+
+
+class Listed(enum.Enum):
+    """What the Objects list holds when it's measured."""
+
+    WHOLE_PHOTO = "whole photo"  # nothing found yet: the hint shows under the row
+    ONE_FOUND = "one found"  # a found object below it: no hint
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [Listed.WHOLE_PHOTO, Listed.ONE_FOUND],
+    ids=["whole-photo-only", "one-found"],
+)
+def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
+    """The pane reads as one sidebar: its title over the names, one tile size, a hint
+    only while there's nothing to list."""
+    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+    seg.open_on(Page.SEGMENT)
+    names = ["Whole photo"]
+    if listed is Listed.ONE_FOUND:
+        seg.find_at(RED)
+        names += seg.wait_rows(1)
+        seg.quiet()
+    title = seg.widget(type="GtkLabel", text="Objects")["client"]
+    for name in names:
+        row = seg.widget(type="GtkLabel", text=name)["client"]
+        assert row[0] == title[0], f"the title heads the names' column: {name!r} at {row}"
+    tiles = [tile["client"][2:] for tile in seg.session.find({"class": "seg-thumb"})]
+    assert len(tiles) == len(names), f"one thumbnail per row: {tiles}"
+    square = [THUMB_PX, THUMB_PX]
+    assert all(tile == square for tile in tiles), f"a taller row doesn't grow its tile: {tiles}"
+    hint = seg.session.find({"type": "GtkLabel", "text": LIST_HINT})
+    if listed is Listed.WHOLE_PHOTO:
+        assert hint, "with only Whole photo listed, the pane says how objects get there"
+    else:
+        assert not hint, "once an object is listed, the hint goes"
