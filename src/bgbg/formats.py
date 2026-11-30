@@ -29,28 +29,46 @@ class Alpha(Enum):
     FLATTENED = "flattened"
 
 
+class Transparency(Enum):
+    """How much of a cut-out's transparency a format keeps."""
+
+    ALPHA = "alpha"          # an alpha channel: soft edges and all
+    ON_OFF = "on_off"        # each pixel clear or opaque, so soft edges go jagged
+    NONE = "none"            # every pixel opaque
+
+
 @dataclass(frozen=True)
 class ImageFormat:
     name: str              # shown in dialogs and messages
     suffixes: tuple        # lower case, with the dot; the first is the one we write
     mime_types: tuple
     animation: Animation
+    transparency: Transparency
 
     @property
     def suffix(self):
         return self.suffixes[0]
 
 
-PNG = ImageFormat("PNG", (".png", ".apng"), ("image/png",), Animation.STILL)
-JPEG = ImageFormat("JPEG", (".jpg", ".jpeg", ".jpe"), ("image/jpeg",), Animation.STILL)
-WEBP = ImageFormat("WebP", (".webp",), ("image/webp",), Animation.ANIMATED)
-AVIF = ImageFormat("AVIF", (".avif",), ("image/avif",), Animation.STILL)
-HEIF = ImageFormat("HEIF", (".heic", ".heif"), ("image/heic", "image/heif"), Animation.STILL)
-TIFF = ImageFormat("TIFF", (".tif", ".tiff"), ("image/tiff",), Animation.STILL)
-BMP = ImageFormat("BMP", (".bmp",), ("image/bmp",), Animation.STILL)
-GIF = ImageFormat("GIF", (".gif",), ("image/gif",), Animation.ANIMATED)
+PNG = ImageFormat("PNG", (".png", ".apng"), ("image/png",), Animation.STILL,
+                  Transparency.ALPHA)
+JPEG = ImageFormat("JPEG", (".jpg", ".jpeg", ".jpe"), ("image/jpeg",), Animation.STILL,
+                   Transparency.NONE)
+WEBP = ImageFormat("WebP", (".webp",), ("image/webp",), Animation.ANIMATED, Transparency.ALPHA)
+AVIF = ImageFormat("AVIF", (".avif",), ("image/avif",), Animation.STILL, Transparency.ALPHA)
+HEIF = ImageFormat("HEIF", (".heic", ".heif"), ("image/heic", "image/heif"), Animation.STILL,
+                   Transparency.ALPHA)
+TIFF = ImageFormat("TIFF", (".tif", ".tiff"), ("image/tiff",), Animation.STILL,
+                   Transparency.ALPHA)
+# Pillow writes an RGBA BMP as 32-bit BI_RGB, whose fourth byte is reserved:
+# readers, Pillow included, show it opaque.
+BMP = ImageFormat("BMP", (".bmp",), ("image/bmp",), Animation.STILL, Transparency.NONE)
+GIF = ImageFormat("GIF", (".gif",), ("image/gif",), Animation.ANIMATED, Transparency.ON_OFF)
 
 READ_FORMATS = (PNG, JPEG, WEBP, AVIF, HEIF, TIFF, BMP, GIF)
+# What a batch can write a still as: what the Pillow wheels the worker installs
+# encode. HEIF is read only, as pi-heif is libheif's decode-only build.
+STILL_WRITE_FORMATS = (PNG, JPEG, WEBP, AVIF, TIFF, BMP, GIF)
 READ_SUFFIXES = tuple(s for f in READ_FORMATS for s in f.suffixes)
 MIME_TYPES = tuple(m for f in READ_FORMATS for m in f.mime_types)
 
@@ -76,15 +94,6 @@ def save_formats(alpha):
     if alpha is Alpha.TRANSPARENT:
         return (PNG, WEBP)
     return (PNG, WEBP, JPEG)
-
-
-# What a batch writes, by the key its request and the settings file name it with.
-BATCH_OUTPUTS = {"png": PNG, "webp": WEBP, "jpeg": JPEG}
-
-
-def batch_output_key(fmt):
-    """The key BATCH_OUTPUTS names `fmt` by."""
-    return next(key for key, value in BATCH_OUTPUTS.items() if value is fmt)
 
 
 # libwebp's ANIMATION_FLAG, in the flags byte of an extended (VP8X) header.
@@ -135,19 +144,12 @@ def animated_format(path):
     return WEBP if head[20] & _WEBP_ANIMATION_FLAG else None
 
 
-def result_suffix(path, animated):
-    """The suffix a batch gives the result of `path`, an animation in format
-    `animated`: the source's own when it names that format (".apng" stays
-    ".apng"), else the format's."""
+def result_suffix(path, fmt):
+    """The suffix a batch gives the result of `path`, written in its own
+    format `fmt`: the source's own spelling when it names that format
+    (".apng" stays ".apng", ".jpeg" stays ".jpeg"), else the format's."""
     suffix = os.path.splitext(path)[1].lower()
-    return suffix if suffix in animated.suffixes else animated.suffix
-
-
-def output_suffix(path, still):
-    """The suffix a batch writes `path`'s result under: `still`'s, unless
-    the file animates, which keeps its own format."""
-    animated = animated_format(path)
-    return still.suffix if animated is None else result_suffix(path, animated)
+    return suffix if suffix in fmt.suffixes else fmt.suffix
 
 
 def _png_animates(f):

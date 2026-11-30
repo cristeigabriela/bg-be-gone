@@ -130,7 +130,8 @@ bg-be-gone has three pages: **Single**, **Batch** and **Segment**. Open an image
 Choose an input folder (or drop one on the page) and an output folder. Its images show as tiles: untick the ones to leave out, choose how each is written, and click **Run batch**.
 
 - **The gallery** shows 20 images at a time; the **+** tile shows 20 more. Click a tile, or its check, to keep it or leave it out.
-- **Output** is the batch's own: remove the background, blur it, or put the subject on a colour, written as PNG, WebP or JPEG (JPEG only with a blur or a colour). The preview shows it on a sample picture. The model and alpha matting are the sidebar's, shared with Single.
+- **Output** is the batch's own: remove the background, blur it, or put the subject on a colour. The preview shows it on a sample picture. The model and alpha matting are the sidebar's, shared with Single.
+- **Format:** **Original**, the default, keeps each image's own format. An image becomes PNG only when its format can't hold the result: JPEG, BMP and GIF with a transparent background, and HEIC, which bg-be-gone reads but can't write. The Output card counts those, and the name preview says why. PNG, WebP and JPEG write every image in that one format (JPEG only with a blur or a colour).
 - **Name pattern:** `{name}` is the original file name, and `{n}` the file's number. Beside it, the first image's result name shows as you type.
 - **Nothing is ever overwritten.** If a name is taken, the result gets ` (2)`, ` (3)` and so on. That holds even when the output folder is the input folder.
 - **A bad file doesn't stop the run.** Each tile shows how its image went, and a finished one flips to show its result. The summary lists what failed or was skipped, and why.

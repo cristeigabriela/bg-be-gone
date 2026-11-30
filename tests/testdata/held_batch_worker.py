@@ -51,7 +51,8 @@ def second_frame_after_cancel(*args, **kwargs):
     return real_remove(*args, **kwargs)
 
 
-real_save = worker.save_image
+# A batch writes each still through _encode_still, in the format it decided.
+real_save = worker._encode_still
 real_wait_for_write = worker._wait_for_write
 exit_waiting = threading.Event()
 
@@ -61,19 +62,19 @@ def wait_for_write_seen():
     return real_wait_for_write()
 
 
-def save_during_exit(im, dst):
+def save_during_exit(im, dst, fmt):
     reached()
     if not exit_waiting.wait(HANDSHAKE_GUARD_S):
         raise RuntimeError("the test never shut the worker down")
-    real_save(im, dst)
+    real_save(im, dst, fmt)
 
 
-def stuck_save(_im, _dst):
+def stuck_save(_im, _dst, _fmt):
     reached()
     threading.Event().wait()
 
 
-def failing_save(_im, dst):
+def failing_save(_im, dst, _fmt):
     reached()
     raise OSError(errno.ENOSPC, "No space left on device", dst)
 
@@ -83,16 +84,16 @@ if STEP == "model":
 elif STEP == "second-frame":
     worker._mask_resilient = second_frame_after_cancel
 elif STEP == "write-during-exit":
-    worker.save_image = save_during_exit
+    worker._encode_still = save_during_exit
     worker._wait_for_write = wait_for_write_seen
     # The exit's own limits become failure guards too: this step tests that
     # the write is waited for, not how long the wait may be (the
     # "write-stuck" step does).
     worker._EXIT_WRITE_WAIT_S = worker._EXIT_JOIN_S = HANDSHAKE_GUARD_S
 elif STEP == "write-stuck":
-    worker.save_image = stuck_save
+    worker._encode_still = stuck_save
 elif STEP == "write-fails":
-    worker.save_image = failing_save
+    worker._encode_still = failing_save
 else:
     sys.exit("unknown step %r" % STEP)
 worker.main()

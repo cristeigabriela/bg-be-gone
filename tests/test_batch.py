@@ -4,6 +4,7 @@ It never writes over a file (clashing names get a number), and it never
 leaves its own unfinished file behind.
 """
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -453,6 +454,81 @@ def test_a_result_in_another_format_still_never_overwrites(worker, folders):
     run_request(worker, batch_request(indir, outdir, format="webp"))
     assert earlier.read_bytes() == b"an earlier run's result", "an existing file is never replaced"
     assert names(outdir) == ["a_nobg (2).webp", "a_nobg.webp"], "the new result is numbered"
+
+
+# A folder with a still in every format the app reads, each with its own stem:
+# {its name: the fixture it's a copy of}.
+_MIXED = {"a.png": "subject.png", "b.webp": "subject.webp", "c.avif": "subject.avif",
+          "d.tif": "subject.tif", "e.jpg": "subject.jpg", "f.bmp": "subject.bmp",
+          "g.gif": "subject.gif", "h.heic": "subject.heic"}
+# What Original writes each one as, transparent: {source: (result, Pillow's format, reason)}.
+_ORIGINAL_REMOVE = {
+    # An alpha channel holds the cut-out: each keeps its format.
+    "a.png": ("a_nobg.png", "PNG", "own"),
+    "b.webp": ("b_nobg.webp", "WEBP", "own"),
+    "c.avif": ("c_nobg.avif", "AVIF", "own"),
+    "d.tif": ("d_nobg.tif", "TIFF", "own"),
+    # No alpha channel: PNG.
+    "e.jpg": ("e_nobg.png", "PNG", "no_transparency"),
+    "f.bmp": ("f_nobg.png", "PNG", "no_transparency"),
+    # On-or-off transparency would make the soft edges jagged: PNG.
+    "g.gif": ("g_nobg.png", "PNG", "no_transparency"),
+    # Read, never written: PNG.
+    "h.heic": ("h_nobg.png", "PNG", "not_writable"),
+}
+# ... and on a flat colour, where every format it writes holds the result.
+_ORIGINAL_COLOUR = {
+    # Each keeps its format, JPEG, BMP and GIF too.
+    "a.png": ("a_nobg.png", "PNG", "own"),
+    "b.webp": ("b_nobg.webp", "WEBP", "own"),
+    "c.avif": ("c_nobg.avif", "AVIF", "own"),
+    "d.tif": ("d_nobg.tif", "TIFF", "own"),
+    "e.jpg": ("e_nobg.jpg", "JPEG", "own"),
+    "f.bmp": ("f_nobg.bmp", "BMP", "own"),
+    "g.gif": ("g_nobg.gif", "GIF", "own"),
+    # HEIF still can't be written.
+    "h.heic": ("h_nobg.png", "PNG", "not_writable"),
+}
+
+
+@pytest.mark.parametrize("bg, alpha, want", [
+    # Remove: only formats with an alpha channel are kept.
+    ("transparent", Alpha.TRANSPARENT, _ORIGINAL_REMOVE),
+    # Colour: every format bg-be-gone writes is kept.
+    ("#ffffff", Alpha.FLATTENED, _ORIGINAL_COLOUR),
+], ids=["remove", "colour"])
+def test_original_writes_each_still_in_its_own_format_unless_it_cant_hold_it(
+        worker, folders, bg, alpha, want):
+    indir, outdir = folders
+    for name, fixture in _MIXED.items():
+        add_image(indir, name, fixture=fixture)
+    reply, seen = run_request(worker, batch_request(indir, outdir, format="original", bg=bg))
+    assert reply["failed"] == [], "every file is written"
+    reasons = {os.path.basename(r["input"]): r.get("reason") for r in seen
+               if r.get("type") == "batch_file" and r["state"] == "done"}
+    for source, (result, written_as, reason) in want.items():
+        assert reasons[source] == reason, "%s's reply says why it's in its format" % source
+        with Image.open(outdir / result) as im:
+            assert im.format == written_as, "%s is a real %s, not just named one" % (
+                result, written_as)
+            rgba = im.convert("RGBA")
+        opacity = rgba.getchannel("A")
+        assert opacity.getpixel(SUBJECT_PIXEL) > 224, "%s keeps the subject opaque" % result
+        if alpha is Alpha.TRANSPARENT:
+            assert opacity.getpixel(BACKGROUND_PIXEL) < 32, \
+                "%s keeps the background cut away" % result
+        else:
+            assert opacity.getextrema() == (255, 255), "%s is flattened, opaque" % result
+    assert names(outdir) == sorted(result for result, _, _ in want.values()), \
+        "one result each, nothing else"
+
+
+def test_original_keeps_the_sources_own_suffix_spelling(worker, folders):
+    indir, outdir = folders
+    add_image(indir, "a.jpeg", fixture="subject.jpg")
+    add_image(indir, "b.TIFF", fixture="subject.tif")
+    run_request(worker, batch_request(indir, outdir, format="original", bg="#ffffff"))
+    assert names(outdir) == ["a_nobg.jpeg", "b_nobg.tiff"], ".jpeg stays .jpeg, in lower case"
 
 
 @pytest.mark.parametrize("orientation", [
