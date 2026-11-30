@@ -127,6 +127,8 @@ class Scene:
     kept: tuple[HitMask, ...] = ()
     kept_union: HitMask | None = None
     cuts: tuple[HitMask, ...] = ()
+    # Each cut's tag, in words: "− Collar cut out".
+    cut_tags: tuple[str, ...] = ()
     suggestions: tuple[HitMask, ...] = ()
     choice: HitMask | None = None
     edit: HitMask | None = None
@@ -626,8 +628,8 @@ class SegmentCanvas(ImageView):
         if binding is None or self.pixbuf is None:
             return
         if binding.editing is None:
-            for mask in self.scene.cuts:
-                self._glyph(snapshot, "−", *paint.centre(mask))
+            for mask, tag in zip(self.scene.cuts, self.scene.cut_tags):
+                self._glyph(snapshot, tag, *paint.centre(mask))
             for marker in self.markers:
                 if marker.number:
                     self._numbered(snapshot, marker)

@@ -319,6 +319,11 @@ def returns_with(document: Document, parent: int) -> str:
     return f"returns with {name(document, parent)}"
 
 
+def cut_tag(document: Document, cutter: int) -> str:
+    """The tag on a settled cut on Source: "− Collar cut out"."""
+    return f"{CUT} {name(document, cutter)} cut out"
+
+
 def paused_cut(document: Document, base: int) -> str:
     return f"Paused · {name(document, base)} hidden"
 

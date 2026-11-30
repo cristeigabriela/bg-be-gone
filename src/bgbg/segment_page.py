@@ -1762,16 +1762,19 @@ class SegmentPage:
         union = None
         if kept and document.photo is not Eye.ON:
             union = paint.union(kept)
+        shown_cuts = [cut for cut in document.cuts.values()
+                      if document.eye(cut.base) is Eye.ON and cut.cutter in document.rows]
         cuts = tuple(paint.intersect(document.hard(cut.cutter, Shape.AFTER_CUTS),
                                      document.hard(cut.base) if cut.base != WHOLE_PHOTO
                                      else document.hard(cut.cutter, Shape.AFTER_CUTS))
-                     for cut in document.cuts.values()
-                     if document.eye(cut.base) is Eye.ON and cut.cutter in document.rows)
+                     for cut in shown_cuts)
+        cut_tags = tuple(words.cut_tag(document, cut.cutter) for cut in shown_cuts)
         suggestions = tuple(document.hard(ident) for ident in document.geometry.order
                             if document.eye(ident) is Eye.OFF)
         choice = binding.choice()
         editing = binding.editing
-        return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, suggestions=suggestions,
+        return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, cut_tags=cut_tags,
+                     suggestions=suggestions,
                      choice=choice[1].separate.row.mask if choice else None,
                      edit=editing.preview[0] if editing and editing.preview else None)
 
