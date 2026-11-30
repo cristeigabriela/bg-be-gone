@@ -132,6 +132,33 @@ _HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPA
 BADGE_GAP_PX = 16
 """The badge's distance from the pointer, so it never covers the pixel aimed at."""
 
+EDGE_PX = 4
+"""The least room an overlay on Source keeps from the canvas's edges."""
+
+CHIP_GAP_PX = 14
+"""A marker's label sits this far beside its numbered disc."""
+
+
+class Side(Enum):
+    """Which side of the pointer the badge sits on."""
+
+    RIGHT = "right"
+    LEFT = "left"
+
+
+def badge_side(side: Side, x: float, width: float, room: float) -> Side:
+    """The badge's side for a pointer at ``x``: it flips only when it no longer fits.
+
+    ``width`` is the badge's own, without the margins that place it, and
+    ``room`` the canvas's. Staying put while it still fits keeps the badge
+    from jumping between sides as the pointer moves near the middle.
+    """
+    if side is Side.RIGHT and x + BADGE_GAP_PX + width > room - EDGE_PX:
+        return Side.LEFT
+    if side is Side.LEFT and x - BADGE_GAP_PX - width < EDGE_PX:
+        return Side.RIGHT
+    return side
+
 # Show overlapping objects after: label, setting value, milliseconds (-1 never).
 PEEK_DELAYS = (("Quick", "quick", 800), ("Normal", "normal", 1600),
                ("Relaxed", "relaxed", 2600), ("Never", "never", -1))
@@ -562,11 +589,13 @@ class SegmentPage:
         self.combine_lbl = Gtk.Label()
         self.combine_lbl.add_css_class("heading")
         bar.append(self.combine_lbl)
-        hint = Gtk.Label(label="Tick kept objects in the list, or click them")
+        # The hint gives way first, so Cancel and Combine always fit.
+        hint_text = "Tick kept objects in the list, or click them"
+        hint = Gtk.Label(label=hint_text, tooltip_text=hint_text, xalign=0, hexpand=True,
+                         ellipsize=3, width_chars=6)
         hint.add_css_class("dim-label")
         bar.append(hint)
-        bar.append(Gtk.Box(hexpand=True))
-        cancel = Gtk.Button(label="Cancel", tooltip_text="Esc")
+        cancel = Gtk.Button(label="Cancel", tooltip_text="Leave Combine · Esc")
         cancel.add_css_class("pill")
         cancel.connect("clicked", lambda *_: self._bound(lambda b: b.cancel_combine()))
         self.combine_btn = Gtk.Button(label="Combine")
@@ -640,10 +669,11 @@ class SegmentPage:
         self.result_state_lbl = Gtk.Label()
         self.result_state_lbl.add_css_class("dim-label")
         self.result_state.append(self.result_state_lbl)
-        self.edges_btn = Gtk.Button(label="Cancel")
+        # Both show only while edges are unfinished (_sync_result_state).
+        self.edges_btn = Gtk.Button(label="Cancel", visible=False)
         self.edges_btn.add_css_class("flat")
         self.edges_btn.connect("clicked", lambda *_: self._edges_button())
-        self.edges_off_btn = Gtk.Button(label="Turn off matting")
+        self.edges_off_btn = Gtk.Button(label="Turn off matting", visible=False)
         self.edges_off_btn.add_css_class("flat")
         self.edges_off_btn.connect("clicked", lambda *_: self._matting_off())
         self.result_state.append(self.edges_btn)
@@ -707,6 +737,7 @@ class SegmentPage:
                                   transition_type=Gtk.RevealerTransitionType.CROSSFADE)
         self.strip.set_margin_top(10)
         self.source_overlay.add_overlay(self.strip)
+        self._badge_side = Side.RIGHT
         self.badge = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1,
                              halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
         self.badge.add_css_class("seg-badge")
@@ -913,6 +944,10 @@ class SegmentPage:
             if self.teaching.take_toast():
                 self.host.toast(CHANGED_TOAST, CHANGED_BUTTON, self.host.open_help)
                 self._save_teaching()
+            # Back on Segment, what leaving held goes on by itself: a find left
+            # paused looked stuck, with only the banner's Resume to free it.
+            if self.binding is not None and self.binding.held is Held.PAUSED:
+                self.binding.resume()
             self._sync()
             return
         self._load = _Load.IDLE
@@ -1025,12 +1060,14 @@ class SegmentPage:
         hint = hover.hint.value if hover.hint is not None else ""
         self.hint_lbl.set_text(hint)
         self.hint_lbl.set_visible(bool(hint))
-        # Beside the pointer, never over the pixel it aims at; flipped left near the edge.
+        # Beside the pointer, never over the pixel it aims at. measure() counts the
+        # margins that place the badge, so they come off to get its own width.
         _minimum, natural, _b, _c = self.badge.measure(Gtk.Orientation.HORIZONTAL, -1)
-        left = x + BADGE_GAP_PX + natural > self.canvas.get_width()
-        self.badge.set_margin_start(max(4, int(x - BADGE_GAP_PX - natural if left
-                                               else x + BADGE_GAP_PX)))
-        self.badge.set_margin_top(max(4, int(y + BADGE_GAP_PX)))
+        width = natural - self.badge.get_margin_start() - self.badge.get_margin_end()
+        self._badge_side = badge_side(self._badge_side, x, width, self.canvas.get_width())
+        start = x - BADGE_GAP_PX - width if self._badge_side is Side.LEFT else x + BADGE_GAP_PX
+        self.badge.set_margin_start(max(EDGE_PX, int(start)))
+        self.badge.set_margin_top(max(EDGE_PX, int(y + BADGE_GAP_PX)))
         self.badge.set_visible(True)
         self._save_teaching()
         target = hover.target[0] if hover.target else None
@@ -1556,6 +1593,7 @@ class SegmentPage:
             self.banner.set_revealed(False)
             self.strip.set_reveal_child(False)
             self._refresh_list()
+            self._sync_result_state()
             self._sync_status()
             return
         scanning = binding.scanning() is not None
@@ -1705,6 +1743,8 @@ class SegmentPage:
         new = match.separate.row.id
         separate.connect("clicked", lambda *_: self._bound(lambda b: b.choose(new)))
         box.append(separate)
+        # Combine is the mode on screen: the choice waits until it's left.
+        box.set_sensitive(binding.combine is None)
         self.host.set_footer_extra(box)
 
     def _ask_switch(self, question: Question) -> None:
@@ -1742,8 +1782,13 @@ class SegmentPage:
             if at is None:
                 continue
             chip = self._chip(marker)
-            chip.set_margin_start(max(4, int(at[0] + 14)))
-            chip.set_margin_top(max(4, int(at[1] - 12)))
+            # Right of its disc; left of it when that would run past the canvas's edge.
+            _minimum, width, _b, _c = chip.measure(Gtk.Orientation.HORIZONTAL, -1)
+            right = at[0] + CHIP_GAP_PX
+            fits = right + width <= self.canvas.get_width() - EDGE_PX
+            start = right if fits else at[0] - CHIP_GAP_PX - width
+            chip.set_margin_start(max(EDGE_PX, int(start)))
+            chip.set_margin_top(max(EDGE_PX, int(at[1] - 12)))
             self.source_overlay.add_overlay(chip)
             self._chips.append(chip)
 
@@ -2144,7 +2189,9 @@ class SegmentPage:
     def _sync_result_state(self) -> None:
         binding, live, plan = self.binding, self._live, self._plan
         status = live.status(plan) if live is not None and plan is not None else None
-        edges = status.edges if status is not None else Edges.OFF
+        _bg, _blur, matting = self.host.output_settings()
+        # With matting off there are no edges to finish, whatever a plan still says.
+        edges = status.edges if status is not None and matting is not Matting.OFF else Edges.OFF
         if binding is not None and binding.editing is not None:
             text = binding.edit_preview_text()
         elif status is not None and edges is Edges.FINISHING:

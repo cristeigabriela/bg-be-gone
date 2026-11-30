@@ -26,12 +26,15 @@ from typing import Any
 from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk
 
 import segment_paint as paint
-from segment_binding import Hover, Marker, Peek, SegmentBinding, Tool
+from segment_binding import Hover, Mark, Marker, Peek, SegmentBinding, Tool
 from segment_controller import Keys
 from segment_document import WHOLE_PHOTO, Eye, PointSign, Shape
 from segment_words import COMPACT_REST_MS
 from segment_geometry import HitMask
 from viewer import ImageView
+
+# A box find not answered yet keeps its box on screen, saying why it waits.
+_BOX_LABELS = {Mark.PENDING: "Finding…", Mark.PAUSED: "Paused"}
 
 ANTS_MS = 1000.0
 """Marching ants move this long on a new target, then hold still."""
@@ -616,6 +619,8 @@ class SegmentCanvas(ImageView):
             for marker in self.markers:
                 if marker.number:
                     self._numbered(snapshot, marker)
+            for pending, mark in binding.pending_boxes():
+                self._draw_box(snapshot, pending, Handles.HIDDEN, label=_BOX_LABELS[mark])
             box = self._dragged_box()
             if box is not None:
                 self._draw_box(snapshot, box, Handles.HIDDEN, label="Draft")

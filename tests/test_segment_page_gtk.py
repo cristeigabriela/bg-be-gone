@@ -30,7 +30,7 @@ from segment_binding import Tool  # noqa: E402
 from segment_controller import Keys  # noqa: E402
 from segment_document import Eye  # noqa: E402
 from segment_matte import MATTE_VERSION, Matting  # noqa: E402
-from segment_page import SegmentPage, Visibility  # noqa: E402
+from segment_page import BADGE_GAP_PX, SegmentPage, Side, Visibility, badge_side  # noqa: E402
 from segment_rows import Kind  # noqa: E402
 from viewer import ImageView  # noqa: E402
 
@@ -372,3 +372,74 @@ def test_resting_the_pointer_shows_the_peek_after_its_delay(page, tmp_path):
 def test_segments_settings_show_on_its_page_before_the_worker_is_ready(page, support, shown):
     visible = seg_settings_visible(page, support)
     assert visible == (shown is Visibility.SHOWN), "only a worker that lacks SAM hides them"
+
+
+def test_the_badge_stays_beside_the_pointer_as_it_moves(page, tmp_path):
+    page, host = page
+    found_all(page, host, tmp_path)
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    x, y = canvas.get_width() / 2, canvas.get_height() / 2
+    places = []
+    for step in range(3):                      # the same spot, moved over again
+        canvas._refresh((x + step, y), canvas.widget_to_image(x + step, y))
+        spin(lambda: page.badge.get_visible())
+        places.append(page.badge.get_margin_start() - step)
+    assert places == [int(x) + BADGE_GAP_PX] * 3, "right of the pointer each time, never at an edge"
+
+
+@pytest.mark.parametrize(("side", "x", "expected"), [
+    # Room to the right: it stays there.
+    (Side.RIGHT, 200, Side.RIGHT),
+    # Too near the right edge: it flips left.
+    (Side.RIGHT, 900, Side.LEFT),
+    # Back in the middle, it stays left while it fits: no jumping between sides.
+    (Side.LEFT, 500, Side.LEFT),
+    # Too near the left edge: it flips right.
+    (Side.LEFT, 100, Side.RIGHT),
+], ids=["right-fits", "right-edge-flips", "left-stays-in-middle", "left-edge-flips"])
+def test_the_badge_changes_side_only_when_it_no_longer_fits(side, x, expected):
+    assert badge_side(side, x, width=150, room=1000) is expected
+
+
+def test_a_markers_label_stays_inside_the_canvas_at_its_right_edge(page, tmp_path):
+    page, host = page
+    spin(lambda: page.canvas.get_width() > 0)
+    edge = page.canvas.widget_to_image(page.canvas.get_width() - 3, page.canvas.get_height() / 2)
+    page.binding.find_here(edge)                  # a find at the canvas's right edge
+    page.binding.leave_page()                     # held: its marker reads "1 · Paused"
+    page._place_chips()
+    (chip,) = page._chips
+    spin(lambda: chip.get_width() > 0)
+    assert chip.get_margin_start() + chip.get_width() <= page.canvas.get_width(), \
+        "the label turns to the disc's left rather than run past the edge"
+
+
+def test_coming_back_to_segment_resumes_a_find_all_left_running(page, tmp_path):
+    page, host = page
+    page.find_all()
+    assert len(host.requests("seg_everything")) == 1
+    page.page_shown(Visibility.HIDDEN)            # to Single, say, to run Generate
+    page.page_shown(Visibility.SHOWN)
+    assert len(host.requests("seg_everything")) == 2, "it goes again with no Resume to find"
+    assert not page.banner.get_revealed(), "nothing is left paused"
+
+
+def test_with_no_image_result_offers_no_edges_actions(tmp_path):
+    page = SegmentPage(Host(str(tmp_path)))
+    page.restore()
+    window = Gtk.Window(child=page.widget)
+    window.present()
+    page.page_shown(Visibility.SHOWN)
+    shown = (page.edges_btn.get_visible(), page.edges_off_btn.get_visible())
+    window.destroy()
+    assert shown == (False, False), "nothing is loaded, so there are no edges to finish"
+
+
+def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    assert not page.edges_btn.get_visible() and not page.edges_off_btn.get_visible(), \
+        "matting is off: Cancel and Turn off matting have nothing to act on"

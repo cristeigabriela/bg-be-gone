@@ -157,3 +157,32 @@ def test_a_decode_gives_the_row_its_new_asset(tmp_path):
     assert binding.editing_shape().asset.hit == new, "matting plans the new decode"
     binding.apply_edit()
     assert binding.document.rows[row].asset.hit == new
+
+
+def test_cancel_stops_a_find_left_paused_so_nothing_stays_stuck(tmp_path):
+    binding, work = bind(Document(32, 1))
+    click(binding, 5)
+    binding.leave_page()
+    assert binding.escape_meaning() is Escape.FINDS, "Cancel reaches a paused find too"
+    binding.escape()
+    assert binding.markers() == (), "no marker is left paused"
+    assert binding.held is Held.RUNNING, "nothing is held, so no Resume banner"
+
+
+def test_esc_leaves_combine_first_even_with_a_found_again_choice_open(tmp_path):
+    binding, work = bind(person_scene())
+    binding.arm_new_find()
+    click(binding, 5)
+    (rid, _), = work.finds
+    found(binding, rid, record(tmp_path, "shirt-again", 3, 14))    # 14 of Shirt's 15 px
+    assert binding.choice() is not None, "a near re-find asks Replace or Keep separate"
+    binding.start_combine()
+    assert binding.escape() is Escape.COMBINE, "Combine is the mode on screen: Esc leaves it"
+    assert binding.combine is None and binding.choice() is not None, "the choice is still open"
+
+
+def test_choosing_combine_again_leaves_it():
+    binding, _ = bind(kept_person())
+    binding.start_combine()
+    binding.start_combine()
+    assert binding.combine is None

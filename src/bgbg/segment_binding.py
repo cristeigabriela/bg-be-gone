@@ -148,8 +148,8 @@ class Escape(Enum):
 
     NOTHING = ""
     NEW_FIND = "Esc disarms New find"
-    CHOICE = "Esc drops the new find"
     COMBINE = "Esc cancels Combine"
+    CHOICE = "Esc drops the new find"
     EDIT = "Esc discards the edit"
     SCAN = "Esc cancels Find all"
     SCAN_WITH_CLICK = "Esc cancels the scan, then your click runs"
@@ -282,6 +282,9 @@ HANDLES = {
 
 Result = Union[Slot, Rejected, None]
 
+# A find Esc or Cancel can stop: one still out, or one held while Segment was left.
+_STOPPABLE = (Status.PENDING, Status.PAUSED)
+
 
 class SegmentBinding:
     """One open image's Segment page, as behaviour.
@@ -363,16 +366,16 @@ class SegmentBinding:
     def escape_meaning(self) -> Escape:
         if self.pointer.armed is Armed.NEW_FIND:
             return Escape.NEW_FIND
-        if self.choice() is not None:
-            return Escape.CHOICE
         if self.combine is not None:
             return Escape.COMBINE
+        if self.choice() is not None:
+            return Escape.CHOICE
         if self.editing is not None:
             return Escape.EDIT
         if self.scanning() is not None:
             waiting = any(slot.status is Status.WAITING for slot in self.session.history.slots)
             return Escape.SCAN_WITH_CLICK if waiting else Escape.SCAN
-        if any(isinstance(slot.intent, PendingFind) and slot.status is Status.PENDING
+        if any(isinstance(slot.intent, PendingFind) and slot.status in _STOPPABLE
                for slot in self.session.history.slots):
             return Escape.FINDS
         return Escape.NOTHING
@@ -411,9 +414,23 @@ class SegmentBinding:
             text = ""
             if isinstance(slot.answer, Failure):
                 text = words.find_failed(str(slot.answer.cause))
-            out.append(Marker(slot.seq, number, request.point, mark, text))
+            # A box find's number sits in its box, not at the corner the drag began.
+            box = request.box
+            at = request.point if box is None else ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)
+            out.append(Marker(slot.seq, number, at, mark, text))
         out.extend(Marker(seq, 0, point, Mark.NOTE, text)
                    for seq, (point, text) in self._notes.items())
+        return tuple(out)
+
+    def pending_boxes(self) -> tuple[tuple[tuple[int, int, int, int], Mark], ...]:
+        """Box finds not answered yet, and their state: drawn until their object lands."""
+        out = []
+        for slot in self.session.history.slots:
+            intent = slot.intent
+            mark = {Status.PENDING: Mark.PENDING, Status.PAUSED: Mark.PAUSED}.get(slot.status)
+            if mark is not None and isinstance(intent, PendingFind) and \
+                    isinstance(intent.request, Find) and intent.request.box is not None:
+                out.append((intent.request.box, mark))
         return tuple(out)
 
     def dismiss(self, seq: int) -> None:
@@ -747,9 +764,10 @@ class SegmentBinding:
 
     # ---------- Combine ----------
     def start_combine(self) -> None:
+        """Combine…: start picking; chosen again while picking, it leaves Combine."""
         if self.editing is not None:
             return
-        self.combine = []
+        self.combine = [] if self.combine is None else None
         self._on_change()
 
     def toggle_operand(self, row: int) -> None:
@@ -896,8 +914,10 @@ class SegmentBinding:
                 self.jobs.cancel(scan)
         elif meaning is Escape.FINDS:
             for slot in list(history.slots):
-                if isinstance(slot.intent, PendingFind) and slot.status is Status.PENDING:
+                if isinstance(slot.intent, PendingFind) and slot.status in _STOPPABLE:
                     self.jobs.cancel(slot)
+        if not any(slot.status is Status.PAUSED for slot in history.slots):
+            self.held = Held.RUNNING
         self._changed()
         return meaning
 
