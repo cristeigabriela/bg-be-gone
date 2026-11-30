@@ -30,7 +30,8 @@ switch is stopped at its fallback notice instead.
 
 Results go to --out (a scratch folder by default), so two runs can be
 compared file by file: --compare DIR does it, against an earlier run's
---out. Only runs on the CPU with u2netp are known to repeat byte for byte
+--out, matching a file Segment names at random by its content. Only runs
+on the CPU with u2netp are known to repeat byte for byte
 (tests/test_recomposite.py). The worker gets its own LOCALAPPDATA there unless
 --appdata names one that holds models already; a model it doesn't find is
 downloaded on first use, as in the app.
@@ -38,8 +39,10 @@ downloaded on first use, as in the app.
 import argparse
 import enum
 import filecmp
+import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -459,30 +462,56 @@ class Match(enum.Enum):
     DIFFERENT = "different"    # a file differs, or is in one run only
 
 
+# Segment names some files at random (a uuid4's hex: its mask crops and mattes), so two
+# runs of the same work never share those names. Such a file is known by its content.
+_RANDOM_STEM = re.compile(r"[0-9a-f]{32}")
+
+
 def _results(out):
-    """A run's result files, by their path under `out`: all but its log and its LOCALAPPDATA."""
-    found = set()
+    """A run's result files, as {the key that names it across runs: its path under `out`}.
+
+    The key is the path, or for a randomly named file, its folder, a hash of its
+    content and its suffix. All but the run's log and its LOCALAPPDATA.
+    """
+    found = {}
     for root, dirs, files in os.walk(out):
         dirs[:] = [d for d in dirs if os.path.join(root, d) != os.path.join(out, "appdata")]
-        found.update(os.path.relpath(os.path.join(root, f), out) for f in files)
-    return found - {"worker.log"}
+        for name in files:
+            rel = os.path.relpath(os.path.join(root, name), out)
+            stem, suffix = os.path.splitext(name)
+            key = rel
+            if _RANDOM_STEM.fullmatch(stem):
+                with open(os.path.join(root, name), "rb") as f:
+                    digest = hashlib.sha256(f.read()).hexdigest()
+                key = os.path.join(os.path.relpath(root, out), f"<content {digest}>{suffix}")
+                while key in found:      # the same content twice: each one counts
+                    key += "+"
+            found[key] = rel
+    found.pop("worker.log", None)
+    return found
 
 
 def _compare_results(out, other):
     """Whether two runs hold the same result files, byte for byte; prints those that don't."""
     ours, theirs = _results(out), _results(other)
-    differ = sorted(rel for rel in ours & theirs
-                    if not filecmp.cmp(os.path.join(out, rel), os.path.join(other, rel),
-                                       shallow=False))
-    for rel in differ:
-        print(f"differs: {rel}")
-    for rel in sorted(ours - theirs):
-        print(f"only in this run: {rel}")
-    for rel in sorted(theirs - ours):
-        print(f"only in {other}: {rel}")
-    match = Match.IDENTICAL if ours == theirs and not differ else Match.DIFFERENT
-    print(f"compared {len(ours & theirs)} result files with {other}: {match.value}")
+    shared = ours.keys() & theirs.keys()
+    differ = sorted(key for key in shared
+                    if not filecmp.cmp(os.path.join(out, ours[key]),
+                                       os.path.join(other, theirs[key]), shallow=False))
+    for key in differ:
+        print(f"differs: {ours[key]}")
+    for key in sorted(ours.keys() - theirs.keys()):
+        print(f"only in this run: {ours[key]}{_by_content(key, ours)}")
+    for key in sorted(theirs.keys() - ours.keys()):
+        print(f"only in {other}: {theirs[key]}{_by_content(key, theirs)}")
+    match = Match.IDENTICAL if ours.keys() == theirs.keys() and not differ else Match.DIFFERENT
+    print(f"compared {len(shared)} result files with {other}: {match.value}")
     return match
+
+
+def _by_content(key, results):
+    """A note for a file matched by its content, which no file in the other run has."""
+    return "" if key == results[key] else " (no file with its content there)"
 
 
 if __name__ == "__main__":
