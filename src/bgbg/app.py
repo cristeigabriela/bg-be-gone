@@ -2547,6 +2547,12 @@ class Window(Adw.ApplicationWindow):
             cb()
             return
         if self.seg_busy:
+            # Every caller hears back once: one that's dropped here waits forever.
+            if self._has_job(Job.SEG_LOAD):
+                # A load is under way (a cancelled one still finishes): ask again after it.
+                self.seg_pending = lambda: self._ensure_seg_loaded(cb)
+            else:
+                self._seg_load_failure("Segment is busy. Try again in a moment.")
             return
         self.seg_pending = cb
         self._seg_set_busy(True, cancel=True)
