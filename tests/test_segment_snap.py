@@ -101,10 +101,35 @@ def test_a_long_stroke_worked_out_in_stretches_matches_one_piece():
     image = picture(EDGE)
     points = tuple((10.0 + 7.0 * k, 20.0 + (k % 3) * 9.0) for k in range(12))
     stroke = Stroke(PaintSign.IN, 4.0, points)
-    assert len(list(segment_snap._stretches(stroke))) > 1, "the stroke is long enough to split"
+    assert len(paint.stretches(stroke)) > 1, "the stroke is long enough to split"
     painted = covered(segment_snap.snap(image, stroke), 96, 64)
     brush = disc(stroke, 96, 64)
     assert (painted[~brush] == 0).all() and painted[brush].any()
+
+
+# A drag down and across the edge fixture's outline at x = 48, a point every 2 pixels or so:
+# at radius 5 it closes several stretches before its release.
+DRAG = tuple((30.5 + 0.8 * k + 6.0 * np.sin(k / 4.0), 6.5 + 1.6 * k) for k in range(34))
+DRAG_RADIUS = 5.0
+
+
+@pytest.mark.parametrize(("path", "stroke"), [
+    # A long curve over the outline, in many stretches.
+    (EDGE, Stroke(PaintSign.IN, DRAG_RADIUS, DRAG)),
+    # A stroke dragged past the photo's border: some stretches are cut by it.
+    (EDGE, Stroke(PaintSign.OUT, 6.0, tuple((-10.0 + 2.5 * k, 30.0 + 2.0 * k)
+                                            for k in range(24)))),
+    # Paint out beside a strand: soft pixels where stretches overlap.
+    (STRAND, Stroke(PaintSign.OUT, 7.0, tuple((52.5 + (k % 2), 4.5 + 2.5 * k)
+                                              for k in range(24)))),
+], ids=["curve-over-the-outline", "past-the-border", "beside-a-strand"])
+def test_a_strokes_stretches_snapped_one_by_one_merge_to_its_whole_snap(path, stroke):
+    """The window asks for one stretch at a time and merges them: the worker's bytes exactly."""
+    image = picture(path)
+    pieces = paint.stretches(stroke)
+    assert len(pieces) > 2, "the stroke is long enough to split"
+    merged = paint.merge(segment_snap.snap(image, piece) for piece in pieces)
+    assert merged == segment_snap.snap(image, stroke), "every byte as the whole stroke's snap"
 
 
 def test_a_stroke_answers_over_the_pipe_with_the_same_bytes_as_in_process(worker):

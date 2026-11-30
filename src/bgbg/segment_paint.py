@@ -7,7 +7,8 @@ bit k is the pixel at x + k, so a whole row is one operation.
   - expand / outline_bits: a mask's bytes, for an A8 texture on the canvas.
   - intersect, subtract, union: the pixels a cut would remove, what's kept.
   - Stroke / paint: Edit shape's brush, at source resolution. A stroke that
-    follows the photo's edges paints the coverage segment_snap worked out.
+    follows the photo's edges paints the coverage segment_snap worked out,
+    stretch by stretch (stretches), merged into one (merge).
   - gray_png: a full-size mask PNG for the worker, which reads masks as files.
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ import re
 import struct
 import zlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from math import ceil, floor
 from typing import Any, Optional
@@ -310,6 +311,44 @@ class Stroke:
         return stroke
 
 
+STRETCH_RADII = 4.0
+"""A FOLLOW stroke's coverage is worked out in stretches this many radii of path long, each in
+its own box, so a diagonal drag doesn't work over the whole rectangle it spans."""
+
+
+def stretches(stroke: Stroke) -> list[Stroke]:
+    """The stroke in pieces of at most STRETCH_RADII radii of path, sharing their end points.
+
+    Each piece's disc is the same dabs as the whole stroke's there, so the
+    pieces' discs together are exactly the stroke's.
+    """
+    closed, last = split_stretches(stroke)
+    return [*closed, last] if last is not None else closed
+
+
+def split_stretches(stroke: Stroke) -> tuple[list[Stroke], Stroke | None]:
+    """``stretches``, as the closed ones and the open last one (None when the last closed).
+
+    A closed piece stays the same as points are added to the stroke: only
+    the open one grows. So a stroke being dragged has its closed pieces
+    worked out while it's still being drawn, and they're its release's too.
+    """
+    points = stroke.points
+    longest = STRETCH_RADII * max(stroke.radius, 1.0)
+    closed = []
+    first, length = 0, 0.0
+    for index in range(1, len(points)):
+        (x0, y0), (x1, y1) = points[index - 1], points[index]
+        length += ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
+        if length >= longest:
+            closed.append(replace(stroke, points=points[first:index + 1]))
+            first, length = index, 0.0
+    # The path past the last closed piece; a lone point stands alone only as a whole stroke.
+    if first < len(points) - 1 or first == 0:
+        return closed, replace(stroke, points=points[first:])
+    return closed, None
+
+
 # What a FOLLOW stroke paints instead of its disc, once the worker worked it out:
 # one byte a pixel inside the disc's box. None paints the disc, exactly.
 Coverage = Callable[[Stroke], Optional[Alpha]]
@@ -486,6 +525,25 @@ class _Canvas:
                     # The same rounding as Result's cut: (a x (255 - c) + 127) // 255.
                     self.pixels[at] = (max(old, c) if sign is PaintSign.IN
                                        else (old * (OPAQUE - c) + 127) // OPAQUE)
+
+
+def merge(coverages: Iterable[Alpha]) -> Alpha:
+    """Coverages as one, each pixel the most any of them gives it, over all their boxes.
+
+    A stroke's stretches merged give the stroke's coverage, byte for byte as
+    segment_snap.snap merges them in the worker.
+    """
+    live = [c for c in coverages if c.width and c.height]
+    if not live:
+        return Alpha(0, 0, 0, 0, b"")
+    left, top = min(c.x for c in live), min(c.y for c in live)
+    right = max(c.x + c.width for c in live)
+    bottom = max(c.y + c.height for c in live)
+    canvas = _Canvas(bytearray((right - left) * (bottom - top)), left, top, right, bottom)
+    for coverage in live:
+        # Paint in's blend is the max, and it leaves the canvas alone where a coverage is 0.
+        canvas.blend(coverage, PaintSign.IN)
+    return Alpha(left, top, right - left, bottom - top, bytes(canvas.pixels))
 
 
 def full_alpha(mask: HitMask, alpha: Alpha | None, width: int, height: int) -> bytes:
