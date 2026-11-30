@@ -1452,9 +1452,10 @@ class WindowTarget:
         reasons = []
         if getattr(win.worker, "_queued", None) is not None and win.worker.ok:
             reasons.append("the worker isn't ready")
-        jobs = getattr(win, "_jobs", {})
-        if jobs:
-            reasons.append(f"{len(jobs)} worker request(s) out")
+        requests = getattr(win, "_requests", None)
+        live = requests.live_count() if requests is not None else 0
+        if live:
+            reasons.append(f"{live} worker request(s) out")
         if getattr(win, "busy", False):
             reasons.append("a job runs")
         if getattr(win, "seg_busy", False):
