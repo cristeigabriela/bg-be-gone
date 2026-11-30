@@ -1278,7 +1278,8 @@ class Server:
                 handler(request, reply)
             except AutomationError as e:
                 reply({"ok": False, "error": str(e)})
-            except Exception as e:  # a bug in a handler: the client sees it, the app goes on
+            # A bug in a handler: the client sees it, the app goes on.
+            except Exception as e:  # noqa: BLE001
                 _log.exception("automation op %s", op)
                 reply({"ok": False, "error": f"{type(e).__name__}: {e}"})
             return False

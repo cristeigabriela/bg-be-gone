@@ -283,6 +283,11 @@ def kernel_cache_dir():
 # ---------------------------------------------------------------------------
 # VRAM probing
 # ---------------------------------------------------------------------------
+# How a probe below fails on a host it doesn't fit: no such tool (OSError), a tool
+# that hangs (TimeoutExpired), or output it can't parse (ValueError, IndexError).
+_PROBE_FAILURES = (OSError, ValueError, IndexError, subprocess.SubprocessError)
+
+
 def probe_vram():
     """Return ``{"total":MiB, "free":MiB, "gpu":True}`` or ``None``.
 
@@ -299,7 +304,7 @@ def probe_vram():
         if r.returncode == 0 and r.stdout.strip():
             total, free = (int(x) for x in r.stdout.strip().splitlines()[0].split(","))
             return {"total": total, "free": free, "gpu": True}
-    except Exception:
+    except _PROBE_FAILURES:
         pass
     try:
         r = subprocess.run(
@@ -320,7 +325,7 @@ def probe_vram():
             if total:
                 free = total - (used or 0)
                 return {"total": total, "free": free, "gpu": True}
-    except Exception:
+    except _PROBE_FAILURES:
         pass
     # DRM sysfs (AMD)
     try:
@@ -337,7 +342,7 @@ def probe_vram():
                     with open(usd) as f:
                         used = int(f.read()) // (1024 * 1024)
                 return {"total": total, "free": total - used, "gpu": True}
-    except Exception:
+    except _PROBE_FAILURES:
         pass
     return None
 
