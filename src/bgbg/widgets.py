@@ -69,6 +69,35 @@ def save_button(label="Save…"):
     return b
 
 
+class BusySpinner(Gtk.Box):
+    """An action bar's busy indicator: an Adw.Spinner in a slot of fixed size.
+
+    Not Gtk.Spinner: since GTK 4.24 it pauses its animation when its page is
+    hidden, and doesn't resume it when the page is shown again. After a visit
+    to another page, it draws a still, full ring for as long as it runs.
+
+    An Adw.Spinner animates whenever it's on screen, so start shows it and
+    stop hides it. The slot keeps its size, so the bar never reflows.
+    """
+
+    SIZE = 18
+
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(self.SIZE, self.SIZE)
+        self.set_valign(Gtk.Align.CENTER)
+        # Sized, not expanded: an expanding child makes the whole bar expand.
+        self._spinner = Adw.Spinner(visible=False)
+        self._spinner.set_size_request(self.SIZE, self.SIZE)
+        self.append(self._spinner)
+
+    def start(self):
+        self._spinner.set_visible(True)
+
+    def stop(self):
+        self._spinner.set_visible(False)
+
+
 def action_bar(primary=None, secondary=(), cancel=None, save=None, status_text=""):
     """Standard action row with fixed slots so Save is always far-right and the
     layout is identical on every page. Returns (bar, status_label, spinner).
@@ -83,9 +112,7 @@ def action_bar(primary=None, secondary=(), cancel=None, save=None, status_text="
         bar.append(primary)
     for b in secondary:
         bar.append(b)
-    spinner = Gtk.Spinner()
-    spinner.set_size_request(18, 18)   # reserve space so start/stop never reflows
-    spinner.set_valign(Gtk.Align.CENTER)
+    spinner = BusySpinner()
     bar.append(spinner)
     status = Gtk.Label(xalign=0, label=status_text)   # detached: footer shows it
     spacer = Gtk.Box()
