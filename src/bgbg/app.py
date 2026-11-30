@@ -16,7 +16,6 @@ import secrets
 import shutil
 import tempfile
 import threading
-import subprocess
 import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -64,6 +63,7 @@ from segment_matte import Matting as SegmentMatting  # noqa: E402
 from widgets import (  # noqa: E402
     ProgressMotion, action_bar, pill_button, primary_button, save_button,
 )
+from worker_client import Launch, Requests, Worker, exit_code_text, reason_text  # noqa: E402
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -393,12 +393,11 @@ class PasteWriteError(OSError):
 
 
 def plain_reason(exc):
-    """The OS's own words for an OSError, else the exception's first line."""
-    if isinstance(exc, OSError) and exc.strerror:
-        return exc.strerror
+    """The OS's own words for an OSError, GLib's message for its own errors,
+    else the exception's first line."""
     if isinstance(exc, GLib.Error):
         return exc.message
-    return (str(exc).splitlines() or [type(exc).__name__])[0]
+    return reason_text(exc)
 
 
 def _remove_quietly(path):
@@ -794,6 +793,14 @@ def _after_next_frame(widget, callback, *args):
     clock.request_phase(Gdk.FrameClockPhase.AFTER_PAINT)
 
 
+def _to_main_loop(handler, msg):
+    """Run handler(msg) on the main loop: how the worker's reader thread hands a reply over."""
+    # Above redraw priority: at the default idle priority, a reply could
+    # wait for as long as the Segment outlines kept animating, which on
+    # Windows starved it until the next input event.
+    GLib.idle_add(handler, msg, priority=GLib.PRIORITY_DEFAULT)
+
+
 def _descendants(widget):
     """Every widget under `widget`, depth first."""
     child = widget.get_first_child()
@@ -801,151 +808,6 @@ def _descendants(widget):
         yield child
         yield from _descendants(child)
         child = child.get_next_sibling()
-
-
-def _exit_code_text(code):
-    """An exit code as people look it up: a negative one names the signal,
-    and a Windows crash code (above 255) reads in hex."""
-    if code < 0:
-        return "%d (killed by signal %d)" % (code, -code)
-    if code > 255:
-        return "0x%08X" % code
-    return str(code)
-
-
-# How long shutting the worker down waits for its "exiting" reply: past its
-# own wait for a batch result being written (5 s), with room to say so.
-_WORKER_EXIT_WAIT_S = 8
-
-
-class Worker:
-    """Owns the venv subprocess and dispatches replies to the main loop.
-
-    When the process ends on its own (a crash, a failed start), the window
-    gets a ``{"type": "worker_exited", "code": N}`` message, as if the worker
-    had sent it.
-    """
-
-    def __init__(self, on_message, first_id=1):
-        self._on_message = on_message
-        # A restarted worker continues the old one's ids, so a late reply or
-        # a request still tracked from before can never match a new request.
-        self._next_id = first_id
-        self._closing = False
-        self._exiting = threading.Event()   # set by the worker's "exiting" reply
-        self._exit_reply = None
-        self.ok = False
-        self.error = None
-        # Requests sent before the worker's "ready", in order; None once it came.
-        self._queued = []
-        try:
-            self._logf = open(LOG, "a")
-            self.proc = subprocess.Popen(
-                [VENV_PY, WORKER], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=self._logf, text=True, bufsize=1,
-                creationflags=plat.subprocess_flags(), env=plat.worker_env())
-            threading.Thread(target=self._reader, daemon=True).start()
-            self.ok = True
-        except OSError as e:
-            self.error = plain_reason(e)
-            _log.error("starting the worker %s %s failed", VENV_PY, WORKER, exc_info=e)
-
-    def _reader(self):
-        for line in self.proc.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                msg = None
-            if not isinstance(msg, dict):
-                # Every reply is an object. The worker keeps this pipe for replies
-                # (worker._claim_stdout), so anything else is worth a line in the log.
-                _log.warning("the worker wrote a line that isn't a reply: %.200r", line)
-                continue
-            if msg.get("type") == "exiting":
-                # Its last reply, which shutdown() waits for, off the main loop.
-                self._exit_reply = msg
-                self._exiting.set()
-                continue
-            # Above redraw priority: at the default idle priority, a reply could
-            # wait for as long as the Segment outlines kept animating, which on
-            # Windows starved it until the next input event.
-            GLib.idle_add(self._on_message, msg, priority=GLib.PRIORITY_DEFAULT)
-        # stdout closes when the process ends: say so, unless we asked it to.
-        # From here on nothing is sent: no reply would ever come.
-        code = self.proc.wait()
-        self.ok = False
-        if not self._closing:
-            GLib.idle_add(self._on_message, {"type": "worker_exited", "code": code},
-                          priority=GLib.PRIORITY_DEFAULT)
-
-    @property
-    def next_id(self):
-        return self._next_id
-
-    def send(self, req):
-        """Send `req` with an id of its own; return the id, or -1 when the
-        worker isn't there to answer (never started, exited, or its pipe broke)."""
-        if not self.ok:
-            return -1
-        rid = self._next_id
-        self._next_id += 1
-        req["id"] = rid
-        self._post(req)
-        if not self.ok:
-            return -1                   # writing it found the pipe broken
-        return rid
-
-    def cancel(self, rid):
-        """Ask the worker to stop request `rid`: running, or skipped when it
-        comes up. Written as is, since send() would give it an id of its own,
-        and here the id names the target."""
-        if not self.ok:
-            return
-        self._post({"op": "cancel", "id": rid})
-
-    def _post(self, message):
-        """Write `message` now, or hold it until "ready", in order: a cancel
-        sent that early waits behind the request it names."""
-        if self._queued is not None:
-            self._queued.append(message)
-        else:
-            self._write(message)
-
-    def _write(self, req):
-        try:
-            self.proc.stdin.write(json.dumps(req) + "\n")
-            self.proc.stdin.flush()
-        except (OSError, ValueError):   # ValueError: the pipe is already closed
-            self.ok = False             # the reader reports the exit itself
-
-    def started(self):
-        """The worker sent "ready": send what waited for it."""
-        queued, self._queued = self._queued or [], None
-        for req in queued:
-            self._write(req)
-
-    def shutdown(self):
-        """Ask the worker to exit, and wait for its "exiting": a batch result
-        being written gets its name first, or its part file is deleted."""
-        if not self.ok:
-            return
-        self._closing = True
-        try:
-            self.proc.stdin.write('{"op":"shutdown"}\n')
-            self.proc.stdin.flush()
-        except (OSError, ValueError):   # ValueError: the pipe is already closed
-            pass
-        if not self._exiting.wait(_WORKER_EXIT_WAIT_S):
-            _log.warning("the worker didn't say it was exiting in %d s", _WORKER_EXIT_WAIT_S)
-        elif self._exit_reply.get("part_left"):
-            _log.warning("the worker exited mid-write; its log names the part file left")
-        try:
-            self.proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            self.proc.terminate()
 
 
 class Panel:
@@ -1114,11 +976,10 @@ class Window(Adw.ApplicationWindow):
         # JPEG is offered. Recorded per request (_InFlight.alpha) and adopted
         # with the result, never read from the settings at save time.
         self._result_alpha = formats.Alpha.TRANSPARENT
-        # Every request to the worker until its last reply: id -> _InFlight.
-        # A request given up on moves to _abandoned, where its late replies are
-        # dropped; its temporary input is still deleted once it ends.
-        self._jobs = {}
-        self._abandoned = {}
+        # Every request to the worker until its last reply, as an _InFlight.
+        # A late reply to one given up on is dropped; its temporary input is
+        # still deleted once it ends.
+        self._requests = Requests()
         self._preparing = {}           # Prep -> token of the input encode under way
         self._inputs_made = 0          # encoded inputs so far, to name each one's file
         self._animations_made = 0      # animation results so far, to name each one's file
@@ -1696,7 +1557,8 @@ class Window(Adw.ApplicationWindow):
             if self.worker is worker:
                 self._on_worker_message(msg)
 
-        worker = Worker(deliver, first_id=first_id)
+        launch = Launch(VENV_PY, WORKER, LOG, plat.worker_env(), plat.subprocess_flags())
+        worker = Worker(launch, _to_main_loop, deliver, first_id=first_id)
         self.worker = worker
         self._forget_seg_model()           # a new worker holds no Segment model
 
@@ -1736,7 +1598,7 @@ class Window(Adw.ApplicationWindow):
 
     def _job_in_flight(self):
         """Whether a request is out to the worker, or an input is being made for one."""
-        return bool(self._jobs or self._preparing)
+        return self._requests.any_live() or bool(self._preparing)
 
     def _replace_worker_when_idle(self):
         """Swap in a new worker for an Engine change once no job is in flight.
@@ -1753,10 +1615,9 @@ class Window(Adw.ApplicationWindow):
         old = self.worker
         self.seg_loaded_for = None     # the new worker holds no encoded image
         # The old worker's abandoned requests will never answer now.
-        for req in self._abandoned.values():
+        for req in self._requests.drop_abandoned():
             self._remove_temp_input(req.input)
             self._drop_kept(req.kept)
-        self._abandoned.clear()
         self._start_worker(first_id=old.next_id)
         threading.Thread(target=old.shutdown, daemon=True).start()
         if not self.worker.ok:
@@ -2266,14 +2127,14 @@ class Window(Adw.ApplicationWindow):
         """
         rid = self.worker.send(req)
         if rid >= 0:
-            self._jobs[rid] = _InFlight(job, **details)
+            self._requests.add(rid, _InFlight(job, **details))
         return rid
 
     def _has_job(self, *jobs):
-        return any(req.job in jobs for req in self._jobs.values())
+        return self._requests.has(*jobs)
 
     def _rids(self, *jobs):
-        return [rid for rid, req in self._jobs.items() if req.job in jobs]
+        return self._requests.rids(*jobs)
 
     def _cancel_jobs(self, *jobs):
         """Ask the worker to stop `jobs` by request id: the running one stops,
@@ -2289,11 +2150,11 @@ class Window(Adw.ApplicationWindow):
         rids = self._rids(*jobs)
         for rid in rids:
             self.worker.cancel(rid)
-            self._abandoned[rid] = self._jobs.pop(rid)
+        self._requests.abandon(rids)
         if Job.SEG_PREVIEW in jobs and rids:
             # Once the caller is done: it may send the next preview right away.
             GLib.idle_add(self._seg_preview_settled)
-        if rids and not self._jobs:
+        if rids and not self._requests.any_live():
             # The last job went without a reply of its own to end it: an
             # Engine change that waited for it gets its turn here.
             GLib.idle_add(self._replace_worker_when_idle)
@@ -3545,11 +3406,11 @@ class Window(Adw.ApplicationWindow):
         return self._send_job(Job.SEGMENT_PAGE, req)
 
     def abandon_segment(self, rids):
-        for rid in rids:
-            if rid in self._jobs:
-                self.worker.cancel(rid)
-                self._abandoned[rid] = self._jobs.pop(rid)
-        if not self._jobs:
+        live = [rid for rid in rids if self._requests.get(rid) is not None]
+        for rid in live:
+            self.worker.cancel(rid)
+        self._requests.abandon(live)
+        if not self._requests.any_live():
             GLib.idle_add(self._replace_worker_when_idle)
 
     def ensure_seg_loaded(self, ready, failed):
@@ -4175,11 +4036,11 @@ class Window(Adw.ApplicationWindow):
     def _on_worker_message(self, msg):
         t = msg.get("type")
         rid = msg.get("id")
-        if t in _JOB_REPLIES and rid in self._abandoned:
+        if t in _JOB_REPLIES and self._requests.is_abandoned(rid):
             # Given up on: its replies, success or error, touch nothing. Once
             # it ends, the worker is done with any input of ours it read.
             if t in _JOB_ENDS:
-                gone = self._abandoned.pop(rid)
+                gone = self._requests.end_abandoned(rid)
                 self._remove_temp_input(gone.input)
                 self._drop_kept(gone.kept)
             if t == "recomposited":
@@ -4188,7 +4049,7 @@ class Window(Adw.ApplicationWindow):
                     _remove_quietly(written)
             return False
         if t in _JOB_ENDS:
-            req = self._jobs.pop(rid, None)
+            req = self._requests.end(rid)
             if req is not None:
                 self._remove_temp_input(req.input)
                 if t not in _KEPT_ADOPTED:
@@ -4196,7 +4057,7 @@ class Window(Adw.ApplicationWindow):
                 # An Engine change waits for every job; after this reply is handled.
                 GLib.idle_add(self._replace_worker_when_idle)
         else:
-            req = self._jobs.get(rid)
+            req = self._requests.get(rid)
         job = req.job if req is not None else None
         if job is Job.BATCH and t in _JOB_ENDS and self._quit is Quit.AFTER_BATCH:
             GLib.idle_add(self._finish_quit)   # once this last reply is handled
@@ -4219,7 +4080,7 @@ class Window(Adw.ApplicationWindow):
             return False
         if t == "worker_exited":
             self._show_worker_down("The background process stopped (exit code %s)."
-                                   % _exit_code_text(msg["code"]))
+                                   % exit_code_text(msg["code"]))
         elif t == "ready":
             self.worker.started()
             if self._worker_state is WorkerState.DOWN:
@@ -4555,9 +4416,7 @@ class Window(Adw.ApplicationWindow):
 
     def _end_requests_in_flight(self):
         """Nothing will answer the requests in flight: end each one here."""
-        lost = list(self._jobs.values()) + list(self._abandoned.values())
-        self._jobs.clear()
-        self._abandoned.clear()
+        lost = self._requests.drop_all()
         self._preparing.clear()
         self._seg_preview_settled()           # a preview's matting won't finish now
         for req in lost:

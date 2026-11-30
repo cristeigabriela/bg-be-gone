@@ -18,6 +18,7 @@ except ValueError:
     pytest.skip("GTK 4 or libadwaita is missing", allow_module_level=True)
 
 import app  # noqa: E402
+from worker_client import Requests  # noqa: E402
 
 PHOTO = "photo.png"
 
@@ -36,7 +37,7 @@ class Window:
         self.seg_loaded_for = None
         self.seg_busy = False
         self.seg_pending = None
-        self._jobs = {}
+        self._requests = Requests()
 
     def _seg_model_choice(self) -> str:
         return app.SEG_AUTO
@@ -56,7 +57,7 @@ def test_a_load_asked_for_while_another_finishes_calls_back_once_it_lands(heard)
     calls, ready, failed = heard
     window = Window()
     window.seg_busy = True                    # a cancelled load still finishing
-    window._jobs = {7: SimpleNamespace(job=app.Job.SEG_LOAD)}
+    window._requests.add(7, SimpleNamespace(job=app.Job.SEG_LOAD))
     window.ensure_seg_loaded(ready, failed)
     assert calls == [], "nothing is loaded yet"
     window.seg_busy, window.seg_loaded_for = False, (PHOTO, app.SEG_AUTO)   # its seg_ready
