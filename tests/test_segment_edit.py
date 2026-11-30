@@ -24,6 +24,7 @@ from segment_document import (
     Prompt,
 )
 from segment_history import Outcome
+from segment_paint import Edge
 from segscene import (
     POCKET,
     SHIRT,
@@ -68,6 +69,7 @@ def test_brush_strokes_need_no_decode_and_ctrl_paints_out():
     binding, work = bind(person_scene())
     binding.begin_edit(SHIRT)
     binding.set_tool(Tool.PAINT_IN)
+    binding.set_brush_edge(Edge.EXACT)
     binding.editing.radius = 0.5
     assert binding.tool_now(Keys.CTRL) is Tool.PAINT_OUT
     binding.press(at(10), at(10), Keys.CTRL)
@@ -130,6 +132,7 @@ def test_a_stroke_keeps_the_decodes_asset_and_replays_onto_its_matte(tmp_path):
     asset = binding.document.rows[row].asset
     binding.begin_edit(row)
     binding.set_tool(Tool.PAINT_OUT)
+    binding.set_brush_edge(Edge.EXACT)
     binding.editing.radius = 0.5
     binding.press(at(5), at(5))
     binding.release(at(5), at(5))
@@ -137,7 +140,7 @@ def test_a_stroke_keeps_the_decodes_asset_and_replays_onto_its_matte(tmp_path):
     painted = binding.document.rows[row]
     assert painted.asset == asset, "a stroke never makes a new decode to matte"
     matte = Alpha(2, 0, 10, 1, bytes([200] * 10))
-    replayed = strokes_on(painted, matte, 32, 1)
+    replayed = strokes_on(painted, matte, 32, 1, binding.snaps.coverage)
     assert (replayed.at(5, 0), replayed.at(4, 0)) == (0, 200), "the stroke replays onto the matte"
 
 

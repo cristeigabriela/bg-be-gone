@@ -6,17 +6,20 @@ bit k is the pixel at x + k, so a whole row is one operation.
 
   - expand / outline_bits: a mask's bytes, for an A8 texture on the canvas.
   - intersect, subtract, union: the pixels a cut would remove, what's kept.
-  - Stroke / paint: Edit shape's brush, at source resolution.
+  - Stroke / paint: Edit shape's brush, at source resolution. A stroke that
+    follows the photo's edges paints the coverage segment_snap worked out.
   - gray_png: a full-size mask PNG for the worker, which reads masks as files.
 """
 from __future__ import annotations
 
+import re
 import struct
 import zlib
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from math import ceil, floor
+from typing import Any, Optional
 
 from segment_document import Alpha
 from segment_geometry import HitMask
@@ -114,6 +117,24 @@ class PaintSign(Enum):
     OUT = "out"
 
 
+class Edge(Enum):
+    """Where a stroke's edge falls inside its brush disc."""
+
+    # Along the photo's edges: the worker works out the stroke's coverage (segment_snap).
+    # Until it arrives, the stroke paints its disc exactly.
+    FOLLOW = "follow"
+    # The disc itself, every pixel fully in or out: Shift held at the press.
+    EXACT = "exact"
+
+
+class StrokeFormatError(ValueError):
+    """A stroke sent between the window and the worker that can't be read."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"malformed stroke: {reason}")
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class Stroke:
     """One brush stroke, in source pixels: a disc of ``radius`` along ``points``."""
@@ -121,6 +142,33 @@ class Stroke:
     sign: PaintSign
     radius: float
     points: tuple[tuple[float, float], ...]
+    edge: Edge = Edge.FOLLOW
+
+    def to_json(self) -> dict[str, Any]:
+        """The stroke as seg_snap sends it to the worker."""
+        return {"sign": self.sign.value, "radius": self.radius, "edge": self.edge.value,
+                "points": [[x, y] for x, y in self.points]}
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> Stroke:
+        try:
+            points = tuple((float(x), float(y)) for x, y in data["points"])
+            stroke = cls(PaintSign(data["sign"]), float(data["radius"]), points,
+                         Edge(data["edge"]))
+        except (KeyError, TypeError, ValueError) as err:
+            raise StrokeFormatError(str(err)) from err
+        if not points:
+            raise StrokeFormatError("a stroke needs at least one point")
+        return stroke
+
+
+# What a FOLLOW stroke paints instead of its disc, once the worker worked it out:
+# one byte a pixel inside the disc's box. None paints the disc, exactly.
+Coverage = Callable[[Stroke], Optional[Alpha]]
+
+
+def _no_coverage(stroke: Stroke) -> Alpha | None:
+    return None
 
 
 def _disc_spans(stroke: Stroke, width: int, height: int) -> Iterator[tuple[int, int, int]]:
@@ -158,43 +206,138 @@ def stroke_mask(stroke: Stroke, width: int, height: int) -> HitMask:
                    for y, left, right in _disc_spans(stroke, width, height))
 
 
-def paint(mask: HitMask, alpha: Alpha | None, strokes: Sequence[Stroke],
-          width: int, height: int) -> tuple[HitMask, Alpha | None]:
-    """A shape after its brush strokes, in order: Paint in sets pixels opaque, out clears them.
+HALF = 128
+"""A coverage byte from here up puts its pixel in the hard mask."""
 
-    The soft edge follows: a painted pixel is fully in or fully out, so the
-    artist's final edge is what the brush left.
+# Each coverage byte as "1" when it reaches HALF, else "0": a row in base 2, for int().
+_HALF_DIGITS = bytes.maketrans(bytes(range(256)), b"0" * HALF + b"1" * (256 - HALF))
+
+# In a coverage row: a run of full bytes, or a run of partial ones. Zero bytes paint nothing.
+_COVERAGE_RUNS = re.compile(rb"\xff+|[\x01-\xfe]+")
+
+
+def _runs(bits: int) -> Iterator[tuple[int, int]]:
+    """(first x, last x + 1) of each run of set bits in a row, left to right."""
+    while bits:
+        start = (bits & -bits).bit_length() - 1
+        shifted = bits >> start
+        # The lowest clear bit above the run, minus one, is the run's length.
+        length = (~shifted & (shifted + 1)).bit_length() - 1
+        yield start, start + length
+        bits &= ~(((1 << length) - 1) << start)
+
+
+def over_half(coverage: Alpha) -> HitMask:
+    """The pixels a stroke's coverage puts in the hard mask: those of at least HALF."""
+
+    def line(row: int) -> int:
+        start = row * coverage.width
+        digits = coverage.pixels[start:start + coverage.width].translate(_HALF_DIGITS)
+        # Bit k is the pixel at x + k: the row's first pixel is the lowest digit.
+        return int(digits[::-1], 2) << coverage.x if coverage.width else 0
+
+    return _packed((coverage.y + row, line(row)) for row in range(coverage.height))
+
+
+@dataclass(frozen=True)
+class _Painted:
+    """One stroke as paint applies it: its pixels, and its coverage when it has one."""
+
+    sign: PaintSign
+    covered: HitMask
+    soft: Alpha | None
+
+
+def paint(mask: HitMask, alpha: Alpha | None, strokes: Sequence[Stroke],
+          width: int, height: int,
+          coverage: Coverage = _no_coverage) -> tuple[HitMask, Alpha | None]:
+    """A shape after its brush strokes, in order.
+
+    A stroke without coverage (Edge.EXACT, or FOLLOW before its coverage
+    arrives) sets every pixel of its disc fully in or fully out.
+
+    A stroke with coverage c paints as Result combines shapes: Paint in takes
+    max(alpha, c), as rows unite; Paint out takes alpha x (1 - c), as a cut
+    does. So over a solved matte, a hair strand the stroke left out keeps the
+    matte's alpha. The hard mask gains, or loses, the pixels of c >= HALF.
     """
     if not strokes:
         return mask, alpha
     hard = mask
     painted = []
     for stroke in strokes:
-        covered = stroke_mask(stroke, width, height)
-        painted.append((stroke.sign, covered))
+        soft = coverage(stroke) if stroke.edge is Edge.FOLLOW else None
+        covered = stroke_mask(stroke, width, height) if soft is None else over_half(soft)
+        painted.append(_Painted(stroke.sign, covered, soft))
         hard = union((hard, covered)) if stroke.sign is PaintSign.IN else subtract(hard, covered)
     if alpha is None:
-        return hard, None
-    crops = [crop for crop in (alpha, hard) if crop.width and crop.height]
+        if all(step.soft is None for step in painted):
+            return hard, None
+        # A shape with no soft edge of its own: its hard pixels are its alpha.
+        alpha = Alpha(mask.x, mask.y, mask.width, mask.height, expand(mask))
+    added = [step.soft for step in painted if step.soft is not None and step.sign is PaintSign.IN]
+    crops = [crop for crop in (alpha, hard, *added) if crop.width and crop.height]
     if not crops:
         return hard, None
     left, top = min(c.x for c in crops), min(c.y for c in crops)
     right = max(c.x + c.width for c in crops)
     bottom = max(c.y + c.height for c in crops)
-    pixels = bytearray(alpha.at(x, y) for y in range(top, bottom) for x in range(left, right))
     span = right - left
-    for sign, covered in painted:
-        value = OPAQUE if sign is PaintSign.IN else 0
-        for y in range(max(top, covered.y), min(bottom, covered.y + covered.height)):
-            bits = _line(covered, y)
-            row = (y - top) * span
-            while bits:
-                low = bits & -bits
-                x = low.bit_length() - 1
-                bits ^= low
-                if left <= x < right:
-                    pixels[row + x - left] = value
+    pixels = bytearray(span * (bottom - top))
+    for row in range(alpha.height):
+        start = (alpha.y + row - top) * span + alpha.x - left
+        pixels[start:start + alpha.width] = alpha.pixels[row * alpha.width:
+                                                         (row + 1) * alpha.width]
+    canvas = _Canvas(pixels, left, top, right, bottom)
+    for step in painted:
+        if step.soft is None:
+            canvas.fill(step.covered, OPAQUE if step.sign is PaintSign.IN else 0)
+        else:
+            canvas.blend(step.soft, step.sign)
     return hard, Alpha(left, top, span, bottom - top, bytes(pixels))
+
+
+@dataclass(frozen=True)
+class _Canvas:
+    """Alpha bytes in the box [left, right) x [top, bottom), which paint draws strokes onto."""
+
+    pixels: bytearray
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    def fill(self, covered: HitMask, value: int) -> None:
+        """Every pixel of ``covered`` set to ``value``: an exact stroke."""
+        span = self.right - self.left
+        for y in range(max(self.top, covered.y), min(self.bottom, covered.y + covered.height)):
+            row = (y - self.top) * span - self.left
+            for first, last in _runs(_line(covered, y)):
+                first, last = max(first, self.left), min(last, self.right)
+                if first < last:
+                    self.pixels[row + first:row + last] = bytes([value]) * (last - first)
+
+    def blend(self, soft: Alpha, sign: PaintSign) -> None:
+        """A stroke's coverage drawn on: Paint in takes the max, Paint out multiplies."""
+        span = self.right - self.left
+        full = OPAQUE if sign is PaintSign.IN else 0
+        for row in range(max(0, self.top - soft.y), min(soft.height, self.bottom - soft.y)):
+            line = soft.pixels[row * soft.width:(row + 1) * soft.width]
+            base = (soft.y + row - self.top) * span - self.left
+            for run in _COVERAGE_RUNS.finditer(line):
+                first, last = max(soft.x + run.start(), self.left), min(soft.x + run.end(),
+                                                                       self.right)
+                if first >= last:
+                    continue
+                if line[run.start()] == OPAQUE:
+                    self.pixels[base + first:base + last] = bytes([full]) * (last - first)
+                    continue
+                for x in range(first, last):
+                    c, at = line[x - soft.x], base + x
+                    old = self.pixels[at]
+                    # The same rounding as Result's cut: (a x (255 - c) + 127) // 255.
+                    self.pixels[at] = (max(old, c) if sign is PaintSign.IN
+                                       else (old * (OPAQUE - c) + 127) // OPAQUE)
 
 
 def full_alpha(mask: HitMask, alpha: Alpha | None, width: int, height: int) -> bytes:

@@ -44,6 +44,7 @@ from segment_binding import (
     Undo,
     strokes_on,
 )
+from segment_brush import SnapJob, Snaps
 from segment_canvas import Scene, SegmentCanvas
 from segment_controller import (
     CutTarget,
@@ -117,10 +118,16 @@ PAUSED_OPACITY = 0.55
 
 # The replies that end one of the page's requests.
 _ENDS = {"seg_mask", "seg_found", "seg_objects", "seg_rendered", "seg_effect", "seg_matte",
-         "seg_canceled", "error"}
+         "seg_snap", "seg_canceled", "error"}
 
 BLUR_BACKGROUND = "blur"
 """seg_render's "bg" for the photo itself, blurred (background.py)."""
+
+# What a brush tool's tooltip adds after its key: the modifiers that change it.
+_BRUSH_KEYS = {
+    Tool.PAINT_IN: " · Ctrl paints out · Shift paints the whole disc",
+    Tool.PAINT_OUT: " · Shift paints the whole disc",
+}
 
 THINNED_HATCH = 120
 """A soft edge a cut only thins hatches this opaque; a pixel it removes, fully."""
@@ -276,6 +283,7 @@ class _Kind(Enum):
     RENDER = "render"
     HATCH = "hatch"
     MATTE = "matte"
+    SNAP = "snap"
 
 
 @dataclass(frozen=True)
@@ -532,8 +540,7 @@ class SegmentPage:
         for tool, label, key in ((Tool.POINTS, "Points", "1"), (Tool.PAINT_IN, "Paint in", "2"),
                                  (Tool.PAINT_OUT, "Paint out", "3")):
             toggle = Adw.Toggle(name=tool.value, label=label,
-                                tooltip=f"{label} · {key}" + (" · Ctrl paints out"
-                                                              if tool is Tool.PAINT_IN else ""))
+                                tooltip=f"{label} · {key}" + _BRUSH_KEYS.get(tool, ""))
             self.tool_group.add(toggle)
         self.tool_group.set_active_name(Tool.POINTS.value)
         self.tool_group.connect("notify::active-name", lambda *_: self._set_tool(
@@ -841,6 +848,9 @@ class SegmentPage:
             ("▭", "Drag a box", "Finds the object inside it and keeps it; Ctrl-drag cuts it."),
             ("◆", "Shift+scroll · Up/Down", "Walk through the objects under the pointer."),
             ("✎", "E · Enter on a row", "Edit shape: points, a box, Paint in and Paint out."),
+            ("⇧", "Paint · Shift+paint", "The paint stops at the photo's edges: keep the "
+                                         "brush's centre on what you paint. Shift paints "
+                                         "the whole disc."),
             ("N", "N", "The next click or box is a fresh find, even over known objects."),
             ("⋯", "Right-click", "Objects here, Find object here, Cut from, Edit shape, "
                                  "Delete, Show in list, Fit, 100%."),
@@ -974,7 +984,8 @@ class SegmentPage:
         if self._live is not None:
             self._live.lost()
         for job in lost.values():
-            if job.kind is not _Kind.MATTE:
+            # Mattes and strokes' coverages go out again to the next worker.
+            if job.kind not in (_Kind.MATTE, _Kind.SNAP):
                 self._fail(job, "The background process stopped.")
         self._schedule_render()
 
@@ -1828,6 +1839,25 @@ class SegmentPage:
         self._write_png(("start", mask, alpha), lambda: paint.full_alpha(
             mask, alpha, *self._size()), send)
 
+    def request_snap(self, job: SnapJob) -> None:
+        """segment_work.Work: one stroke's coverage, on the worker's brush lane.
+
+        Sent from the main loop's next turn: after a worker restart, the
+        binding asks again before the new worker is up.
+        """
+        binding = self.binding
+
+        def send() -> bool:
+            if self.binding is not binding or binding is None:
+                return GLib.SOURCE_REMOVE        # another image opened meanwhile
+            source = self.host.segment_input()
+            if source is None:
+                binding.snap_failed(job, "the photo isn't readable")
+            else:
+                self._send(job.request(source), _Job(_Kind.SNAP, job))
+            return GLib.SOURCE_REMOVE
+        GLib.idle_add(send)
+
     def cancel(self, job: object) -> None:
         """segment_work.Work: stop an edit's decode."""
         self._queue = [(key, run) for key, run in self._queue if key != job]
@@ -1888,6 +1918,8 @@ class SegmentPage:
         elif job.kind is _Kind.MATTE and isinstance(job.key, MatteJob) and self._live is not None:
             self._live.answer(job.key, Failed(MatteWorkerError(text)))
             self._schedule_render()
+        elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob):
+            binding.snap_failed(job.key, text)
         elif job.kind in (_Kind.RENDER, _Kind.HATCH) and self._renders is not None \
                 and isinstance(job.key, RenderTicket):
             self._renders.finish(job.key, {"type": "error", "message": text})
@@ -1920,6 +1952,8 @@ class SegmentPage:
             self._draft_shown(reply)
         elif job.kind is _Kind.MATTE and isinstance(job.key, MatteJob) and kind in _ENDS:
             self._matted(job.key, reply)
+        elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob) and kind in _ENDS:
+            binding.snapped(job.key, job.key.answer(reply))
         elif job.kind is _Kind.RENDER and isinstance(job.key, RenderTicket) and kind in _ENDS:
             self._rendered(job.key, reply)
         elif job.kind is _Kind.HATCH and isinstance(job.key, RenderTicket) and kind in _ENDS:
@@ -2113,13 +2147,15 @@ class SegmentPage:
                   mattes: Mapping[int, MatteAsset]) -> Callable[[Row], Alpha | None]:
         """Each row's soft edge for Result: its matte with its strokes replayed, else its own."""
         width, height = document.width, document.height
+        binding = self.binding
+        coverage = binding.snaps.coverage if binding is not None else Snaps().coverage
 
         def alpha_of(row: Row) -> Alpha | None:
             matte = mattes.get(row.id)
             if matte is None:
                 return row.alpha             # SAM's edge, with Edit shape's strokes in it
             solved = self._matte_alpha(matte)
-            return strokes_on(row, solved, width, height)
+            return strokes_on(row, solved, width, height, coverage)
         return alpha_of
 
     def _matte_alpha(self, matte: MatteAsset) -> Alpha | None:

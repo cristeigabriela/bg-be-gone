@@ -111,13 +111,13 @@ _JOB_REPLIES = {
     "done_batch", "converted", "frames", "seg_ready", "seg_download", "seg_step",
     "seg_progress", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "download", "recomposited", "batch_file", "seg_matte", "seg_found", "seg_rendered",
-    "seg_effect",
+    "seg_effect", "seg_snap",
 }
 # Reply types that end their request.
 _JOB_ENDS = {
     "done_single", "gif_done", "canceled", "done_batch", "converted", "frames",
     "seg_ready", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
-    "recomposited", "seg_matte", "seg_found", "seg_rendered", "seg_effect",
+    "recomposited", "seg_matte", "seg_found", "seg_rendered", "seg_effect", "seg_snap",
 }
 # How long a background setting rests before the shown result follows it.
 _RECOMPOSITE_DELAY_MS = 150

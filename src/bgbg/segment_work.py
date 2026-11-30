@@ -1,6 +1,8 @@
 """Edit shape's and a dragged box's worker requests, which the Segment page sends itself.
 
-The rest of the page's model work has an owner of its own:
+Edit shape's brush strokes ask for their coverage here too (seg_snap, whose
+format segment_brush owns). The rest of the page's model work has an owner
+of its own:
   - finds and Find all: segment_jobs.SegmentJobs, one request per attempt
   - Result and the cut hatch: segment_controller.Renders, through seg_render
   - alpha matting: segment_matte.LiveMatting, one seg_matte at a time
@@ -13,6 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
+from segment_brush import SnapJob
 from segment_document import PointSign
 from segment_history import EditRequest
 
@@ -35,6 +38,13 @@ class Work(Protocol):
 
     def cancel(self, job: object) -> None:
         """Stop an edit decode (by its EditRequest); its reply is dropped."""
+
+    def request_snap(self, job: SnapJob) -> None:
+        """Work out a brush stroke's coverage (seg_snap); answer with SegmentBinding.snapped.
+
+        Sent once the worker can take it: right after a restart, the next one.
+        One that can't be sent answers with SegmentBinding.snap_failed.
+        """
 
 
 def draft_request(box: Sequence[float]) -> dict[str, Any]:

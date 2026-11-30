@@ -27,10 +27,12 @@ Adw.init()
 
 from app import SegSupport, seg_settings_visible  # noqa: E402
 from segment_binding import Tool  # noqa: E402
+from segment_brush import SNAP_VERSION, coverage_reply  # noqa: E402
 from segment_controller import Keys  # noqa: E402
-from segment_document import Eye  # noqa: E402
+from segment_document import Alpha, Eye  # noqa: E402
 from segment_matte import MATTE_VERSION, Matting  # noqa: E402
 from segment_page import BADGE_GAP_PX, SegmentPage, Side, Visibility, badge_side  # noqa: E402
+from segment_paint import Edge  # noqa: E402
 from segment_rows import Kind  # noqa: E402
 from viewer import ImageView  # noqa: E402
 
@@ -443,3 +445,34 @@ def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
     spin(lambda: host.requests("seg_render"))
     assert not page.edges_btn.get_visible() and not page.edges_off_btn.get_visible(), \
         "matting is off: Cancel and Turn off matting have nothing to act on"
+
+
+def test_a_stroke_out_at_a_worker_restart_asks_the_next_worker_and_apply_waits(page, tmp_path):
+    """A stroke's seg_snap lost with the worker goes again to the next one; Apply waits for it."""
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.edit(person)
+    binding = page.binding
+    binding.set_tool(Tool.PAINT_IN)
+    binding.editing.radius = 2.0
+    binding.press((0.0, 0.0), (45.5, 0.5))
+    binding.release((0.0, 0.0), (45.5, 0.5))
+    spin(lambda: len(host.requests("seg_snap")) == 1)
+    (lost, request), = host.requests("seg_snap")
+    assert request["stroke"]["edge"] == Edge.FOLLOW.value and request["input"] == "input.png"
+    page.requests_lost()
+    spin(lambda: len(host.requests("seg_snap")) == 2)
+    again, sent_again = host.requests("seg_snap")[1]
+    assert sent_again["stroke"] == request["stroke"], "the same stroke asks the next worker"
+    binding.apply_edit()
+    assert binding.editing is not None, "Apply waits for the stroke's coverage"
+    coverage = coverage_reply(Alpha(43, 0, 5, 1, bytes([255, 255, 255, 0, 0])))
+    page.on_reply(lost, {"type": "seg_snap", "version": SNAP_VERSION, "coverage": coverage,
+                         "id": lost})
+    assert binding.editing is not None, "the lost request's late answer is dropped"
+    page.on_reply(again, {"type": "seg_snap", "version": SNAP_VERSION, "coverage": coverage,
+                          "id": again})
+    assert binding.editing is None, "the next worker's answer lets Apply through"
+    hard = binding.document.hard(person)
+    assert [hard.covers(x, 0) for x in range(43, 48)] == [True, True, True, False, False], (
+        "the row takes the coverage's pixels, not the whole disc")
