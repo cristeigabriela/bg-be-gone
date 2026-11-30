@@ -5,25 +5,26 @@ calls ``predict(img)`` and gets a list with one 'L' mask.
 """
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 from torchvision.ops import deform_conv2d
 
 from birefnet import BiRefNet
-from engines.torch_birefnet import TorchEngineError
+from engines import Precision
+from engines.torch_birefnet import NonFiniteMaskError, TorchEngineError
 
 # rembg's BiRefNet preprocessing: ImageNet mean/std at 1024x1024.
 _SIZE = (1024, 1024)
 _MEAN = (0.485, 0.456, 0.406)
 _STD = (0.229, 0.224, 0.225)
+_DTYPES = {Precision.HALF: torch.float16, Precision.FULL: torch.float32}
 
 
-class NonFiniteMaskError(TorchEngineError, RuntimeError):
-    """A broken GPU kernel shows up as NaN, not an error. Subclasses
-    RuntimeError so the worker's GPU-failure fallback catches it."""
+class HalfCheckError(TorchEngineError, RuntimeError):
+    """BiRefNet's kinds of op came out NaN or infinite in fp16 on the GPU."""
 
-    def __init__(self, model, device):
-        super().__init__(f"{model}: non-finite mask on {device}")
-        self.model, self.device = model, device
+    def __init__(self):
+        super().__init__("BiRefNet's ops computed non-finite values in fp16")
 
 
 def check_device():
@@ -39,20 +40,46 @@ def check_device():
     torch.cuda.synchronize()
 
 
+def check_half():
+    """Run BiRefNet's kinds of op once in fp16 on the GPU, on random inputs.
+
+    After check_device, whose zeros can't overflow or go NaN. Here noise goes
+    through the deformable convolution, a convolution, layer and batch norm,
+    attention, GELU and the bilinear resize.
+    """
+    half = {"device": "cuda", "dtype": torch.float16}
+    x = torch.randn(1, 8, 16, 16, **half)
+    offset = torch.randn(1, 18, 16, 16, **half)
+    out = [
+        deform_conv2d(x, offset, torch.randn(8, 8, 3, 3, **half), padding=1),
+        F.conv2d(x, torch.randn(8, 8, 3, 3, **half), padding=1),
+        F.layer_norm(x.permute(0, 2, 3, 1), (8,)),
+        F.batch_norm(x, torch.zeros(8, **half), torch.ones(8, **half)),
+        F.gelu(x),
+        F.interpolate(x, size=(32, 32), mode="bilinear", align_corners=True),
+    ]
+    q = torch.randn(1, 2, 64, 16, **half)
+    out.append(F.scaled_dot_product_attention(q, q, q))
+    torch.cuda.synchronize()
+    if not all(bool(torch.isfinite(t).all()) for t in out):
+        raise HalfCheckError()
+
+
 class TorchSession:
     """A rembg-compatible session running one BiRefNet model in PyTorch."""
 
-    def __init__(self, model, checkpoint, backbone, device="cuda", dtype=torch.float32):
+    def __init__(self, model, checkpoint, backbone, device="cuda", precision=Precision.FULL):
         self.model_name = model
         self.device = torch.device(device)
-        self.dtype = dtype
+        self.precision = precision
+        self.dtype = _DTYPES[precision]
         net = BiRefNet(bb=backbone)
         sd = torch.load(checkpoint, map_location="cpu", weights_only=True)
         # Checkpoints saved from torch.compile carry this prefix (BiRefNet's
         # utils.check_state_dict strips it the same way).
         sd = {k[len("_orig_mod."):] if k.startswith("_orig_mod.") else k: v for k, v in sd.items()}
         net.load_state_dict(sd, strict=True)
-        self.net = net.eval().to(self.device, dtype)
+        self.net = net.eval().to(self.device, self.dtype)
         self._mean = torch.tensor(_MEAN, device=self.device).view(1, 3, 1, 1)
         self._std = torch.tensor(_STD, device=self.device).view(1, 3, 1, 1)
 
@@ -68,10 +95,12 @@ class TorchSession:
         x = x.permute(2, 0, 1).unsqueeze(0).float()
         x = x / torch.clamp(x.max(), min=1e-6)
         x = ((x - self._mean) / self._std).to(self.dtype)
-        pred = torch.sigmoid(self.net(x)[-1].float())[0, 0]
-        if not torch.isfinite(pred).all():
-            # Fail loudly, so the worker falls back instead of returning garbage.
-            raise NonFiniteMaskError(self.model_name, self.device)
+        logits = self.net(x)[-1].float()
+        # On the logits, not the mask: the sigmoid turns an fp16 overflow's
+        # +-inf into a plausible 0 or 1. The worker redoes a non-finite one.
+        if not torch.isfinite(logits).all():
+            raise NonFiniteMaskError(self.model_name, self.device, self.precision)
+        pred = torch.sigmoid(logits)[0, 0]
         lo, hi = pred.min(), pred.max()
         # A perfectly flat prediction has no range to stretch; keep its level.
         pred = (pred - lo) / (hi - lo) if hi > lo else torch.clamp(pred, 0, 1)

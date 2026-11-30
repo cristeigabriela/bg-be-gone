@@ -1,9 +1,13 @@
 """What the model rows say: the subtitle every model row renders through."""
+import dataclasses
+
 import pytest
 
+from engines import HalfPrecision, Precision
 from engines.describe import TORCH_AMD, TORCH_NVIDIA
 from engines.selection import Engine
-from modelinfo import (Device, Family, Measured, ModelInfo, Pick, row_subtitle, size_text,
+from modelinfo import (Device, Family, Measured, ModelInfo, Pick, SwitchCost,
+                       precision_row_subtitle, precision_switch_cost, row_subtitle, size_text,
                        torch_stack)
 
 ONNX_BYTES = 972_666_916     # 928 MB, BiRefNet's ONNX export
@@ -71,7 +75,8 @@ def test_a_model_row_names_the_pick_and_its_cost(pick, info, engine, why, name, 
 # BOTH_ENGINES, measured again on ROCm.
 REMEASURED = ModelInfo("again", "Again Model", "Again", Family.BIREFNET, "test",
                        download={Engine.ORT: ONNX_BYTES, Engine.TORCH: PTH_BYTES},
-                       vram={Engine.ORT: 3174, Engine.TORCH: 4608}, vram_rocm=2048)
+                       vram={Engine.ORT: 3174, Engine.TORCH: 4608},
+                       vram_rocm={Precision.FULL: 2048, Precision.HALF: 1126})
 
 
 @pytest.mark.parametrize("info, engine, label, expected", [
@@ -94,6 +99,61 @@ REMEASURED = ModelInfo("again", "Again Model", "Again", Family.BIREFNET, "test",
 def test_pytorchs_vram_figure_follows_its_gpu_stack(info, engine, label, expected):
     got = row_subtitle(Pick.MANUAL, info, engine, stack=torch_stack(label))
     assert got == expected, "only ROCm was measured with expandable segments and batch 16"
+
+
+@pytest.mark.parametrize("label, precision, expected", [
+    # fp16 on ROCm: its own figure, about half of fp32's.
+    pytest.param(TORCH_AMD, Precision.HALF, "844 MB download · ~1.1 GB VRAM", id="rocm-half"),
+    # Full precision on, or fp16 broke: fp32's figure.
+    pytest.param(TORCH_AMD, Precision.FULL, "844 MB download · ~2.0 GB VRAM", id="rocm-full"),
+    # CUDA measured neither: the higher figure from before, in either precision.
+    pytest.param(TORCH_NVIDIA, Precision.HALF, "844 MB download · ~4.5 GB VRAM",
+                 id="cuda-half"),
+])
+def test_birefnets_vram_figure_is_the_one_of_the_precision_it_runs_in(label, precision,
+                                                                       expected):
+    got = row_subtitle(Pick.MANUAL, REMEASURED, Engine.TORCH, stack=torch_stack(label),
+                       precision=precision)
+    assert got == expected, "eviction and the row follow what actually runs"
+
+
+# What switching costs where fp16 is a file of its own: 467 MB more, 1.4 GB with both.
+ANOTHER_FILE = SwitchCost(fetch=490_000_000, kept=490_000_000 + ONNX_BYTES)
+
+
+@pytest.mark.parametrize("asked, half, engine, cost, expected", [
+    # The default: fp16 on PyTorch.
+    pytest.param(Precision.HALF, HalfPrecision.USABLE, Engine.TORCH, None,
+                 "Off: BiRefNet runs in half precision, in about half the VRAM", id="off"),
+    pytest.param(Precision.FULL, HalfPrecision.USABLE, Engine.TORCH, None,
+                 "On: BiRefNet runs in full precision, in about twice the VRAM", id="on"),
+    # Off, but fp16 broke on this GPU: say why the row's VRAM is fp32's.
+    pytest.param(Precision.HALF, HalfPrecision.UNUSABLE, Engine.TORCH, None,
+                 "Half precision broke on this GPU, so BiRefNet runs in full precision "
+                 "until bg-be-gone restarts", id="broke"),
+    # ONNX Runtime runs the model picked: the setting does nothing for it.
+    pytest.param(Precision.FULL, HalfPrecision.USABLE, Engine.ORT, None,
+                 "Applies when PyTorch runs BiRefNet", id="onnx-runtime"),
+    # The odd one out: switching needs another file, so it warns of the download and the disk.
+    pytest.param(Precision.HALF, HalfPrecision.USABLE, Engine.TORCH, ANOTHER_FILE,
+                 "Off: BiRefNet runs in half precision, in about half the VRAM; switching "
+                 "gets another copy of the model once (467 MB), and keeps both (1.4 GB on "
+                 "disk)", id="another-file"),
+])
+def test_the_full_precision_row_says_what_runs_and_what_switching_costs(asked, half, engine,
+                                                                       cost, expected):
+    assert precision_row_subtitle(asked, half, engine, cost) == expected
+
+
+@pytest.mark.parametrize("info, engine, cost", [
+    # PyTorch runs fp16 and fp32 from one checkpoint: nothing to warn of.
+    pytest.param(REMEASURED, Engine.TORCH, None, id="one-checkpoint"),
+    # An fp16 file of its own: fetched once, and kept beside the fp32 one.
+    pytest.param(dataclasses.replace(REMEASURED, half_file={Engine.ORT: 490_000_000}),
+                 Engine.ORT, ANOTHER_FILE, id="own-half-file"),
+])
+def test_a_precision_switch_costs_disk_only_where_it_needs_another_file(info, engine, cost):
+    assert precision_switch_cost(info, engine) == cost
 
 
 @pytest.mark.parametrize(

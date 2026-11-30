@@ -19,6 +19,10 @@ Requests (one JSON object per line on stdin):
       # png "fast": the output and the kept picture and cut-out are only for
       #   the window to read, so they're compressed less (Png.FAST); left
       #   out, they're written as a saved file is
+      # optional "precision":"fp16"|"fp32", on "batch" and "gif" too: what
+      #   BiRefNet runs in on PyTorch; fp16 when left out. The window sends
+      #   fp32 when its "Full precision" setting is on. fp16 gives way to
+      #   fp32 for this worker's life once it breaks (a "precision" reply).
   {"op":"batch","input_dir":D,"output_dir":D,"model":M,"alpha":bool,"bg":BG,
    "pattern":"{name}_nobg","id":N}
       # optional "format":"png|webp|jpeg": what each result is written as,
@@ -92,11 +96,16 @@ Responses (one JSON object per line on stdout):
    "reason":str|null,"device":str|null,"failed":{"birefnet"|"sam":why},"id":N}
   {"type":"engine_started","engine":"torch","state":"ready"|"failed",
    "reason":str|null,"label":str|null,      # PyTorch's start-up is over (no id)
-   "failed":{"birefnet"|"sam":why}}         # models that failed their own check
+   "failed":{"birefnet"|"sam":why},         # models that failed their own check
+   "half":"usable"|"unusable","half_reason":str|null}   # BiRefNet's fp16 check
   {"type":"loading","model":M,"id":N}
   {"type":"download","model":M,"done":bytes,"total":bytes,"id":N}   # first use
   {"type":"device","provider":P,"label":L,"gpu":bool,"model":M,"engine":"ort"|"torch",
-   "id":N}                                  # a session made: what runs it, for that model
+   "precision":"fp16"|"fp32"?,"id":N}       # a session made: what runs it, for that model
+      # precision: on PyTorch only, what it runs in
+  {"type":"precision","half":"unusable","reason":str,"id":N}
+      # an fp16 result came out non-finite: BiRefNet runs in fp32 from now
+      # on, whatever is asked, until the worker restarts
   {"type":"progress","done":i,"total":n,"name":str,"id":N}
   {"type":"done_single","output":P,"preview":P,"seconds":f,"device":D,"id":N}
       # D: {"provider","label","gpu"} it last ran on; done_batch and gif_done
@@ -176,7 +185,7 @@ from typing import Optional  # noqa: E402
 
 from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError  # noqa: E402
 # Imports onnxruntime, then rembg when it is installed.
-from engines import TorchModel  # noqa: E402
+from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
 from engines import ort as ort_engine  # noqa: E402
 from engines import selection  # noqa: E402
 from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
@@ -202,10 +211,12 @@ try:
 except Exception:  # noqa: BLE001
     _HAVE_SEG = False
 
+# (model, Precision) -> its session. The precision is the one it runs in:
+# fp16 or fp32 for BiRefNet on PyTorch, always fp32 for anything else.
 _sessions = {}
 _cpu_sessions = {}          # model -> CPU-only fallback session (low-VRAM path)
 _fallback_notified = set()  # models we've already warned about this session
-_torch_models = set()       # models whose session in _sessions is PyTorch's
+_torch_models = set()       # keys of _sessions whose session is PyTorch's
 
 # The engine BiRefNet runs on, from engines/selection.py; see _settle_engine.
 _engine = selection.Engine.ORT
@@ -252,8 +263,32 @@ def _notice(message, req_id=None):
     out({"type": "notice", "message": message, "id": req_id})
 
 
-def _torch_session(model, req_id):
-    """A PyTorch session for `model`, or None to run it on ONNX Runtime.
+def _asked_precision(req):
+    """The precision a background-removal request asks for: fp16 unless it says fp32.
+
+    The window sends fp32 when its Advanced "Full precision" setting is on.
+    """
+    return Precision(req.get("precision", Precision.HALF.value))
+
+
+def _on_torch(model):
+    """Whether PyTorch is the engine for `model`: BiRefNet, once its start-up passed."""
+    if _engine is not selection.Engine.TORCH or model not in torch_birefnet.MODELS:
+        return False
+    _torch.wait()
+    return _torch.runs(TorchModel.BIREFNET)
+
+
+def _session_key(model, asked):
+    """The _sessions key for `model` when `asked` precision is asked for.
+
+    Only BiRefNet on PyTorch runs in half; it runs in full once fp16 broke here.
+    """
+    return (model, _torch.precision_for(asked) if _on_torch(model) else Precision.FULL)
+
+
+def _torch_session(model, precision, req_id):
+    """A PyTorch session for `model` in `precision`, or None to run it on ONNX Runtime.
 
     None when the engine isn't asked for or the model isn't BiRefNet, and
     when PyTorch failed to start or this model failed to load: the user
@@ -266,7 +301,8 @@ def _torch_session(model, req_id):
     if _torch.runs(TorchModel.BIREFNET):
         try:
             out({"type": "loading", "model": model, "id": req_id})
-            session = _torch.new_session(model, progress=_download_reporter(model, req_id))
+            session = _torch.new_session(model, precision,
+                                         progress=_download_reporter(model, req_id))
         except _Canceled:
             raise                       # a cancel during its download: the job ends
         except Exception as err:  # noqa: BLE001  (out of VRAM, a bad download, ...)
@@ -274,7 +310,8 @@ def _torch_session(model, req_id):
             reason = f"{model} didn't load ({type(err).__name__}: {err})"
         else:
             out({"type": "device", "provider": TORCH_PROVIDER, "label": _torch.device,
-                 "gpu": True, "model": model, "engine": "torch", "id": req_id})
+                 "gpu": True, "model": model, "engine": "torch",
+                 "precision": precision.value, "id": req_id})
             return session
     else:
         reason = _torch.why_not(TorchModel.BIREFNET)
@@ -352,26 +389,44 @@ def _rembg_download_progress(progress):
         pooch.retrieve = real
 
 
-def get_session(model, req_id):
-    if model not in _sessions:
-        _make_room_for(model)
-        session = _torch_session(model, req_id)
+def get_session(key, req_id):
+    """The session for `key` (see _session_key), loaded on first use.
+
+    A model holds one session at a time: one in the other precision goes
+    first, so fp16 and fp32 never share the GPU.
+    """
+    if key not in _sessions:
+        model, precision = key
+        _drop_sessions_of(model)
+        _make_room_for(model, precision)
+        session = _torch_session(model, precision, req_id)
         if session is not None:
-            _sessions[model] = session
-            _torch_models.add(model)
+            _sessions[key] = session
+            _torch_models.add(key)
             return session
         out({"type": "loading", "model": model, "id": req_id})
         with _rembg_download_progress(_download_reporter(model, req_id)):
             sess = ort_engine.new_session(model, ort_engine.preferred_providers())
-        _sessions[model] = sess
-        out({"type": "device", **_device(model, sess), "model": model, "engine": "ort",
+        _sessions[key] = sess
+        out({"type": "device", **_device(key, sess), "model": model, "engine": "ort",
              "id": req_id})
-    return _sessions[model]
+    return _sessions[key]
 
 
-def _device(model, session):
-    """Where `session`, running `model`, runs, as the frontend's device label wants it."""
-    if model in _torch_models and session is _sessions.get(model):
+def _drop_sessions_of(model):
+    """Let go of every GPU session of `model`, so its VRAM is free for another."""
+    keys = [key for key in _sessions if key[0] == model]
+    for key in keys:
+        del _sessions[key]
+        _torch_models.discard(key)
+    if keys:
+        gc.collect()
+        _torch.release_memory()
+
+
+def _device(key, session):
+    """Where `session`, for `key`, runs, as the frontend's device label wants it."""
+    if key in _torch_models and session is _sessions.get(key):
         return {"provider": TORCH_PROVIDER, "label": _torch.device, "gpu": True}
     active = session.inner_session.get_providers()
     prov = active[0] if active else "CPUExecutionProvider"
@@ -400,44 +455,89 @@ def get_cpu_session(model, req_id):
     return _cpu_sessions[model]
 
 
-def _mask_resilient(model, req_id, img):
-    """The model's mask of `img`, from the preferred (GPU) session; if that fails
-    with a runtime error — typically low VRAM — retry on CPU so the user still
-    gets a result. The GPU session is kept, so a later run recovers automatically
-    once VRAM frees up. _cutout_of cuts it out."""
-    global _last_device
-    session = get_session(model, req_id)
+def _mask_resilient(model, asked, req_id, img):
+    """The model's mask of `img`, from the preferred (GPU) session, in `asked` precision.
+
+    A non-finite fp16 result is redone in fp32, from the checkpoint, and fp16
+    stays off for this worker's life. Any other runtime error, typically low
+    VRAM, is retried on the CPU so the user still gets a result. The GPU
+    session is kept, so a later run recovers once VRAM frees up. _cutout_of
+    cuts the mask out.
+    """
+    key = _session_key(model, asked)
+    session = get_session(key, req_id)
     try:
-        with warnings.catch_warnings():
-            # A NaN mask does not raise: rembg scales the prediction to uint8,
-            # numpy warns "invalid value encountered in cast", and the user gets
-            # a silently garbage cutout that still reports success. Promote that
-            # one warning to an error so it lands in the CPU-retry path below.
-            warnings.filterwarnings("error", category=RuntimeWarning,
-                                    message="invalid value encountered")
-            res = ort_engine.remove(img, session=session, only_mask=True)
-        _fallback_notified.discard(model)      # GPU healthy again
-        _last_device = _device(model, session)
-        return res
-    except Exception as e:
-        # On PyTorch any RuntimeError is a run failure: out of VRAM, a HIP/CUDA
-        # error, or the non-finite mask TorchSession refuses to return.
-        on_torch = model in _torch_models
-        if not (ort_engine.is_runtime_error(e) or (on_torch and isinstance(e, RuntimeError))):
-            raise
-        if on_torch:
-            _torch.release_memory()
-        if model not in _fallback_notified:
-            _fallback_notified.add(model)
-            out({"type": "notice",
-                 "message": "The GPU couldn't run this (usually low VRAM) — "
-                            "running on the CPU (slower). Close other GPU apps "
-                            "to free memory, then try again.",
-                 "id": req_id})
-        session = get_cpu_session(model, req_id)
+        return _gpu_mask(key, session, img)
+    except torch_birefnet.NonFiniteMaskError as err:
+        if err.precision is not Precision.HALF:
+            return _cpu_mask(key, req_id, img, err)
+        key = _give_up_half(key, err, req_id)
+        session = get_session(key, req_id)
+        try:
+            return _gpu_mask(key, session, img)
+        except Exception as again:  # noqa: BLE001  (_cpu_mask raises what isn't a run failure)
+            return _cpu_mask(key, req_id, img, again)
+    except Exception as err:  # noqa: BLE001  (_cpu_mask raises what isn't a run failure)
+        return _cpu_mask(key, req_id, img, err)
+
+
+def _gpu_mask(key, session, img):
+    """`img`'s mask from `session`, the GPU's; raises when the run fails."""
+    global _last_device
+    with warnings.catch_warnings():
+        # A NaN mask does not raise: rembg scales the prediction to uint8,
+        # numpy warns "invalid value encountered in cast", and the user gets
+        # a silently garbage cutout that still reports success. Promote that
+        # one warning to an error so it lands in the CPU-retry path.
+        warnings.filterwarnings("error", category=RuntimeWarning,
+                                message="invalid value encountered")
         res = ort_engine.remove(img, session=session, only_mask=True)
-        _last_device = _device(model, session)
-        return res
+    _fallback_notified.discard(key[0])      # GPU healthy again
+    _last_device = _device(key, session)
+    return res
+
+
+def _give_up_half(key, err, req_id):
+    """`key`'s fp16 result came out non-finite: turn fp16 off, and its key in fp32.
+
+    Its session goes first, so the fp32 one's load makes room for its own,
+    higher figure; that can let SAM's encoder go.
+    """
+    model = key[0]
+    _torch.give_up_half(str(err))
+    _drop_sessions_of(model)
+    _notice("Half precision gave a broken result on this GPU, so BiRefNet runs in full "
+            "precision until bg-be-gone restarts.", req_id)
+    out({"type": "precision", "half": HalfPrecision.UNUSABLE.value, "reason": str(err),
+         "id": req_id})
+    return (model, Precision.FULL)
+
+
+def _cpu_mask(key, req_id, img, err):
+    """`img`'s mask on the CPU after the GPU's run failed with `err`.
+
+    Raises `err` when it isn't a run failure (a bad image, say).
+    """
+    global _last_device
+    model = key[0]
+    # On PyTorch any RuntimeError is a run failure: out of VRAM, a HIP/CUDA
+    # error, or the non-finite mask TorchSession refuses to return.
+    on_torch = key in _torch_models
+    if not (ort_engine.is_runtime_error(err) or (on_torch and isinstance(err, RuntimeError))):
+        raise err
+    if on_torch:
+        _torch.release_memory()
+    if model not in _fallback_notified:
+        _fallback_notified.add(model)
+        out({"type": "notice",
+             "message": "The GPU couldn't run this (usually low VRAM) — "
+                        "running on the CPU (slower). Close other GPU apps "
+                        "to free memory, then try again.",
+             "id": req_id})
+    session = get_cpu_session(model, req_id)
+    res = ort_engine.remove(img, session=session, only_mask=True)
+    _last_device = _device(key, session)
+    return res
 
 
 class _KnownMask:
@@ -739,16 +839,16 @@ def handle_frames(req):
     out({"type": "frames", "frames": getattr(im, "n_frames", 1), "id": req.get("id")})
 
 
-def process_one(model, req_id, src, dst, alpha, bg, blur=background.STRENGTH_DEFAULT,
+def process_one(model, asked, req_id, src, dst, alpha, bg, blur=background.STRENGTH_DEFAULT,
                 want_preview=False, keep_dir=None, png=Png.SAVED):
-    """Cut `src` out with `model` and write it onto background `bg` at `dst`.
+    """Cut `src` out with `model`, `asked` precision, and write it onto `bg` at `dst`.
 
     `keep_dir`, when given, keeps the picture, the model's mask and the cut-out
     there, so recomposite can put the result onto another background, or turn
     alpha matting on or off, without the model. `png` is how hard the result,
     the kept picture and the kept cut-out are compressed.
     """
-    img, mask, res = _cut_out(model, req_id, src, alpha)
+    img, mask, res = _cut_out(model, asked, req_id, src, alpha)
     kept = None
     if keep_dir:
         os.makedirs(keep_dir, exist_ok=True)
@@ -760,13 +860,13 @@ def process_one(model, req_id, src, dst, alpha, bg, blur=background.STRENGTH_DEF
     return _write_result(img, res, dst, bg, blur, want_preview, png, encoded=kept)
 
 
-def _cut_out(model, req_id, src, alpha):
+def _cut_out(model, asked, req_id, src, alpha):
     """The upright picture at `src`, the model's mask of it, and its cut-out
     with the picture's own colours: what Generate and a batch both composite."""
     # Upright first: rembg would turn its mask by the EXIF orientation, and
     # the cut-out, kept picture and composite must all match that mask.
     img = _plain(ImageOps.exif_transpose(open_image(src)))
-    mask = _mask_resilient(model, req_id, img)
+    mask = _mask_resilient(model, asked, req_id, img)
     return img, mask, _cutout_of(img, mask, alpha)
 
 
@@ -862,11 +962,12 @@ def _composite(img, res, bg, blur):
 
 def handle_single(req):
     rid = req.get("id")
-    get_session(req["model"], rid)         # load + emit the device message
+    asked = _asked_precision(req)
+    get_session(_session_key(req["model"], asked), rid)   # load + emit the device message
     t = time.time()
     # "preview": false skips the checkered copy of a transparent result: a
     # frontend that draws its own checkerboard doesn't read it (2 s at 4K).
-    preview = process_one(req["model"], rid, req["input"], req["output"],
+    preview = process_one(req["model"], asked, rid, req["input"], req["output"],
                           req.get("alpha", False), req.get("bg", "transparent"),
                           req.get("blur", background.STRENGTH_DEFAULT),
                           want_preview=req.get("preview", True),
@@ -927,11 +1028,11 @@ def _batch_format(req, bg):
     return fmt
 
 
-def _batch_render(model, req_id, src, alpha, bg, blur):
+def _batch_render(model, asked, req_id, src, alpha, bg, blur):
     """One batch result, in memory, made as Generate makes it. Nothing is on
     disk yet, so a quit or a crash during the slow part, the model, leaves no
     file behind."""
-    img, _mask, res = _cut_out(model, req_id, src, alpha)
+    img, _mask, res = _cut_out(model, asked, req_id, src, alpha)
     return _composite(img, res, bg, blur)
 
 
@@ -941,11 +1042,12 @@ def _batch_animation(req, src, framedir, on_frame):
     arrived between frames. Only the frames are on disk, outside the output
     folder, so a quit or a crash leaves no file there."""
     model, rid, alpha = req["model"], req.get("id"), req.get("alpha", False)
+    asked = _asked_precision(req)
     with open_image(src) as im:
         on_frame(0, _frame_count(im))      # before the first, slowest frame
         return _render_frames(im, src, framedir,
                               lambda _i, frame: _cutout_of(
-                                  frame, _mask_resilient(model, rid, frame), alpha),
+                                  frame, _mask_resilient(model, asked, rid, frame), alpha),
                               req, on_frame)
 
 
@@ -981,7 +1083,8 @@ def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
 
 def _batch_still(req, src):
     """A still batch file's result, in memory: the slow part, the model."""
-    return _batch_render(req["model"], req.get("id"), src, req.get("alpha", False),
+    return _batch_render(req["model"], _asked_precision(req), req.get("id"), src,
+                         req.get("alpha", False),
                          req.get("bg", "transparent"),
                          req.get("blur", background.STRENGTH_DEFAULT))
 
@@ -1127,7 +1230,7 @@ def handle_batch(req):
     thumbs = req.get("thumbs")
     if thumbs:
         os.makedirs(thumbs, exist_ok=True)
-    get_session(req["model"], rid)         # load + emit the device message
+    get_session(_session_key(req["model"], _asked_precision(req)), rid)   # load, say where
     taken = batchnames.taken_by(files)     # a source is never an output
     writes = _StillWrites()
     t = time.time()
@@ -1415,14 +1518,15 @@ def handle_gif(req):
     """
     rid = req.get("id")
     model, alpha = req["model"], req.get("alpha", False)
+    asked = _asked_precision(req)
     kept = req.get("keep_dir")
     loaded = []
 
     def cut_of(i, frame):
         if not loaded:
-            get_session(model, rid)        # once; reused for every frame
+            get_session(_session_key(model, asked), rid)   # once; reused for every frame
             loaded.append(True)
-        mask = _mask_resilient(model, rid, frame)
+        mask = _mask_resilient(model, asked, rid, frame)
         cut = _cutout_of(frame, mask, alpha)
         if kept:
             mask.save(_kept_frame_mask(kept, i))
@@ -1617,23 +1721,24 @@ def _release_sam_encoder(why):
     sys.stderr.write(f"seg: released SAM's encoder: {why}\n")
 
 
-def _vram_need(model):
-    """`model`'s measured peak VRAM in MiB on the engine that runs it, or None."""
+def _vram_need(model, precision):
+    """`model`'s measured peak VRAM in MiB in `precision`, on the engine that runs it, or None."""
     info = modelinfo.BG_MODELS.get(model)
     if _engine is selection.Engine.TORCH:
         _torch.wait()               # its GPU stack says which of PyTorch's figures applies
-    need = info.vram_mib(_engine, modelinfo.torch_stack(_torch.device)) if info else None
+    stack = modelinfo.torch_stack(_torch.device)
+    need = info.vram_mib(_engine, stack, precision) if info else None
     return need if isinstance(need, int) else None
 
 
-def _make_room_for(model):
-    """Before a background-removal model loads: free SAM's encoder if the model
-    needs more VRAM than is free. The VRAM is probed only while the encoder
-    is on the GPU."""
+def _make_room_for(model, precision):
+    """Before a background-removal model loads in `precision`: free SAM's encoder
+    if the model needs more VRAM than is free. The VRAM is probed only while
+    the encoder is on the GPU."""
     session = _seg["session"] if _seg is not None else None
     if session is None or not session.encoder_loaded:
         return
-    need = _vram_need(model)
+    need = _vram_need(model, precision)
     vram = plat.probe_vram() if need is not None else None
     if vram and need > vram["free"]:
         _release_sam_encoder(f"{model} needs {need} MiB, {vram['free']} MiB is free")
@@ -2142,7 +2247,8 @@ def _apply_engine_choice(refusal):
             # where a finished job ran, and the window reads it as that.
             out({"type": "engine_started", "engine": _engine.value, "state": status["state"],
                  "reason": status["reason"], "label": status["device"],
-                 "failed": status["failed"]})
+                 "failed": status["failed"], "half": status["half"],
+                 "half_reason": status["half_reason"]})
         threading.Thread(target=report, name="torch-report", daemon=True).start()
 
 
