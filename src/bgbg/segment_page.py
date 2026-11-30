@@ -1352,7 +1352,22 @@ class SegmentPage:
         rect = Gdk.Rectangle()
         rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
         self.menu.set_pointing_to(rect)
-        self.menu.popup()
+        # HACK: GTK adds a new model's separators and section titles in an idle at default
+        # priority (GtkMenuSectionBox; https://gitlab.gnome.org/GNOME/gtk/-/issues/5436).
+        # On Windows the popup takes its size when it opens and doesn't grow after, so
+        # opened right here it scrolled both ways.
+        #
+        # From a lower-priority idle it opens with them all. The real fix is upstream: GTK
+        # building them when the model is set.
+        GLib.idle_add(self._popup_menu, priority=GLib.PRIORITY_DEFAULT_IDLE)
+
+    def _popup_menu(self) -> bool:
+        """Open the canvas menu, once GTK has built all its rows."""
+        # Gone from the screen since the right-click (its window closed): popping up from
+        # a canvas with no window crashed GTK.
+        if self.canvas.get_mapped():
+            self.menu.popup()
+        return GLib.SOURCE_REMOVE
 
     def _object_menu(self, ident: int) -> Gio.Menu:
         """One object's actions, for the canvas menu and its row's ⋮."""
