@@ -110,6 +110,7 @@ def test_the_hatch_reply_names_the_rows_that_still_keep_a_pixel(worker, tmp_path
     document = hat_and_logo_scene()
     document.restore(PERSON, (HAT_CUT, LOGO_CUT))
     after = proposed(document, CutTarget(PERSON, HAT, Chosen.BY_HAND))
+    assert after is not None, "a cut by hand is shaped here, not by the worker"
     assets = AssetStore(tmp_path)
     out = tmp_path / "hatch.effect8"
     reply, _ = worker.ask(

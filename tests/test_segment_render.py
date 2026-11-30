@@ -160,7 +160,9 @@ def _alpha(rng: random.Random, mask: HitMask, feather: Feather,
     frame = Image.new("L", (width, height), 0)
     frame.putdata([255 if mask.covers(x, y) else 0 for y in range(height) for x in range(width)])
     blurred = frame.filter(ImageFilter.GaussianBlur(0.8))
-    left, top, right, bottom = blurred.getbbox()
+    box = blurred.getbbox()
+    assert box is not None, "the mask covers at least one pixel"
+    left, top, right, bottom = box
     return Alpha(left, top, right - left, bottom - top,
                  blurred.crop((left, top, right, bottom)).tobytes())
 
@@ -249,7 +251,9 @@ def tiled_effect(document: Document, after: Document, folder: Path,
 def cut_hat_from_person() -> tuple[Document, Document]:
     document = hat_and_logo_scene()
     document.restore(PERSON, (HAT_CUT, LOGO_CUT))
-    return document, proposed(document, CutTarget(PERSON, HAT, Chosen.BY_HAND))
+    after = proposed(document, CutTarget(PERSON, HAT, Chosen.BY_HAND))
+    assert after is not None, "a cut by hand is shaped here, not by the worker"
+    return document, after
 
 
 def random_action(seed: int) -> tuple[Document, Document]:
@@ -301,5 +305,6 @@ def test_a_put_back_shows_its_pixel_in_the_tiled_render(scene, tmp_path):
             if restore is None:
                 continue
             after = proposed(document, Restore(*restore))
+            assert after is not None, "a put-back is shaped here, not by the worker"
             assert now[y][x] == 0 and rendered(after, tmp_path)[y][x] > 0, (
                 f"putting {restore} back shows ({x}, {y})")
