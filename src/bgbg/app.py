@@ -271,6 +271,13 @@ def page_after(pages: list[str], current: str, step: PageStep) -> str | None:
     return pages[(pages.index(current) + step) % len(pages)]
 
 
+class Holder(enum.Enum):
+    """Whose job holds the worker while Window.busy is set: only that page offers Cancel."""
+
+    SINGLE = "single"  # Generate, on a still or an animation
+    BATCH = "batch"
+
+
 @dataclass
 class _PendingOpen:
     """A source the worker is decoding or probing before the app adopts it."""
@@ -1122,6 +1129,7 @@ class Window(Adw.ApplicationWindow):
         self._quit = Quit.NOT_ASKED
         self._quit_timer = 0           # the wait for a stopping batch, while one runs
         self.busy = False
+        self._holder = Holder.SINGLE   # whose job set busy: the page whose Cancel stops it
         self._gpu_notified = False
         # segmentation state
         self._seg_support = SegSupport.UNKNOWN
@@ -1998,7 +2006,7 @@ class Window(Adw.ApplicationWindow):
         self.res_panel.view.load_file_async(output, done=decoded)
 
     def _recomposite_over(self):
-        self.gen_cancel_btn.set_sensitive(self.busy and self._has_job(Job.SINGLE, Job.BATCH))
+        self.gen_cancel_btn.set_sensitive(self.busy and self._has_job(Job.SINGLE))
         self._hide_footer_progress()
 
     def _stop_recomposite(self):
@@ -2387,8 +2395,11 @@ class Window(Adw.ApplicationWindow):
             # The page's own Esc, as its footer says. The old page's cancel
             # failed every find waiting for the model with "Cancelled.".
             return self.segment.escape()
-        if p in ("single", "batch") and self.busy and self.gen_cancel_btn.get_sensitive():
+        if p == "single" and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()
+            return True
+        if p == "batch" and self.busy and self.batch.cancel_btn.get_sensitive():
+            self.cancel_batch()
             return True
         return False
 
@@ -3463,7 +3474,7 @@ class Window(Adw.ApplicationWindow):
 
     # ---------- the Batch page's link to the window (batchpage.BatchHost) ----------
     def run_batch(self, req):
-        self._set_busy(True, spin=False, cancel=True)
+        self._set_busy(True, spin=False, cancel=True, holder=Holder.BATCH)
         # Full precision is Model > Advanced's, which the Batch page doesn't own.
         rid = self._send_job(Job.BATCH, dict(req, precision=self._asked_precision().value))
         if rid < 0:
@@ -3471,7 +3482,13 @@ class Window(Adw.ApplicationWindow):
         return rid
 
     def cancel_batch(self):
-        self._on_bg_cancel()
+        """The Batch page's Cancel: stop the batch, never a Generate."""
+        if not self.busy or self._holder is not Holder.BATCH:
+            return
+        # Its reply (stopped, or skipped if still queued) ends the busy state.
+        self._cancel_jobs(Job.BATCH)
+        self.batch.offer_cancel(Cancel.NOT_OFFERED)
+        self.batch_status.set_text("Cancelling…")
 
     def send_batch_thumb(self, req):
         return self._send_job(Job.THUMB, req)
@@ -4039,12 +4056,15 @@ class Window(Adw.ApplicationWindow):
         self._report_saved(pending.target, pending.choices)
 
     # ---------- actions ----------
-    def _set_busy(self, busy, spin=True, cancel=False):
+    def _set_busy(self, busy, spin=True, cancel=False, holder=Holder.SINGLE):
         self.busy = busy
+        self._holder = holder
         self.gen_btn.set_sensitive(not busy and self.src_panel.view.has_image()
                                    and self._worker_state is WorkerState.UP)
-        self.gen_cancel_btn.set_sensitive(busy and cancel)
-        self.batch.offer_cancel(Cancel.OFFERED if busy and cancel else Cancel.NOT_OFFERED)
+        offered = busy and cancel
+        self.gen_cancel_btn.set_sensitive(offered and holder is Holder.SINGLE)
+        self.batch.offer_cancel(Cancel.OFFERED if offered and holder is Holder.BATCH
+                                else Cancel.NOT_OFFERED)
         if spin:
             (self.spinner.start if busy else self.spinner.stop)()
         if not busy:
@@ -4124,10 +4144,11 @@ class Window(Adw.ApplicationWindow):
             alpha=_alpha_of(bg), kept=kept)
 
     def _on_bg_cancel(self):
+        """Single's Cancel: a background change, or the Generate; never a batch."""
         if self._has_job(Job.RECOMPOSITE):
             self._cancel_jobs(Job.RECOMPOSITE)
             self.gen_cancel_btn.set_sensitive(False)
-        if not self.busy:
+        if not self.busy or self._holder is not Holder.SINGLE:
             return
         if self._preparing.pop(Prep.SINGLE, None) is not None:
             # Still preparing the image: nothing has reached the worker yet.
@@ -4135,12 +4156,9 @@ class Window(Adw.ApplicationWindow):
             self.status.set_text("Cancelled.")
             return
         # Its reply (stopped, or skipped if still queued) ends the busy state.
-        self._cancel_jobs(Job.SINGLE, Job.BATCH)
+        self._cancel_jobs(Job.SINGLE)
         self.gen_cancel_btn.set_sensitive(False)
-        self.batch.offer_cancel(Cancel.NOT_OFFERED)
         self.status.set_text("Cancelling…")
-        if self.stack.get_visible_child_name() == "batch":
-            self.batch_status.set_text("Cancelling…")
 
     # ---------- worker replies ----------
     def _on_worker_message(self, msg):
