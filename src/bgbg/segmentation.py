@@ -832,10 +832,12 @@ class OnnxSam:
         return out[0], out[1]
 
 
-# Find all's grid: 32 points per side, as Meta's generator has, on the CPU
-# and the GPU alike unless Detail asks for another. So a fallback to the
-# CPU changes how fast a scan is, not what it finds.
+# Find all's grid when Detail is Auto: 32 points per side on the GPU, as
+# Meta's generator has. The CPU takes 16: 32 decodes 4 times the points,
+# about 80-90 s a photo with SAM 2.1 Tiny instead of 16-18 s. Detail's
+# finer settings still ask the CPU for more.
 POINTS_PER_SIDE = 32
+POINTS_PER_SIDE_CPU = 16
 # Find all's smallest object, in grid cells: half of one. Below that, a
 # grid point lands on it by chance, so it's more likely a scrap.
 MIN_AREA_CELLS = 0.5
