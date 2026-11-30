@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -56,7 +57,17 @@ from segment_controller import (
     RenderTicket,
     SegmentSession,
 )
-from segment_document import OPAQUE, WHOLE_PHOTO, Alpha, Document, Eye, Loss, Row, Shape
+from segment_document import (
+    OPAQUE,
+    WHOLE_PHOTO,
+    Alpha,
+    Document,
+    Eye,
+    Loss,
+    Row,
+    Shape,
+    preload,
+)
 from segment_geometry import HitMask
 from segment_hints import (
     CHANGED_BUTTON,
@@ -408,6 +419,8 @@ class SegmentPage:
         self._mattes: dict[str, Alpha] = {}
         self._revisions: dict[RenderTicket, ResultRevision] = {}
         self._link = _Link(self)
+        # Finds' last replies, in the order they came, while their crops are read.
+        self._replies: deque[_Reply] = deque()
         self._draft_timer = 0
         self._draft_box: tuple[float, float, float, float] | None = None
         self._notice = ""
@@ -968,6 +981,7 @@ class SegmentPage:
             self._renders.close()
         self._abandon(list(self._jobs))
         self._link = _Link(self)
+        self._replies.clear()
         self._queue.clear()
         self._load = _Load.IDLE
         self._assets.clear()
@@ -2072,10 +2086,32 @@ class SegmentPage:
         if kind not in _ENDS:
             return
         self._link.ended(rid)
-        for record in reply.get("candidates") or reply.get("objects") or ():
-            self._remember_asset(record)
-        if self.binding is not None:
-            self.binding.reply({**reply, "id": finding})
+        # Its crops are read off the GTK thread; replies still apply in the order they came.
+        entry = _Reply(self.binding, finding, reply)
+        self._replies.append(entry)
+        key = "candidates" if reply.get("candidates") else "objects"
+        records = tuple(reply.get(key) or ())
+
+        def loaded(result: object) -> None:
+            if isinstance(result, Exception):
+                _log.warning("can't read a Segment mask: %s", result)
+                result = records             # its row then reads them, and says why it can't
+            entry.reply = {**reply, key: list(result)} if records else reply
+            entry.ready = _Ready.LOADED
+            self._apply_replies()
+
+        offmain.run(lambda: [preload(record) for record in records], loaded)
+
+    def _apply_replies(self) -> None:
+        """Apply each loaded reply in the order the worker sent them."""
+        while self._replies and self._replies[0].ready is _Ready.LOADED:
+            entry = self._replies.popleft()
+            if entry.binding is not self.binding or self.binding is None:
+                continue                     # for an image that has been closed since
+            reply = entry.reply
+            for record in reply.get("candidates") or reply.get("objects") or ():
+                self._remember_asset(record)
+            self.binding.reply({**reply, "id": entry.finding})
 
     def _remember_asset(self, record: Mapping[str, Any]) -> None:
         """A decode the worker published: its crops are files Result's recipe names as they are."""
@@ -2439,6 +2475,23 @@ class SegmentPage:
             then(path)
 
         offmain.run(work, done)
+
+
+class _Ready(Enum):
+    """Whether a find's reply has its crops read yet."""
+
+    LOADING = "loading"
+    LOADED = "loaded"
+
+
+@dataclass
+class _Reply:
+    """A find's last reply, waiting for its crops to be read off the GTK thread."""
+
+    binding: SegmentBinding | None
+    finding: int
+    reply: Mapping[str, Any]
+    ready: _Ready = _Ready.LOADING
 
 
 class _Link:

@@ -5,6 +5,7 @@ behaviour itself is tested without GTK in test_segment_binding.py.
 """
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -184,7 +185,9 @@ def found_all(page, host, tmp_path):
     (rid, request), = host.requests("seg_everything")
     objects = [strip_record(tmp_path, "person", 0, 40), strip_record(tmp_path, "shirt", 10, 10)]
     page.on_reply(rid, {"type": "seg_objects", "objects": objects, "id": rid})
-    spin(lambda: page.binding.pointer.doc is page.binding.document)
+    # The reply's crops are read off the GTK thread: its rows land a moment later.
+    spin(lambda: page.binding.document.order
+         and page.binding.pointer.doc is page.binding.document)
     return page.binding.document.order
 
 
@@ -590,3 +593,18 @@ def test_a_found_again_choice_waits_out_combine_then_can_be_answered(page, tmp_p
     page.binding.cancel_combine()
     assert host.footer.get_sensitive() and page.binding.choice() is not None, \
         "Combine closed: the choice is there, and answerable"
+
+
+def test_a_finds_reply_reads_its_crop_files_off_the_gtk_thread(page, tmp_path, monkeypatch):
+    page, host = page
+    readers = []
+    real = Path.read_bytes
+
+    def read_bytes(path):
+        readers.append(threading.current_thread() is threading.main_thread())
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    found_all(page, host, tmp_path)
+    assert readers, "the reply's crops were read"
+    assert not any(readers), "reading a find's crops on the GTK thread held it 50-60 ms"
