@@ -219,6 +219,10 @@ class WorkerState(enum.Enum):
     DOWN = "down"      # failed to start or exited: nothing would answer
 
 
+SIDEBAR_MIN_PX = 360
+"""The settings sidebar's least width: room for the Subject row's value and its cost."""
+
+
 class SegSupport(enum.Enum):
     """Whether this install can segment, as the worker's "ready" says."""
 
@@ -1174,6 +1178,7 @@ class Window(Adw.ApplicationWindow):
         self._gpu_notified = False
         # segmentation state
         self._seg_support = SegSupport.UNKNOWN
+        self._sidebar_width = -1       # Single's sidebar width, which Segment's keeps
         self._seg_models = []          # [{"rung","label"}] from the worker
         self.seg_loaded_for = None     # (source path, model asked for) the worker holds
         self.seg_pending = None        # callback to run once seg_ready arrives
@@ -1428,13 +1433,14 @@ class Window(Adw.ApplicationWindow):
             hscrollbar_policy=Gtk.PolicyType.NEVER)
         # The Output rows used to widen it; without them, it keeps room for the
         # Subject row's value and its cost.
-        scroller.set_size_request(360, -1)
+        scroller.set_size_request(SIDEBAR_MIN_PX, -1)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         box.set_margin_top(16)
         box.set_margin_bottom(16)
         box.set_margin_start(12)
         box.set_margin_end(12)
         scroller.set_child(box)
+        self.sidebar, self.sidebar_box = scroller, box
 
         # One coherent picker: friendly Subject presets, plus a "Custom model…"
         # entry that reveals the exact-model list (same pattern as the Background
@@ -2297,8 +2303,18 @@ class Window(Adw.ApplicationWindow):
 
     def _sync_sidebar_page(self):
         page = self.stack.get_visible_child_name()
+        if self.model_grp.get_visible():
+            # The width Single's and Batch's rows want, measured while they show.
+            box = self.sidebar_box
+            _m, natural, _b, _c = self.model_grp.measure(Gtk.Orientation.HORIZONTAL, -1)
+            self._sidebar_width = natural + box.get_margin_start() + box.get_margin_end()
         self.model_grp.set_visible(page != "segment")
         self.seg_grp.set_visible(seg_settings_visible(page, self._seg_support))
+        # Segment's rows wrap to that width, so the sidebar doesn't jump between tabs.
+        # (A max-content-width doesn't cap a natural width the window propagates.)
+        fixed = page == "segment" and self._sidebar_width > 0
+        self.sidebar.set_propagate_natural_width(not fixed)
+        self.sidebar.set_size_request(self._sidebar_width if fixed else SIDEBAR_MIN_PX, -1)
 
     def _accel_save(self):
         p = self.stack.get_visible_child_name()
