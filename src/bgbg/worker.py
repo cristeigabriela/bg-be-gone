@@ -201,7 +201,31 @@ import os
 import sys
 import glob
 
-import plat
+# The stream replies go out on, once _claim_stdout has run; until then, stdout.
+_replies = None
+
+
+def _claim_stdout():
+    """Keep stdout's pipe for replies alone; anything else written to stdout goes to the log.
+
+    Otherwise a library's print, or a C library's printf, shares the replies'
+    pipe. Text without a newline then glues onto the next reply, which the
+    window can't parse and drops, so that job never ends.
+    """
+    global _replies
+    if _replies is not None:
+        return
+    sys.stdout.flush()
+    replies_fd = os.dup(1)
+    os.dup2(2, 1)          # fd 1, which sys.stdout and C both write to, is stderr's file now
+    # The same encoding and newlines as sys.stdout, so each reply's bytes are as before.
+    _replies = open(replies_fd, "w", encoding=sys.stdout.encoding, errors=sys.stdout.errors)
+
+
+if __name__ == "__main__":
+    _claim_stdout()        # before any import below can write to stdout
+
+import plat  # noqa: E402
 
 # Before onnxruntime is imported anywhere: the GPU stack reads its settings
 # only at start-up, and a provider with no code for this card can reset the GPU.
@@ -303,9 +327,10 @@ _out_lock = threading.Lock()
 
 def out(obj):
     line = json.dumps(obj) + "\n"
+    stream = _replies or sys.stdout     # stdout itself when imported, as the tests do
     with _out_lock:
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        stream.write(line)
+        stream.flush()
 
 
 def _notice(message, req_id=None):
@@ -2841,6 +2866,7 @@ def _lane_loop(q, handlers):
 
 
 def main():
+    _claim_stdout()        # a stand-in that imports this module, then runs main
     refusal = _settle_engine()
     _ready()
     _apply_engine_choice(refusal)

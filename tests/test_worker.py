@@ -107,6 +107,22 @@ def test_asking_for_pytorch_keeps_onnx_runtime_and_says_so(start_worker, engine_
     assert devices == ["CPUExecutionProvider"], "the run goes through onnxruntime, on the CPU"
 
 
+def test_a_librarys_output_on_stdout_never_reaches_the_replies(start_worker, engine_env):
+    """Text with no newline glued onto the next reply, and the window dropped it.
+
+    The stand-in prints a bare 42 and unterminated text, from Python and from
+    C's fd 1, before each frames request (testdata/noisy_worker.py).
+    """
+    noisy = [sys.executable, str(TESTDATA / "noisy_worker.py"), str(WORKER.parent)]
+    w = start_worker(engine_env, command=noisy)
+    for rid in (1, 2):
+        reply, _ = w.ask({"op": "frames", "input": str(TESTDATA / "subject.png"), "id": rid},
+                         until={"frames", "error"})
+        assert (reply["type"], reply["id"], reply["frames"]) == ("frames", rid, 1), \
+            "each reply arrives whole, after the noise as before it"
+    assert "noise from a library" in w.log_text(), "the noise goes to the log instead"
+
+
 def test_an_unknown_model_is_named_in_the_error(worker, tmp_path):
     reply, _ = worker.ask(
         {"op": "single", "model": "u2net_typo", "id": 2,
