@@ -46,6 +46,12 @@ def spin(until, deadline=DEADLINE_S):
         time.sleep(0.002)
 
 
+def run_main_loop(seconds):
+    """Let GTK lay out and paint for ``seconds``."""
+    end = time.monotonic() + seconds
+    spin(lambda: time.monotonic() > end)
+
+
 class Seen:
     """What the window's controllers saw."""
 
@@ -139,7 +145,7 @@ def target():
     target = Target()
     target.window.present()
     spin(lambda: target.window.get_mapped() and target.pad.get_width() > 0)
-    spin(lambda: False if time.sleep(0.2) else True)   # one more layout pass
+    run_main_loop(0.2)   # one more layout pass
     yield target
     target.window.destroy()
 
@@ -343,12 +349,12 @@ def test_a_recording_keeps_each_painted_frame(server, target, tmp_path):
     # Frame files are named relative to the recording's folder: frames/NNNNNN.png.
     for _ in range(3):
         target.pad.queue_draw()
-        spin(lambda: False if time.sleep(0.05) else True)
+        run_main_loop(0.05)
     (stopped,) = ask(server, {"op": "record_stop"})
 
     assert started["ok"] and stopped["ok"]
     frames = [f for f in stopped["frames"] if f.get("file")]
-    assert frames
+    assert frames, f"no frame was recorded: {stopped}"
     assert (tmp_path / frames[0]["file"]).exists()
     times = [f["frame_us"] for f in stopped["frames"]]
     assert times == sorted(times)
@@ -400,7 +406,7 @@ class PageTarget(Target):
 def test_clicks_in_a_row_on_segment_each_ask_for_a_find(tmp_path):
     target = PageTarget(tmp_path)
     spin(lambda: target.page.canvas.get_width() > 0)
-    spin(lambda: False if time.sleep(0.3) else True)
+    run_main_loop(0.3)
     server = automation.Server(target, 0)
     try:
         before = len(target.host.sent)
