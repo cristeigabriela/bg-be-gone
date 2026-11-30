@@ -172,3 +172,26 @@ def test_a_gpu_kernel_error_in_the_worker_log_stops_the_session_once(tmp_path):
         log.write("worker INFO: a later, healthy line\n")
 
     watch.check()   # the error was reported once; only new lines count after it
+
+
+def times_only_session(root, name):
+    """A session with one recording made with capture=times: frame times, no pictures."""
+    folder = root / name / "001-drag"
+    (folder / "frames").mkdir(parents=True)
+    frames = [{"index": i, "counter": i, "frame_us": 1_000_000 + i * 16_000,
+               "painted_us": 1_002_000 + i * 16_000} for i in range(6)]
+    meta = {"frames": frames, "started_us": 1_000_000, "stopped_us": 1_100_000,
+            "refresh_interval_us": 16_667, "renderer": "CairoRenderer", "shrink": 0.5,
+            "origin_client": [0, 0], "inputs": []}
+    (folder / "recording.json").write_text(json.dumps(meta), encoding="utf-8")
+    return root / name
+
+
+def test_compare_sets_times_only_recordings_side_by_side_by_their_numbers(tmp_path):
+    before = times_only_session(tmp_path, "before")
+    after = times_only_session(tmp_path, "after")
+
+    (entry,) = uidrive.compare(before, after, tmp_path / "compare")
+
+    assert entry["stats"]["before"]["frames"] == entry["stats"]["after"]["frames"] == 6
+    assert "capture=times" in entry["video"], "no pictures, so no video: said, not crashed"

@@ -1379,6 +1379,15 @@ def _compare_video(before: Path, after: Path, out: Path,
     return made
 
 
+def _frame_stats(recording: Path) -> dict[str, Any]:
+    """A recording's frame numbers to set side by side: its analysis's summary."""
+    if not (recording / "frames.json").exists():
+        analyze(recording)
+    summary = json.loads((recording / "frames.json").read_text(encoding="utf-8"))["summary"]
+    return {key: summary.get(key) for key in (
+        "frames", "seconds", "renderer", "gaps", "input_to_paint_ms", "inputs_delivered_late")}
+
+
 def compare(before: Path, after: Path, out: Path,
             crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
     """Before | after pictures for the screenshots two sessions took at steps of the
@@ -1408,7 +1417,13 @@ def compare(before: Path, after: Path, out: Path,
             rawpng.write(sheet, side_by_side(rawpng.read(a), rawpng.read(b)),
                          rawpng.Speed.SMALL)
             entry["contact"] = str(sheet)
-        if ffmpeg is None:
+        entry["stats"] = {"before": _frame_stats(left_rec[name]),
+                          "after": _frame_stats(right_rec[name])}
+        pictures = all(any((folder / "frames").glob("*.png"))
+                       for folder in (left_rec[name], right_rec[name]))
+        if not pictures:
+            entry["video"] = "recorded with capture=times: frame stats only"
+        elif ffmpeg is None:
             entry["video"] = "ffmpeg isn't on PATH: contact sheets only"
         else:
             entry.update(_compare_video(left_rec[name], right_rec[name], out / name, crop,
