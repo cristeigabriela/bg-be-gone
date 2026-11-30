@@ -1351,6 +1351,9 @@ class Window(Adw.ApplicationWindow):
         writes nothing.
         """
         self._settings_error = None    # the first failed save, shown once
+        # Saves off this thread, once changes settle; _shut_down writes the rest.
+        self._settings_writer = settings.Writer(
+            on_error=lambda e: GLib.idle_add(self._settings_save_failed, e))
         try:
             self._settings = settings.load()
         except settings.SettingsError as e:
@@ -1408,13 +1411,15 @@ class Window(Adw.ApplicationWindow):
         if not changed:
             return
         self._settings.update(changed)
-        try:
-            settings.update(**changed)
-        except settings.SettingsError as e:
-            if self._settings_error is None:
-                self._settings_error = e
-                self._report_failure("saving the settings", e,
-                                     "Could not save your settings: %s." % e.reason)
+        self._settings_writer.set(**changed)
+
+    def _settings_save_failed(self, e):
+        """The writer thread's failure, back on this thread: logged once and shown once."""
+        if self._settings_error is None:
+            self._settings_error = e
+            self._report_failure("saving the settings", e,
+                                 "Could not save your settings: %s." % e.reason)
+        return False
 
     def _remembered_folder(self, key):
         """A remembered folder as a Gio.File, if it still exists."""
@@ -4583,6 +4588,7 @@ class Window(Adw.ApplicationWindow):
             self._remember(window_maximized=False, window_width=self.get_width(),
                            window_height=self.get_height())
         self.batch.shutdown()
+        self._settings_writer.close()      # the changes still waiting, written now
         self.worker.shutdown()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
