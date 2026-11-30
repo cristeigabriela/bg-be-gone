@@ -1,0 +1,69 @@
+"""The UI suite's instances: each test starts bg-be-gone of its own and drives it.
+
+Skipped unless pytest runs with ``--ui`` and ``--ui-worker-python``, on Windows,
+under a Python with GTK 4 (AGENTS.md, "The UI suite").
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tools"))
+
+
+def pytest_collection_modifyitems(config, items):
+    here = Path(__file__).parent
+    reason = _why_not(config)
+    for item in items:
+        if here in Path(item.fspath).parents:
+            item.add_marker(pytest.mark.ui)
+            if reason:
+                item.add_marker(pytest.mark.skip(reason=reason))
+
+
+def _why_not(config) -> str | None:
+    if not config.getoption("--ui"):
+        return "the UI suite runs with --ui"
+    if sys.platform != "win32":
+        return "the UI driver is Windows only"
+    if not config.getoption("--ui-worker-python"):
+        return "the UI suite needs --ui-worker-python"
+    try:
+        import gi
+        gi.require_version("Gtk", "4.0")
+        from gi.repository import Gtk  # noqa: F401
+    except (ImportError, ValueError):
+        return "the UI suite runs under a Python with GTK 4 (PyGObject)"
+    return None
+
+
+@pytest.fixture
+def app(request, tmp_path):
+    """Start an instance: ``app(size=(w, h), settings={...})`` -> a drive.App.
+
+    Each runs on a hidden desktop with posted input and Cairo drawing, and is
+    closed after the test. Its session folder (screenshots, state dumps) is in
+    the test's tmp_path, kept for a look when the test fails.
+    """
+    import drive
+
+    config = request.config
+    started: list[drive.App] = []
+    scratch = Path(config.getoption("--ui-scratch") or tmp_path / "instances")
+
+    def start(size: tuple[int, int] = drive.SIZE, settings: dict | None = None) -> drive.App:
+        name = f"{request.node.name[:40]}-{len(started)}"
+        instance = drive.App.start(
+            worker_python=Path(config.getoption("--ui-worker-python")),
+            models=config.getoption("--ui-models"),
+            scratch=scratch / name, session=tmp_path / name, size=size,
+            settings=settings or {})
+        started.append(instance)
+        return instance
+
+    yield start
+    for instance in started:
+        instance.close()
