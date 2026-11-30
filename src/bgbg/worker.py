@@ -1702,7 +1702,9 @@ def _release_sam_encoder(why):
 def _vram_need(model):
     """`model`'s measured peak VRAM in MiB on the engine that runs it, or None."""
     info = modelinfo.BG_MODELS.get(model)
-    need = info.vram_mib(_engine) if info else None
+    if _engine is selection.Engine.TORCH:
+        _torch.wait()               # its GPU stack says which of PyTorch's figures applies
+    need = info.vram_mib(_engine, modelinfo.torch_stack(_torch.device)) if info else None
     return need if isinstance(need, int) else None
 
 
@@ -1850,7 +1852,8 @@ def _sam_on_torch(rid):
     def release():
         gc.collect()
         _torch.release_memory()
-    return {"torch_backend": backend, "on_torch_failed": failed, "release": release}
+    return {"torch_backend": backend, "on_torch_failed": failed, "release": release,
+            "torch_stack": modelinfo.torch_stack(_torch.device)}
 
 
 def _require_seg(rid):

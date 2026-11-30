@@ -18,9 +18,11 @@ from engines.describe import TORCH_PROVIDER
 from sam2_image.position_encoding import PositionEmbeddingSine
 from segmentation import LABEL_BOX_BOTTOM_RIGHT, LABEL_BOX_TOP_LEFT, ComputeError, Prompt
 
-# Grid points one decode takes in Segment everything, at most: 64 at a time
-# halved the grid's time against one point a call on SAM 2.1 Large.
-GRID_BATCH = 64
+# Grid points one decode takes in Segment everything, at most. 64 at a time
+# halved the grid's time against one point a call on SAM 2.1 Large; 16 kept
+# every rung's objects (IoU >= 0.9 on 64 images) and cut SAM 2.1 Large's peak
+# from 5,184 to 3,883 MiB. The 2.1 models are as fast; MobileSAM is 7-21 % slower.
+GRID_BATCH = 16
 # The decoder's scratch VRAM per grid point of a batch. Measured on an RX
 # 6750 XT, the grid's peak over the prompts' alone, over 64 points: 28 MiB a
 # point on SAM 2.1 Large, 37 to 41 on Small and Tiny, 54 on MobileSAM.
@@ -87,7 +89,7 @@ class _TorchSam:
         """Grid points per decode: GRID_BATCH, or fewer when less VRAM is free.
 
         A model picked by hand, or MobileSAM as the last fallback, can be
-        on a GPU with too little room for 64; fewer at a time are slower,
+        on a GPU with too little room for a full batch; fewer at a time are slower,
         not out of memory.
         """
         free, _ = torch.cuda.mem_get_info(self.device)

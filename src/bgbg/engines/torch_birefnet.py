@@ -21,6 +21,8 @@ engines/torch_sam.py (SAM). The worker decides when to use this engine
 (engines/selection.py) and falls back to ONNX Runtime when it can't start
 or load.
 """
+from __future__ import annotations
+
 import enum
 import hashlib
 import importlib.metadata
@@ -79,6 +81,15 @@ SAM_MODELS = {
 # stops any PyTorch, BGBG_NO_ROCM only a ROCm build of it (see switched_off).
 NO_TORCH = "BGBG_NO_TORCH"
 NO_ROCM = "BGBG_NO_ROCM"
+
+# PyTorch's allocator settings, in the order ROCm's torch reads them
+# (HIPAllocatorConfig.h): the CUDA name, then HIP's, then the generic one.
+# The first one set wins, so a default under the CUDA name would mask the others.
+ALLOCATOR_VARS = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_HIP_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
+# Segments that grow in place, instead of a new block per size. Measured on an
+# RX 6750 XT over 64 images: BiRefNet General's peak went from 5,683 to
+# 4,102 MiB, its masks bit-identical; SAM 2.1 Large's, from 3,883 to 2,606.
+EXPANDABLE_SEGMENTS = "expandable_segments:True"
 
 
 class TorchEngineError(EngineError):
@@ -149,6 +160,25 @@ def switched_off(environ=os.environ, build=None):
         return NO_TORCH
     if environ.get(NO_ROCM) and (build or installed_build()) is TorchBuild.ROCM:
         return NO_ROCM
+    return None
+
+
+def default_allocator(environ=os.environ) -> str | None:
+    """Turn on expandable segments, unless the user configured PyTorch's allocator.
+
+    Before torch is imported: it reads these variables once.
+
+    Args:
+        environ: the environment to read, and to set the default in.
+
+    Returns:
+        The variable of the user's that stays in charge, or None when the
+        default was set. One set to nothing counts: it asks for PyTorch's own default.
+    """
+    for name in ALLOCATOR_VARS:
+        if name in environ:
+            return name
+    environ[ALLOCATOR_VARS[0]] = EXPANDABLE_SEGMENTS
     return None
 
 
@@ -267,6 +297,7 @@ class TorchEngine:
         cache = plat.kernel_cache_dir()
         os.environ.setdefault("MIOPEN_USER_DB_PATH", os.path.join(cache, "db"))
         os.environ.setdefault("MIOPEN_CUSTOM_CACHE_DIR", os.path.join(cache, "cache"))
+        default_allocator()
         self.state, self.reason, self.failed = EngineState.STARTING, None, {}
         self._done.clear()
         try:

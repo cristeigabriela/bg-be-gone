@@ -39,6 +39,7 @@ import onnxruntime as ort
 import background
 import modelinfo
 from engines.selection import Engine
+from modelinfo import TorchStack
 from plat import config_dir, models_dir, probe_vram
 
 # ---------------------------------------------------------------------------
@@ -63,13 +64,14 @@ _GATE_FACTOR = 1.25
 _GATE_SLACK_MIB = 512
 
 
-def _gate(rung, engine=Engine.ORT):
+def _gate(rung, engine=Engine.ORT, stack=TorchStack.UNKNOWN):
     """The free VRAM (MiB) Auto wants before it picks `rung` on `engine`.
 
     The peak is modelinfo's: what the model used to segment everything on a
-    photo, measured on that engine. The pickers show the same number.
+    photo, measured on that engine (on PyTorch, on that GPU stack). The
+    pickers show the same number.
     """
-    peak = modelinfo.SEG_MODELS[rung].vram_mib(engine)
+    peak = modelinfo.SEG_MODELS[rung].vram_mib(engine, stack)
     return round(peak * _GATE_FACTOR) + _GATE_SLACK_MIB
 
 
@@ -213,12 +215,16 @@ def save_config(**kw):
         pass
 
 
-def rung_for_vram(free_mb, gpu, engine=Engine.ORT):
-    """Auto-select rung from free VRAM: the best one whose gate on `engine` it clears."""
+def rung_for_vram(free_mb, gpu, engine=Engine.ORT, stack=TorchStack.UNKNOWN):
+    """Auto-select rung from free VRAM: the best one whose gate on `engine` it clears.
+
+    On PyTorch, `stack` is the GPU stack under it, whose figures set the gates.
+    """
     if not gpu:
         return "mobile"
     for name in _AUTO_ORDER:
-        gate = MODELS[name]["vram_gate"] if engine is Engine.ORT else _gate(name, engine)
+        gate = (MODELS[name]["vram_gate"] if engine is Engine.ORT
+                else _gate(name, engine, stack))
         if free_mb >= gate:
             return name
     return "mobile"
@@ -1166,7 +1172,7 @@ class SamPick:
 
 
 def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch_failed,
-                release):
+                release, torch_stack):
     """SAM on PyTorch, stepping down a rung when one runs out of VRAM.
 
     Returns a SamPick, or None once PyTorch has failed in some other way, or
@@ -1178,7 +1184,7 @@ def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch
     if want == "auto":
         vram = probe_vram()
         vram_free = vram["free"] if vram else None
-        start = rung_for_vram(vram_free or 0, bool(vram), Engine.TORCH)
+        start = rung_for_vram(vram_free or 0, bool(vram), Engine.TORCH, torch_stack)
         base_mode = "auto"
     else:
         start = want if want in LADDER else "base_plus"
@@ -1211,7 +1217,8 @@ def _torch_pick(torch_backend, want, probe_image, on_step, on_progress, on_torch
 
 def auto_select_session(providers, gpu, want="auto", probe_image=None,
                         on_step=None, on_progress=None, torch_backend=None,
-                        on_torch_failed=None, release=lambda: None):
+                        on_torch_failed=None, release=lambda: None,
+                        torch_stack=TorchStack.UNKNOWN):
     """Pick and load a SAM session, stepping down the ladder on failure.
 
     ``providers``    onnxruntime provider list (from the worker).
@@ -1226,6 +1233,7 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
                      PyTorch; any other failure goes to ``on_torch_failed(rung,
                      exc)``, and ONNX Runtime's ladder runs as below.
     ``release``      hands a failed PyTorch model's VRAM back (empty its cache).
+    ``torch_stack``  the GPU stack under PyTorch, whose VRAM figures Auto picks by.
 
     Auto picks from the VRAM free right now, on every load. Failure handling
     differs by cause, and lasts for this load only; nothing is remembered:
@@ -1244,7 +1252,7 @@ def auto_select_session(providers, gpu, want="auto", probe_image=None,
         save_config(**{k: None for k in _STALE_KEYS})
     if torch_backend is not None:
         pick = _torch_pick(torch_backend, want, probe_image, on_step, on_progress,
-                           on_torch_failed or (lambda rung, exc: None), release)
+                           on_torch_failed or (lambda rung, exc: None), release, torch_stack)
         if pick is not None:
             return pick
     cpu_only = ["CPUExecutionProvider"]

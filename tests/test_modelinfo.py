@@ -1,9 +1,10 @@
 """What the model rows say: the subtitle every model row renders through."""
 import pytest
 
+from engines.describe import TORCH_AMD, TORCH_NVIDIA
 from engines.selection import Engine
-from modelinfo import (Device, Family, Measured, ModelInfo, Pick, row_subtitle,
-                       size_text)
+from modelinfo import (Device, Family, Measured, ModelInfo, Pick, row_subtitle, size_text,
+                       torch_stack)
 
 ONNX_BYTES = 972_666_916     # 928 MB, BiRefNet's ONNX export
 PTH_BYTES = 885_082_437      # 844 MB, its PyTorch checkpoint
@@ -65,6 +66,34 @@ def test_a_model_row_names_the_pick_and_its_cost(pick, info, engine, why, name, 
                                                  expected):
     got = row_subtitle(pick, info, engine, why=why, name=name, device=device)
     assert got == expected, "the row must say what runs and what it costs on that engine"
+
+
+# BOTH_ENGINES, measured again on ROCm.
+REMEASURED = ModelInfo("again", "Again Model", "Again", Family.BIREFNET, "test",
+                       download={Engine.ORT: ONNX_BYTES, Engine.TORCH: PTH_BYTES},
+                       vram={Engine.ORT: 3174, Engine.TORCH: 4608}, vram_rocm=2048)
+
+
+@pytest.mark.parametrize("info, engine, label, expected", [
+    # ROCm, measured again: its own, lower figure.
+    pytest.param(REMEASURED, Engine.TORCH, TORCH_AMD, "844 MB download · ~2.0 GB VRAM",
+                 id="rocm"),
+    # CUDA, never measured since: the higher figure from before.
+    pytest.param(REMEASURED, Engine.TORCH, TORCH_NVIDIA, "844 MB download · ~4.5 GB VRAM",
+                 id="cuda"),
+    # PyTorch hasn't started, so its stack isn't known: the higher figure, to be safe.
+    pytest.param(REMEASURED, Engine.TORCH, None, "844 MB download · ~4.5 GB VRAM",
+                 id="not-started"),
+    # ONNX Runtime runs it: the stack under PyTorch doesn't matter.
+    pytest.param(REMEASURED, Engine.ORT, TORCH_AMD, "928 MB download · ~3.1 GB VRAM",
+                 id="onnx-runtime"),
+    # The odd one out: a model with no ROCm figure of its own keeps the one it has.
+    pytest.param(BOTH_ENGINES, Engine.TORCH, TORCH_AMD, "844 MB download · ~4.5 GB VRAM",
+                 id="rocm-unmeasured"),
+])
+def test_pytorchs_vram_figure_follows_its_gpu_stack(info, engine, label, expected):
+    got = row_subtitle(Pick.MANUAL, info, engine, stack=torch_stack(label))
+    assert got == expected, "only ROCm was measured with expandable segments and batch 16"
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ The worker tests put a stand-in torch package on PYTHONPATH
 """
 import enum
 import hashlib
+import json
 import os
 import sys
 from pathlib import Path
@@ -155,6 +156,36 @@ def test_the_amd_switch_leaves_a_pytorch_that_isnt_rocms_running(start_worker, t
     w = start_worker(env)
     assert w.ready["engines"] == ["ort", "torch"], "PyTorch stays on offer"
     assert w.ready["engine"] == "torch", "and runs BiRefNet"
+
+
+@pytest.mark.parametrize("users, seen", [
+    # Nothing of the user's: expandable segments, under the name every build reads first.
+    pytest.param({}, {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}, id="none"),
+    # Each of the user's names alone is left in charge, and nothing is added beside it.
+    pytest.param({"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"},
+                 {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}, id="cuda"),
+    # A default under the CUDA name would mask this one on ROCm, which reads CUDA first.
+    pytest.param({"PYTORCH_HIP_ALLOC_CONF": "max_split_size_mb:128"},
+                 {"PYTORCH_HIP_ALLOC_CONF": "max_split_size_mb:128"}, id="hip"),
+    # The generic name, read last: a CUDA default would mask it on every build.
+    pytest.param({"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"},
+                 {"PYTORCH_ALLOC_CONF": "max_split_size_mb:128"}, id="generic"),
+])
+def test_pytorch_gets_expandable_segments_unless_the_user_set_its_allocator(
+        start_worker, torch_env, tmp_path, users, seen):
+    env = {k: v for k, v in torch_env.items() if k not in torch_birefnet.ALLOCATOR_VARS}
+    env.update(users, BGBG_TEST_TORCH_ALLOC=str(tmp_path / "alloc.json"))
+    w = start_worker(env)
+    w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
+    got = json.loads((tmp_path / "alloc.json").read_text(encoding="utf-8"))
+    assert got == seen, "torch reads the user's allocator setting, or else expandable segments"
+
+
+def test_an_allocator_variable_set_to_nothing_is_still_the_users():
+    """It asks for PyTorch's own default; one beside it under another name would win."""
+    environ = {"PYTORCH_HIP_ALLOC_CONF": ""}
+    assert torch_birefnet.default_allocator(environ) == "PYTORCH_HIP_ALLOC_CONF"
+    assert environ == {"PYTORCH_HIP_ALLOC_CONF": ""}, "nothing is added to mask it"
 
 
 def test_automatic_without_pytorch_is_onnx_runtime_and_says_why(start_worker, torch_env):

@@ -43,7 +43,7 @@ import background  # noqa: E402
 import formats  # noqa: E402
 from gi.repository import GObject, Graphene, Gsk, Pango  # noqa: E402
 import modelinfo  # noqa: E402
-from modelinfo import Device, Pick  # noqa: E402
+from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
 from engines import TorchModel  # noqa: E402
 from engines.describe import (  # noqa: E402  (standard library only)
@@ -1158,6 +1158,8 @@ class Window(Adw.ApplicationWindow):
         # rows show its download size and VRAM.
         self._bg_engine = selection.Engine.ORT
         self._seg_engine = selection.Engine.ORT   # what runs SAM, as _bg_engine BiRefNet
+        # The GPU stack under PyTorch, from engine_started: which of its figures the rows show.
+        self._torch_stack = TorchStack.UNKNOWN
         # What Automatic picked and why, from "ready", and how PyTorch's start-up went.
         self._engine_report = EngineReport(selection.Engine.AUTO, selection.Engine.ORT)
         self._engine_used = {}         # model -> the engine its session was made on
@@ -1730,11 +1732,13 @@ class Window(Adw.ApplicationWindow):
             return "Custom model…", "Custom model…", "any model, by name"
         label = next(s[0] for s in SUBJECTS if s[1] == key)
         info = modelinfo.BG_MODELS[key]
-        return label, label, modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(key))
+        return label, label, modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(key),
+                                                    stack=self._torch_stack)
 
     def _describe_bg_model(self, key):
         info = modelinfo.BG_MODELS[key]
-        return info.short, info.name, modelinfo.entry_subtitle(info, self._engine_of(key))
+        return info.short, info.name, modelinfo.entry_subtitle(info, self._engine_of(key),
+                                                               self._torch_stack)
 
     def _engine_of(self, key):
         """The engine that runs model `key`: the one its session was made on,
@@ -1762,6 +1766,11 @@ class Window(Adw.ApplicationWindow):
         else:
             start, detail = TorchStart.FAILED, msg.get("reason")
             failed = dict.fromkeys(TorchModel, detail)
+        if start is TorchStart.READY:
+            self._torch_stack = modelinfo.torch_stack(detail)
+            self._refresh_bg_costs()
+            if getattr(self, "seg_model_row", None) is not None:
+                self._refresh_seg_subtitles()
         if TorchModel.BIREFNET in failed:
             self._set_bg_engine(selection.Engine.ORT)
         if TorchModel.SAM in failed:
@@ -1797,10 +1806,12 @@ class Window(Adw.ApplicationWindow):
         if self.subject_row.get_selected() >= len(SUBJECTS):
             self.subject_row.set_subtitle("The model chosen below")
             self.model_row.set_subtitle(
-                modelinfo.row_subtitle(Pick.MANUAL, info, self._engine_of(info.key)))
+                modelinfo.row_subtitle(Pick.MANUAL, info, self._engine_of(info.key),
+                                       stack=self._torch_stack))
         else:
             self.subject_row.set_subtitle(
-                modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(info.key)))
+                modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(info.key),
+                                       stack=self._torch_stack))
 
     def _sync_color(self):
         bg = BGS[self.bg_row.get_selected()][1]
@@ -2037,7 +2048,8 @@ class Window(Adw.ApplicationWindow):
         if info is None:
             label = self._seg_label(key)
             return label, label, ""
-        return info.short, info.name, modelinfo.entry_subtitle(info, self._seg_engine)
+        return info.short, info.name, modelinfo.entry_subtitle(info, self._seg_engine,
+                                                               self._torch_stack)
 
     def _seg_model_name(self):
         """The model Segment uses, for the footer and the Model row."""
@@ -2070,12 +2082,12 @@ class Window(Adw.ApplicationWindow):
                 pick, modelinfo.SEG_MODELS.get(loaded["rung"]),
                 selection.Engine(loaded.get("engine", "ort")),
                 why=_seg_reason(loaded), name=loaded.get("model"),
-                device=Device.GPU if loaded.get("gpu") else Device.CPU)
+                device=Device.GPU if loaded.get("gpu") else Device.CPU, stack=self._torch_stack)
         elif choice == SEG_AUTO:
             text = "Auto · picks by free VRAM when you segment"
         else:
             text = modelinfo.row_subtitle(Pick.MANUAL, modelinfo.SEG_MODELS.get(choice),
-                                          self._seg_engine)
+                                          self._seg_engine, stack=self._torch_stack)
         self.seg_model_row.set_subtitle(text)
 
     def _seg_detail(self):
