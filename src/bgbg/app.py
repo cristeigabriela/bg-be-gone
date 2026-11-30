@@ -366,26 +366,6 @@ def _matting_of(alpha):
     return Matting.ON if alpha else Matting.OFF
 
 
-# A remembered window side outside this range is not a size to restore.
-_MIN_WINDOW_SIDE, _MAX_WINDOW_SIDE = 200, 16384
-
-
-def _window_dimension(value):
-    """A remembered window width or height, or None when it isn't a sane one."""
-    if isinstance(value, int) and not isinstance(value, bool) \
-            and _MIN_WINDOW_SIDE <= value <= _MAX_WINDOW_SIDE:
-        return value
-    return None
-
-
-def _existing_folder(value):
-    """A remembered folder, or None when it isn't a path to one that exists."""
-    try:
-        return value if isinstance(value, str) and os.path.isdir(value) else None
-    except ValueError:              # a path with a NUL in it
-        return None
-
-
 class PasteWriteError(OSError):
     """The pasted image couldn't be written to the temp folder."""
 
@@ -867,8 +847,8 @@ class Window(Adw.ApplicationWindow):
         # Every value is checked before use: the file is hand-editable, and a bad
         # one falls back to its default instead of keeping the window from opening.
         s = self._settings
-        width, height = _window_dimension(s.get("window_width")), \
-            _window_dimension(s.get("window_height"))
+        width, height = settings.window_dimension(s.get("window_width")), \
+            settings.window_dimension(s.get("window_height"))
         if width and height:
             self.set_default_size(width, height)
         if s.get("window_maximized") is True:
@@ -928,7 +908,7 @@ class Window(Adw.ApplicationWindow):
 
     def _remembered_folder(self, key):
         """A remembered folder as a Gio.File, if it still exists."""
-        folder = _existing_folder(self._settings.get(key))
+        folder = settings.existing_folder(self._settings.get(key))
         return Gio.File.new_for_path(folder) if folder else None
 
     def _source_folder(self):
