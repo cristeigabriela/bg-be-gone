@@ -167,6 +167,8 @@ def list_text_inset(branches: Branches) -> int:
 LIST_HINT = "Click an object, or drag a box around it, to add it here"
 """Under Whole photo while it's the only row."""
 
+PAGE_MARGIN_PX = 10
+"""Around the page's bars and Source and Result; the Objects pane goes to the page's edge."""
 
 PAUSED_OPACITY = 0.55
 """A paused cut's row is dimmed, besides its "Paused · Dog hidden" subtitle."""
@@ -516,13 +518,16 @@ class SegmentPage:
     # ---------- building ----------
     def _build(self) -> Gtk.Widget:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(page, "set_margin_" + side)(10)
+        # No start margin: the docked Objects pane meets the settings sidebar, with no strip
+        # of page between. The bars and Source keep theirs (PAGE_MARGIN_PX below).
+        for side in ("top", "bottom", "end"):
+            getattr(page, "set_margin_" + side)(PAGE_MARGIN_PX)
         self._actions = self._build_actions()
         page.insert_action_group("seg", self._actions)
 
         self.banner = Adw.Banner(title="Model work paused", button_label="Resume")
         self.banner.connect("button-clicked", lambda *_: self._resume())
+        self.banner.set_margin_start(PAGE_MARGIN_PX)
         page.append(self.banner)
 
         self.bars = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
@@ -531,13 +536,16 @@ class SegmentPage:
         self.bars.add_named(self._build_edit_bar(), "edit")
         self.bars.add_named(self._build_combine_bar(), "combine")
         self.bars.add_named(self._build_draft_bar(), "draft")
+        self.bars.set_margin_start(PAGE_MARGIN_PX)
         page.append(self.bars)
 
         self.split = Adw.OverlaySplitView(sidebar_width_unit=Adw.LengthUnit.PX,
                                           min_sidebar_width=LIST_WIDTH,
                                           max_sidebar_width=LIST_WIDTH + 60)
         self.split.set_sidebar(self._build_list())
-        self.split.set_content(self._build_views())
+        views = self._build_views()
+        views.set_margin_start(PAGE_MARGIN_PX)
+        self.split.set_content(views)
         # Closed until an image opens where it docks (_show_list), or it's asked for: one
         # shown before the first layout collapsed the view slid out over Source.
         self.split.set_show_sidebar(False)

@@ -369,3 +369,15 @@ def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
         assert hint, "with only Whole photo listed, the pane says how objects get there"
     else:
         assert not hint, "once an object is listed, the hint goes"
+
+
+def test_the_docked_objects_pane_meets_the_settings_sidebar(app):
+    """No strip of page between the two sidebars: they read as one edge, not two tones."""
+    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+    seg.open_on(Page.SEGMENT)
+    settings, objects = sorted(
+        (pane["client"] for pane in seg.session.find({"class": "sidebar-pane"})),
+        key=lambda rect: rect[0],
+    )
+    settings_end = settings[0] + settings[2]
+    assert objects[0] == settings_end, f"the panes touch: {settings} then {objects}"
