@@ -828,6 +828,8 @@ class SegmentPage:
         self.badge.append(self.hint_lbl)
         self.source_overlay.add_overlay(self.badge)
         self.menu = Gtk.PopoverMenu(has_arrow=False)
+        # It opens from the pointer's corner, as a context menu does, not centred on it.
+        self.menu.set_halign(Gtk.Align.START)
         self.menu.set_parent(self.canvas)
         self.menu.connect("show", lambda *_: self.badge.set_visible(False))
         box.append(self.source_overlay)
