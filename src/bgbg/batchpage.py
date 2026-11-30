@@ -41,6 +41,8 @@ _PATTERN_HINT = ("<small>Tokens: <tt>{name}</tt> the file's name, <tt>{n}</tt> i
 _MAX_LISTED = 15
 # The Output card's width: room for [Original | PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
+# The gallery's crossfade over the empty state: libadwaita's 200 ms, as a tab change's.
+_GALLERY_FADE_MS = 200
 # The preview's shape, the art's 720x480, and the narrowest it asks to be: it
 # takes the card's width, so it never widens the card itself.
 _PREVIEW_RATIO, _PREVIEW_MIN_WIDTH = 1.5, 120
@@ -337,7 +339,7 @@ gridview.batch-gallery > child { padding: 5px; background: none; border-radius: 
   color: white; font-size: 0.85em;
   background-image: linear-gradient(to top, alpha(black, 0.7), alpha(black, 0));
   opacity: 0;
-  transition: opacity 150ms ease;
+  transition: opacity 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94);   /* libadwaita's hover fade */
 }
 .batch-tile:hover .tile-name { opacity: 1; }
 .tile-check {
@@ -505,7 +507,9 @@ class BatchPage:
         head.append(self.none_btn)
         column.append(head)
 
-        self.gallery_stack = Gtk.Stack()
+        # The folder's images fade in over the empty state, as a tab's page does.
+        self.gallery_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
+                                       transition_duration=_GALLERY_FADE_MS)
         self.gallery_stack.set_vexpand(True)
         self.empty = Adw.StatusPage(
             icon_name="folder-pictures-symbolic", title="Choose or drop a folder",

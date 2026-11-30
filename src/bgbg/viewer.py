@@ -1055,6 +1055,9 @@ class ImageView(Gtk.Widget):
         self.popover = Gtk.PopoverMenu.new_from_model(menu)
         self.popover.set_parent(self)
         self.popover.set_has_arrow(False)
+        # Opens from the pointer's corner, down and to the right, as GTK's own
+        # text menus and Nautilus's do, not centred under the pointer.
+        self.popover.set_halign(Gtk.Align.START)
 
     def _on_right_click(self, gesture, n_press, x, y):
         # Selecting by clicks, a right-click removes, and is no view menu.

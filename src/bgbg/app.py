@@ -222,6 +222,9 @@ class WorkerState(enum.Enum):
 SIDEBAR_MIN_PX = 360
 """The settings sidebar's least width: room for the Subject row's value and its cost."""
 
+PAGE_TRANSITION_MS = 200
+"""A tab change's crossfade, the page's and its sidebar rows': libadwaita's own duration."""
+
 
 class SegSupport(enum.Enum):
     """Whether this install can segment, as the worker's "ready" says."""
@@ -239,6 +242,24 @@ def seg_settings_visible(page: str, support: SegSupport) -> bool:
     "ready" fills in the models the worker has.
     """
     return page == "segment" and support is not SegSupport.MISSING
+
+
+class PageStep(enum.IntEnum):
+    """Which way Ctrl+Page Up/Down moves through the tabs."""
+
+    PREVIOUS = -1
+    NEXT = 1
+
+
+def page_after(pages: list[str], current: str, step: PageStep) -> str | None:
+    """The tab a step from ``current`` lands on, among the ``pages`` shown.
+
+    Past either end it wraps around, as libadwaita's own tabs do; None when
+    there is no other tab to go to.
+    """
+    if len(pages) < 2:
+        return None
+    return pages[(pages.index(current) + step) % len(pages)]
 
 
 @dataclass
@@ -517,14 +538,24 @@ CSS = """
 }
 .status-label { font-size: 0.92em; }
 
+/* libadwaita's own button transition (focus ring, colour, shadow: 200 ms,
+   ease-out), plus the press. A transition list replaces libadwaita's whole,
+   so without them a pill's hover colour and focus ring would snap. */
 button.pill {
   border-radius: 999px;
   padding: 6px 16px;
-  transition: transform 120ms ease, box-shadow 150ms ease;
+  transition: outline-color 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              outline-width 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              outline-offset 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              background 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              box-shadow 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              transform 120ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
 }
 button.pill:hover { box-shadow: 0 3px 10px alpha(black, 0.22); }
 button.pill:active { transform: scale(0.96); }
 button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.45); }
+/* A button that can't be pressed doesn't glow as if it could. */
+button.pill:disabled, button.suggested-action.pill:disabled { box-shadow: none; }
 
 .empty-title { font-size: 1.25em; font-weight: 700; }
 .empty-hint { opacity: 0.62; }
@@ -1233,7 +1264,10 @@ class Window(Adw.ApplicationWindow):
         self.toasts.set_child(tv)
 
         header = Adw.HeaderBar()
-        self.stack = Adw.ViewStack()
+        # A tab change crossfades, as libadwaita's own transition does, so the
+        # page doesn't cut; the sidebar's rows fade with it (_build_sidebar).
+        self.stack = Adw.ViewStack(enable_transitions=True,
+                                   transition_duration=PAGE_TRANSITION_MS)
         switcher = Adw.ViewSwitcher(stack=self.stack,
                                     policy=Adw.ViewSwitcherPolicy.WIDE)
         header.set_title_widget(switcher)
@@ -1333,6 +1367,21 @@ class Window(Adw.ApplicationWindow):
                 Gtk.ShortcutTrigger.parse_string(trigger),
                 Gtk.CallbackAction.new(lambda *_, act=action: act() is not False)))
         self.add_controller(sc)
+        # Tabs, as browsers and file managers switch theirs. Before the focused
+        # widget sees the key, as libadwaita's tab view does: a scrolled window
+        # that can scroll sideways would take Ctrl+Page Up/Down.
+        tabs = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        tabs.set_scope(Gtk.ShortcutScope.MANAGED)
+        for trigger, action in (
+                ("<Control>Page_Down", lambda: self._accel_page_step(PageStep.NEXT)),
+                ("<Control>Page_Up", lambda: self._accel_page_step(PageStep.PREVIOUS)),
+                ("<Alt>1", lambda: self._accel_page_at(0)),
+                ("<Alt>2", lambda: self._accel_page_at(1)),
+                ("<Alt>3", lambda: self._accel_page_at(2))):
+            tabs.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string(trigger),
+                Gtk.CallbackAction.new(lambda *_, act=action: act() is not False)))
+        self.add_controller(tabs)
 
         self.connect("close-request", self._on_close)
         self._restore_settings()
@@ -1351,6 +1400,9 @@ class Window(Adw.ApplicationWindow):
         writes nothing.
         """
         self._settings_error = None    # the first failed save, shown once
+        # Saves off this thread, once changes settle; _shut_down writes the rest.
+        self._settings_writer = settings.Writer(
+            on_error=lambda e: GLib.idle_add(self._settings_save_failed, e))
         try:
             self._settings = settings.load()
         except settings.SettingsError as e:
@@ -1408,13 +1460,15 @@ class Window(Adw.ApplicationWindow):
         if not changed:
             return
         self._settings.update(changed)
-        try:
-            settings.update(**changed)
-        except settings.SettingsError as e:
-            if self._settings_error is None:
-                self._settings_error = e
-                self._report_failure("saving the settings", e,
-                                     "Could not save your settings: %s." % e.reason)
+        self._settings_writer.set(**changed)
+
+    def _settings_save_failed(self, e):
+        """The writer thread's failure, back on this thread: logged once and shown once."""
+        if self._settings_error is None:
+            self._settings_error = e
+            self._report_failure("saving the settings", e,
+                                 "Could not save your settings: %s." % e.reason)
+        return False
 
     def _remembered_folder(self, key):
         """A remembered folder as a Gio.File, if it still exists."""
@@ -1484,8 +1538,18 @@ class Window(Adw.ApplicationWindow):
         self.model_adv.set_visible(False)
         model_grp.add(self.model_adv)
         self.model_grp = model_grp
-        box.append(model_grp)
-        box.append(self._build_seg_group())
+        # Single and Batch share the Model rows, Segment has its own: a stack
+        # crossfades them with the tab's page, in step. Segment's page is a box
+        # so it can stay empty when this install can't segment.
+        # An AdwViewStack too, so its crossfade has the page's own curve.
+        self.sidebar_pages = Adw.ViewStack(enable_transitions=True,
+                                           transition_duration=PAGE_TRANSITION_MS,
+                                           hhomogeneous=False, vhomogeneous=False)
+        self.sidebar_pages.add_named(model_grp, "model")
+        seg_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        seg_page.append(self._build_seg_group())
+        self.sidebar_pages.add_named(seg_page, "segment")
+        box.append(self.sidebar_pages)
 
         self._build_output_rows()
         return scroller
@@ -2316,18 +2380,48 @@ class Window(Adw.ApplicationWindow):
 
     def _sync_sidebar_page(self):
         page = self.stack.get_visible_child_name()
-        if self.model_grp.get_visible():
+        if self.sidebar_pages.get_visible_child_name() == "model":
             # The width Single's and Batch's rows want, measured while they show.
             box = self.sidebar_box
             _m, natural, _b, _c = self.model_grp.measure(Gtk.Orientation.HORIZONTAL, -1)
             self._sidebar_width = natural + box.get_margin_start() + box.get_margin_end()
-        self.model_grp.set_visible(page != "segment")
+        self.sidebar_pages.set_visible_child_name("segment" if page == "segment" else "model")
         self.seg_grp.set_visible(seg_settings_visible(page, self._seg_support))
         # Segment's rows wrap to that width, so the sidebar doesn't jump between tabs.
         # (A max-content-width doesn't cap a natural width the window propagates.)
         fixed = page == "segment" and self._sidebar_width > 0
         self.sidebar.set_propagate_natural_width(not fixed)
         self.sidebar.set_size_request(self._sidebar_width if fixed else SIDEBAR_MIN_PX, -1)
+
+    def _shown_pages(self):
+        """The names of the tabs on show, in order (Segment hides without SAM)."""
+        pages = self.stack.get_pages()
+        return [page.get_name() for page in (pages.get_item(i) for i in range(pages.get_n_items()))
+                if page.get_visible()]
+
+    def _accel_page_step(self, step):
+        name = page_after(self._shown_pages(), self.stack.get_visible_child_name(), step)
+        if name is None:
+            return False
+        self._show_page_from_keys(name)
+        return True
+
+    def _accel_page_at(self, index):
+        pages = self._shown_pages()
+        if index >= len(pages):
+            return False
+        self._show_page_from_keys(pages[index])
+        return True
+
+    def _show_page_from_keys(self, name):
+        self.stack.set_visible_child_name(name)
+        # From a page, the stack puts the focus back where it last was on the
+        # new one. From elsewhere it goes into the new page, so it isn't left
+        # on a sidebar row the change hid.
+        page, focus = self.stack.get_visible_child(), self.get_focus()
+        if focus is None or not focus.is_ancestor(page):
+            if not page.child_focus(Gtk.DirectionType.TAB_FORWARD):
+                self.set_focus(None)
 
     def _accel_save(self):
         p = self.stack.get_visible_child_name()
@@ -4445,6 +4539,8 @@ class Window(Adw.ApplicationWindow):
             ("media-playback-start-symbolic", "Ctrl+Return",
              "Generate · Find all objects · Run batch, on the page you're on."),
             ("process-stop-symbolic", "Esc", "Cancel what the page is running."),
+            ("view-paged-symbolic", "Ctrl+Page Up · Ctrl+Page Down · Alt+1…3",
+             "Switch between Single, Batch and Segment."),
             ("object-select-symbolic", "Enter · Esc",
              "In Segment's Edit shape: apply · discard."),
             ("document-save-symbolic", "Ctrl+S", "Save the result or the selection."),
@@ -4600,6 +4696,7 @@ class Window(Adw.ApplicationWindow):
             self._remember(window_maximized=False, window_width=self.get_width(),
                            window_height=self.get_height())
         self.batch.shutdown()
+        self._settings_writer.close()      # the changes still waiting, written now
         self.worker.shutdown()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
@@ -4658,7 +4755,9 @@ class App(Adw.Application):
         self.do_activate()
 
     def _on_about(self, *_):
-        about = Adw.AboutWindow(
+        # A dialog over the window, animated like Help's. AboutWindow, which
+        # libadwaita 1.6 deprecated, is a second window of its own.
+        about = Adw.AboutDialog(
             application_name="bg-be-gone",
             application_icon="io.github.cristeigabriela.BgBeGone",
             developer_name="bg-be-gone",
@@ -4667,8 +4766,7 @@ class App(Adw.Application):
                      "object segmentation (Segment Anything / SAM 2.1).",
             license_type=Gtk.License.MIT_X11,
             website="https://github.com/cristeigabriela/bg-be-gone")
-        about.set_transient_for(self.get_active_window())
-        about.present()
+        about.present(self.get_active_window())
 
 
 def main():
