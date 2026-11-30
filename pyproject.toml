@@ -125,7 +125,6 @@ ignore = [
     "tests/segbinding.py",  # 1
     "tests/segscene.py",  # 1
     "tests/test_app_escape_gtk.py",  # 3
-    "tests/test_automation_gtk.py",  # 5
     "tests/test_background.py",  # 3
     "tests/test_batch.py",  # 11
     "tests/test_locks.py",  # 5
