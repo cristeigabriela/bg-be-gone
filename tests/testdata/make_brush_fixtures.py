@@ -26,7 +26,7 @@ STRAND = (70, 48, 30)
 
 
 def mix(a, b, t):
-    return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b, strict=False))
 
 
 def main():

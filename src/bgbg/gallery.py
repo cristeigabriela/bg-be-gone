@@ -14,7 +14,7 @@ import enum
 import os
 import threading
 from dataclasses import dataclass
-from typing import Callable, Optional
+from collections.abc import Callable
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
@@ -269,8 +269,8 @@ class _Decoded:
     mtime: int
     apply: Callable
     fallback: "Fallback"
-    source: Optional[str]    # the worker's PNG that was decoded, deleted after
-    texture: Optional[Gdk.Texture]   # None: GdkPixbuf couldn't read it
+    source: str | None    # the worker's PNG that was decoded, deleted after
+    texture: Gdk.Texture | None   # None: GdkPixbuf couldn't read it
 
 
 class Fallback(enum.Enum):

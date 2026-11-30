@@ -2,7 +2,7 @@
 name = "bg-be-gone"
 version = "1.1.0"
 description = "Local image background remover and object segmentation (GTK4)"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 license = { text = "MIT" }
 classifiers = [
     "Operating System :: POSIX :: Linux",
@@ -26,7 +26,7 @@ gpu = ["onnxruntime-gpu"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py311"
 src = ["src"]
 # Upstream's files, kept verbatim (see each one's header) so they stay
 # diffable against the code the checkpoints were made with.
@@ -54,3 +54,12 @@ ignore = [
     "B008",   # GObject constructors as defaults are fine here
     "UP031",  # %-formatting is fine and used consistently
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# NOTE: the files the Segment redesign and the performance work are changing
+# now. They keep their 3.9-era spelling until that work lands, so it merges
+# without conflicts.
+"src/bgbg/{app,viewer,worker,segmentation,segment_*,gesture}.py" = ["UP007", "UP035", "UP045", "B905"]
+"tests/{test_seg_*,test_segment_*,test_recomposite,test_worker_cancel,test_gesture,samstandin,segscene}.py" = ["UP007", "UP035", "UP045", "B905"]
+"tests/testdata/standin_seg_worker.py" = ["UP007", "UP035", "UP045", "B905"]
+"tools/bench_worker.py" = ["UP007", "UP035", "UP045", "B905"]

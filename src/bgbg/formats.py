@@ -12,7 +12,6 @@ import os
 import struct
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
 
 
 class Animation(Enum):
@@ -238,7 +237,7 @@ class SaveTarget:
     path: str
     format: ImageFormat
     change: SuffixChange
-    typed: Optional[ImageFormat]     # the format the typed suffix named
+    typed: ImageFormat | None     # the format the typed suffix named
 
 
 def save_target(path, choices, default):

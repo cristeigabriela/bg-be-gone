@@ -195,7 +195,7 @@ def test_the_hover_badge_stays_on_one_side_of_the_pointer(app):
             left = badge[0]["client"][0]
             sides.append("right" if left > point[0] else "left")
 
-    changes = sum(1 for a, b in zip(sides, sides[1:]) if a != b)
+    changes = sum(1 for a, b in zip(sides, sides[1:], strict=False) if a != b)
     assert len(sides) > 10, "the badge showed while the pointer crossed the photo"
     assert changes <= BADGE_SIDE_CHANGES, f"the badge jumped sides: {sides}"
 

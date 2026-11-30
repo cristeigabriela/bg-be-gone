@@ -13,7 +13,7 @@ import logging
 import math
 import os
 from dataclasses import dataclass
-from typing import Optional, Protocol
+from typing import Protocol
 
 from gi.repository import Adw, Gdk, GLib, Gtk
 
@@ -132,7 +132,7 @@ class _ExampleAsk:
     stem: str                # its result's name, before a number or suffix
     choice: BatchFormat      # what a run writes stills as; an animation keeps its own
     alpha: formats.Alpha
-    outdir: Optional[str]
+    outdir: str | None
     sources: tuple           # the run's images: their names are taken too
 
 
@@ -402,8 +402,8 @@ class BatchPage:
         _load_css()
         self._thumbs = Thumbnails(host.tmpdir, self._convert_for_thumbnail)
         self.gallery = Gallery(self._thumbs, self._on_selection_changed)
-        self.input: Optional[str] = None
-        self.output: Optional[str] = None
+        self.input: str | None = None
+        self.output: str | None = None
         self._images = []                  # the scanned folder: [(path, Animation)]
         self._scanned = None               # the folder the gallery shows, once read
         self._chosen = DEFAULT_OUTPUT.chosen   # the format last picked; see _read_output

@@ -987,12 +987,12 @@ class Session:
 
 def _along(path: list[tuple[float, float]], ms: int) -> Iterator[tuple[float, float]]:
     """Points along ``path`` one frame apart, ``ms`` in all, ending on its last point."""
-    lengths = [math.dist(a, b) for a, b in zip(path, path[1:])]
+    lengths = [math.dist(a, b) for a, b in zip(path, path[1:], strict=False)]
     total = sum(lengths) or 1.0
     steps = max(1, round(ms / FRAME_MS))
     for i in range(1, steps + 1):
         want = total * i / steps
-        for (a, b), length in zip(zip(path, path[1:]), lengths):
+        for (a, b), length in zip(zip(path, path[1:], strict=False), lengths, strict=False):
             if want <= length or (a, b) == (path[-2], path[-1]):
                 t = 1.0 if length == 0 else min(1.0, want / length)
                 yield a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
@@ -1038,7 +1038,7 @@ def analyze(folder: Path) -> dict[str, Any]:
     frames = meta["frames"]
     gaps = []
     counts = {"ok": 0, "late": 0, "janky": 0, "rest": 0}
-    for prev, cur in zip(frames, frames[1:]):
+    for prev, cur in zip(frames, frames[1:], strict=False):
         gap = (cur["frame_us"] - prev["frame_us"]) / 1000
         # The capture ran in the previous frame's after-paint: the app's own share is the rest.
         own = gap - prev.get("capture_us", 0) / 1000
@@ -1208,7 +1208,7 @@ def contact_sheet(folder: Path, frames: list[dict[str, Any]], started_us: int,
     width = columns * tile + (columns + 1) * gap
     height = rows * tile_h + (rows + 1) * gap
     canvas = bytearray(b"\x40" * (width * height * 3))
-    for i, (t, f) in enumerate(zip(tiles, chosen)):
+    for i, (t, f) in enumerate(zip(tiles, chosen, strict=False)):
         ox = gap + (i % columns) * (tile + gap)
         oy = gap + (i // columns) * (tile_h + gap)
         for y in range(t.height):
@@ -1228,7 +1228,7 @@ def _video(folder: Path, frames: list[dict[str, Any]]) -> Path | None:
     if ffmpeg is None or len(frames) < 2:
         return None
     lines = []
-    for cur, nxt in zip(frames, frames[1:] + [None]):
+    for cur, nxt in zip(frames, frames[1:] + [None], strict=False):
         lines.append(f"file '{(folder / cur['file']).as_posix()}'")
         seconds = 0.05 if nxt is None else (nxt["painted_us"] - cur["painted_us"]) / 1e6
         lines.append(f"duration {seconds:.6f}")

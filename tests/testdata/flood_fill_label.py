@@ -18,7 +18,7 @@ def flood_fill_label(mask, connectivity=8):
         nbr = ((-1, 0), (1, 0), (0, -1), (0, 1))
     cur = 0
     ys, xs = np.nonzero(mask)
-    for sy, sx in zip(ys.tolist(), xs.tolist()):
+    for sy, sx in zip(ys.tolist(), xs.tolist(), strict=True):
         if lab[sy, sx]:
             continue
         cur += 1

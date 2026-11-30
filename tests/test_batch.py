@@ -429,7 +429,7 @@ def test_each_format_and_background_gives_its_own_kind_of_file(
         assert rgba.convert("L").getpixel(SUBJECT_PIXEL) < 100, "the dark subject is kept on top"
     if background_colour is not None:
         got = rgba.getpixel(BACKGROUND_PIXEL)[:3]
-        assert all(abs(g - w) <= 16 for g, w in zip(got, background_colour)), \
+        assert all(abs(g - w) <= 16 for g, w in zip(got, background_colour, strict=True)), \
             "the background is the colour asked for: %s" % (got,)
 
 
