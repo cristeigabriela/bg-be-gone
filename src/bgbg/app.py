@@ -520,14 +520,24 @@ CSS = """
 }
 .status-label { font-size: 0.92em; }
 
+/* libadwaita's own button transition (focus ring, colour, shadow: 200 ms,
+   ease-out), plus the press. A transition list replaces libadwaita's whole,
+   so without them a pill's hover colour and focus ring would snap. */
 button.pill {
   border-radius: 999px;
   padding: 6px 16px;
-  transition: transform 120ms ease, box-shadow 150ms ease;
+  transition: outline-color 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              outline-width 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              outline-offset 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              background 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              box-shadow 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+              transform 120ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
 }
 button.pill:hover { box-shadow: 0 3px 10px alpha(black, 0.22); }
 button.pill:active { transform: scale(0.96); }
 button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.45); }
+/* A button that can't be pressed doesn't glow as if it could. */
+button.pill:disabled, button.suggested-action.pill:disabled { box-shadow: none; }
 
 .empty-title { font-size: 1.25em; font-weight: 700; }
 .empty-hint { opacity: 0.62; }
