@@ -9,6 +9,7 @@ import weakref
 
 import numpy as np
 import pytest
+from PIL import Image
 
 import segmentation as seg
 
@@ -150,3 +151,48 @@ def test_a_kept_candidate_doesnt_keep_its_whole_batch_alive(monkeypatch):
     session.everything(points_per_side=4)
     # The loop's last variables may still hold its final batch; never more.
     assert alive[0] <= 1, "the candidates kept their own crops, not their batches (16 of them)"
+
+
+def test_a_scan_releases_each_full_frame_before_expanding_the_next(tmp_path, monkeypatch):
+    session = BoxesSession()
+    previous = []
+    upscale = session._upscale
+
+    def checked_upscale(crop):
+        assert all(ref() is None for ref in previous), "a completed object still owns its frame"
+        mask = upscale(crop)
+        previous.append(weakref.ref(mask))
+        return mask
+
+    monkeypatch.setattr(session, "_upscale", checked_upscale)
+    total, masks = session.scan_masks(points_per_side=4)
+    _, objects, _ = seg.save_objects(masks, SIZE, str(tmp_path), "scan", total=total)
+    assert len(objects) == len(previous) == 2
+    assert [o["area"] for o in objects] == sorted((o["area"] for o in objects), reverse=True)
+
+
+def test_a_scan_assigns_ids_to_measured_areas_after_streaming(tmp_path):
+    small = np.ones((5, 5), bool)
+    small[1:] = False
+    large = np.ones((5, 5), bool)
+    _, objects, layers = seg.save_objects(iter([small, large]), (5, 5), str(tmp_path),
+                                          "stream", total=2)
+    assert [(o["id"], o["area"]) for o in objects] == [(1, 25), (2, 5)]
+    assert [(oid, layer.area) for oid, layer in layers] == [(1, 25), (2, 5)]
+
+
+def test_a_streamed_object_png_is_named_by_its_id_and_holds_that_object(tmp_path):
+    small = np.zeros((5, 5), bool)
+    small[0] = True
+    large = np.ones((5, 5), bool)
+    _, objects, _ = seg.save_objects(iter([small, large]), (5, 5), str(tmp_path),
+                                     "stream", total=2)
+    for obj in objects:
+        assert obj["mask"] == str(tmp_path / f"stream_obj{obj['id']}.png"), \
+            "a PNG's name says its id, as before scans streamed"
+        with Image.open(obj["mask"]) as png:
+            assert np.count_nonzero(np.asarray(png) >= 128) == obj["area"], \
+                "the PNG named for an id is that object's"
+    assert sorted(p.name for p in tmp_path.glob("*.png")) == [
+        "stream_depth.png", "stream_general.png", "stream_labelmap.png",
+        "stream_obj1.png", "stream_obj2.png"], "no PNG is left under its place in the scan"

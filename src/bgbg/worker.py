@@ -113,6 +113,8 @@ Responses (one JSON object per line on stdout):
       # prompts: what seg_refine can use with this model
   {"type":"seg_progress","phase":"points|layers|matte","done":i,"total":n,"id":N}
   {"type":"seg_objects","label_map":P,"count":n,"objects":[...],"id":N}
+      # an object: id, color, bbox, area, mask, contour; and hit and alpha,
+      # as on seg_mask, for one seg_everything found
   {"type":"seg_mask","mask":P,"score":f,"bbox":[x,y,w,h],"contour":[...],
    "hit":{"path":P,"box":[x,y,w,h],"stride":n,"area":n}?,
    "alpha":{"path":P|null,"box":[x,y,w,h]}?,"ignored":["mask"]?,"draft":true?,"id":N}
@@ -1652,15 +1654,15 @@ def handle_seg_everything(req):
         return progress
 
     t = time.time()
-    masks = session.everything(points_per_side=pps, cancel=_cancel,
-                               progress=reporter("points"))
+    total, masks = session.scan_masks(points_per_side=pps, cancel=_cancel,
+                                      progress=reporter("points"))
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return
     try:
         maps, objs, layers = seg.save_objects(
             masks, _seg["size"], _seg["maskdir"], f"e{rid}",
-            cancel=_cancel, progress=reporter("layers"))
+            cancel=_cancel, progress=reporter("layers"), total=total)
     except seg.SegCanceled:
         out({"type": "seg_canceled", "id": rid})
         return

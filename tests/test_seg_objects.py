@@ -3,6 +3,7 @@ import numpy as np
 from PIL import Image
 
 import segmentation as seg
+from segment_geometry import HitMask
 
 SIZE = (120, 80)
 
@@ -63,3 +64,29 @@ def test_refining_an_object_100_times_keeps_one_cached(tmp_path):
         mask = write_mask(tmp_path / f"refined{i}.png", 10, 10, 20 + i % 5, 20)
         seg.rebuild_objects([(1, [mask])], SIZE, str(tmp_path), f"s{i}", known)
     assert list(known) == [mask], "only the object as it is now stays cached"
+
+
+def test_a_full_width_layer_owns_its_rows():
+    mask = np.zeros((7, 13), bool)
+    mask[3] = True
+    layer = seg.Layer.of(mask)
+    assert not np.shares_memory(mask, layer.crop), "the crop must release the other six rows"
+
+
+def test_soft_crop_reconstructs_the_mask_while_the_hard_wire_remains_pickable(tmp_path):
+    mask = np.zeros((21, 31), bool)
+    mask[10, 8:21] = True
+    _, objects, _ = seg.save_objects([mask], (31, 21), str(tmp_path), "wire")
+    obj = objects[0]
+    hard = HitMask.read(obj["hit"])
+    assert hard.area == obj["hit"]["area"] == 13
+    assert obj["hit"]["stride"] == 2
+    assert hard.covers(20, 10) and not hard.covers(20, 11)
+    x, y, width, height = obj["alpha"]["box"]
+    with open(obj["alpha"]["path"], "rb") as stream:
+        crop = Image.frombytes("L", (width, height), stream.read())
+    rebuilt = Image.new("L", (31, 21))
+    rebuilt.paste(crop, (x, y))
+    with Image.open(obj["mask"]) as full:
+        assert full.tobytes() == rebuilt.tobytes()
+    assert rebuilt.getpixel((20, 11)) > 0, "feather extends outside the hit box"

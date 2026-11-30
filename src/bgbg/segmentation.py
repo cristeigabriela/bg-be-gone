@@ -996,12 +996,27 @@ class SamSession:
         return np.asarray(Image.fromarray(crop, mode="F").resize(size, Image.BILINEAR)) > 0.0
 
     # ---- automatic "everything" ----
-    def everything(self, points_per_side=32, pred_iou_thresh=0.86,
+    def everything(self, *args, **kwargs):
+        """scan_masks' survivors as a list of bool masks (HxW), largest first;
+        none once canceled. Holds every one at full size: save_objects takes
+        scan_masks' own iterator instead."""
+        _, survivors = self.scan_masks(*args, **kwargs)
+        try:
+            return sorted(survivors, key=np.count_nonzero, reverse=True)
+        except SegCanceled:
+            return []
+
+    def scan_masks(self, points_per_side=32, pred_iou_thresh=0.86,
                    stability_thresh=0.90, min_area_frac=0.0008,
                    cancel=None, progress=None):
-        """Grid-sampled automatic mask generation. Returns a list of bool masks
-        (HxW) sorted largest-first. Cooperative-cancellable via ``cancel`` (a
-        threading.Event); ``progress(done, total)`` is called after every
+        """Grid-sampled automatic mask generation. Returns ``(count,
+        masks)``: how many objects survived, and an iterator that scales each
+        up to a bool mask (HxW) only when asked for it, best-scored first.
+
+        Cooperative-cancellable via ``cancel`` (a threading.Event): a cancel
+        during the grid leaves no survivors, and one while they're being
+        scaled up makes the iterator raise SegCanceled. ``progress(done,
+        total)`` is called after every
         batch of grid points (the backend's ``batch``), whether or not one
         found an object.
 
@@ -1045,13 +1060,14 @@ class SamSession:
         # A cancel after the grid still stops here: de-duplicating and scaling
         # up hundreds of candidates takes seconds of its own.
         kept = [] if canceled() else _nms(records, iou_thresh=0.7, cancel=cancel)
-        masks = []
-        for _, _, crop in kept:
-            if canceled():
-                return []
-            masks.append(self._upscale(clean_logits(crop)))
-        masks.sort(key=np.count_nonzero, reverse=True)
-        return masks
+
+        def survivors():
+            for _, _, crop in kept:
+                if canceled():
+                    raise SegCanceled("upscaling masks")
+                yield self._upscale(clean_logits(crop))
+
+        return len(kept), survivors()
 
 
 # ---------------------------------------------------------------------------
@@ -1508,7 +1524,7 @@ class Layer:
         if rows.size == 0:
             return cls(0, 0, np.zeros((0, 0), bool))
         y0, y1, x0, x1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
-        return cls(int(x0), int(y0), np.ascontiguousarray(mask[y0:y1, x0:x1]))
+        return cls(int(x0), int(y0), mask[y0:y1, x0:x1].copy(order="C"))
 
     @property
     def bbox(self):
@@ -1589,36 +1605,59 @@ def write_maps(layers, size, out_dir, prefix):
     return maps
 
 
-def save_objects(masks, size, out_dir, prefix, feather=0.8, cancel=None, progress=None):
+def save_objects(masks, size, out_dir, prefix, feather=0.8, cancel=None, progress=None,
+                 total=None):
     """Write soft per-object mask PNGs + the lookup maps (write_maps) for
-    hit-testing (``masks`` is largest-first). Returns ``(maps, objects,
-    layers)``; layers is [(id, Layer)], for later edits.
+    hit-testing. Returns ``(maps, objects, layers)``; layers is [(id,
+    Layer)], for later edits.
+
+    Besides its PNG, each object gets publish_mask's two crops, and its
+    record their ``hit`` and ``alpha``.
+
+    ``masks`` can come in any order, and as an iterator (scan_masks'
+    survivors) when ``total`` says how many: each full-size mask is let go
+    once its object is written, so at 4K a scan holds one 8 MB mask, not
+    one per object. Ids go by area, largest first, and name each PNG.
 
     Each object takes ~0.4 s at 4K (its PNG and outline), so ``progress(done,
     total)`` is called after each one and ``cancel`` (a threading.Event) is
     checked before each; a set cancel raises SegCanceled."""
     os.makedirs(out_dir, exist_ok=True)
-    objs, layers = [], []
-    for idx, mask in enumerate(masks):
+    if total is None:
+        total = len(masks)
+    masks = iter(masks)
+    records = []
+    for idx in range(total):
         if cancel is not None and cancel.is_set():
             raise SegCanceled("building layers")
         if progress and idx:
-            progress(idx, len(masks))
-        oid = idx + 1
+            progress(idx, total)
+        mask = next(masks)
         layer = Layer.of(mask)
         if layer.area == 0:
+            del mask
             continue
-        mp = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
-        _save_soft(mask, mp, feather)
-        objs.append(_object_record(oid, mask, layer, mp))
-        layers.append((oid, layer))
+        # Named by its place in the scan: its id waits until every area is known.
+        mp = os.path.join(out_dir, f"{prefix}_scan{idx + 1}.png")
+        assets = publish_mask(mask, layer, mp, feather)
+        records.append(({**_object_record(0, mask, layer, mp), **assets}, layer))
+        # Before the next mask is made, or both are held at once.
+        del mask
     # The lookup maps take a while too: check once more, and count the run as
     # done only once they are written.
     if cancel is not None and cancel.is_set():
         raise SegCanceled("building layers")
+    records.sort(key=lambda record: -record[0]["area"])
+    objs, layers = [], []
+    for oid, (record, layer) in enumerate(records, 1):
+        path = os.path.join(out_dir, f"{prefix}_obj{oid}.png")
+        os.replace(record["mask"], path)
+        record.update(id=oid, mask=path)
+        objs.append(record)
+        layers.append((oid, layer))
     maps = write_maps(layers, size, out_dir, prefix)
-    if progress and masks:
-        progress(len(masks), len(masks))
+    if progress and total:
+        progress(total, total)
     return maps, objs, layers
 
 
