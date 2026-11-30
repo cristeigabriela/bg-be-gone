@@ -17,7 +17,7 @@ from functools import cache
 from pathlib import Path
 from typing import Any, Union
 
-from segment_geometry import Geometry, HitMask
+from segment_geometry import PRELOADED, Geometry, HitMask
 
 WHOLE_PHOTO = 0
 """The Whole photo row's id: a virtual base covering every pixel, never a canvas target."""
@@ -277,6 +277,18 @@ class MaskAsset:
                 "alpha": {"path": self.alpha, "box": list(self.alpha_box)}}
 
 
+def preload(record: Mapping[str, Any]) -> dict[str, Any]:
+    """``record`` with its crops' bytes read in, so building its row reads no file.
+
+    Run off the GTK thread: a find's crops took 50-60 ms to read on it.
+    """
+    hit = {**record["hit"], PRELOADED: Path(record["hit"]["path"]).read_bytes()}
+    alpha = dict(record["alpha"])
+    if alpha.get("path"):
+        alpha[PRELOADED] = Path(alpha["path"]).read_bytes()
+    return {**record, "hit": hit, "alpha": alpha}
+
+
 @dataclass(frozen=True)
 class Row:
     """One object in the Objects list.
@@ -305,7 +317,9 @@ class Row:
         """A row from the worker's publish_mask record: its hit and alpha crops."""
         hard = HitMask.read(record["hit"])
         asset = MaskAsset.from_record(record)
-        pixels = Path(asset.alpha).read_bytes() if asset.alpha else b""
+        pixels = record["alpha"].get(PRELOADED)
+        if pixels is None:
+            pixels = Path(asset.alpha).read_bytes() if asset.alpha else b""
         return cls(row_id, name, hard, alpha=Alpha(*asset.alpha_box, pixels), asset=asset)
 
 

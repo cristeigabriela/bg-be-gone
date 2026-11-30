@@ -90,3 +90,7 @@ def test_find_badges():
 def test_the_brush_pill_says_whole_disc_only_while_shift_is_held():
     assert words.brush_badge(PaintSign.IN, Edge.FOLLOW) == "＋"
     assert words.brush_badge(PaintSign.OUT, Edge.EXACT) == "− whole disc"
+
+
+def test_a_cut_on_source_is_tagged_in_words():
+    assert words.cut_tag(person_scene(), POCKET) == "− Pocket cut out"

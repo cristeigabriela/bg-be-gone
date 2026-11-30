@@ -117,6 +117,11 @@ def names(document: Document, idents: Sequence[int]) -> str:
     return ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
+def cut_from(document: Document, base: int) -> str:
+    """A cut sub-row's subtitle: "Cut out of Dog"."""
+    return f"Cut out of {name(document, base)}"
+
+
 def _inside(count: int) -> str:
     return f"and {count} inside" if count else ""
 
@@ -312,6 +317,11 @@ def put_back_tooltip(document: Document, base: int, cutter: int) -> str:
 
 def returns_with(document: Document, parent: int) -> str:
     return f"returns with {name(document, parent)}"
+
+
+def cut_tag(document: Document, cutter: int) -> str:
+    """The tag on a settled cut on Source: "− Collar cut out"."""
+    return f"{CUT} {name(document, cutter)} cut out"
 
 
 def paused_cut(document: Document, base: int) -> str:

@@ -535,9 +535,9 @@ button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.
   min-width: 11px; min-height: 11px; border-radius: 999px;
   background: #8a8a8a; box-shadow: 0 0 0 2px alpha(black, 0.15);
 }
-.dev-nvidia { background: #76b900; box-shadow: 0 0 8px alpha(#76b900, 0.7); }
-.dev-amd    { background: #ed1c24; box-shadow: 0 0 8px alpha(#ed1c24, 0.6); }
-.dev-dml    { background: #0a84ff; box-shadow: 0 0 8px alpha(#0a84ff, 0.6); }
+/* The dot says a GPU is working, the label names it: never red against green,
+   which reads as an error to a colourblind eye. */
+.dev-nvidia, .dev-amd, .dev-dml { background: #0a84ff; box-shadow: 0 0 8px alpha(#0a84ff, 0.6); }
 .dev-cpu    { background: #9aa0a6; }
 
 /* footer progress (ProgressMotion): a sheen sweeps the filled part while work
@@ -2121,6 +2121,19 @@ class Window(Adw.ApplicationWindow):
                      "Turn off to keep tiny parts and real openings.")
         self.seg_cleanup_row.set_active(True)
         grp.add(self.seg_cleanup_row)
+
+        # The engine runs SAM too: Single's Engine choice, shown here as well and
+        # kept in step, so it's found where segmenting is set up.
+        self.seg_engine_row = Adw.ComboRow(
+            title="Engine", model=Gtk.StringList.new([e[0] for e in ENGINES]))
+        for prop, flags in (("selected", GObject.BindingFlags.BIDIRECTIONAL),
+                            ("subtitle", GObject.BindingFlags.DEFAULT)):
+            self.engine_row.bind_property(prop, self.seg_engine_row, prop,
+                                          flags | GObject.BindingFlags.SYNC_CREATE)
+        # Offered only where Single offers it: when the worker can run PyTorch.
+        self.model_adv.bind_property("visible", self.seg_engine_row, "visible",
+                                     GObject.BindingFlags.SYNC_CREATE)
+        grp.add(self.seg_engine_row)
         grp.set_visible(False)
         self._refresh_seg_subtitles()
         return grp
@@ -3541,6 +3554,10 @@ class Window(Adw.ApplicationWindow):
 
     def set_matting(self, matting):
         self.alpha_row.set_active(matting is SegmentMatting.ON)
+
+    def progress_motion(self, bar):
+        """Segment's edges bar moves as the footer's does."""
+        return ProgressMotion(bar)
 
     def seg_cleanup(self):
         return self._seg_cleanup()

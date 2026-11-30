@@ -5,6 +5,7 @@ behaviour itself is tested without GTK in test_segment_binding.py.
 """
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +62,20 @@ class Panel:
 
     def add_tool(self, widget):
         self.box.append(widget)
+
+
+class Motion:
+    """The window's ProgressMotion, as far as the page drives it: the bar shows, then goes."""
+
+    def __init__(self, bar):
+        self.bar = bar
+
+    def move_to(self, fraction):
+        self.bar.set_visible(True)
+        self.bar.set_fraction(fraction)
+
+    def fade_out(self):
+        self.bar.set_visible(False)
 
 
 @dataclass
@@ -127,6 +142,9 @@ class Host:
     def seg_cleanup(self):
         return {}
 
+    def progress_motion(self, bar):
+        return Motion(bar)
+
     def requests(self, op):
         return [(rid, req) for rid, req in enumerate(self.sent, 1) if req["op"] == op]
 
@@ -167,7 +185,9 @@ def found_all(page, host, tmp_path):
     (rid, request), = host.requests("seg_everything")
     objects = [strip_record(tmp_path, "person", 0, 40), strip_record(tmp_path, "shirt", 10, 10)]
     page.on_reply(rid, {"type": "seg_objects", "objects": objects, "id": rid})
-    spin(lambda: page.binding.pointer.doc is page.binding.document)
+    # The reply's crops are read off the GTK thread: its rows land a moment later.
+    spin(lambda: page.binding.document.order
+         and page.binding.pointer.doc is page.binding.document)
     return page.binding.document.order
 
 
@@ -433,7 +453,7 @@ def test_with_no_image_result_offers_no_edges_actions(tmp_path):
     window = Gtk.Window(child=page.widget)
     window.present()
     page.page_shown(Visibility.SHOWN)
-    shown = (page.edges_btn.get_visible(), page.edges_off_btn.get_visible())
+    shown = (page.edges_menu.get_visible(), page.edges_bar.get_visible())
     window.destroy()
     assert shown == (False, False), "nothing is loaded, so there are no edges to finish"
 
@@ -443,7 +463,7 @@ def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
     person, _shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
     spin(lambda: host.requests("seg_render"))
-    assert not page.edges_btn.get_visible() and not page.edges_off_btn.get_visible(), \
+    assert not page.edges_menu.get_visible() and not page.edges_bar.get_visible(), \
         "matting is off: Cancel and Turn off matting have nothing to act on"
 
 
@@ -476,3 +496,115 @@ def test_a_stroke_out_at_a_worker_restart_asks_the_next_worker_and_apply_waits(p
     hard = binding.document.hard(person)
     assert [hard.covers(x, 0) for x in range(43, 48)] == [True, True, True, False, False], (
         "the row takes the coverage's pixels, not the whole disc")
+
+
+def test_with_no_image_the_list_is_closed_and_find_all_isnt_suggested(tmp_path):
+    host = Host(str(tmp_path))
+    page = SegmentPage(host)
+    page.restore()
+    window = Gtk.Window(child=page.widget)
+    window.set_default_size(1600, 700)          # wide enough for the list to dock
+    window.present()
+    spin(lambda: page.widget.get_width() > 0)
+    page.page_shown(Visibility.SHOWN)
+    empty = (page.split.get_show_sidebar(), page.find_all_btn.has_css_class("suggested-action"))
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+    page.show_source(pixbuf)
+    opened = (page.split.get_show_sidebar(), page.find_all_btn.has_css_class("suggested-action"))
+    window.destroy()
+    assert empty == (False, False), "nothing to list, and nothing to find in yet"
+    assert opened == (True, True), "an image brings the list back, as it was left"
+    remembered = host.settings.get("segment_list_shown")
+    assert remembered is not False, "closing it for no image isn't a choice to remember"
+
+
+def matte_answer(page, host, tmp_path, rid, request, name):
+    """The worker's seg_matte for a request: a constant matte file."""
+    matte = tmp_path / f"{name}-matte.alpha8"
+    matte.write_bytes(bytes([200]) * 40)
+    page.on_reply(rid, {"type": "seg_matte", "source": request["asset"]["hit"]["path"],
+                        "version": MATTE_VERSION,
+                        "alpha": {"path": str(matte), "box": request["asset"]["hit"]["box"]},
+                        "id": rid})
+    return str(matte)
+
+
+def render_alphas(request):
+    return {shape.get("leaf", {}).get("alpha", {}).get("path")
+            for shape in request["recipe"]["shapes"]}
+
+
+def test_while_edges_finish_result_keeps_sams_edges_for_every_object(page, tmp_path):
+    page, host = page
+    host.matting = Matting.ON
+    page.output_changed()
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_matte"))
+    (rid, request), = host.requests("seg_matte")
+    matte = matte_answer(page, host, tmp_path, rid, request, "person")
+    spin(lambda: any(matte in render_alphas(req) for _, req in host.requests("seg_render")))
+    before = len(host.requests("seg_render"))
+    page.binding.set_eye(shirt, Eye.ON)          # a new edge to finish
+    spin(lambda: len(host.requests("seg_render")) > before)
+    (_, provisional), *_ = host.requests("seg_render")[before:]
+    assert page.edges_menu.get_visible(), "edges are unfinished: their menu is in Result's header"
+    assert page.waiting_lbl.get_text() == "", "Result's header says it; beside Save would repeat it"
+    assert "Finishing edges" in (page.save_btn.get_tooltip_text() or "")
+    assert matte not in render_alphas(provisional), \
+        "Person matted and Shirt not looked half done: until both are, neither is"
+
+
+def test_a_found_again_choice_gets_the_footer_with_real_buttons(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.find_here((15.5, 0.5))           # the menu's Find object here
+    spin(lambda: host.requests("seg_refine"))
+    (rid, _), = host.requests("seg_refine")
+    again = strip_record(tmp_path, "shirt-again", 10, 9)          # 9 of Shirt's 10 px
+    page.on_reply(rid, {"type": "seg_found", "id": rid, "best_index": 0,
+                        "candidates": [{**again, "output": 0, "score": 0.9}]})
+    spin(lambda: page.binding.choice() is not None)
+    assert page.status.get_text() == "Esc drops the new find", \
+        "the choice fills the footer: only what Esc does stays beside it"
+    buttons = host.footer.get_last_child()
+    assert buttons.has_css_class("linked"), "Replace and Keep separate read as one question"
+    labels = []
+    child = buttons.get_first_child()
+    while child is not None:
+        labels.append(child.get_label())
+        child = child.get_next_sibling()
+    shirt_name = page.binding.document.rows[shirt].name
+    assert labels == [f"Replace {shirt_name}", "Keep separate"]
+
+
+def test_a_found_again_choice_waits_out_combine_then_can_be_answered(page, tmp_path):
+    page, host = page
+    _person, shirt = found_all(page, host, tmp_path)
+    page.binding.find_here((15.5, 0.5))
+    spin(lambda: host.requests("seg_refine"))
+    (rid, _), = host.requests("seg_refine")
+    again = strip_record(tmp_path, "shirt-again", 10, 9)
+    page.on_reply(rid, {"type": "seg_found", "id": rid, "best_index": 0,
+                        "candidates": [{**again, "output": 0, "score": 0.9}]})
+    spin(lambda: page.binding.choice() is not None)
+    page.binding.start_combine()
+    assert not host.footer.get_sensitive(), "Combine is the mode on screen: the choice waits"
+    page.binding.cancel_combine()
+    assert host.footer.get_sensitive() and page.binding.choice() is not None, \
+        "Combine closed: the choice is there, and answerable"
+
+
+def test_a_finds_reply_reads_its_crop_files_off_the_gtk_thread(page, tmp_path, monkeypatch):
+    page, host = page
+    readers = []
+    real = Path.read_bytes
+
+    def read_bytes(path):
+        readers.append(threading.current_thread() is threading.main_thread())
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    found_all(page, host, tmp_path)
+    assert readers, "the reply's crops were read"
+    assert not any(readers), "reading a find's crops on the GTK thread held it 50-60 ms"

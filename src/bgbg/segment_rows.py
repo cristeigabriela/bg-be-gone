@@ -121,7 +121,7 @@ def _cuts(document: Document, base: int) -> tuple[ListRow, ...]:
         cutter = words.name(document, cut.cutter)
         rows.append(ListRow(
             ("cut", relation), Kind.CUT, cut.cutter, cutter,
-            words.paused_cut(document, base) if hidden else "",
+            words.paused_cut(document, base) if hidden else words.cut_from(document, base),
             Look.NONE, base=base, relation=relation,
             cut_state=CutState.PAUSED if hidden else CutState.ACTIVE,
             tooltip=words.put_back_tooltip(document, base, cut.cutter)))

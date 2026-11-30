@@ -20,13 +20,14 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
 import offmain
 import segment_paint as paint
@@ -56,7 +57,17 @@ from segment_controller import (
     RenderTicket,
     SegmentSession,
 )
-from segment_document import OPAQUE, WHOLE_PHOTO, Alpha, Document, Eye, Loss, Row, Shape
+from segment_document import (
+    OPAQUE,
+    WHOLE_PHOTO,
+    Alpha,
+    Document,
+    Eye,
+    Loss,
+    Row,
+    Shape,
+    preload,
+)
 from segment_geometry import HitMask
 from segment_hints import (
     CHANGED_BUTTON,
@@ -79,6 +90,8 @@ from segment_matte import (
     ResultRevision,
     SaveReady,
     SaveWaiting,
+    Stage,
+    Wait,
 )
 from segment_recipe import AssetStore, compile_recipe
 from segment_rows import CutState, Kind, ListRow, Look, inside, path_to, project
@@ -93,10 +106,19 @@ _log = logging.getLogger("bgbg")
 LIST_WIDTH = 220
 """The Objects list's width, in px."""
 
+SUBTITLE_LINES = 2
+"""A list row's subtitle wraps to this many lines before it ellipsizes."""
+
+MIN_PANE_PX = 440
+"""The least width Source and Result each keep while the list docks beside them."""
+
 # The spec's ~1000 px and ~700 px are window widths. These are the page's own:
-# the window's 360 px settings sidebar sits beside it.
-OVERLAY_BELOW_PX = 820
-"""Narrower than this, the list slides over Source instead of docking."""
+# the window's settings sidebar sits beside it.
+OVERLAY_BELOW_PX = LIST_WIDTH + 60 + 2 * MIN_PANE_PX + 40
+"""Narrower than this, the list slides over Source instead of docking.
+
+The list at its widest, both panes at their least, and the gaps between.
+"""
 SWITCHER_BELOW_PX = 580
 """Narrower than this, Source and Result become a switcher."""
 
@@ -111,7 +133,10 @@ NOTE_MS = 4000
 
 TEACHING_SAVE_MS = 1500
 
-THUMB_PX = 28
+THUMB_PX = 32
+
+EYE_SLOT_PX = 34
+"""The eye button's width: a cut's mark takes the same slot, so cut rows line up."""
 
 PAUSED_OPACITY = 0.55
 """A paused cut's row is dimmed, besides its "Paused · Dog hidden" subtitle."""
@@ -135,6 +160,15 @@ THINNED_HATCH = 120
 # A hatch tile's bytes, one segment_document.Loss a pixel, as alpha.
 _HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPAQUE}.get(byte, 0)
                      for byte in range(256))
+
+EDGES_BAR_PX = 72
+"""The width of Result's edges progress bar."""
+
+STATE_CHARS = 16
+"""Result's header says its state in at most this many characters' room; the rest ellipsizes."""
+
+# Waits that Result's header shows already, so Save doesn't say them again.
+_EDGES_WAITS = (Wait.FINISHING_EDGES, Wait.EDGES_PAUSED, Wait.EDGES_FAILED)
 
 BADGE_GAP_PX = 16
 """The badge's distance from the pointer, so it never covers the pixel aimed at."""
@@ -181,6 +215,11 @@ CSS = """
              padding: 4px 11px; font-size: 0.86em;
              box-shadow: 0 3px 10px alpha(black, 0.35); }
 .seg-badge .hint { opacity: 0.72; font-size: 0.92em; }
+/* The eye's own slot sits in the row's start padding, not after it. */
+listview.seg-objects.navigation-sidebar > row { padding-left: 0; padding-right: 2px;
+                                                 margin-left: 2px; }
+/* Adwaita's trough wants 150 px: Result's header has room for a short bar only. */
+progressbar.seg-edges-bar.horizontal > trough { min-width: 48px; }
 .seg-glyph { font-weight: 700; min-width: 16px; }
 """
 
@@ -207,6 +246,9 @@ class SegmentHost(Protocol):
         """(background, blur strength, alpha matting) for Result and Save."""
 
     def output_button(self) -> Gtk.Widget: ...
+
+    def progress_motion(self, bar: Gtk.ProgressBar) -> Any:
+        """The window's motion for a progress bar: eased steps, sheen and fade."""
 
     def result_view(self) -> Any:
         """A Result panel: .box to show, .view an ImageView, .add_tool(widget)."""
@@ -237,11 +279,26 @@ class SegmentHost(Protocol):
         """The fields every find, scan and decode carries for Clean up specks and holes."""
 
 
+class Image(Enum):
+    """Whether the page has an image open."""
+
+    NONE = "none"
+    OPEN = "open"
+
+
 class Visibility(Enum):
     """Whether the Segment page is the one shown."""
 
     SHOWN = "shown"
     HIDDEN = "hidden"
+
+
+class Said(Enum):
+    """Where the page says why Save waits."""
+
+    BESIDE_SAVE = "beside save"
+    # Result's header says it already; Save keeps it as its tooltip.
+    IN_RESULT = "in result"
 
 
 class _Load(Enum):
@@ -365,6 +422,8 @@ class SegmentPage:
         self._mattes: dict[str, Alpha] = {}
         self._revisions: dict[RenderTicket, ResultRevision] = {}
         self._link = _Link(self)
+        # Finds' last replies, in the order they came, while their crops are read.
+        self._replies: deque[_Reply] = deque()
         self._draft_timer = 0
         self._draft_box: tuple[float, float, float, float] | None = None
         self._notice = ""
@@ -473,6 +532,8 @@ class SegmentPage:
         add("keep-wholes", lambda _: self._bound(lambda b: b.keep_all_wholes()))
         add("keep-none", lambda _: self._bound(lambda b: b.keep_none()))
         add("combine", lambda _: self._bound(lambda b: b.start_combine()))
+        add("edges", lambda _: self._edges_button())
+        add("matting-off", lambda _: self._matting_off())
         add("expand-all", lambda _: self._expand_all(_Branch.EXPANDED))
         add("collapse-all", lambda _: self._expand_all(_Branch.COLLAPSED))
         add("remove-box", lambda _: self._bound(lambda b: b.remove_box()))
@@ -618,7 +679,7 @@ class SegmentPage:
         box.set_margin_end(8)
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         title = Gtk.Label(label="Objects", xalign=0, hexpand=True)
-        title.add_css_class("heading")
+        title.add_css_class("panel-title")
         header.append(title)
         menu = Gio.Menu()
         section = Gio.Menu()
@@ -646,6 +707,8 @@ class SegmentPage:
         factory.connect("bind", self._bind_row)
         factory.connect("unbind", self._unbind_row)
         self.listview = Gtk.ListView(model=selection, factory=factory)
+        self.listview.add_css_class("navigation-sidebar")
+        self.listview.add_css_class("seg-objects")
         self.listview.set_single_click_activate(False)
         self.listview.connect("activate", self._on_row_activate)
         keys = Gtk.EventControllerKey()
@@ -672,19 +735,26 @@ class SegmentPage:
         self.paned.set_start_child(self._build_source())
         self.result = self.host.result_view()
         self.result.add_tool(self.host.output_button())
-        self.result_state = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        self.result_state_lbl = Gtk.Label()
+        # How edges are going, in one place: words that give way first, a bar, and
+        # a compact menu; the view buttons beside them always fit.
+        self.result_state = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
+                                    margin_start=8)
+        # A label asks for its whole text, ellipsized or not: capped, so the header fits.
+        self.result_state_lbl = Gtk.Label(xalign=0, max_width_chars=STATE_CHARS,
+                                          ellipsize=Pango.EllipsizeMode.END)
         self.result_state_lbl.add_css_class("dim-label")
         self.result_state.append(self.result_state_lbl)
-        # Both show only while edges are unfinished (_sync_result_state).
-        self.edges_btn = Gtk.Button(label="Cancel", visible=False)
-        self.edges_btn.add_css_class("flat")
-        self.edges_btn.connect("clicked", lambda *_: self._edges_button())
-        self.edges_off_btn = Gtk.Button(label="Turn off matting", visible=False)
-        self.edges_off_btn.add_css_class("flat")
-        self.edges_off_btn.connect("clicked", lambda *_: self._matting_off())
-        self.result_state.append(self.edges_btn)
-        self.result_state.append(self.edges_off_btn)
+        self.edges_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, visible=False)
+        self.edges_bar.add_css_class("footer-progress")
+        self.edges_bar.add_css_class("seg-edges-bar")
+        self.edges_bar.set_size_request(EDGES_BAR_PX, -1)
+        self._edges_motion = self.host.progress_motion(self.edges_bar)
+        self.result_state.append(self.edges_bar)
+        # Shown only while edges are unfinished (_sync_result_state).
+        self.edges_menu = Gtk.MenuButton(icon_name="view-more-symbolic", visible=False,
+                                         tooltip_text="Edges")
+        self.edges_menu.add_css_class("flat")
+        self.result_state.append(self.edges_menu)
         self.result.add_tool(self.result_state)
         self.paned.set_end_child(self.result.box)
         self.paned.set_resize_start_child(True)
@@ -819,9 +889,18 @@ class SegmentPage:
         labels.connect("notify::selected", lambda row, _: self._set_labels(row.get_selected()))
         group.add(labels)
 
+    def _show_list(self, image: Image) -> None:
+        """The Objects list: closed with no image, since it has nothing to list; else as left.
+
+        Where it would slide over Source instead of docking, it waits to be asked.
+        """
+        self.list_btn.set_sensitive(image is Image.OPEN)
+        self.split.set_show_sidebar(image is Image.OPEN and not self.split.get_collapsed()
+                                    and self.host.setting("segment_list_shown") is not False)
+
     def _list_shown(self) -> None:
-        """Remember the list open or closed, but not when a narrow window closes it."""
-        if not self.split.get_collapsed():
+        """Remember the list open or closed, but not when a narrow window or no image closes it."""
+        if not self.split.get_collapsed() and self.binding is not None:
             self.host.remember(segment_list_shown=self.split.get_show_sidebar())
 
     def _set_peek(self, index: int) -> None:
@@ -906,6 +985,7 @@ class SegmentPage:
             self._renders.close()
         self._abandon(list(self._jobs))
         self._link = _Link(self)
+        self._replies.clear()
         self._queue.clear()
         self._load = _Load.IDLE
         self._assets.clear()
@@ -943,6 +1023,7 @@ class SegmentPage:
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
         self._notice = ""
+        self._show_list(Image.OPEN)
         self._changed()
 
     def page_shown(self, visibility: Visibility) -> None:
@@ -1042,7 +1123,8 @@ class SegmentPage:
         return True
 
     def can_save(self) -> bool:
-        return self.binding is not None and not self._waiting()
+        waiting, _where = self._waiting()
+        return self.binding is not None and not waiting
 
     def edit(self, ident: int) -> None:
         binding = self.binding
@@ -1265,19 +1347,29 @@ class SegmentPage:
         box.set_margin_bottom(2)
         operand = Gtk.CheckButton(valign=Gtk.Align.CENTER, visible=False)
         eye = Gtk.Button(valign=Gtk.Align.CENTER)
+        eye.set_size_request(EYE_SLOT_PX, -1)
         eye.add_css_class("flat")
         eye.add_css_class("circular")
-        glyph = Gtk.Label(label=words.CUT, width_chars=3, visible=False)
-        glyph.add_css_class("seg-glyph")
-        expander = Gtk.TreeExpander(hexpand=True)
+        glyph = Gtk.Image(icon_name="list-remove-symbolic", visible=False)
+        glyph.add_css_class("dim-label")
+        glyph.set_size_request(EYE_SLOT_PX, -1)
+        # The arrow's room is kept on every row, so each level indents by one step.
+        expander = Gtk.TreeExpander(hexpand=True, indent_for_icon=True, indent_for_depth=True)
         inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
-        thumb.set_size_request(THUMB_PX, THUMB_PX)
+        # One square for every row, the object's crop fitted inside it.
+        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True)
+        thumb_frame = Gtk.AspectFrame(ratio=1.0, obey_child=False, child=thumb,
+                                      valign=Gtk.Align.CENTER)
+        thumb_frame.set_size_request(THUMB_PX, THUMB_PX)
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
                         hexpand=True)
         name = Gtk.EditableLabel()
         name.set_can_target(False)
-        subtitle = Gtk.Label(xalign=0, ellipsize=3)
+        # Two lines before it ellipsizes: "Keep everything; cut objects to leave holes"
+        # was cut to "Keep everything; c…". The row's tooltip has it whole.
+        subtitle = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, wrap=True,
+                             wrap_mode=Pango.WrapMode.WORD_CHAR, lines=SUBTITLE_LINES,
+                             max_width_chars=1)
         subtitle.add_css_class("dim-label")
         subtitle.add_css_class("caption")
         texts.append(name)
@@ -1288,15 +1380,20 @@ class SegmentPage:
         # A group's emblem, beside its thumbnail: Combine made it, and Separate undoes it.
         emblem = Gtk.Image(icon_name="view-paged-symbolic", visible=False,
                            tooltip_text="Group")
-        inner.append(thumb)
+        inner.append(thumb_frame)
         inner.append(emblem)
         inner.append(texts)
         inner.append(count)
         expander.set_child(inner)
-        put_back = Gtk.Button(label=words.PUT_BACK, valign=Gtk.Align.CENTER, visible=False)
+        put_back = Gtk.Button(icon_name="edit-undo-symbolic", valign=Gtk.Align.CENTER,
+                              visible=False)
         put_back.add_css_class("flat")
+        put_back.add_css_class("circular")
+        # ↩ takes ⋮'s slot on a cut row: one action column at one x.
+        put_back.set_size_request(EYE_SLOT_PX, -1)
         more = Gtk.MenuButton(icon_name="view-more-symbolic", valign=Gtk.Align.CENTER)
         more.add_css_class("flat")
+        more.set_size_request(EYE_SLOT_PX, -1)
         for widget in (operand, eye, glyph, expander, put_back, more):
             box.append(widget)
         motion = Gtk.EventControllerMotion()
@@ -1354,6 +1451,10 @@ class SegmentPage:
         cut = row.kind is Kind.CUT
         parts["eye"].set_visible(not cut)
         parts["glyph"].set_visible(cut)
+        # The "−" in the eye column: a cut, not a broken eye.
+        parts["glyph"].set_tooltip_text(
+            f"Cut out of {words.name(binding.document, row.base)}"
+            if cut and binding is not None and row.base is not None else None)
         eye = parts["eye"]
         icon = {Look.OPEN: "view-reveal-symbolic", Look.STRUCK: "view-conceal-symbolic",
                 Look.RETURNS: "insert-link-symbolic"}.get(row.look, "view-conceal-symbolic")
@@ -1363,8 +1464,11 @@ class SegmentPage:
         eye.set_tooltip_text(state)
         eye.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.name}: {state}"])
         parts["name"].set_text(row.name)
+        # A cut sub-row is that object cut out of its parent, not a second one: dimmed.
+        (parts["name"].add_css_class if cut else parts["name"].remove_css_class)("dim-label")
         parts["subtitle"].set_text(row.subtitle if row.look is not Look.RETURNS
                                    else f"{row.subtitle} · {row.tooltip}")
+        parts["subtitle"].set_tooltip_text(parts["subtitle"].get_text() or None)
         tree_row = cell.get_item()
         collapsed = bool(row.children) and not tree_row.get_expanded()
         parts["collapsed_text"] = words.inside(inside(row)) if collapsed else ""
@@ -1599,7 +1703,10 @@ class SegmentPage:
         if binding is None:
             for widget in (self.find_all_btn, self.undo_btn, self.redo_btn, self.save_btn):
                 widget.set_sensitive(False)
+            # Dimmed blue still reads as "press me": plain until there's an image.
+            self.find_all_btn.remove_css_class("suggested-action")
             self.find_cancel_btn.set_visible(False)
+            self._show_list(Image.NONE)
             self.waiting_lbl.set_text("")
             self.banner.set_revealed(False)
             self.strip.set_reveal_child(False)
@@ -1608,6 +1715,7 @@ class SegmentPage:
             self._sync_status()
             return
         scanning = binding.scanning() is not None
+        self.find_all_btn.add_css_class("suggested-action")
         self.find_all_btn.set_sensitive(not scanning and editing is None)
         self.find_all_content.set_label(words.finding(*self._scan_progress) if scanning
                                         else "Find all objects")
@@ -1617,8 +1725,9 @@ class SegmentPage:
         self.undo_btn.set_tooltip_text(words.undo_tooltip(undo))
         self.redo_btn.set_sensitive(redo is not None)
         self.redo_btn.set_tooltip_text(words.redo_tooltip(redo))
-        waiting = self._waiting()
-        self.waiting_lbl.set_text(waiting)
+        waiting, where = self._waiting()
+        self.waiting_lbl.set_text(waiting if where is Said.BESIDE_SAVE else "")
+        self.save_btn.set_tooltip_text(waiting or None)
         self.save_btn.set_sensitive(not waiting)
         self.banner.set_revealed(binding.held is Held.PAUSED)
         self.strip.set_reveal_child(self.teaching.show_strip())
@@ -1641,21 +1750,23 @@ class SegmentPage:
         self._sync_status()
         self.canvas.rehover()
 
-    def _waiting(self) -> str:
-        """Why Save waits, said beside it; empty when it can save."""
+    def _waiting(self) -> tuple[str, Said]:
+        """Why Save waits, empty when it can save, and where the page says it."""
         binding = self.binding
         if binding is None:
-            return words.Waiting.NOTHING_KEPT.value
+            return words.Waiting.NOTHING_KEPT.value, Said.BESIDE_SAVE
         waiting = binding.waiting()
         if waiting is not words.Waiting.NOTHING:
-            return waiting.value
+            return waiting.value, Said.BESIDE_SAVE
         state = self._save_state()
         if state is None or isinstance(state, SaveReady):
-            return ""
+            return "", Said.BESIDE_SAVE
         progress = state.progress
+        # Result's header shows how edges are going: beside Save it'd be said twice.
+        where = Said.IN_RESULT if state.reason in _EDGES_WAITS else Said.BESIDE_SAVE
         if progress is not None and progress.total:
-            return f"{state.reason.value} {progress.done} / {progress.total}"
-        return state.reason.value
+            return f"{state.reason.value} {progress.done} / {progress.total}", where
+        return state.reason.value, where
 
     def _scene(self) -> Scene:
         binding = self.binding
@@ -1669,16 +1780,19 @@ class SegmentPage:
         union = None
         if kept and document.photo is not Eye.ON:
             union = paint.union(kept)
+        shown_cuts = [cut for cut in document.cuts.values()
+                      if document.eye(cut.base) is Eye.ON and cut.cutter in document.rows]
         cuts = tuple(paint.intersect(document.hard(cut.cutter, Shape.AFTER_CUTS),
                                      document.hard(cut.base) if cut.base != WHOLE_PHOTO
                                      else document.hard(cut.cutter, Shape.AFTER_CUTS))
-                     for cut in document.cuts.values()
-                     if document.eye(cut.base) is Eye.ON and cut.cutter in document.rows)
+                     for cut in shown_cuts)
+        cut_tags = tuple(words.cut_tag(document, cut.cutter) for cut in shown_cuts)
         suggestions = tuple(document.hard(ident) for ident in document.geometry.order
                             if document.eye(ident) is Eye.OFF)
         choice = binding.choice()
         editing = binding.editing
-        return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, suggestions=suggestions,
+        return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, cut_tags=cut_tags,
+                     suggestions=suggestions,
                      choice=choice[1].separate.row.mask if choice else None,
                      edit=editing.preview[0] if editing and editing.preview else None)
 
@@ -1700,7 +1814,10 @@ class SegmentPage:
         else:
             state = "Click an object to keep it, or drag a box around it"
         meaning = binding.escape_meaning()
-        self.status.set_text(f"{state} · {meaning.value}" if meaning.value else state)
+        if binding.choice() is not None and binding.combine is None:
+            # The choice's own group fills the footer: only what Esc does stays beside it.
+            state = ""
+        self.status.set_text(" · ".join(part for part in (state, meaning.value) if part))
 
     def _set_notice(self, text: str) -> None:
         self._notice = text
@@ -1739,21 +1856,24 @@ class SegmentPage:
             self.host.set_footer_extra(None)
             return
         _slot, match = choice
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        label = Gtk.Label(label="Found again:")
-        label.add_css_class("dim-label")
-        box.append(label)
         document = binding.document
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        found = words.names(document, match.existing)
+        label = Gtk.Label(label=f"Found {found} again")
+        label.add_css_class("heading")
+        box.append(label)
+        # Real buttons, side by side as one choice, so it reads as a question.
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        buttons.add_css_class("linked")
         for ident in match.existing:
             replace = Gtk.Button(label=f"Replace {words.name(document, ident)}")
-            replace.add_css_class("flat")
             replace.connect("clicked", lambda *_, i=ident: self._bound(lambda b: b.choose(i)))
-            box.append(replace)
+            buttons.append(replace)
         separate = Gtk.Button(label="Keep separate")
-        separate.add_css_class("flat")
         new = match.separate.row.id
         separate.connect("clicked", lambda *_: self._bound(lambda b: b.choose(new)))
-        box.append(separate)
+        buttons.append(separate)
+        box.append(buttons)
         # Combine is the mode on screen: the choice waits until it's left.
         box.set_sensitive(binding.combine is None)
         self.host.set_footer_extra(box)
@@ -1970,10 +2090,32 @@ class SegmentPage:
         if kind not in _ENDS:
             return
         self._link.ended(rid)
-        for record in reply.get("candidates") or reply.get("objects") or ():
-            self._remember_asset(record)
-        if self.binding is not None:
-            self.binding.reply({**reply, "id": finding})
+        # Its crops are read off the GTK thread; replies still apply in the order they came.
+        entry = _Reply(self.binding, finding, reply)
+        self._replies.append(entry)
+        key = "candidates" if reply.get("candidates") else "objects"
+        records = tuple(reply.get(key) or ())
+
+        def loaded(result: object) -> None:
+            if isinstance(result, Exception):
+                _log.warning("can't read a Segment mask: %s", result)
+                result = records             # its row then reads them, and says why it can't
+            entry.reply = {**reply, key: list(result)} if records else reply
+            entry.ready = _Ready.LOADED
+            self._apply_replies()
+
+        offmain.run(lambda: [preload(record) for record in records], loaded)
+
+    def _apply_replies(self) -> None:
+        """Apply each loaded reply in the order the worker sent them."""
+        while self._replies and self._replies[0].ready is _Ready.LOADED:
+            entry = self._replies.popleft()
+            if entry.binding is not self.binding or self.binding is None:
+                continue                     # for an image that has been closed since
+            reply = entry.reply
+            for record in reply.get("candidates") or reply.get("objects") or ():
+                self._remember_asset(record)
+            self.binding.reply({**reply, "id": entry.finding})
 
     def _remember_asset(self, record: Mapping[str, Any]) -> None:
         """A decode the worker published: its crops are files Result's recipe names as they are."""
@@ -2122,7 +2264,11 @@ class SegmentPage:
         if wanted is None:
             self._sync()
             return GLib.SOURCE_REMOVE
-        mattes = {row: plan.solved[key] for row, key in wanted.mattes if key is not None}
+        # While edges finish, Result keeps SAM's edges for every object, as the spec
+        # says: some matted and some not looked half done. The final one has them all.
+        mattes: dict[int, MatteAsset] = {}
+        if wanted.stage is Stage.FINAL:
+            mattes = {row: plan.solved[key] for row, key in wanted.mattes if key is not None}
         change = renders.result(document, self._output(), self._alpha_of(document, mattes))
         self._apply(change, _Kind.RENDER, wanted)
         if change.send is None:
@@ -2235,11 +2381,23 @@ class SegmentPage:
         else:
             text = {Edges.PAUSED: "Edges unfinished",
                     Edges.FAILED: "Couldn't finish edges"}.get(edges, "")
-        self.result_state_lbl.set_text(text)
-        self.edges_btn.set_visible(edges in (Edges.FINISHING, Edges.PAUSED, Edges.FAILED))
-        self.edges_btn.set_label({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
-            edges, "Cancel"))
-        self.edges_off_btn.set_visible(edges is Edges.PAUSED)
+        finishing = status is not None and edges is Edges.FINISHING and status.progress.total
+        # While edges finish the bar says it, with its words as the bar's tooltip.
+        self.result_state_lbl.set_text("" if finishing else text)
+        self.result_state_lbl.set_tooltip_text(text or None)
+        self.edges_bar.set_tooltip_text(text if finishing else None)
+        if finishing and status is not None:
+            self._edges_motion.move_to(status.progress.done / status.progress.total)
+        elif self.edges_bar.get_visible():
+            self._edges_motion.fade_out()
+        unfinished = edges in (Edges.FINISHING, Edges.PAUSED, Edges.FAILED)
+        self.edges_menu.set_visible(unfinished)
+        if unfinished:
+            menu = Gio.Menu()
+            menu.append({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
+                edges, "Cancel"), "seg.edges")
+            menu.append("Turn off matting", "seg.matting-off")
+            self.edges_menu.set_menu_model(menu)
         self.result_toggle.set_label("Result • Preview edit" if binding is not None
                                      and binding.editing is not None else "Result")
 
@@ -2321,6 +2479,23 @@ class SegmentPage:
             then(path)
 
         offmain.run(work, done)
+
+
+class _Ready(Enum):
+    """Whether a find's reply has its crops read yet."""
+
+    LOADING = "loading"
+    LOADED = "loaded"
+
+
+@dataclass
+class _Reply:
+    """A find's last reply, waiting for its crops to be read off the GTK thread."""
+
+    binding: SegmentBinding | None
+    finding: int
+    reply: Mapping[str, Any]
+    ready: _Ready = _Ready.LOADING
 
 
 class _Link:

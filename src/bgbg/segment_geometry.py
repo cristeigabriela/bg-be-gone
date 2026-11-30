@@ -16,6 +16,10 @@ class MaskLayoutError(ValueError):
 _popcount = getattr(int, "bit_count", lambda bits: bin(bits).count("1"))
 
 
+PRELOADED = "bytes"
+"""A crop record's key for its file's bytes, read ahead off the GTK thread (preload)."""
+
+
 @dataclass(frozen=True)
 class HitMask:
     """An object's hard pixels in its box at (x, y), one bit a pixel.
@@ -64,7 +68,9 @@ class HitMask:
 
     @classmethod
     def read(cls, asset):
-        return cls(*asset["box"], Path(asset["path"]).read_bytes())
+        """A crop from a publish_mask record: its bytes if they were read ahead, else its file."""
+        data = asset.get(PRELOADED)
+        return cls(*asset["box"], data if data is not None else Path(asset["path"]).read_bytes())
 
     def covers(self, x, y):
         col, row = x - self.x, y - self.y
