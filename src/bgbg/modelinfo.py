@@ -17,6 +17,7 @@ A model with no measurement shows "VRAM unknown".
 PyTorch has two figures. ROCm's is measured with expandable segments and
 Segment everything's grid in batches of 16. CUDA was never measured, so it
 keeps the higher figures ROCm had before both: they are safe, if pessimistic.
+On ROCm, BiRefNet has one figure per Precision, fp16 and fp32.
 
 ROCm's are measured with MIOpen's kernel cache warm, as it is from an
 install's second run on. The very first run searches kernels and peaks
@@ -29,6 +30,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 
+from engines import HalfPrecision, Precision
 from engines.describe import TORCH_AMD, TORCH_NVIDIA
 from engines.selection import Engine
 
@@ -77,9 +79,12 @@ class ModelInfo:
     purpose: str          # a few words on when to pick it
     download: dict = field(default_factory=dict)   # Engine -> bytes to download
     vram: dict = field(default_factory=dict)       # Engine -> peak MiB or Measured
-    # PyTorch's peak on ROCm, where it was measured again (TorchStack); else
-    # None, and vram's PyTorch figure applies there too.
-    vram_rocm: int | None = None
+    # PyTorch's peaks on ROCm, where they were measured again (TorchStack):
+    # Precision -> MiB. Where one is missing, vram's PyTorch figure applies.
+    vram_rocm: dict = field(default_factory=dict)
+    # Engine -> bytes of the file its fp16 runs from, where that is another
+    # file than its fp32's. None so far: PyTorch runs both from one checkpoint.
+    half_file: dict = field(default_factory=dict)
 
     def engine_for(self, engine: Engine) -> Engine:
         """The engine that runs this model when `engine` is asked for.
@@ -91,19 +96,65 @@ class ModelInfo:
     def download_bytes(self, engine: Engine) -> int | None:
         return self.download.get(self.engine_for(engine))
 
-    def vram_mib(self, engine: Engine,
-                 stack: TorchStack = TorchStack.UNKNOWN) -> int | Measured | None:
-        """The peak VRAM on the engine that runs it, and for PyTorch, on `stack`."""
+    def vram_mib(self, engine: Engine, stack: TorchStack = TorchStack.UNKNOWN,
+                 precision: Precision = Precision.FULL) -> int | Measured | None:
+        """The peak VRAM on the engine that runs it; for PyTorch, on `stack` in `precision`."""
         runs = self.engine_for(engine)
-        if runs is Engine.TORCH and stack is TorchStack.ROCM and self.vram_rocm is not None:
-            return self.vram_rocm
+        if runs is Engine.TORCH and stack is TorchStack.ROCM and precision in self.vram_rocm:
+            return self.vram_rocm[precision]
         return self.vram.get(runs)
 
 
-def _birefnet(key, name, short, purpose, onnx, pth, vram_ort, vram_torch, vram_rocm):
+@dataclass(frozen=True)
+class SwitchCost:
+    """What switching a model's precision costs on disk, where it needs another file."""
+
+    fetch: int     # bytes of the other file, downloaded or converted once
+    kept: int      # bytes of both files, which both stay
+
+
+def precision_switch_cost(info: ModelInfo, engine: Engine) -> SwitchCost | None:
+    """The disk a precision switch costs `info` on `engine`; None when one file serves both."""
+    half = info.half_file.get(info.engine_for(engine))
+    full = info.download_bytes(engine)
+    if half is None or full is None:
+        return None
+    return SwitchCost(fetch=half, kept=half + full)
+
+
+def switch_warning(cost: SwitchCost) -> str:
+    """The Full precision row's warning when switching needs another file."""
+    return ("switching gets another copy of the model once (%s), and keeps both (%s on disk)"
+            % (size_text(cost.fetch), size_text(cost.kept)))
+
+
+def precision_row_subtitle(asked: Precision, half: HalfPrecision, engine: Engine,
+                           cost: SwitchCost | None) -> str:
+    """The Advanced "Full precision" row's subtitle: what BiRefNet runs in, and why.
+
+    Args:
+        asked: what the row asks for: FULL when it's on.
+        half: whether fp16 holds up on this worker's GPU.
+        engine: the engine that runs the model picked.
+        cost: what switching costs on disk, where it needs another file.
+    """
+    if engine is not Engine.TORCH:
+        text = "Applies when PyTorch runs BiRefNet"
+    elif asked is Precision.FULL:
+        text = "On: BiRefNet runs in full precision, in about twice the VRAM"
+    elif half is HalfPrecision.UNUSABLE:
+        text = ("Half precision broke on this GPU, so BiRefNet runs in full precision "
+                "until bg-be-gone restarts")
+    else:
+        text = "Off: BiRefNet runs in half precision, in about half the VRAM"
+    return "%s; %s" % (text, switch_warning(cost)) if cost else text
+
+
+def _birefnet(key, name, short, purpose, onnx, pth, vram_ort, vram_torch, rocm_half, rocm_full):
     return ModelInfo(key, name, short, Family.BIREFNET, purpose,
                      download={Engine.ORT: onnx, Engine.TORCH: pth},
-                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch}, vram_rocm=vram_rocm)
+                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch},
+                     vram_rocm={Precision.HALF: rocm_half, Precision.FULL: rocm_full})
 
 
 def _ort(key, name, short, family, purpose, onnx, vram):
@@ -119,30 +170,33 @@ _BIREFNET_PTH = 885_082_437
 # 10 GB) and spilled 6.2 GB more into shared system memory, so its figure is
 # the two together: what it asks for, more than a 12 GB card has.
 _BIREFNET_ORT_MIB = 10_275 + 6_354
-# PyTorch's: on CUDA (and before its start-up), and on ROCm (see TorchStack).
+# PyTorch's: on CUDA (and before its start-up), and on ROCm in fp16 and in
+# fp32 (see TorchStack).
 _BIREFNET_TORCH_MIB = 5_326
-_BIREFNET_ROCM_MIB = 4_105
+_BIREFNET_ROCM_HALF_MIB = 2_239
+_BIREFNET_ROCM_FULL_MIB = 4_105
+_BIREFNET_ROCM = (_BIREFNET_ROCM_HALF_MIB, _BIREFNET_ROCM_FULL_MIB)
 
 # Background removal, in picker order: rembg session name -> what it is.
 BG_MODELS = {m.key: m for m in [
     _birefnet("birefnet-general", "BiRefNet General", "BiRefNet",
               "best all-round", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, _BIREFNET_ROCM_MIB),
+              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
     _birefnet("birefnet-general-lite", "BiRefNet General Lite", "BiRefNet Lite",
               "faster and lighter than General", 224_005_088, 177_791_685,
-              10_158 + 5_369, 3_642, 2_055),       # spills on DirectML too
+              10_158 + 5_369, 3_642, 1_211, 2_055),       # spills on DirectML too
     _birefnet("birefnet-massive", "BiRefNet Massive", "BiRefNet Massive",
               "General, trained on more data", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, _BIREFNET_ROCM_MIB),
+              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
     _birefnet("birefnet-portrait", "BiRefNet Portrait", "BiRefNet Portrait",
               "people and portraits", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, _BIREFNET_ROCM_MIB),
+              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
     _birefnet("birefnet-hrsod", "BiRefNet HRSOD", "BiRefNet HRSOD",
               "high-resolution photos", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, _BIREFNET_ROCM_MIB),
+              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
     _birefnet("birefnet-dis", "BiRefNet DIS", "BiRefNet DIS",
               "fine detail, like hair and wires", _BIREFNET_ONNX, _BIREFNET_PTH,
-              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, _BIREFNET_ROCM_MIB),
+              _BIREFNET_ORT_MIB, _BIREFNET_TORCH_MIB, *_BIREFNET_ROCM),
     _ort("isnet-general-use", "ISNet General", "ISNet", Family.ISNET,
          "older all-round model", 178_648_008, 747),
     _ort("isnet-anime", "ISNet Anime", "ISNet Anime", Family.ISNET,
@@ -177,7 +231,8 @@ NOT_OFFERED = {
 def _sam(key, name, family, purpose, onnx, pt, vram_ort, vram_torch, vram_rocm):
     return ModelInfo(key, name, name, family, purpose,
                      download={Engine.ORT: onnx, Engine.TORCH: pt},
-                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch}, vram_rocm=vram_rocm)
+                     vram={Engine.ORT: vram_ort, Engine.TORCH: vram_torch},
+                     vram_rocm={Precision.FULL: vram_rocm})      # SAM runs in fp32 only
 
 
 # Segment's models, best first: rung -> what it is. On ONNX Runtime the
@@ -259,21 +314,22 @@ def free_text(free_mib: int) -> str:
     return "%.1f GB free" % (free_mib / 1024)
 
 
-def entry_subtitle(info: ModelInfo, engine: Engine,
-                   stack: TorchStack = TorchStack.UNKNOWN) -> str:
+def entry_subtitle(info: ModelInfo, engine: Engine, stack: TorchStack = TorchStack.UNKNOWN,
+                   precision: Precision = Precision.FULL) -> str:
     """The second line of a model in an open picker: cost, then purpose."""
     parts = []
     size = info.download_bytes(engine)
     if size:
         parts.append(size_text(size) + " download")
-    parts.append(vram_text(info.vram_mib(engine, stack)))
+    parts.append(vram_text(info.vram_mib(engine, stack, precision)))
     parts.append(info.purpose)
     return " · ".join(parts)
 
 
 def row_subtitle(pick: Pick, info: ModelInfo | None, engine: Engine,
                  why: str | None = None, name: str | None = None,
-                 device: Device = Device.GPU, stack: TorchStack = TorchStack.UNKNOWN) -> str:
+                 device: Device = Device.GPU, stack: TorchStack = TorchStack.UNKNOWN,
+                 precision: Precision = Precision.FULL) -> str:
     """A model row's subtitle: what is in use and what it costs.
 
     Every model row renders through this, so a row on Auto always names its
@@ -287,13 +343,14 @@ def row_subtitle(pick: Pick, info: ModelInfo | None, engine: Engine,
         name: the model's name when ``info`` is None.
         device: where the model runs; on the CPU its VRAM doesn't apply.
         stack: the GPU stack under PyTorch, whose figure the row shows.
+        precision: what BiRefNet runs in, or will: the worker's word once it ran.
 
     Returns:
         e.g. "Auto · SAM 2.1 Base+ · ~6.1 GB VRAM (11.2 GB free)" or
         "928 MB download · ~3.1 GB VRAM".
     """
     label = info.name if info else (name or "unknown model")
-    vram = _vram_part(info, engine, device, stack)
+    vram = _vram_part(info, engine, device, stack, precision)
     size = info.download_bytes(engine) if info else None
     if pick is Pick.MANUAL:
         parts = [size_text(size) + " download"] if size else []
@@ -308,8 +365,8 @@ def row_subtitle(pick: Pick, info: ModelInfo | None, engine: Engine,
 
 
 def _vram_part(info: ModelInfo | None, engine: Engine, device: Device,
-               stack: TorchStack) -> str:
+               stack: TorchStack, precision: Precision) -> str:
     """The VRAM a row names, the same in every row: "on the CPU" when it runs there."""
     if device is Device.CPU:
         return "on the CPU"
-    return vram_text(info.vram_mib(engine, stack) if info else None)
+    return vram_text(info.vram_mib(engine, stack, precision) if info else None)

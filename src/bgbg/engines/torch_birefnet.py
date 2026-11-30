@@ -35,7 +35,7 @@ import threading
 import urllib.request
 
 import plat
-from engines import EngineError, TorchModel
+from engines import EngineError, HalfPrecision, Precision, TorchModel
 from engines.describe import TORCH_AMD, TORCH_NVIDIA
 
 _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
@@ -100,6 +100,18 @@ class ChecksumMismatchError(TorchEngineError, OSError):
     def __init__(self, fname, expected, actual):
         super().__init__(f"{fname}: checksum mismatch (expected {expected}, got {actual})")
         self.fname, self.expected, self.actual = fname, expected, actual
+
+
+class NonFiniteMaskError(TorchEngineError, RuntimeError):
+    """BiRefNet's logits came out NaN or infinite: a broken kernel, or fp16 overflow.
+
+    A RuntimeError, so the worker's GPU-failure fallback catches it. Defined
+    here, not with the session, so the worker can catch it without torch.
+    """
+
+    def __init__(self, model, device, precision):
+        super().__init__(f"{model}: non-finite mask on {device} in {precision.value}")
+        self.model, self.device, self.precision = model, device, precision
 
 
 class EngineState(enum.Enum):
@@ -285,6 +297,10 @@ class TorchEngine:
         self.reason = None
         self.device = None          # e.g. "AMD (ROCm)" once ready
         self.failed = {}            # TorchModel -> why it can't run here, for those that can't
+        # Whether BiRefNet's fp16 holds up here, and why not. Unusable lasts
+        # this worker's life: a page change drops sessions, not this.
+        self.half = HalfPrecision.USABLE
+        self.half_reason = None
         self._done = threading.Event()
         self._done.set()
         self._torch = None
@@ -323,6 +339,11 @@ class TorchEngine:
                     self.failed[model] = f"{type(err).__name__}: {err}"
             if len(self.failed) == len(TorchModel):
                 raise TorchEngineError("; ".join(self.failed.values()))
+            if TorchModel.BIREFNET not in self.failed:
+                try:
+                    self._check_half()
+                except Exception as err:  # noqa: BLE001  (BiRefNet runs in fp32 instead)
+                    self.give_up_half(f"{type(err).__name__}: {err}")
             self._torch = torch
             self.device = TORCH_AMD if torch.version.hip else TORCH_NVIDIA
             self.state = EngineState.READY
@@ -335,6 +356,23 @@ class TorchEngine:
     def _check(model):
         """Run `model`'s device check (see _CHECKS); raises when the GPU can't run it."""
         importlib.import_module(_CHECKS[model]).check_device()
+
+    @staticmethod
+    def _check_half():
+        """Run BiRefNet's kinds of op in fp16; raises when they come out non-finite."""
+        importlib.import_module(_CHECKS[TorchModel.BIREFNET]).check_half()
+
+    def give_up_half(self, reason):
+        """BiRefNet's fp16 broke here: run it in fp32 until the worker restarts.
+
+        Never a reason to leave PyTorch: fp32 on it is still faster and
+        lighter than ONNX Runtime.
+        """
+        self.half, self.half_reason = HalfPrecision.UNUSABLE, reason
+
+    def precision_for(self, asked):
+        """The precision BiRefNet runs in when `asked` is: fp32 once fp16 broke here."""
+        return Precision.FULL if self.half is HalfPrecision.UNUSABLE else asked
 
     def wait(self, timeout=None):
         self._done.wait(timeout)
@@ -349,20 +387,23 @@ class TorchEngine:
         return self.failed.get(model) or self.reason or f"the PyTorch engine is {self.state.value}"
 
     def status(self):
-        """The start-up's outcome, with each model's that failed its check."""
+        """The start-up's outcome, with each model's that failed its check, and fp16's."""
         return {"state": self.state.value, "reason": self.reason, "device": self.device,
-                "failed": {model.value: why for model, why in self.failed.items()}}
+                "failed": {model.value: why for model, why in self.failed.items()},
+                "half": self.half.value, "half_reason": self.half_reason}
 
-    def new_session(self, model, progress=None):
-        """A rembg-compatible session for `model`; raises when it can't load."""
+    def new_session(self, model, precision, progress=None):
+        """A rembg-compatible session for `model` in `precision`; raises when it can't load.
+
+        Always built from the checkpoint: casting an fp16 net back keeps its
+        rounded weights.
+        """
         if not self.runs(TorchModel.BIREFNET):
             raise TorchEngineError(self.why_not(TorchModel.BIREFNET))
         from engines import torch_session
-        dtype = "float16" if os.environ.get("BGBG_TORCH_DTYPE") == "fp16" else "float32"
         fname, backbone, _ = MODELS[model]
         return torch_session.TorchSession(
-            model, ensure_checkpoint(model, progress=progress), backbone,
-            dtype=getattr(self._torch, dtype))
+            model, ensure_checkpoint(model, progress=progress), backbone, precision=precision)
 
     def new_sam(self, rung, progress=None):
         """A SamSession backend for SAM's `rung` on the GPU; raises when it can't load."""

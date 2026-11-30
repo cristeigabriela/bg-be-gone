@@ -21,3 +21,22 @@ class TorchModel(enum.Enum):
 
     BIREFNET = "birefnet"    # background removal
     SAM = "sam"              # Segment
+
+
+class Precision(enum.Enum):
+    """The float format BiRefNet runs in on PyTorch; what a request asks for, and what runs.
+
+    Half takes about half the VRAM. The window's Advanced "Full precision"
+    setting asks for FULL; a GPU whose half-precision results break runs
+    FULL whatever is asked (HalfPrecision).
+    """
+
+    HALF = "fp16"
+    FULL = "fp32"
+
+
+class HalfPrecision(enum.Enum):
+    """Whether this worker's GPU computes BiRefNet in half precision correctly."""
+
+    USABLE = "usable"
+    UNUSABLE = "unusable"    # its check or a result came out non-finite: full until restart
