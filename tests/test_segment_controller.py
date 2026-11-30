@@ -319,3 +319,9 @@ def test_a_second_cut_over_pixels_already_gone_hatches_nothing_new(uncut_hat):
     uncut_hat.add_cut(HAT_CUT, PERSON, HAT)
     after = proposed(uncut_hat, CutTarget(PERSON, LOGO, Chosen.BY_HAND))
     assert [uncut_hat.effect_at(after, x, 0).loss for x in range(4)] == [Loss.NONE] * 4
+
+
+def test_a_ctrl_find_that_finds_its_base_again_is_no_separate_shape(person):
+    person.set_eye(PERSON, Eye.ON)
+    again = found(person, Find((1, 0), PERSON), piece(8, 0, 24), relation=9)
+    assert again == Blocked(Refusal.NO_SEPARATE_SHAPE), "the base is never its own cut"

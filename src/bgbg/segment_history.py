@@ -365,6 +365,19 @@ class History:
                 return Outcome.APPLIED
         return Outcome.IGNORED
 
+    def forget(self, slot: Slot) -> Outcome:
+        """Drop a find that changed nothing: answered with a refusal, or nothing found.
+
+        Undo only ever names a step that did something.
+        """
+        for pos, active in enumerate(self.slots):
+            if active is slot and slot.status is Status.DONE and (
+                    isinstance(slot.answer, Rejected) or slot.answer is Empty.NOTHING_FOUND):
+                del self.slots[pos]
+                self._replay(pos)
+                return Outcome.APPLIED
+        return Outcome.IGNORED
+
     def undo(self) -> Ticket | None:
         """Take back the newest gesture, done or pending; returns the ticket it retires."""
         if not self.slots:
