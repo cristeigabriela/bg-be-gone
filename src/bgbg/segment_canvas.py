@@ -11,6 +11,7 @@ What it draws, never by colour alone:
   a cut's effect   a diagonal hatch over exactly the pixels that leave Result
   peek             hairlines around the other objects under the pointer
   suggestions      faint neutral hairlines
+  a find draft     its points; its box, blue dashes with handles; its outline, "Draft"
 
 Outlines are drawn from each mask's own pixels, offset by a screen-pixel
 width, so they stay exact at every zoom and need no traced contour.
@@ -26,10 +27,10 @@ from typing import Any
 from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk
 
 import segment_paint as paint
-from segment_binding import Hover, Mark, Marker, Peek, SegmentBinding, Tool
+from segment_binding import Hover, Mark, Marker, Outline, Peek, SegmentBinding, Tool
 from segment_controller import Keys
 from segment_document import WHOLE_PHOTO, Eye, PointSign, Shape
-from segment_words import COMPACT_REST_MS, brush_badge
+from segment_words import COMPACT_REST_MS, DraftPlace, brush_badge
 from segment_geometry import HitMask
 from viewer import ImageView
 
@@ -66,6 +67,13 @@ class Handles(Enum):
     HIDDEN = "hidden"
 
 
+class BoxDecode(Enum):
+    """Whether a box's decode is out: its dashes march while it is."""
+
+    IDLE = "idle"
+    RUNNING = "running"
+
+
 class _Button(Enum):
     UP = "up"
     DOWN = "down"
@@ -79,7 +87,16 @@ POINT_RADIUS_PX = 7.0
 """An Edit shape point's marker; the one under the pointer is drawn larger."""
 POINT_SELECTED_RADIUS_PX = 9.0
 HANDLE_PX = 9.0
+"""A box handle's side, as the old Click to select drew it."""
 PILL_PAD_PX = 5.0
+# The old Click to select box: its line, its under-stroke, its dashes and their march.
+BOX_LINE_PX = 1.8
+BOX_UNDER_PX = 3.4
+BOX_DASH_PX = [7.0, 5.0]
+BOX_ANT_SPEED_PX = 24.0
+"""How fast the box's dashes march, in screen pixels a second."""
+DRAFT_LABEL_RISE_PX = 14.0
+"""A draft with no box has its label this far above its first point's marker."""
 DIAGONAL = math.sqrt(0.5)
 """Each of the outline's 8 offsets is this far along both axes, for the diagonal ones."""
 
@@ -102,6 +119,8 @@ _FAINT = _rgba(1.0, 1.0, 1.0, 0.22)
 _HATCH = _rgba(1.0, 1.0, 1.0, 0.85)
 _EDIT_TINT = _rgba(0.11, 0.44, 0.82, 0.35)
 _CLEAR = _rgba(0.0, 0.0, 0.0, 0.0)
+_BOX_BLUE = _rgba(0.20, 0.52, 0.90)
+_BOX_UNDER = _rgba(0.0, 0.0, 0.0, 0.6)
 
 
 def _animations_on() -> bool:
@@ -148,11 +167,10 @@ class SegmentCanvas(ImageView):
         self.on_view: Callable[[], None] = lambda: None
         self.on_key: Callable[[int, Gdk.ModifierType], bool] = lambda key, state: False
         self.on_released: Callable[[object], None] = lambda result: None
-        self.on_dragged: Callable[[object], None] = lambda action: None
-        # A box drag's draft decode: the worker's small mask PNG, drawn over the photo.
-        self.draft: Any = None
         # The cut's hatch the worker rendered: an A8 texture, and its box (x, y, w, h).
         self.hatch: tuple[Any, tuple[int, int, int, int]] | None = None
+        # Said on the find draft in place of "Draft", such as "Waiting for the model".
+        self.draft_note = ""
         self.scene = Scene()
         self.hover_state: Hover | None = None
         self.highlight: tuple[HitMask, ...] = ()
@@ -173,6 +191,11 @@ class SegmentCanvas(ImageView):
         self._button = _Button.UP
         self._last_release: tuple[int, float, float] | None = None
         self._box_now: tuple[float, float] | None = None
+        # The box's dashes march while it's dragged or its decode is out.
+        self._box_ant = 0.0
+        self._box_tick = 0
+        self._box_tick_last: int | None = None
+        self._box_decode = BoxDecode.IDLE
 
         self._install_input()
 
@@ -276,8 +299,18 @@ class SegmentCanvas(ImageView):
         source = self.widget_to_image(x, y)
         if source is None:
             return
-        self.on_dragged(self.binding.drag((x, y), source))
-        self._box_now = source if self.binding.dragging_box() or self._editing_drag() else None
+        binding = self.binding
+        binding.drag((x, y), source)
+        if binding.editing is None and binding.dragging_box():
+            # A box drag only moves the box: no hit test, no badge, no scene.
+            if self._box_now is None:
+                self.hover_state = None          # what a click would have done is gone
+                self.on_hover(None, 0.0, 0.0)
+                self._march_box()
+            self._box_now = source
+            self.queue_box_redraw()
+            return
+        self._box_now = source if self._editing_drag() else None
         self._refresh((x, y), source)
 
     def _editing_drag(self) -> bool:
@@ -378,6 +411,14 @@ class SegmentCanvas(ImageView):
             self.set_tooltip_text(tip or None)
             tool = binding.tool_now(self._keys)
             self.set_cursor_from_name("crosshair" if tool is Tool.POINTS else "none")
+        elif binding.find_draft is not None and not self._space_down:
+            # Over a draft, as the old Click to select: a handle's resize arrows, a move
+            # inside the box, a pointer over a point a click removes, else a crosshair.
+            place, handle = binding.draft_place(source)
+            cursor = {DraftPlace.HANDLE: f"{handle}-resize", DraftPlace.INSIDE_BOX: "move",
+                      DraftPlace.POINT: "pointer"}.get(place, "crosshair")
+            self.set_cursor_from_name(cursor)
+            self.set_tooltip_text(None)
         elif not self._space_down:
             self.set_cursor(None)
             self.set_tooltip_text(None)
@@ -529,12 +570,6 @@ class SegmentCanvas(ImageView):
                                    Line.ANTS)
             if scene.choice is not None:
                 self._ring(snapshot, scene.choice, scale, Line.ANTS)
-            if self.draft is not None:
-                snapshot.push_mask(Gsk.MaskMode.LUMINANCE)
-                snapshot.append_texture(self.draft, rect)
-                snapshot.pop()
-                snapshot.append_color(_EDIT_TINT, rect)
-                snapshot.pop()
         else:
             if scene.edit is not None:
                 self._tint_mask(snapshot, scene.edit, _EDIT_TINT)
@@ -634,35 +669,23 @@ class SegmentCanvas(ImageView):
                 if marker.number:
                     self._numbered(snapshot, marker)
             for pending, mark in binding.pending_boxes():
-                self._draw_box(snapshot, pending, Handles.HIDDEN, label=_BOX_LABELS[mark])
-            box = self._dragged_box()
-            if box is not None:
-                self._draw_box(snapshot, box, Handles.HIDDEN, label="Draft")
+                self.draw_box(snapshot, pending, Handles.HIDDEN, label=_BOX_LABELS[mark])
+            self._draw_box_draft(snapshot)
             return
         draft = binding.editing.draft
         if draft.box is not None:
             preview = binding.edit_box_preview(self._box_now) if self._box_now else None
-            self._draw_box(snapshot, preview or draft.box, Handles.SHOWN)
+            self.draw_box(snapshot, preview or draft.box, Handles.SHOWN)
         elif self._box_now is not None:
             preview = binding.edit_box_preview(self._box_now)
             if preview is not None:
-                self._draw_box(snapshot, preview, Handles.HIDDEN)
+                self.draw_box(snapshot, preview, Handles.HIDDEN)
         for index, prompt in enumerate(draft.prompts):
             radius = (POINT_SELECTED_RADIUS_PX if index == binding.editing.selected
                       else POINT_RADIUS_PX)
             self._point(snapshot, prompt.sign, prompt.x + 0.5, prompt.y + 0.5, radius)
         if self._pointer is not None and binding.tool_now(self._keys) is not Tool.POINTS:
             self._brush_ring(snapshot, binding)
-
-    def _dragged_box(self) -> tuple[int, int, int, int] | None:
-        binding = self.binding
-        press = binding.pointer.press if binding is not None else None
-        if binding is None or press is None or self._box_now is None \
-                or not binding.dragging_box():
-            return None
-        x0, y0 = press.point
-        x1, y1 = self._box_now
-        return (min(x0, int(x1)), min(y0, int(y1)), max(x0, int(x1)), max(y0, int(y1)))
 
     def _glyph(self, snapshot: Gtk.Snapshot, text: str, ix: float, iy: float) -> None:
         at = self.image_to_widget(ix, iy)
@@ -721,8 +744,14 @@ class SegmentCanvas(ImageView):
         snapshot.append_layout(layout, _LIGHT)
         snapshot.restore()
 
-    def _draw_box(self, snapshot: Gtk.Snapshot, box: Iterable[float], handles: Handles,
-                  label: str = "") -> None:
+    def draw_box(self, snapshot: Gtk.Snapshot, box: Iterable[float], handles: Handles,
+                 label: str = "") -> None:
+        """A box as the old Click to select drew it, in widget pixels; ``box`` in source pixels.
+
+        Blue dashes over a dark under-stroke, so it reads on any photo, and
+        with its handles shown, a white square with a dark rim at each corner
+        and side. The dashes march while its decode runs or it's dragged.
+        """
         x0, y0, x1, y1 = box
         a = self.image_to_widget(x0, y0)
         b = self.image_to_widget(x1, y1)
@@ -733,23 +762,99 @@ class SegmentCanvas(ImageView):
         builder = Gsk.PathBuilder.new()
         builder.add_rect(rect)
         path = builder.to_path()
-        dashed = Gsk.Stroke.new(1.5)
-        dashed.set_dash([6.0, 4.0])
-        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
-        snapshot.append_stroke(path, dashed, _LIGHT)
+        snapshot.append_stroke(path, Gsk.Stroke.new(BOX_UNDER_PX), _BOX_UNDER)
+        dashes = Gsk.Stroke.new(BOX_LINE_PX)
+        dashes.set_dash(BOX_DASH_PX)
+        dashes.set_dash_offset(-self._box_ant)
+        snapshot.append_stroke(path, dashes, _BOX_BLUE)
         if handles is Handles.SHOWN:
+            half = HANDLE_PX / 2
             for hx in (x0, (x0 + x1) / 2, x1):
                 for hy in (y0, (y0 + y1) / 2, y1):
-                    if hx == (x0 + x1) / 2 and hy == (y0 + y1) / 2:
-                        continue
                     at = self.image_to_widget(hx, hy)
-                    if at is not None:
-                        half = HANDLE_PX / 2
-                        square = Graphene.Rect().init(at[0] - half, at[1] - half,
-                                                      HANDLE_PX, HANDLE_PX)
-                        snapshot.append_color(_LIGHT, square)
+                    if at is None or (hx, hy) == ((x0 + x1) / 2, (y0 + y1) / 2):
+                        continue
+                    snapshot.append_color(_BOX_UNDER, Graphene.Rect().init(
+                        at[0] - half - 1, at[1] - half - 1, HANDLE_PX + 2, HANDLE_PX + 2))
+                    snapshot.append_color(_LIGHT, Graphene.Rect().init(
+                        at[0] - half, at[1] - half, HANDLE_PX, HANDLE_PX))
         if label:
             self._pill(snapshot, label, left + 24, top - 10)
+
+    # ---------- the find draft ----------
+    def set_box_decode(self, state: BoxDecode) -> None:
+        """Whether the box's decode is out: its dashes march until it lands."""
+        self._box_decode = state
+        self._march_box()
+        self.queue_box_redraw()
+
+    def queue_box_redraw(self) -> None:
+        """Redraw what a box drag moves. Until the canvas draws in layers, that's all of it."""
+        self.queue_draw()
+
+    def _box_marching(self) -> bool:
+        return self._box_decode is BoxDecode.RUNNING or self._box_now is not None
+
+    def _march_box(self) -> None:
+        if self._box_tick or not _animations_on() or not self._box_marching():
+            return
+        self._box_tick_last = None
+        self._box_tick = self.add_tick_callback(self._tick_box)
+
+    def _tick_box(self, widget: Gtk.Widget, clock: Gdk.FrameClock) -> bool:
+        now = clock.get_frame_time()
+        if self._box_tick_last is not None:
+            # Its own phase, so the dashes pick up where they stopped.
+            self._box_ant += (now - self._box_tick_last) / 1_000_000.0 * BOX_ANT_SPEED_PX
+        self._box_tick_last = now
+        self.queue_box_redraw()
+        if self._box_marching():
+            return GLib.SOURCE_CONTINUE
+        self._box_tick = 0
+        return GLib.SOURCE_REMOVE
+
+    def _draw_box_draft(self, snapshot: Gtk.Snapshot) -> None:
+        """The find draft waiting for Keep, or a box being dragged, in widget pixels.
+
+        Its draft decode's outline, labelled Draft (or ``draft_note``, such as
+        "Waiting for the model"); its ＋ and − points, as Edit shape draws
+        them; and its box with handles, as the old Click to select drew it.
+        """
+        binding = self.binding
+        if binding is None:
+            return
+        draft = binding.find_draft
+        if draft is not None and draft.outline:
+            self._draft_outline(snapshot, draft.outline)
+        label = ""
+        if draft is not None:
+            label = self.draft_note or ("Draft" if draft.outline else "")
+            for prompt in draft.prompts:
+                self._point(snapshot, prompt.sign, prompt.x + 0.5, prompt.y + 0.5,
+                            POINT_RADIUS_PX)
+        box = binding.live_box(self._box_now)
+        if box is not None:
+            self.draw_box(snapshot, box, Handles.SHOWN, label=label)
+        elif draft is not None and label and draft.prompts:
+            first = draft.prompts[0]
+            at = self.image_to_widget(first.x + 0.5, first.y + 0.5)
+            if at is not None:
+                self._pill(snapshot, label, at[0], at[1] - POINT_RADIUS_PX - DRAFT_LABEL_RISE_PX)
+
+    def _draft_outline(self, snapshot: Gtk.Snapshot, outline: Outline) -> None:
+        """A draft decode's contour: a light line over a dark one, so it reads anywhere."""
+        builder = Gsk.PathBuilder.new()
+        for poly in outline:
+            points = [self.image_to_widget(x, y) for x, y in poly]
+            if len(points) < 3 or any(at is None for at in points):
+                continue
+            builder.move_to(*points[0])
+            for at in points[1:]:
+                builder.line_to(*at)
+            builder.close()
+        path = builder.to_path()
+        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
+        snapshot.append_stroke(path, Gsk.Stroke.new(1.5), _LIGHT)
 
     def _brush_ring(self, snapshot: Gtk.Snapshot, binding: SegmentBinding) -> None:
         """A ring at the brush size, with ＋ or −: Ctrl shows Paint out, Shift "whole disc".
