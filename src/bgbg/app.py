@@ -277,19 +277,27 @@ class _InFlight:
 
 @dataclass
 class _Kept:
-    """What a result was made from, so its background can change without the model.
+    """What a result was made from, so its background and alpha matting can
+    change without the model.
 
     The worker writes it into `folder`, in the window's temp folder; the
     window deletes the folder when the result goes (_forget_kept), and the
     whole temp folder goes when the window closes.
     """
 
-    folder: str                       # the picture and cut-out, or a cut-out per frame
+    # The picture, the model's mask and cut-out, or a mask and cut-out per frame.
+    folder: str
     bg: str                           # the background the shown result has
     blur: int
+    matting: Matting                  # whether the shown result's edges are matted
     # An animation's source and its baked rotate/flip, which recomposite
     # reads again; None for a still.
     animation: Optional[dict] = None
+
+
+def _matting_of(alpha):
+    """The Alpha matting switch's state as a Matting."""
+    return Matting.ON if alpha else Matting.OFF
 
 
 # A remembered window side outside this range is not a size to restore.
@@ -1398,9 +1406,11 @@ class Window(Adw.ApplicationWindow):
         model_grp.add(self.model_row)
         self._refresh_bg_subtitles()
 
-        # It changes the cut-out itself, so it's part of what runs.
+        # It changes the cut-out itself, so it sits with the model. It applies
+        # live all the same: the result keeps the model's mask to matte again.
         self.alpha_row = Adw.SwitchRow(
             title="Alpha matting", subtitle="Cleaner edges, a little slower")
+        self.alpha_row.connect("notify::active", self._on_output_changed)
         model_grp.add(self.alpha_row)
 
         # Shown only when the worker says it can run PyTorch, so an install
@@ -1821,18 +1831,25 @@ class Window(Adw.ApplicationWindow):
         self._recomposite_timer = GLib.timeout_add(_RECOMPOSITE_DELAY_MS, self._recomposite)
 
     def _recomposite(self):
-        """Put the shown result onto the current background, without the model.
+        """Put the shown result onto the current background, with alpha matting
+        as the switch says, without the model.
 
         One job at a time, the latest wins: one still out is abandoned, and
         its reply dropped. Waits while a Generate or a batch runs: _set_busy applies it after.
         """
         self._recomposite_timer = 0
         kept = self._kept
-        _model, bg, _alpha, blur = self.get_settings()
-        if kept is None or self.busy or (bg, blur) == (kept.bg, kept.blur):
+        _model, bg, alpha, blur = self.get_settings()
+        matting = _matting_of(alpha)
+        if kept is None or self.busy or (bg, blur, matting) == (kept.bg, kept.blur, kept.matting):
             return False
         self._abandon_jobs({Job.RECOMPOSITE})
-        req = {"op": "recomposite", "keep_dir": kept.folder, "bg": bg, "blur": blur}
+        req = {"op": "recomposite", "keep_dir": kept.folder, "bg": bg, "blur": blur,
+               "alpha": alpha}
+        if matting is not kept.matting:
+            # Matting the edges again takes seconds on a big photo.
+            self.status.set_text("Refining edges with alpha matting…" if matting is Matting.ON
+                                 else "Taking alpha matting off…")
         if kept.animation is None:
             self._live_made += 1
             req["output"] = os.path.join(self.tmpdir, "live-%d.png" % self._live_made)
@@ -1842,9 +1859,10 @@ class Window(Adw.ApplicationWindow):
                 self.tmpdir, "result-%d%s" % (self._animations_made, kept.animation["suffix"]))
             req.update({k: kept.animation[k] for k in ("input", "rot", "fh", "fv")})
             self.gen_cancel_btn.set_sensitive(True)
-            self.status.set_text("Changing the background…")
+            if matting is kept.matting:
+                self.status.set_text("Changing the background…")
         self._send_job(Job.RECOMPOSITE, req, alpha=_alpha_of(bg),
-                       kept=_Kept(kept.folder, bg, blur, kept.animation))
+                       kept=_Kept(kept.folder, bg, blur, matting, kept.animation))
         return False
 
     def _on_recomposited(self, req, msg):
@@ -1862,8 +1880,15 @@ class Window(Adw.ApplicationWindow):
             self._live_results.add(output)
         self._replace_result(output)
         self._result_alpha = req.alpha
+        was = self._kept
         self._kept = req.kept
-        self.status.set_text("Background: %s." % BG_SHORT_NAMES.get(req.kept.bg, "Custom"))
+        changed = []
+        matting_changed = req.kept.matting is not was.matting
+        if (req.kept.bg, req.kept.blur) != (was.bg, was.blur) or not matting_changed:
+            changed.append("Background: %s" % BG_SHORT_NAMES.get(req.kept.bg, "Custom"))
+        if matting_changed:
+            changed.append("Alpha matting %s" % req.kept.matting.value)
+        self.status.set_text(" · ".join(changed) + ".")
         if msg["frames"] > 1:
             self.save_btn.set_sensitive(True)
             return
@@ -1887,11 +1912,11 @@ class Window(Adw.ApplicationWindow):
         if self._abandon_jobs({Job.RECOMPOSITE}) is Abandoned.SOME:
             self._recomposite_over()
 
-    def _new_kept(self, bg, blur, animation=None):
+    def _new_kept(self, bg, blur, matting, animation=None):
         """A new folder for what a Generate keeps; the result owns it once shown."""
         self._kept_made += 1
         folder = os.path.join(self.tmpdir, "kept-%d" % self._kept_made)
-        return _Kept(folder, bg, blur, animation)
+        return _Kept(folder, bg, blur, matting, animation)
 
     def _adopt_kept(self, kept):
         """The shown result was made from `kept`: the one before goes."""
@@ -3202,7 +3227,7 @@ class Window(Adw.ApplicationWindow):
         return self._bg_model_key()
 
     def batch_matting(self):
-        return Matting.ON if self.alpha_row.get_active() else Matting.OFF
+        return _matting_of(self.alpha_row.get_active())
 
     def worker_is_up(self):
         return self._worker_state is WorkerState.UP
@@ -3697,7 +3722,7 @@ class Window(Adw.ApplicationWindow):
         self.src_panel.view.set_scanning(True)      # scan shimmer over the source
         self.status.set_text("Generating…")
 
-        kept = self._new_kept(bg, blur)
+        kept = self._new_kept(bg, blur, _matting_of(alpha))
 
         def send(inp):
             # The input is deleted once the job ends, if we encoded it.
@@ -3731,7 +3756,7 @@ class Window(Adw.ApplicationWindow):
         self.status.set_text("Removing background from %s…" % fmt.name)
         source = {"input": self.source_path, "rot": v.rot, "fh": v.fh, "fv": v.fv,
                   "suffix": fmt.suffix}
-        kept = self._new_kept(bg, blur, animation=source)
+        kept = self._new_kept(bg, blur, _matting_of(alpha), animation=source)
         self._send_job(Job.SINGLE, {
             "op": "gif", "input": self.source_path, "output": out,
             "model": model, "alpha": alpha, "bg": bg, "blur": blur,
