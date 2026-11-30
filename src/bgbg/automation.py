@@ -733,9 +733,46 @@ def region_at(window: Gtk.Window, frame: Frame, at: tuple[float, float]) -> list
 
 # ---------- capture ----------
 
+def _popup_offset(surface: Gdk.Surface, top: Gdk.Surface) -> tuple[float, float] | None:
+    """Where a popup surface sits in ``top``'s logical pixels, through any popups
+    between them (a submenu's), or None when it isn't one of ``top``'s."""
+    x = y = 0.0
+    while surface is not None and surface != top:
+        if not isinstance(surface, Gdk.Popup):
+            return None
+        x += surface.get_position_x()
+        y += surface.get_position_y()
+        surface = surface.get_parent()
+    return (x, y) if surface == top else None
+
+
+def _draw_popovers(window: Gtk.Window, snapshot: Gtk.Snapshot) -> None:
+    """Draw each open popover (a menu, a dropdown's list) where it sits over the window.
+
+    A popover is a surface of its own, so the window's paintable never holds
+    it, and captures showed menus as if they were closed.
+    """
+    top = window.get_surface()
+    window_origin = window.get_surface_transform()
+    for widget, _path in _walk(window, "", Visible.MAPPED):
+        if not isinstance(widget, Gtk.Popover):
+            continue
+        offset = _popup_offset(widget.get_surface(), top)
+        if offset is None:
+            continue
+        origin = widget.get_surface_transform()
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(offset[0] + origin[0] - window_origin[0],
+                                                 offset[1] + origin[1] - window_origin[1]))
+        Gtk.WidgetPaintable.new(widget).snapshot(snapshot, widget.get_width(),
+                                                 widget.get_height())
+        snapshot.restore()
+
+
 def render(window: Gtk.Window, shrink: float = 1.0) -> tuple[rawpng.Image, Frame]:
-    """The window as its renderer draws it now, as RGB: one pixel per client pixel,
-    times ``shrink`` (a recording draws smaller frames, which cost less)."""
+    """The window as its renderer draws it now, open popovers included, as RGB:
+    one pixel per client pixel, times ``shrink`` (a recording draws smaller
+    frames, which cost less)."""
     frame = frame_of(window)
     width, height = window.get_width(), window.get_height()
     if width <= 0 or height <= 0:
@@ -744,6 +781,7 @@ def render(window: Gtk.Window, shrink: float = 1.0) -> tuple[rawpng.Image, Frame
     snapshot = Gtk.Snapshot.new()
     snapshot.scale(scale, scale)
     Gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
+    _draw_popovers(window, snapshot)
     node = snapshot.to_node()
     if node is None:
         raise AutomationError("the window drew nothing")

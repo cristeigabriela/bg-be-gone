@@ -34,6 +34,9 @@ from viewer import ImageView  # noqa: E402
 
 DEADLINE_S = 20.0
 IMAGE_W, IMAGE_H = 100, 50
+POPOVER_W, POPOVER_H = 120, 80
+SWATCH = (1.0, 0.0, 1.0)            # magenta: nothing else in the window is
+SWATCH_BYTES = bytes([255, 0, 255])   # SWATCH as an RGB pixel
 
 
 def spin(until, deadline=DEADLINE_S):
@@ -107,6 +110,11 @@ class Target:
         keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self._key)
         self._window.add_controller(keys)
+        # A menu button whose popover is one flat colour, to find in a capture.
+        swatch = Gtk.DrawingArea(content_width=POPOVER_W, content_height=POPOVER_H)
+        swatch.set_draw_func(lambda _area, cr, _w, _h: (cr.set_source_rgb(*SWATCH), cr.paint()))
+        self.menu = Gtk.MenuButton(label="Menu", popover=Gtk.Popover(child=swatch))
+        side.append(self.menu)
         self._window.set_child(box)
 
     def _clicked(self, _button):
@@ -342,6 +350,29 @@ def test_a_screenshot_is_the_window_at_client_size(server, target, tmp_path):
     scale = reply["scale"]
     assert (image.width, image.height) == (round(target.window.get_width() * scale),
                                            round(target.window.get_height() * scale))
+
+
+def swatch_pixels(path):
+    image = rawpng.read(path)
+    return sum(image.row(y).count(SWATCH_BYTES) for y in range(image.height))
+
+
+def test_a_screenshot_shows_an_open_popover(server, target, tmp_path):
+    # A popover is a surface of its own, outside the window's paintable.
+    (closed,) = ask(server, {"op": "screenshot", "path": str(tmp_path / "closed.png")})
+    target.menu.popup()
+    spin(lambda: target.menu.get_popover().get_mapped())
+    run_main_loop(0.2)   # its first frame
+    try:
+        (opened,) = ask(server, {"op": "screenshot", "path": str(tmp_path / "open.png")})
+    finally:
+        target.menu.popdown()
+
+    scale = opened["scale"]
+    shown = swatch_pixels(tmp_path / "open.png")
+    assert swatch_pixels(tmp_path / "closed.png") == 0
+    assert shown >= 0.5 * POPOVER_W * POPOVER_H * scale ** 2, \
+        "the open popover's content is in the capture"
 
 
 def test_a_recording_keeps_each_painted_frame(server, target, tmp_path):
