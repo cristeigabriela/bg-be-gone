@@ -89,6 +89,10 @@ Requests (one JSON object per line on stdin):
   {"op":"seg_render","recipe":R,"proposed":R,"box":[x,y,w,h]?,"output":P,"id":N}
       # the hatch of turning recipe into proposed, over box (the whole photo
       # by default): one segment_document.Loss byte a pixel, row by row
+  {"op":"seg_snap","input":P,"stroke":S,"version":n,"id":N}   # needs no model
+      # one Edit shape brush stroke's coverage, following the photo's edges
+      # (segment_snap): S is segment_paint.Stroke's to_json. Runs on a brush
+      # lane of its own, beside the worker thread and the render lane.
   {"op":"seg_cancel","id":N}                 # the same as cancel
   {"op":"engine_status","id":N}              # waits for PyTorch's start-up, if any
   {"op":"engine_status","engine":"torch","id":N}   # PyTorch's own state, whatever settings say
@@ -177,6 +181,9 @@ Responses (one JSON object per line on stdout):
    "seconds":f,"id":N}
       # to an "asset" request: source, its hit's path; version, the matting's
       # (segment_matte.MATTE_VERSION); alpha, the matte as seg_mask's alpha
+  {"type":"seg_snap","version":n,"coverage":{"box":[x,y,w,h],"zlib":str},"seconds":f,"id":N}
+      # version: segment_brush.SNAP_VERSION; coverage: one alpha byte a pixel
+      # over the stroke's box, zlib-compressed, then base64 (segment_brush)
   {"type":"seg_extracted","output":P,"seconds":f,"id":N}
   {"type":"seg_rendered","output":P,"digest":str,"seconds":f,"id":N}
       # digest: the recipe's (Recipe.digest), the Result this file shows
@@ -245,7 +252,10 @@ try:
     import segmentation as seg
     import segment_recipe
     import segment_render
+    import segment_snap
+    from segment_brush import SNAP_VERSION, coverage_reply
     from segment_document import Loss
+    from segment_paint import Stroke
     _HAVE_SEG = True
 except Exception:  # noqa: BLE001
     _HAVE_SEG = False
@@ -2246,6 +2256,39 @@ def _matte_asset(req):
          "id": rid})
 
 
+# The picture seg_snap last worked on, as an array, under (its file, that file's stamp).
+# Only the brush lane reads or writes it.
+_snap_picture = None
+
+
+def handle_seg_snap(req, cancel):
+    """One Edit shape brush stroke's coverage, following the photo's edges (segment_snap).
+
+    Runs on the brush lane, so a stroke answers while a decode, a matte or a
+    Find all holds the worker thread. Needs no SAM model: only the picture,
+    whose array is kept for the next stroke. A cancel is seen before the
+    work, which takes a fraction of a second and can't stop midway.
+    """
+    global _snap_picture
+    rid = req.get("id")
+    stroke = Stroke.from_json(req["stroke"])
+    src = req.get("input")
+    key = (src, _stamp_or_none(src)) if src else None
+    if key is None or _snap_picture is None or _snap_picture[0] != key:
+        picture = _seg_picture(src, [src or ""], rid)
+        if picture is None:
+            return
+        _snap_picture = ((picture.input, _stamp_or_none(picture.input)),
+                         segment_snap.picture_of(picture.image))
+    if cancel.is_set():
+        out({"type": "seg_canceled", "id": rid})
+        return
+    t = time.time()
+    coverage = segment_snap.snap(_snap_picture[1], stroke)
+    out({"type": "seg_snap", "version": SNAP_VERSION, "coverage": coverage_reply(coverage),
+         "seconds": round(time.time() - t, 3), "id": rid})
+
+
 @dataclass(frozen=True)
 class _SegPicture:
     """The picture Segment's masks were made from, and where its masks go."""
@@ -2589,11 +2632,16 @@ _HANDLERS = {
     "engine_status": handle_engine_status,
 }
 _SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
-            "seg_matte", "seg_extract", "seg_render"}
-# The requests the render lane runs, never the worker thread (see _render_loop).
+            "seg_matte", "seg_extract", "seg_render", "seg_snap"}
+# The requests the render lane runs, never the worker thread (see _lane_loop).
 # Each handler takes its request's own cancel event too.
 _RENDER_HANDLERS = {
     "seg_render": handle_seg_render,
+}
+# The brush lane's: a stroke answers in a fraction of a second, so it never waits for a
+# render of the whole photo, or for the worker thread's decode, matte or Find all.
+_BRUSH_HANDLERS = {
+    "seg_snap": handle_seg_snap,
 }
 _BG_OPS = {"single", "batch", "gif"}
 
@@ -2762,8 +2810,8 @@ def _worker_loop(q):
             _cancels.finish(rid)
 
 
-def _render_loop(q):
-    """The render lane: seg_render requests, one at a time, beside the worker thread.
+def _lane_loop(q, handlers):
+    """A lane beside the worker thread: its requests (render's or brush's), one at a time.
 
     Its handler gets its request's own cancel event. It never sets or reads
     _cancel, which belongs to the worker thread's request: a preview's cancel
@@ -2779,7 +2827,7 @@ def _render_loop(q):
             _skipped(req)
             continue
         try:
-            _dispatch(req, functools.partial(_RENDER_HANDLERS[req.get("op")], cancel=event))
+            _dispatch(req, functools.partial(handlers[req.get("op")], cancel=event))
         finally:
             _cancels.finish(rid)
 
@@ -2792,9 +2840,13 @@ def main():
     worker_thread = threading.Thread(target=_worker_loop, args=(q,), daemon=True)
     worker_thread.start()
     render_q = queue.Queue()
-    render_thread = threading.Thread(target=_render_loop, args=(render_q,), name="render",
-                                     daemon=True)
+    render_thread = threading.Thread(target=_lane_loop, args=(render_q, _RENDER_HANDLERS),
+                                     name="render", daemon=True)
     render_thread.start()
+    brush_q = queue.Queue()
+    brush_thread = threading.Thread(target=_lane_loop, args=(brush_q, _BRUSH_HANDLERS),
+                                    name="brush", daemon=True)
+    brush_thread.start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -2818,8 +2870,9 @@ def main():
                                  "it isn't queued or running\n")
             continue
         _cancels.queue(req.get("id"))
-        (render_q if op in _RENDER_HANDLERS else q).put(req)
-    _exit_cleanly(q, worker_thread, render_q, render_thread)
+        lane = render_q if op in _RENDER_HANDLERS else brush_q if op in _BRUSH_HANDLERS else q
+        lane.put(req)
+    _exit_cleanly(q, worker_thread, ((render_q, render_thread), (brush_q, brush_thread)))
 
 
 # How long an exit gives the worker thread to end its request once no write is
@@ -2827,20 +2880,23 @@ def main():
 _EXIT_JOIN_S = 1.0
 
 
-def _exit_cleanly(q, worker_thread, render_q, render_thread):
-    """Stop the worker thread and the render lane, let a result being written
-    get its name, say so in an "exiting" reply, and end the process.
+def _exit_cleanly(q, worker_thread, lanes):
+    """Stop the worker thread and the lanes (each a queue and its thread), let a
+    result being written get its name, say so in an "exiting" reply, and end
+    the process.
 
     The frontend waits for that reply before it stops waiting for the exit.
     """
     _cancels.cancel_all()
     q.put(None)                            # the thread's loop ends after its request
-    render_q.put(None)                     # a render stops at its next band
+    for lane_q, _thread in lanes:
+        lane_q.put(None)                   # a render stops at its next band
     part = _wait_for_write()
     worker_thread.join(_EXIT_JOIN_S)
-    render_thread.join(_EXIT_JOIN_S)
+    for _q, thread in lanes:
+        thread.join(_EXIT_JOIN_S)
     out({"type": "exiting", "part_left": part is Part.LEFT})
-    if not (worker_thread.is_alive() or render_thread.is_alive()):
+    if not (worker_thread.is_alive() or any(thread.is_alive() for _q, thread in lanes)):
         return
     # TRICK: os._exit skips the interpreter's finalization. That flushes stdout,
     # which the still-running worker thread (a model can't be stopped midway)
