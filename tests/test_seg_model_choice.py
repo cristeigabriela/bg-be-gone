@@ -76,6 +76,43 @@ def test_running_out_of_vram_steps_down_for_this_load_only(sam):
     assert not sam.config.exists(), "nothing is remembered for the next load"
 
 
+class Device(enum.Enum):
+    """Where a SamSession.load ran."""
+
+    GPU = "gpu"
+    CPU = "cpu"
+
+
+@pytest.mark.parametrize("message, gpu_fails, loads", [
+    # CUDA has no kernel for this GPU, nor for any smaller model: the same one goes to the CPU.
+    pytest.param("CUDA error: no kernel image is available for execution on the device",
+                 seg.LADDER, [("large", Device.GPU), ("large", Device.CPU)], id="cuda-no-kernel"),
+    # MIOpen fails, but not for memory: its name alone isn't out of VRAM.
+    pytest.param("MIOpen Error: miopenStatusUnknownError",
+                 seg.LADDER, [("large", Device.GPU), ("large", Device.CPU)], id="miopen-not-alloc"),
+    # ONNX Runtime's own arena runs out: a smaller model may fit on the GPU.
+    pytest.param("Failed to allocate memory for requested buffer of size 268435456",
+                 ["large"], [("large", Device.GPU), ("base_plus", Device.GPU)], id="ort-arena"),
+    # cuBLAS can't allocate its workspace: out of VRAM too, in its own words.
+    pytest.param("CUBLAS failure 3: CUBLAS_STATUS_ALLOC_FAILED",
+                 ["large"], [("large", Device.GPU), ("base_plus", Device.GPU)], id="cublas-alloc"),
+])
+def test_only_running_out_of_vram_steps_down_on_onnx_runtime(sam, monkeypatch, message,
+                                                             gpu_fails, loads):
+    """A GPU without the kernels stepped down five models on it, downloading each."""
+    tried = []
+
+    def load(rung, providers, progress=None):
+        device = Device.CPU if providers == ["CPUExecutionProvider"] else Device.GPU
+        tried.append((rung, device))
+        if device is Device.GPU and rung in gpu_fails:
+            raise RuntimeError(message)
+        return LoadedModel(rung)
+    monkeypatch.setattr(seg.SamSession, "load", staticmethod(load))
+    seg.auto_select_session(PROVIDERS, gpu=True)
+    assert tried == loads, "only an allocation failure is a reason for a smaller model"
+
+
 def test_a_failed_download_is_an_error_not_a_step_down(sam):
     """Offline, a smaller model that happened to be cached ran instead, with no
     word about why."""
