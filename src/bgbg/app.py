@@ -2121,6 +2121,19 @@ class Window(Adw.ApplicationWindow):
                      "Turn off to keep tiny parts and real openings.")
         self.seg_cleanup_row.set_active(True)
         grp.add(self.seg_cleanup_row)
+
+        # The engine runs SAM too: Single's Engine choice, shown here as well and
+        # kept in step, so it's found where segmenting is set up.
+        self.seg_engine_row = Adw.ComboRow(
+            title="Engine", model=Gtk.StringList.new([e[0] for e in ENGINES]))
+        for prop, flags in (("selected", GObject.BindingFlags.BIDIRECTIONAL),
+                            ("subtitle", GObject.BindingFlags.DEFAULT)):
+            self.engine_row.bind_property(prop, self.seg_engine_row, prop,
+                                          flags | GObject.BindingFlags.SYNC_CREATE)
+        # Offered only where Single offers it: when the worker can run PyTorch.
+        self.model_adv.bind_property("visible", self.seg_engine_row, "visible",
+                                     GObject.BindingFlags.SYNC_CREATE)
+        grp.add(self.seg_engine_row)
         grp.set_visible(False)
         self._refresh_seg_subtitles()
         return grp
