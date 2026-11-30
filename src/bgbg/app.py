@@ -858,7 +858,12 @@ class Worker:
             try:
                 msg = json.loads(line)
             except ValueError:
-                continue             # a stray print from a library, not a reply
+                msg = None
+            if not isinstance(msg, dict):
+                # Every reply is an object. The worker keeps this pipe for replies
+                # (worker._claim_stdout), so anything else is worth a line in the log.
+                _log.warning("the worker wrote a line that isn't a reply: %.200r", line)
+                continue
             if msg.get("type") == "exiting":
                 # Its last reply, which shutdown() waits for, off the main loop.
                 self._exit_reply = msg
