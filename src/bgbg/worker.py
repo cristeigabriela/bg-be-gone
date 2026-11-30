@@ -25,8 +25,12 @@ Requests (one JSON object per line on stdin):
       #   fp32 for this worker's life once it breaks (a "precision" reply).
   {"op":"batch","input_dir":D,"output_dir":D,"model":M,"alpha":bool,"bg":BG,
    "pattern":"{name}_nobg","id":N}
-      # optional "format":"png|webp|jpeg": what each result is written as,
-      #   png by default; jpeg only with a background to flatten onto
+      # optional "format":"original|png|webp|jpeg": what each still is
+      #   written as, png by default; jpeg only with a background to flatten
+      #   onto. "original" keeps each still's own format, or writes PNG when
+      #   that can't hold the result (batchformat.py). Each file's "done"
+      #   reply says why it's in its format, in "reason": "own", "picked",
+      #   "no_transparency" or "not_writable"
       # optional "files":[P,...]: exactly these, in order, not input_dir's images
       # optional "thumbs":D: a folder for each result's small preview, named
       #   in its batch_file reply
@@ -214,7 +218,7 @@ import urllib.error  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Optional  # noqa: E402
 
-from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError  # noqa: E402
+from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError, features  # noqa: E402
 # Imports onnxruntime, then rembg when it is installed.
 from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
 from engines import ort as ort_engine  # noqa: E402
@@ -222,6 +226,7 @@ from engines import selection  # noqa: E402
 from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
 from engines.describe import TORCH_PROVIDER  # noqa: E402
 import background  # noqa: E402
+import batchformat  # noqa: E402
 import batchnames  # noqa: E402
 import formats  # noqa: E402
 import modelinfo  # noqa: E402
@@ -668,8 +673,8 @@ class UnknownBatchFormatError(WorkerError, ValueError):
     def __init__(self, key):
         super().__init__(f"unknown batch output format {key!r}")
         self.key = key
-        self.user_message = ("bg-be-gone can't write a batch as %r: it writes PNG, WebP or JPEG."
-                             % key)
+        self.user_message = ("bg-be-gone can't write a batch as %r: it writes each image's "
+                             "original format, PNG, WebP or JPEG." % key)
 
 
 class FallbackRefusedError(WorkerError):
@@ -784,12 +789,24 @@ def open_image(path):
 
 
 # Encoder settings per format we write. WebP keeps its alpha lossless by default
-# (alpha_quality=100), so only the colour is lossy.
+# (alpha_quality=100), so only the colour is lossy. A batch re-encodes a JPEG,
+# WebP or AVIF source at these fixed qualities, not the source's own: Pillow
+# doesn't report those.
 _SAVE_OPTIONS = {
     formats.PNG: {},
     formats.WEBP: {"quality": 90},
     formats.JPEG: {"quality": 92},
+    formats.AVIF: {"quality": 90},
+    # Deflate: lossless, and read by every common TIFF reader. Pillow writes
+    # TIFF uncompressed otherwise.
+    formats.TIFF: {"compression": "tiff_adobe_deflate"},
+    formats.BMP: {},
+    formats.GIF: {},
 }
+# The Pillow feature each format's encoder needs, for those that are optional
+# in a Pillow build; the rest are in Pillow's core.
+_ENCODER_FEATURES = {formats.JPEG: "jpg", formats.PNG: "zlib", formats.WEBP: "webp",
+                     formats.AVIF: "avif", formats.TIFF: "libtiff"}
 
 
 class Png(enum.Enum):
@@ -834,14 +851,28 @@ def _plain(im):
 
 
 def save_image(im, dst):
-    """Save the current frame of `im` in the format `dst`'s suffix names."""
+    """Save the current frame of `im` as PNG, WebP or JPEG, as `dst`'s suffix
+    names: what Single's Save and the convert request write."""
     fmt = formats.format_of(dst)
-    if fmt not in _SAVE_OPTIONS:
+    if fmt not in formats.save_formats(formats.Alpha.FLATTENED):
         raise UnsupportedOutputError(dst)
+    _encode_still(im, dst, fmt)
+
+
+def _encode_still(im: Image.Image, dst: str, fmt: formats.ImageFormat) -> None:
+    """Write the current frame of `im` at `dst`, in `fmt`, which its suffix names."""
     im = _plain(im)
-    if fmt is formats.JPEG:
+    if fmt.transparency is not formats.Transparency.ALPHA:
         im = im.convert("RGB")
     im.save(dst, **_SAVE_OPTIONS[fmt])
+
+
+@functools.lru_cache(maxsize=1)
+def _still_writes() -> tuple[formats.ImageFormat, ...]:
+    """The formats this worker's Pillow can write a batch still in: the
+    ones bg-be-gone writes, less any whose encoder this build left out."""
+    return tuple(fmt for fmt in formats.STILL_WRITE_FORMATS
+                 if fmt not in _ENCODER_FEATURES or features.check(_ENCODER_FEATURES[fmt]))
 
 
 def handle_convert(req):
@@ -1045,21 +1076,26 @@ def _batch_sources(req):
                   if f.lower().endswith(formats.READ_SUFFIXES) and os.path.isfile(f))
 
 
+def _batch_alpha(bg: str) -> formats.Alpha:
+    return formats.Alpha.TRANSPARENT if bg == "transparent" else formats.Alpha.FLATTENED
+
+
 def _batch_format(req, bg):
-    """The format a batch writes, checked against its background before any work.
+    """The BatchFormat a batch writes its stills in, checked against its
+    background before any work.
 
     Raises:
         UnknownBatchFormatError: the request names no format a batch writes.
         TransparentJpegError: JPEG was asked for with a transparent background.
     """
-    key = req.get("format") or "png"
-    fmt = formats.BATCH_OUTPUTS.get(key)
-    if fmt is None:
-        raise UnknownBatchFormatError(key)
-    alpha = formats.Alpha.TRANSPARENT if bg == "transparent" else formats.Alpha.FLATTENED
-    if fmt not in formats.save_formats(alpha):
+    key = req.get("format") or batchformat.BatchFormat.PNG.value
+    try:
+        choice = batchformat.BatchFormat(key)
+    except ValueError:
+        raise UnknownBatchFormatError(key) from None
+    if batchformat.written_choice(choice, _batch_alpha(bg)) is not choice:
         raise TransparentJpegError()
-    return fmt
+    return choice
 
 
 def _batch_render(model, asked, req_id, src, alpha, bg, blur):
@@ -1123,10 +1159,10 @@ def _batch_still(req, src):
                          req.get("blur", background.STRENGTH_DEFAULT))
 
 
-def _publish_still(result, outdir, stem, still_fmt, taken):
-    """Write a still batch result in `still_fmt`; its published path."""
-    return _publish_result(lambda part: save_image(result, part), outdir, stem,
-                           still_fmt.suffix, taken)
+def _publish_still(result, outdir, stem, target, taken):
+    """Write a still batch result as batchformat.Target `target` says; its published path."""
+    return _publish_result(lambda part: _encode_still(result, part, target.format), outdir,
+                           stem, target.suffix, taken)
 
 
 class _StillWrites:
@@ -1253,7 +1289,7 @@ def handle_batch(req):
     pattern = req.get("pattern") or "{name}_nobg"
     batchnames.check_pattern(pattern)      # before any work, so nothing half-runs
     bg = req.get("bg", "transparent")
-    fmt = _batch_format(req, bg)
+    choice = _batch_format(req, bg)
     files = _batch_sources(req)
     total = len(files)
     if total == 0:
@@ -1279,24 +1315,25 @@ def handle_batch(req):
         out({"type": "batch_file", "input": f, "name": name, "state": "failed",
              "message": message, "id": rid})
 
-    def finish(i, f, name, stem, written):
-        """File `i` is published: its thumbnail and its "done" reply."""
+    def finish(i, f, name, stem, written, reason):
+        """File `i` is published: its thumbnail and its "done" reply, which
+        says why it's in its format (a batchformat.Reason)."""
         dst, suffix, shown = written
         if os.path.basename(dst) != stem + suffix:
             writes.renamed += 1
         done = {"type": "batch_file", "input": f, "name": name, "state": "done",
-                "output": dst, "id": rid}
+                "output": dst, "reason": reason.value, "id": rid}
         if thumbs:
             done["thumb"] = _write_batch_thumb(shown(), thumbs, i, bg)
         out(done)
 
-    def write_still(i, f, name, stem, result):
+    def write_still(i, f, name, stem, result, target):
         try:
-            dst = _publish_still(result, outdir, stem, fmt, taken)
+            dst = _publish_still(result, outdir, stem, target, taken)
         except Exception as e:  # noqa: BLE001 - reported per file, run goes on
             fail(i, f, name, e)
             return
-        finish(i, f, name, stem, (dst, fmt.suffix, lambda: result))
+        finish(i, f, name, stem, (dst, target.suffix, lambda: result), target.reason)
 
     def canceled(i):
         writes.wait()                      # file i - 1's write ends first
@@ -1322,8 +1359,9 @@ def handle_batch(req):
             stem = batchnames.stem_for(pattern, f, i)
             animated = _animation_format(f)
             if animated is None:
+                target = batchformat.still_target(f, choice, _batch_alpha(bg), _still_writes())
                 result = _batch_still(req, f)
-                writes.start(functools.partial(write_still, i, f, name, stem, result))
+                writes.start(functools.partial(write_still, i, f, name, stem, result, target))
                 continue
             writes.wait()                  # an animation writes itself, after the still before it
             written = _batch_animation_file(req, f, animated, stem, outdir, taken, on_frame)
@@ -1336,7 +1374,7 @@ def handle_batch(req):
         if written is None:                # a cancel between an animation's frames
             canceled(i)
             return
-        finish(i, f, name, stem, written)
+        finish(i, f, name, stem, written, batchformat.Reason.OWN)
     writes.wait()
     failed = [entry for _, entry in sorted(writes.failed, key=lambda item: item[0])]
     out({"type": "progress", "done": total, "total": total, "name": "",
