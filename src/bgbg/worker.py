@@ -48,6 +48,9 @@ Requests (one JSON object per line on stdin):
       # a starting mask (an object's PNG). Answers seg_mask. "draft": a quick
       # mask at most 1024 px across, while a box is dragged; send one without
       # it after.
+      # optional "purpose":"find": a find for the Objects list. Answers
+      #   seg_found with every mask the model gave, not seg_mask with its
+      #   best; a draft still answers seg_mask.
   {"op":"seg_set_objects","objects":[{"id":k,"masks":[P,...]},...],"id":N}
       # the objects after an edit, in order: one PNG each, or several to
       # merge into one. Answers seg_objects with new lookup maps.
@@ -134,6 +137,14 @@ Responses (one JSON object per line on stdout):
       # (seg.publish_mask); neither on a draft
       # ignored (seg_refine): prompts this model can't use, left out
       # draft: the mask PNG is smaller than the image; scale it to fit
+  {"type":"seg_found","candidates":[{"output":k,"score":f,"mask":P,"bbox":[x,y,w,h],
+   "area":n,"hit":{...},"alpha":{...},"contour":[...]}],"best_index":i|null,
+   "ignored":["mask"]?,"id":N}
+      # a find's masks, largest first: SAM 2.1 gives 3, MobileSAM 1. output:
+      # its place among the model's own; score: the model's, unrounded; hit
+      # and alpha as on seg_mask. best_index: the best-scored, in this list,
+      # which a click keeps. An empty mask is left out, so no candidates
+      # (best_index null) means the decode worked and found nothing.
   {"type":"seg_matte","masks":[{"source":P,"mask":P,"bbox":[x,y,w,h],
    "contour":[...]}],"seconds":f,"id":N}
   {"type":"seg_matte","source":P,"version":n,"alpha":{"path":P|null,"box":[x,y,w,h]},
@@ -1866,6 +1877,10 @@ def handle_seg_refine(req):
     if prior is not None and seg.Prompt.MASK not in session.prompts:
         ignored.append(seg.Prompt.MASK.value)
         prior = None
+    purpose = Purpose(req.get("purpose", Purpose.SELECT.value))
+    if purpose is Purpose.FIND and not req.get("draft"):
+        _answer_find(rid, points, labels, box, prior, ignored, clean)
+        return
     try:
         decoded = session.decode(points, labels, box=box, prior=prior, clean=clean)
     except seg.NoPromptError as e:
@@ -1889,6 +1904,55 @@ def handle_seg_refine(req):
             out({"type": "seg_canceled", "id": rid})
             return
         reply["contour"] = seg.contour(mask)
+    if ignored:
+        reply["ignored"] = ignored
+    out(reply)
+
+
+class Purpose(enum.Enum):
+    """What a seg_refine decode is for."""
+
+    # Click to select and Refine: the best mask, as seg_mask.
+    SELECT = "select"
+    # A find for the Objects list: every mask the model gave, as seg_found.
+    FIND = "find"
+
+
+def _answer_find(rid, points, labels, box, prior, ignored, clean):
+    """Answer a find with seg_found: each candidate's mask, largest first.
+
+    The best is picked by the model's score before the sort, so a click
+    keeps the mask Click to select would; an empty one gives way to the
+    next best. Each full-size mask is written and dropped before the next
+    is scaled up: three of them at 4K would hold 25 MB.
+    """
+    session = _seg["session"]
+    try:
+        candidates = session.decode_candidates(points, labels, box=box, prior=prior,
+                                               clean=clean)
+    except seg.NoPromptError as e:
+        out({"type": "error", "message": e.user_message, "id": rid})
+        return
+    found = []
+    for candidate in candidates:
+        if _cancel.is_set():
+            out({"type": "seg_canceled", "id": rid})
+            return
+        mask = session.full_mask(candidate)
+        layer = seg.Layer.of(mask)
+        if layer.area == 0:
+            continue                    # nothing to list, or keep
+        path = os.path.join(_seg["maskdir"], f"r{rid}_{candidate.output}.png")
+        found.append({"output": candidate.output, "score": candidate.score, "mask": path,
+                      "bbox": layer.bbox, "area": layer.area,
+                      **seg.publish_mask(mask, layer, path), "contour": seg.contour(mask)})
+    if _cancel.is_set():
+        out({"type": "seg_canceled", "id": rid})
+        return
+    best = max(found, key=lambda c: c["score"]) if found else None
+    found.sort(key=lambda c: c["area"], reverse=True)
+    reply = {"type": "seg_found", "candidates": found,
+             "best_index": None if best is None else found.index(best), "id": rid}
     if ignored:
         reply["ignored"] = ignored
     out(reply)

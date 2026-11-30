@@ -244,3 +244,75 @@ def test_a_decode_keeps_its_specks_only_when_cleanup_is_off(start, tmp_path, fie
     mask = Image.open(reply["mask"])
     assert (Speck.KEPT if mask.getpixel((12, 12)) else Speck.DROPPED) is speck
     assert mask.getpixel((128, 128)) == 255, "the object stays either way"
+
+
+def find(w, **req):
+    return w.ask({"op": "seg_refine", "purpose": "find", **req},
+                 until={"seg_found", "seg_canceled", "error"})[0]
+
+
+def test_a_find_answers_every_candidate_largest_first_from_one_decode(start):
+    w = start()
+    reply = find(w, box=BOX)
+    assert reply["type"] == "seg_found", reply.get("message")
+    areas = [c["area"] for c in reply["candidates"]]
+    assert areas == sorted(areas, reverse=True) and len(set(areas)) == 3, \
+        "SAM 2.1's three masks, largest first, as Objects here lists them"
+    assert probe(w)["decodes"] == 1, "the alternates come from the same decoder run"
+    for candidate in reply["candidates"]:
+        assert HitMask.read(candidate["hit"]).area == candidate["area"], \
+            "each candidate is a mask the window can pick and nest with"
+
+
+def test_a_finds_best_is_the_best_scored_not_the_largest(start):
+    reply = find(start(), box=BOX)
+    candidates = reply["candidates"]
+    best = candidates[reply["best_index"]]
+    assert best["score"] == max(c["score"] for c in candidates), "the model's own pick"
+    assert best["output"] == 1, "the stand-in scores its second mask highest"
+    assert reply["best_index"] != 0, "a larger alternate doesn't win on size"
+
+
+def test_a_finds_best_is_the_mask_click_to_select_gets(start):
+    w = start()
+    selected = Image.open(refine(w, box=BOX)["mask"])
+    found = find(w, box=BOX)
+    best = Image.open(found["candidates"][found["best_index"]]["mask"])
+    assert best.tobytes() == selected.tobytes(), \
+        "the find keeps what a click keeps today"
+
+
+def test_a_mobilesam_find_answers_its_one_mask(start):
+    reply = find(start(BGBG_TEST_FAMILY="sam1"), box=BOX)
+    assert [c["output"] for c in reply["candidates"]] == [0], "none is made up"
+    assert reply["best_index"] == 0
+
+
+def test_a_find_that_finds_nothing_says_so_without_an_error(start):
+    """'Nothing found here · try a box' is only for a decode that worked."""
+    reply = find(start(), box=[300, 300, 400, 400])     # wholly past the 256 px image
+    assert reply["type"] == "seg_found", "the decode worked"
+    assert (reply["candidates"], reply["best_index"]) == ([], None), "and found nothing"
+
+
+def test_a_find_that_cant_decode_is_an_error_with_its_cause(start):
+    reply = find(start())
+    assert reply["type"] == "error", "no prompt is a failure, not an empty find"
+    assert reply["message"], "its cause, for the mark's Retry"
+
+
+def test_a_cancelled_find_writes_no_candidate(start, tmp_path):
+    w = start(BGBG_TEST_HOLD="decode")
+    rid = w.send({"op": "seg_refine", "purpose": "find", "box": BOX})
+    while w.next_reply()["type"] != "probe_hold":
+        pass
+    w.write({"op": "cancel", "id": rid})
+    reply = w.next_reply()
+    assert (reply["type"], reply["id"]) == ("seg_canceled", rid), "it ends at the cancel"
+    assert not list(tmp_path.glob(f"r{rid}_*.png")), "no candidate is published"
+
+
+def test_a_draft_find_answers_one_quick_mask(start):
+    """While a box is dragged, a find's drafts are previews, as Click to select's are."""
+    reply = refine(start(), purpose="find", box=BOX, draft=True)
+    assert (reply.get("type"), reply.get("draft")) == ("seg_mask", True)
