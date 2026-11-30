@@ -491,6 +491,67 @@ def clean_logits(low, keep=(), cut=(), box=None):
 
 
 # ---------------------------------------------------------------------------
+# SAM's checker at an object's edge
+# ---------------------------------------------------------------------------
+# SAM 2.1's logits carry a 2x2 checker: a pattern that repeats every 2
+# cells, across and down. It most likely comes from its decoder's last two
+# upscalings (transposed convolutions of kernel 2, stride 2). Where SAM is
+# sure, the checker rides far from 0 and changes nothing.
+#
+# Where it isn't, the checker flips cells' sign. Inside an object that makes
+# pinholes, which clean_logits fills. At its edge, it makes a dotted fringe
+# once the logits are scaled up; Meta's SAM2ImagePredictor gives the same.
+#
+# smooth_logits replaces each cell nearer 0 than SMOOTH_NEAR with its
+# neighbourhood's mean. Every other cell keeps its logit, so a sure edge,
+# or a strand one cell wide that SAM is sure of, stays as it was.
+SMOOTH_NEAR = 2.0
+# The mean: outer([1, 2, 1], [1, 2, 1]) / 16. It takes out all of a 2x2
+# checker but its average, and keeps a flat or evenly sloping run of logits
+# as it is, so an edge that falls across the checker stays where it crosses 0.
+_MEAN_KERNEL = np.array([1.0, 2.0, 1.0], np.float32) / 4.0
+
+
+class Smoothing(enum.Enum):
+    """Whether a decode's logits near 0 lose SAM's 2x2 checker (smooth_logits).
+
+    On by default. Off keeps the edge as SAM gave it, dotted fringe and all.
+    """
+
+    ON = "on"
+    OFF = "off"
+
+
+def _local_mean(low):
+    """Each cell's mean over its 3x3 neighbourhood, weighted by _MEAN_KERNEL.
+
+    Past the edges the logits are mirrored, which keeps the checker going.
+    """
+    k = _MEAN_KERNEL
+    padded = np.pad(low, 1, mode="reflect")
+    rows = k[0] * padded[:, :-2] + k[1] * padded[:, 1:-1] + k[2] * padded[:, 2:]
+    return k[0] * rows[:-2] + k[1] * rows[1:-1] + k[2] * rows[2:]
+
+
+def smooth_logits(low):
+    """SAM's low-res logits without the 2x2 checker it leaves where it is unsure.
+
+    Args:
+        low: 2-D logits over the image (the part _crop keeps).
+
+    Returns:
+        The smoothed logits, a new array: the same as `low` except in cells
+        nearer 0 than SMOOTH_NEAR, which take their neighbourhood's mean.
+    """
+    low = np.array(low, np.float32)
+    if min(low.shape) < 2:
+        return low                    # too small to mirror, and to hold a checker
+    near = np.abs(low) < SMOOTH_NEAR
+    low[near] = _local_mean(low)[near]
+    return low
+
+
+# ---------------------------------------------------------------------------
 # Alpha matting near SAM's edge
 # ---------------------------------------------------------------------------
 # SAM's masks are hard, so hair, fur and soft edges come out cut flat. Closed-
@@ -956,7 +1017,8 @@ class SamSession:
         logits[:vh, :vw] = small * (2 * _PRIOR_LOGIT) - _PRIOR_LOGIT
         return logits[None, None]
 
-    def decode(self, points=(), labels=(), box=None, prior=None, clean=Cleanup.ON):
+    def decode(self, points=(), labels=(), box=None, prior=None, clean=Cleanup.ON,
+               smooth=Smoothing.ON):
         """Decode one object from any mix of clicks, a box and a starting mask.
 
         Args:
@@ -967,6 +1029,7 @@ class SamSession:
                 `low`, or prior_from_mask), or None. Dropped on a decoder
                 without Prompt.MASK.
             clean: whether clean_logits takes out specks and pinholes.
+            smooth: whether smooth_logits takes out SAM's checker first.
 
         Returns:
             A Decoded.
@@ -976,10 +1039,10 @@ class SamSession:
         """
         logits, scores, cleanup = self._run(points, labels, box, prior, clean)
         low, score = self._best(logits[0], scores[0])
-        return Decoded(score, self._cleaned(low, cleanup))
+        return Decoded(score, self._cleaned(low, cleanup, smooth))
 
     def decode_candidates(self, points=(), labels=(), box=None, prior=None,
-                          clean=Cleanup.ON):
+                          clean=Cleanup.ON, smooth=Smoothing.ON):
         """Every mask one decoder run answers for a prompt, as decode would clean its best.
 
         SAM 2.1 answers 3 masks and MobileSAM 1, from the same single run.
@@ -990,7 +1053,7 @@ class SamSession:
             highest score (the first of equals) is the mask decode returns.
         """
         logits, scores, cleanup = self._run(points, labels, box, prior, clean)
-        return [Candidate(float(scores[0, k]), self._cleaned(logits[0, k], cleanup), k)
+        return [Candidate(float(scores[0, k]), self._cleaned(logits[0, k], cleanup, smooth), k)
                 for k in range(scores.shape[1])]
 
     def _run(self, points, labels, box, prior, clean):
@@ -1021,18 +1084,28 @@ class SamSession:
         logits, scores = self.backend.decode(c, lab, prior)
         return logits, scores, cleanup
 
-    def _cleaned(self, low, cleanup):
-        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256].
+    def _cleaned(self, low, cleanup, smooth):
+        """256x256 logits with smooth_logits, then clean_logits(**cleanup), on
+        the image's part; [1, 1, 256, 256].
 
-        With cleanup None, the logits as the decoder gave them.
+        With cleanup None and smooth OFF, the logits as the decoder gave them.
         """
-        if cleanup is None:
-            return np.array(low, np.float32)[None, None]
-        part = clean_logits(self._crop(low), **cleanup)
-        vh, vw = part.shape
         low = np.array(low, np.float32)
+        part = self._crop(low)
+        if smooth is Smoothing.ON:
+            part = smooth_logits(part)
+        if cleanup is not None:
+            part = clean_logits(part, **cleanup)
+        vh, vw = part.shape
         low[:vh, :vw] = part
         return low[None, None]
+
+    @staticmethod
+    def _finished(crop, clean, smooth):
+        """A scan's cropped logits, smoothed and cleaned as `smooth` and `clean` say."""
+        if smooth is Smoothing.ON:
+            crop = smooth_logits(crop)
+        return clean_logits(crop) if clean is Cleanup.ON else crop
 
     def full_mask(self, decoded):
         """A Decoded's mask over the original image: bool HxW."""
@@ -1063,7 +1136,7 @@ class SamSession:
 
     def scan_masks(self, points_per_side=POINTS_PER_SIDE, pred_iou_thresh=0.86,
                    stability_thresh=0.90, min_area_frac=0.0008,
-                   cancel=None, progress=None, clean=Cleanup.ON):
+                   cancel=None, progress=None, clean=Cleanup.ON, smooth=Smoothing.ON):
         """Grid-sampled automatic mask generation. Returns ``(count,
         masks)``: how many objects survived, and an iterator that scales each
         up to a bool mask (HxW) only when asked for it, best-scored first.
@@ -1073,7 +1146,7 @@ class SamSession:
         scaled up makes the iterator raise SegCanceled. ``progress(done,
         total)`` is called after every
         batch of grid points (the backend's ``batch``), whether or not one
-        found an object. ``clean`` is decode's.
+        found an object. ``clean`` and ``smooth`` are decode's.
 
         Candidates are filtered and de-duplicated on their low-resolution masks
         (at most 256x256), and only the survivors are scaled to full size: at
@@ -1131,7 +1204,7 @@ class SamSession:
             for _, _, crop in kept:
                 if canceled():
                     raise SegCanceled("upscaling masks")
-                yield self._upscale(clean_logits(crop) if clean is Cleanup.ON else crop)
+                yield self._upscale(self._finished(crop, clean, smooth))
 
         return len(kept), survivors()
 

@@ -256,3 +256,66 @@ def test_a_box_over_an_unsure_patch_finds_candidates_without_holes(engine):
     for candidate in candidates:
         assert session.full_mask(candidate)[94:156, 157:218].all(), \
             f"candidate {candidate.output}: an unsure patch inside the object leaves no hole"
+
+
+# The box's object ends at x 192 in 256-space (x 300 in image px), and its
+# three candidates at 192, 194 and 196. SAM is unsure of that edge over
+# FRINGE, in 256-space: x 281-318 and y 94-202 in image px.
+FRINGE = (180, 60, 204, 130)
+# The part of it the tests look at, in image px: clear of its sides.
+FRINGE_ROWS = slice(100, 196)
+FRINGE_COLS = slice(283, 318)
+
+
+class Edge(enum.Enum):
+    """What an unsure edge looks like once scaled up."""
+
+    STRAIGHT = "straight"    # every row goes from in to out once
+    DOTTED = "dotted"        # some row goes in and out again: the checker's dots
+
+
+def edge_of(mask):
+    """Whether the fringe's rows cross the mask's edge once each, or more."""
+    band = mask[FRINGE_ROWS, FRINGE_COLS]
+    crossings = np.count_nonzero(band[:, 1:] != band[:, :-1], axis=1)
+    return Edge.STRAIGHT if (crossings == 1).all() else Edge.DOTTED
+
+
+@ENGINES
+@pytest.mark.parametrize("smooth, edge", [
+    # The default: the dotted fringe is evened out.
+    pytest.param(seg.Smoothing.ON, Edge.STRAIGHT, id="on"),
+    # The setting off: the edge as SAM gave it, dots and all.
+    pytest.param(seg.Smoothing.OFF, Edge.DOTTED, id="off"),
+])
+def test_an_unsure_edge_comes_out_straight_only_with_smoothing_on(engine, smooth, edge):
+    session, _ = encoded_on(engine, fringe=FRINGE)
+    for candidate in session.decode_candidates(box=(100, 50, 300, 250), smooth=smooth):
+        assert edge_of(session.full_mask(candidate)) is edge, f"candidate {candidate.output}"
+
+
+def test_a_draft_is_smoothed_too():
+    """While a box is dragged, its outline has no dotted fringe either."""
+    session, _ = encoded(fringe=FRINGE)
+    decoded = session.decode(box=(100, 50, 300, 250))
+    preview = session.preview_mask(decoded, 1024)
+    assert preview.shape == (SIZE[1], SIZE[0]), "a 400 px image's draft is full size"
+    assert edge_of(preview) is Edge.STRAIGHT
+
+
+def test_a_scans_masks_are_smoothed():
+    session, _ = encoded(fringe=FRINGE)
+    first = session.decode(box=(100, 50, 300, 250), smooth=seg.Smoothing.OFF)
+    # Every grid point answers the box's raw logits, fringe and all.
+    session.backend.decode = lambda coords, labels, _prior=None: (
+        np.repeat(first.low, len(coords), axis=0), np.full((len(coords), 1), 0.95, np.float32))
+    masks = session.everything(points_per_side=1, pred_iou_thresh=0.0, stability_thresh=0.0)
+    assert masks and edge_of(masks[0]) is Edge.STRAIGHT, "Find all's object has no dots"
+
+
+@ENGINES
+def test_a_sure_edge_is_the_same_with_smoothing_on_or_off(engine):
+    session, _ = encoded_on(engine)
+    on, off = (session.full_mask(session.decode(box=(100, 50, 300, 250), smooth=smooth))
+               for smooth in (seg.Smoothing.ON, seg.Smoothing.OFF))
+    assert np.array_equal(on, off), "smoothing leaves an edge SAM is sure of where it was"

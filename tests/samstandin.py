@@ -13,6 +13,9 @@ answer with masks a test can predict:
   MobileSAM's answers one.
 - Given an `unsure` box, every candidate's logits there alternate cell by
   cell around 0, as SAM's do where it can't tell object from background.
+- Given a `fringe` box over an object's edge, the logits there fall
+  gently across the edge with a 2x2 checker on top: the dotted fringe SAM
+  leaves at an edge it is unsure of.
 
 Shared by the in-process tests and testdata/standin_seg_worker.py.
 samstandin_torch.py puts the same decoder behind the PyTorch engine.
@@ -35,6 +38,13 @@ SAM2_SCORES = (0.80, 0.95, 0.90)
 # Where SAM is unsure, its logits alternate in a checker, about 2 either side
 # of 0: SAM 2.1 Large's did, on a box over a cat's head.
 UNSURE = 2.0
+# At an unsure edge, the logits fall from +FRINGE_FALL to -FRINGE_FALL over
+# FRINGE_REACH cells either side of it, with FRINGE_TILE repeated on top: a
+# 2x2 checker whose mean is 0. SAM 2.1 Large's, at a box find's edge on a
+# cat, was about this one, and the cleanup leaves it as a dotted fringe.
+FRINGE_FALL = 1.0
+FRINGE_REACH = 3
+FRINGE_TILE = np.array([[2.0, -1.5], [0.5, -1.0]], np.float32)
 SAM2_INPUTS = ("image_embed", "high_res_feats_0", "high_res_feats_1", "point_coords",
                "point_labels", "mask_input", "has_mask_input")
 SAM1_INPUTS = ("image_embeddings", "point_coords", "point_labels", "mask_input",
@@ -75,12 +85,14 @@ class FakeEncoder:
 
 
 class FakeDecoder:
-    def __init__(self, counts, family="sam2", inputs=None, on_run=None, unsure=None):
+    def __init__(self, counts, family="sam2", inputs=None, on_run=None, unsure=None,
+                 fringe=None):
         self.counts = counts
         self.family = family
         self.inputs = inputs or (SAM2_INPUTS if family == "sam2" else SAM1_INPUTS)
         self.on_run = on_run          # called before each answer (a test's hold)
         self.unsure = unsure          # (x0, y0, x1, y1) in 256-space, or None
+        self.fringe = fringe          # the same, over the mask's edge
 
     def get_inputs(self):
         return [Named(n) for n in self.inputs]
@@ -96,7 +108,7 @@ class FakeDecoder:
             self.on_run()
         low = self._mask(feeds)
         if self.family == "sam2":
-            logits = np.stack([with_unsure(grown(low, by), self.unsure)
+            logits = np.stack([with_fringe(with_unsure(grown(low, by), self.unsure), self.fringe)
                                for by in SAM2_GROWTH])[None]
             return logits, np.array([SAM2_SCORES], np.float32)
         H, W = (int(v) for v in feeds["orig_im_size"])
@@ -146,10 +158,31 @@ def with_unsure(low, box):
     return low
 
 
-def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None, unsure=None):
+def with_fringe(low, box):
+    """`low` with an unsure edge over `box` (x0, y0, x1, y1): a gentle fall
+    across the mask's edge there, and SAM's 2x2 checker on top of it."""
+    if box is None:
+        return low
+    x0, y0, x1, y1 = box
+    # The mask's mean over a square reaching FRINGE_REACH cells: a straight
+    # fall across its edge, crossing 0 where the edge was.
+    k = 2 * FRINGE_REACH + 1
+    padded = np.pad(low, FRINGE_REACH, mode="edge")
+    mean = sum(padded[dy:dy + low.shape[0], dx:dx + low.shape[1]]
+               for dy in range(k) for dx in range(k)) / (k * k)
+    rows, cols = np.indices((y1 - y0, x1 - x0))
+    low = low.copy()
+    low[y0:y1, x0:x1] = (FRINGE_FALL / ON * mean[y0:y1, x0:x1]
+                         + FRINGE_TILE[rows % 2, cols % 2])
+    return low
+
+
+def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None, unsure=None,
+            fringe=None):
     """A SamSession on the fakes; returns (session, Counts). Encode before decoding.
 
-    `unsure` is the FakeDecoder's: a box in 256-space where SAM is unsure, or None.
+    `unsure` and `fringe` are the FakeDecoder's: boxes in 256-space where SAM
+    is unsure, inside an object or at its edge, or None.
     """
     counts = counts or Counts()
 
@@ -157,6 +190,6 @@ def session(family="sam2", decoder_inputs=None, on_decode=None, counts=None, uns
         counts.encoder_loads += 1
         return FakeEncoder(counts)
 
-    decoder = FakeDecoder(counts, family, decoder_inputs, on_decode, unsure)
+    decoder = FakeDecoder(counts, family, decoder_inputs, on_decode, unsure, fringe)
     backend = seg.OnnxSam(family, load_encoder(), decoder, load_encoder)
     return seg.SamSession("tiny", family, backend), counts
