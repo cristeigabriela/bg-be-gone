@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import uidrive
+import pytest
+
+if sys.platform != "win32":
+    # Before uidrive, which needs Windows to import: CI's Linux job collects tests/ui.
+    pytest.skip("the UI driver is Windows only", allow_module_level=True)
+
+import uidrive  # noqa: E402
 
 TESTDATA = Path(__file__).resolve().parents[1] / "testdata"
 SHAPES = TESTDATA / "ui-shapes.png"

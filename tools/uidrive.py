@@ -31,7 +31,6 @@ import ctypes.wintypes as wt
 import enum
 import json
 import math
-import msvcrt
 import os
 import shutil
 import socket
@@ -98,7 +97,7 @@ class W:
     # winuser.h / winbase.h
     GENERIC_ALL = 0x10000000                   # winnt.h
     CREATE_UNICODE_ENVIRONMENT = 0x00000400    # winbase.h, process creation flags
-    CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW
+    CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # Windows only
     STARTF_USESTDHANDLES = 0x00000100          # winbase.h, STARTUPINFO.dwFlags
     EXTENDED_STARTUPINFO_PRESENT = 0x00080000  # winbase.h, process creation flags
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002   # winbase.h
@@ -132,18 +131,21 @@ class W:
     SM_CYVIRTUALSCREEN = 79
     # windef.h: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, so screen pixels are physical
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-    ERROR_ALREADY_EXISTS = 183                 # winerror.h
 
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Loaded on Windows only, so the module imports elsewhere: CI collects
+    # tests/ui on Linux, which then skips.
+    if sys.platform == "win32":
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
-W.user32.CreateDesktopW.restype = wt.HANDLE
-W.user32.OpenDesktopW.restype = wt.HANDLE
-W.user32.GetForegroundWindow.restype = wt.HWND
-W.kernel32.OpenProcess.restype = wt.HANDLE
-W.kernel32.CreateMutexW.restype = wt.HANDLE
-W.kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+if sys.platform == "win32":
+    W.user32.CreateDesktopW.restype = wt.HANDLE
+    W.user32.OpenDesktopW.restype = wt.HANDLE
+    W.user32.GetForegroundWindow.restype = wt.HWND
+    W.kernel32.OpenProcess.restype = wt.HANDLE
+    W.kernel32.CreateMutexW.restype = wt.HANDLE
+    W.kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
 
 
 class STARTUPINFOW(ctypes.Structure):
@@ -333,6 +335,8 @@ def _spawn(command: list[str], env: dict[str, str], cwd: Path, log: Path,
     """Start ``command`` with its output in ``log``, on desktop ``desktop_name`` (made
     here) or the user's. Returns its handles, and the desktop's handle to close."""
     desktop = None
+    import msvcrt   # Windows only
+
     with open(log, "wb") as out:
         handle = msvcrt.get_osfhandle(out.fileno())
         os.set_handle_inheritable(handle, True)
@@ -1219,7 +1223,7 @@ def _video(folder: Path, frames: list[dict[str, Any]]) -> Path | None:
                              "-i", str(listing), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                              "-fps_mode", "vfr", "-pix_fmt", "yuv420p", str(out)],
                             capture_output=True, text=True,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
+                            creationflags=W.CREATE_NO_WINDOW)
     if result.returncode != 0:
         (folder / "video.err").write_text(result.stderr, encoding="utf-8")
         return None
@@ -1320,7 +1324,7 @@ def _recordings(session: Path) -> dict[str, Path]:
 
 def _ffmpeg_ok(command: list[str], log: Path) -> bool:
     result = subprocess.run(command, capture_output=True, text=True,
-                            creationflags=subprocess.CREATE_NO_WINDOW)
+                            creationflags=W.CREATE_NO_WINDOW)
     if result.returncode != 0:
         log.write_text(result.stderr, encoding="utf-8")
     return result.returncode == 0
