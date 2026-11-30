@@ -11,6 +11,7 @@ import sys
 import pytest
 from PIL import Image
 
+from segment_geometry import HitMask
 from workerpipe import TESTDATA, WORKER
 
 LAUNCHER = TESTDATA / "standin_seg_worker.py"
@@ -210,3 +211,14 @@ def test_a_pytorch_that_cant_start_leaves_sam_on_onnx_runtime_and_says_why(start
     log = w.log_text()
     assert "sees no ROCm or CUDA GPU" in log and "Using ONNX Runtime" in log, \
         "the user is told why, once"
+
+
+def test_a_full_box_reply_publishes_exact_hit_data_next_to_its_feathered_alpha(start):
+    reply = refine(start(), box=BOX)
+    mask = HitMask.read(reply["hit"])
+    assert mask.covers(128, 128), "the box's centre is inside the object"
+    assert not mask.covers(10, 10), "a corner outside the box is not"
+    assert mask.area == reply["hit"]["area"]
+    width, height = reply["alpha"]["box"][2:]
+    with open(reply["alpha"]["path"], "rb") as stream:
+        assert len(stream.read()) == width * height, "the soft crop is one byte a pixel"

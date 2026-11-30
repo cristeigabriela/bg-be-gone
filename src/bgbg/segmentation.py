@@ -30,6 +30,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Optional
+from uuid import uuid4
 
 import numpy as np
 from PIL import Image, ImageFilter
@@ -1257,26 +1258,39 @@ def _blur_reach(feather):
     return max(16, math.ceil(3 * feather) + 4)
 
 
-def _save_soft(mask, path, feather):
+def _save_soft(mask, path, feather, asset=None):
     """Write a mask as a soft-edged (anti-aliased) L PNG.
 
     Only the object's box, grown by the blur's reach, is blurred: the rest
     is 0 and blurs to 0, so the PNG is the same as the whole image blurred,
     at a fraction of the cost (12 objects at 4K: 0.7 s, against 4.5 s).
+
+    With ``asset``, the blurred part's nonzero box is also written there, one
+    byte a pixel, row by row. Returns ``{"box": [x, y, w, h], "path": asset}``
+    for it; the box is all 0 and the path None without one, or with no pixels.
     """
-    if feather <= 0:
-        Image.fromarray(_as_l(mask), "L").save(path)
-        return
     h, w = mask.shape
     x, y, bw, bh = _bbox(mask)
     im = Image.new("L", (w, h), 0)
+    alpha = {"box": [0, 0, 0, 0], "path": None}
     if bw:
-        pad = _blur_reach(feather)
+        pad = _blur_reach(feather) if feather > 0 else 0
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(w, x + bw + pad), min(h, y + bh + pad)
         crop = Image.fromarray(_as_l(mask[y0:y1, x0:x1]), "L")
-        im.paste(crop.filter(ImageFilter.GaussianBlur(feather)), (x0, y0))
+        if feather > 0:
+            crop = crop.filter(ImageFilter.GaussianBlur(feather))
+        im.paste(crop, (x0, y0))
+        if asset is not None:
+            bounds = crop.getbbox()
+            if bounds:
+                left, top, right, bottom = bounds
+                with open(asset, "xb") as stream:
+                    stream.write(crop.crop(bounds).tobytes())
+                alpha = {"box": [x0 + left, y0 + top, right - left, bottom - top],
+                         "path": asset}
     im.save(path)
+    return alpha
 
 
 # Clockwise 8-neighbour offsets (row, col) starting at West — for Moore tracing.
@@ -1509,6 +1523,32 @@ class Layer:
         """Set `canvas` to `value` wherever the object is."""
         h, w = self.crop.shape
         canvas[self.y:self.y + h, self.x:self.x + w][self.crop] = value
+
+
+def publish_mask(mask, layer, path, feather=0.8):
+    """Write a mask's soft PNG at ``path``, plus two crops beside it that the
+    window can read without NumPy (segment_geometry.HitMask reads the first).
+
+    Returns ``{"hit": ..., "alpha": ...}``:
+      - ``hit``: the hard mask in ``layer``'s box, one bit a pixel, least
+        significant bit first, each row ``stride`` bytes; and its area in px.
+        Picking and nesting use these exact pixels, never the soft edge.
+      - ``alpha``: the soft edge, as _save_soft writes it. Its box is its own:
+        the blur reaches past the hard box.
+
+    Each crop gets a new name and is opened to be created, never rewritten,
+    so a reader holding a path never sees it change.
+    """
+    asset = os.path.join(os.path.dirname(path), uuid4().hex)
+    packed = np.packbits(layer.crop, axis=1, bitorder="little")
+    hard_path = asset + ".bits"
+    with open(hard_path, "xb") as stream:
+        stream.write(packed.tobytes())
+    return {
+        "hit": {"path": hard_path, "box": layer.bbox, "stride": packed.shape[1],
+                "area": layer.area},
+        "alpha": _save_soft(mask, path, feather, asset + ".alpha8"),
+    }
 
 
 def _object_record(oid, mask, layer, path):
