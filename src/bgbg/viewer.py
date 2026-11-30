@@ -6,6 +6,7 @@ transform is exportable via :meth:`export_pixbuf` so it can be baked into what
 gets processed or saved. Zoom and pan are view-only and never exported.
 """
 import enum
+import math
 import os
 import gi
 gi.require_version("Gtk", "4.0")
@@ -88,6 +89,7 @@ _HANDLE_GRAB_PX = 10.0  # how near a press must be to take a handle
 
 MIN_ZOOM = 0.05
 MAX_ZOOM = 40.0
+_SHOW_ROOM = 0.9        # show_region leaves this share of the view to the region it shows
 _CELL = 16
 _DWELL_MS = 1600.0      # default: hover this long to drill general -> specific
 
@@ -456,6 +458,46 @@ class ImageView(Gtk.Widget):
         self.zoom = 1.0
         self.ox = 0.0
         self.oy = 0.0
+        self.queue_draw()
+
+    def visible_region(self):
+        """The image px on screen as (left, top, right, bottom); None before layout or off it."""
+        if self.pixbuf is None:
+            return None
+        w, h = self.get_width(), self.get_height()
+        corners = [self.widget_to_image(x, y) for x in (0, w) for y in (0, h)]
+        if any(corner is None for corner in corners):
+            return None
+        iw, ih = self.pixbuf.get_width(), self.pixbuf.get_height()
+        left = max(0, math.floor(min(x for x, _ in corners)))
+        top = max(0, math.floor(min(y for _, y in corners)))
+        right = min(iw, math.ceil(max(x for x, _ in corners)))
+        bottom = min(ih, math.ceil(max(y for _, y in corners)))
+        if right <= left or bottom <= top:
+            return None
+        return left, top, right, bottom
+
+    def show_region(self, left, top, right, bottom):
+        """Bring an image region into view: centre it, zooming out only when it doesn't fit."""
+        shown = self.visible_region()
+        if shown is not None and shown[0] <= left and shown[1] <= top \
+                and right <= shown[2] and bottom <= shown[3]:
+            return
+        w, h = self.get_width(), self.get_height()
+        near = self.image_to_widget(left, top)
+        far = self.image_to_widget(right, bottom)
+        if near is None or far is None:
+            return
+        span_w, span_h = abs(far[0] - near[0]), abs(far[1] - near[1])
+        shrink = min(_SHOW_ROOM * w / span_w if span_w else 1.0,
+                     _SHOW_ROOM * h / span_h if span_h else 1.0, 1.0)
+        if self.zoom * shrink <= 1.0:
+            self.reset_view()            # at fit, the whole image shows
+            return
+        self.zoom *= shrink
+        at = self.image_to_widget((left + right) / 2, (top + bottom) / 2)
+        self.ox += w / 2 - at[0]
+        self.oy += h / 2 - at[1]
         self.queue_draw()
 
     def export_pixbuf(self):
