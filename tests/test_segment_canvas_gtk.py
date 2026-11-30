@@ -187,6 +187,17 @@ def test_a_keep_draws_the_still_layers_again(page, tmp_path, animations):
         "a kept object changes the still outlines and the dim, so they are drawn again"
 
 
+def test_find_all_moves_the_footer_bar_and_fades_it_out_when_its_masks_arrive(page, tmp_path):
+    page, host = page
+    page.find_all()
+    (rid, _request), = host.requests("seg_everything")
+    page.on_reply(rid, {"type": "seg_progress", "phase": "points", "done": 3, "total": 16,
+                        "id": rid})
+    assert host.footer_progress == [(3, 16)], "the footer bar counts Find all's points"
+    found_all_reply(page, host, tmp_path)
+    assert host.footer_progress[-1] is None, "Find all is done: the bar fades out"
+
+
 class _FailingRenderer:
     """A renderer that can't make textures, as a lost GL context leaves one."""
 

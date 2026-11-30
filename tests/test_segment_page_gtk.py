@@ -111,6 +111,8 @@ class Host:
     footer: object = None
     sam: Sam = Sam.READY
     loads: list = field(default_factory=list)      # ready() of each wait for SAM
+    # The footer bar's progress, in order: (done, total), or None when it faded out.
+    footer_progress: list = field(default_factory=list)
 
     def send_segment(self, request):
         self.sent.append(request)
@@ -175,6 +177,11 @@ class Host:
 
     def progress_motion(self, bar):
         return Motion(bar)
+    def progress(self, done, total):
+        self.footer_progress.append((done, total))
+
+    def progress_done(self):
+        self.footer_progress.append(None)
 
     def requests(self, op):
         return [(rid, req) for rid, req in enumerate(self.sent, 1) if req["op"] == op]

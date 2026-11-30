@@ -3593,6 +3593,12 @@ class Window(Adw.ApplicationWindow):
     def seg_cleanup(self):
         return self._seg_cleanup()
 
+    def progress(self, done, total):
+        self._footer_progress(done, total)
+
+    def progress_done(self):
+        self._hide_footer_progress()
+
     # ---------- file dialogs ----------
     def _image_filters(self):
         store = Gio.ListStore.new(Gtk.FileFilter)
