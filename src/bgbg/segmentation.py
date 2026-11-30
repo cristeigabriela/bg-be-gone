@@ -27,7 +27,6 @@ import zipfile
 import tempfile
 import urllib.error
 import urllib.request
-from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -1314,29 +1313,61 @@ def _rdp(pts, eps):
 
 
 def _label(mask, connectivity=8):
-    """Label connected components (iterative BFS). Returns (labels, count)."""
-    H, W = mask.shape
-    lab = np.zeros((H, W), np.int32)
-    if connectivity == 8:
-        nbr = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
-    else:
-        nbr = ((-1, 0), (1, 0), (0, -1), (0, 1))
-    cur = 0
-    ys, xs = np.nonzero(mask)
-    for sy, sx in zip(ys.tolist(), xs.tolist()):
-        if lab[sy, sx]:
-            continue
-        cur += 1
-        dq = deque(((sy, sx),))
-        lab[sy, sx] = cur
-        while dq:
-            y, x = dq.popleft()
-            for dy, dx in nbr:
-                ny, nx = y + dy, x + dx
-                if 0 <= ny < H and 0 <= nx < W and mask[ny, nx] and not lab[ny, nx]:
-                    lab[ny, nx] = cur
-                    dq.append((ny, nx))
-    return lab, cur
+    """Label the connected parts of a bool array: (labels, count), label 0 outside.
+
+    `connectivity` is 8 (diagonal neighbours touch) or 4. Parts are numbered
+    from 1 in the order their first pixel comes in row-major order, as a
+    flood fill from each unlabelled pixel in turn would number them.
+
+    Union-find over row runs, as _components does: a run joins every run it
+    touches in the row below. A 480 px outline mask has a few thousand runs,
+    so this takes about 3 ms where a flood fill per pixel takes 0.16 s.
+    """
+    h, w = mask.shape
+    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
+    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
+    labels = np.zeros((h, w), np.int32)
+    n = len(run_x0)
+    if n == 0:
+        return labels, 0
+    # The runs below a run that it touches, for every run at once. Each run's
+    # columns as one sorted key, row * stride + column, so a search over all
+    # runs finds them in the next row only. With 8-connectivity a run also
+    # touches the runs that start or end one column past it, diagonally.
+    reach = 1 if connectivity == 8 else 0
+    stride = w + 2
+    starts = run_y * stride + run_x0
+    ends = run_y * stride + run_x1
+    below = (run_y + 1) * stride
+    first = np.searchsorted(ends, below + run_x0 - reach, side="right")
+    past = np.searchsorted(starts, below + run_x1 + reach, side="left")
+    counts = np.maximum(past - first, 0)
+    upper = np.repeat(np.arange(n), counts)
+    lower = np.repeat(first - (np.cumsum(counts) - counts), counts) + np.arange(counts.sum())
+    parent = list(range(n))
+
+    def root(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for a, b in zip(upper.tolist(), lower.tolist()):
+        ra, rb = root(a), root(b)
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    roots = np.array([root(i) for i in range(n)], np.int64)
+    # Runs come in row-major order, so a part's first run holds its first pixel.
+    _, first_run, part_of = np.unique(roots, return_index=True, return_inverse=True)
+    number = np.empty(len(first_run), np.int32)
+    number[np.argsort(first_run)] = np.arange(1, len(first_run) + 1, dtype=np.int32)
+    lengths = run_x1 - run_x0
+    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
+    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
+    labels.reshape(-1)[np.arange(lengths.sum()) + firsts] = np.repeat(
+        number[part_of.reshape(-1)], lengths)
+    return labels, len(first_run)
 
 
 # An object smaller than this many px gets no outline.
@@ -1363,22 +1394,25 @@ def contour(mask, epsilon=1.8, min_area=_OUTLINE_MIN_AREA, max_pts=500, max_dim=
     up = W / sw                                  # small px -> original px
     small_min = max(8, int(min_area * (sw * sh) / (W * H)))
 
+    # Each part's size counted once, and a mask made only for the parts kept:
+    # a speckled mask has thousands of parts, and a mask and a count for each
+    # take 3 s on a fragmented 480 px one.
     regions = []
     lab, n = _label(small, 8)
+    sizes = np.bincount(lab.reshape(-1), minlength=n + 1)
     for k in range(1, n + 1):
-        comp = lab == k
-        if np.count_nonzero(comp) >= small_min:
-            regions.append(comp)
+        if sizes[k] >= small_min:
+            regions.append(lab == k)
     # holes = background components that don't touch the border
     blab, bn = _label(~small, 4)
+    sizes = np.bincount(blab.reshape(-1), minlength=bn + 1)
     border = (set(blab[0, :].tolist()) | set(blab[-1, :].tolist())
               | set(blab[:, 0].tolist()) | set(blab[:, -1].tolist()))
     for k in range(1, bn + 1):
         if k in border:
             continue
-        hole = blab == k
-        if np.count_nonzero(hole) >= max(6, small_min // 4):
-            regions.append(hole)
+        if sizes[k] >= max(6, small_min // 4):
+            regions.append(blab == k)
 
     polys = []
     for reg in regions:
