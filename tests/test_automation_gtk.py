@@ -476,10 +476,14 @@ def test_clicks_in_a_row_on_segment_each_land_as_a_point_of_the_draft(tmp_path):
         for x in (8, 40, 24):
             (mapped,) = ask(server, {"op": "map", "points": [[x, 16]]})
             at = mapped["points"][0]["client"]
-            ask(server, {"op": "input", "events": [
+            (reply,) = ask(server, {"op": "input", "events": [
                 {"kind": "move", "at": at, "after_ms": 20},
                 {"kind": "down", "at": at, "after_ms": 60},
                 {"kind": "up", "at": at, "after_ms": 300}]})
+            # A click that reached something else (the Objects list over Source) says so.
+            landed = [e.get("widget") for e in reply["seen"] if e["type"] == "button-press"]
+            on_canvas = landed and all("SegmentCanvas" in (w or "") for w in landed)
+            assert on_canvas, f"the click landed on {landed}, not Segment's canvas: it's covered"
         # The first click opens a new object's draft; each one after adds a point to it.
         spin(lambda: points() == 3, deadline=5)
     finally:

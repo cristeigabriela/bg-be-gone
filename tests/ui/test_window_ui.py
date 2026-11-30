@@ -23,6 +23,6 @@ def test_the_settings_sidebar_keeps_one_width_on_every_tab(app, size):
     window.settle()
     for page in (Page.SINGLE, Page.BATCH, Page.SEGMENT):
         window.switch_to(page)
-        window.session.idle(timeout_ms=10_000)
+        window.on_page(page)
         widths[page.value] = sidebar_width(window)
     assert len(set(widths.values())) == 1, f"the sidebar moves between tabs: {widths}"

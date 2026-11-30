@@ -1425,6 +1425,9 @@ class WindowTarget:
             "worker": getattr(getattr(win, "_worker_state", None), "name",
                               _missing("Window._worker_state")),
             "worker_ready": getattr(win.worker, "_queued", ()) is None,
+            # Segment's model holds the open image: finds no longer wait for a load.
+            "seg_model_ready": bool(getattr(win, "seg_loaded_for", None))
+            and win.seg_loaded_for[0] == getattr(win, "source_path", None),
             "requests": len(getattr(win, "_jobs", {})),
             "renderer": type(win.get_renderer()).__name__ if win.get_renderer() else None,
             "size": [win.get_width(), win.get_height()],

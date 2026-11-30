@@ -766,6 +766,9 @@ class Session:
             raise UidriveError("that port is the user's own bg-be-gone; refusing to drive it")
         self.n = 0
         self.inputs: list[dict[str, Any]] = []
+        # What GTK saw of the last posted input: each press, release and key, and
+        # the widget it landed on (empty for real input).
+        self.seen: list[dict[str, Any]] = []
         self._steps = open(folder / "steps.jsonl", "a", encoding="utf-8")
         self._recording: Path | None = None
         self.real: RealInput | None = None
@@ -893,8 +896,11 @@ class Session:
                 log = self.real.run(events, to_screen)
             finally:
                 self.real.release()
+            self.seen = []
         else:
-            log = self.client.request("input", events=events)["log"]
+            reply = self.client.request("input", events=events)
+            log = reply["log"]
+            self.seen = reply.get("seen", [])
         for entry in log:
             entry["label"] = label
         self.inputs.extend(log)

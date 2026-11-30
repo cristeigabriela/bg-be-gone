@@ -52,7 +52,7 @@ python -X utf8 -m pytest tests/ui --ui --ui-worker-python <worker python> -q
 ```
 
 - **Run it with the GTK Python,** on Windows, ideally through `tools/uidrive.py hidden` as above.
-- **`--ui-worker-python`** is the worker's interpreter, e.g. `%LOCALAPPDATA%\bg-be-gone\worker\python.exe` after `install.ps1`. A CPU worker is enough.
+- **`--ui-worker-python`** is the worker's interpreter, e.g. `%LOCALAPPDATA%\bg-be-gone\worker\python.exe` after `install.ps1`. Its timings are tuned for a CPU worker, where the model (MobileSAM) loads in seconds. A GPU worker works too, but its first SAM load can take minutes (MIOpen tunes kernels on ROCm); tests wait up to 15 minutes for it.
 - **`--ui-models <folder>`** hard-links an existing models folder in, so nothing downloads. Hard links need one drive: give `--ui-scratch <folder>` on the models' drive too.
 - **It isn't in CI yet.**
 - **Its tests assert on what the app reports:** rows, finds, markers, widget visibility and sizes, frame timings. Never on pixels.
