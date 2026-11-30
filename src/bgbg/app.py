@@ -11,7 +11,6 @@ import enum
 import itertools
 import math
 import logging
-import secrets
 import shutil
 import tempfile
 import threading
@@ -55,6 +54,7 @@ from engines.describe import (  # noqa: E402  (standard library only)
 )
 import automation  # noqa: E402
 import offmain  # noqa: E402
+import saving  # noqa: E402
 import selftest  # noqa: E402
 import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
@@ -304,25 +304,6 @@ _PNG_FINAL = ([], [])
 _PNG_HANDOFF = (["compression"], ["1"])
 
 
-def _part_beside(target):
-    """An empty temp file next to `target`, named in its format, to save into.
-
-    Beside it, so os.replace() swaps it in whole; in its format's suffix, so
-    the worker, which picks the format from the name, writes the right one.
-    Not mkstemp: its files are private (0600), and this one becomes the
-    saved image, which gets the usual permissions the umask allows.
-    """
-    folder, name = os.path.split(target.path)
-    while True:
-        part = os.path.join(folder, ".%s.%s.part%s" % (
-            name, secrets.token_hex(4), target.format.suffix))
-        try:
-            os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
-            return part
-        except FileExistsError:
-            continue
-
-
 @dataclass
 class _InFlight:
     """A request sent to the worker, kept by its id until its last reply."""
@@ -388,18 +369,6 @@ def _remove_quietly(path):
         os.remove(path)
     except FileNotFoundError:
         pass
-
-
-def _saved_notice(target, choices):
-    """The toast after a save, saying why when the typed format wasn't used."""
-    name = os.path.basename(target.path)
-    if target.change is not formats.SuffixChange.REPLACED:
-        return "Saved " + name
-    if target.typed is formats.JPEG and choices == formats.save_formats(formats.Alpha.TRANSPARENT):
-        reason = "JPEG can't keep the transparency"
-    else:
-        reason = "this result can't be saved as %s" % target.typed.name
-    return "Saved %s as %s: %s." % (name, target.format.name, reason)
 
 
 # The app is single-instance per application id, so a test launch with the
@@ -3408,7 +3377,7 @@ class Window(Adw.ApplicationWindow):
 
         def work():
             if direct:
-                part = _part_beside(target)
+                part = saving.part_beside(target)
                 try:
                     render(part, _PNG_FINAL)
                     os.replace(part, target.path)
@@ -3504,7 +3473,7 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _report_saved(self, target, choices):
-        self._toast(_saved_notice(target, choices))
+        self._toast(saving.saved_notice(target, choices))
         self._remember(save_folder=os.path.dirname(target.path))
         self._after_save(SaveOutcome.WRITTEN)
 
@@ -3538,7 +3507,7 @@ class Window(Adw.ApplicationWindow):
         old file whole.
         """
         try:
-            part = _part_beside(target)
+            part = saving.part_beside(target)
         except OSError as e:
             _remove_quietly(staging)
             self._report_save_failure(target, e)
