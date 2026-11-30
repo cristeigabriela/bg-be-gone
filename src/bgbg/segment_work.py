@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 from segment_brush import SnapJob
-from segment_document import PointSign
+from segment_document import PointSign, Prompt
 from segment_history import EditRequest
 
 # A worker request or reply: one line of JSON.
@@ -24,6 +24,11 @@ Message = Mapping[str, Any]
 
 # seg_refine's point labels: 1 keeps the region around a point, 0 takes it away.
 _LABELS = {PointSign.PLUS: 1, PointSign.MINUS: 0}
+
+
+def prompt_points(prompts: Sequence[Prompt]) -> list[list[float]]:
+    """seg_refine's "points": each prompt at its pixel's centre, with its label."""
+    return [[p.x + 0.5, p.y + 0.5, _LABELS[p.sign]] for p in prompts]
 
 
 class Work(Protocol):
@@ -61,7 +66,7 @@ def edit_request(request: EditRequest, start: str | None, after: str | None) -> 
     draft = request.draft
     out: dict[str, Any] = {
         "op": "seg_refine",
-        "points": [[p.x + 0.5, p.y + 0.5, _LABELS[p.sign]] for p in draft.prompts],
+        "points": prompt_points(draft.prompts),
     }
     if draft.box is not None:
         out["box"] = list(draft.box)
