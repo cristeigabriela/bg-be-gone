@@ -423,3 +423,23 @@ def test_coming_back_to_segment_resumes_a_find_all_left_running(page, tmp_path):
     page.page_shown(Visibility.SHOWN)
     assert len(host.requests("seg_everything")) == 2, "it goes again with no Resume to find"
     assert not page.banner.get_revealed(), "nothing is left paused"
+
+
+def test_with_no_image_result_offers_no_edges_actions(tmp_path):
+    page = SegmentPage(Host(str(tmp_path)))
+    page.restore()
+    window = Gtk.Window(child=page.widget)
+    window.present()
+    page.page_shown(Visibility.SHOWN)
+    shown = (page.edges_btn.get_visible(), page.edges_off_btn.get_visible())
+    window.destroy()
+    assert shown == (False, False), "nothing is loaded, so there are no edges to finish"
+
+
+def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    assert not page.edges_btn.get_visible() and not page.edges_off_btn.get_visible(), \
+        "matting is off: Cancel and Turn off matting have nothing to act on"

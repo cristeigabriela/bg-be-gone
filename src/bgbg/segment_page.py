@@ -669,10 +669,11 @@ class SegmentPage:
         self.result_state_lbl = Gtk.Label()
         self.result_state_lbl.add_css_class("dim-label")
         self.result_state.append(self.result_state_lbl)
-        self.edges_btn = Gtk.Button(label="Cancel")
+        # Both show only while edges are unfinished (_sync_result_state).
+        self.edges_btn = Gtk.Button(label="Cancel", visible=False)
         self.edges_btn.add_css_class("flat")
         self.edges_btn.connect("clicked", lambda *_: self._edges_button())
-        self.edges_off_btn = Gtk.Button(label="Turn off matting")
+        self.edges_off_btn = Gtk.Button(label="Turn off matting", visible=False)
         self.edges_off_btn.add_css_class("flat")
         self.edges_off_btn.connect("clicked", lambda *_: self._matting_off())
         self.result_state.append(self.edges_btn)
@@ -1592,6 +1593,7 @@ class SegmentPage:
             self.banner.set_revealed(False)
             self.strip.set_reveal_child(False)
             self._refresh_list()
+            self._sync_result_state()
             self._sync_status()
             return
         scanning = binding.scanning() is not None
@@ -2187,7 +2189,9 @@ class SegmentPage:
     def _sync_result_state(self) -> None:
         binding, live, plan = self.binding, self._live, self._plan
         status = live.status(plan) if live is not None and plan is not None else None
-        edges = status.edges if status is not None else Edges.OFF
+        _bg, _blur, matting = self.host.output_settings()
+        # With matting off there are no edges to finish, whatever a plan still says.
+        edges = status.edges if status is not None and matting is not Matting.OFF else Edges.OFF
         if binding is not None and binding.editing is not None:
             text = binding.edit_preview_text()
         elif status is not None and edges is Edges.FINISHING:
