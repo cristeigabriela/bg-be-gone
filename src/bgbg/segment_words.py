@@ -22,6 +22,7 @@ from segment_document import (
     WHOLE_PHOTO,
     Document,
     Eye,
+    PointSign,
     Refusal,
 )
 from segment_paint import Edge, PaintSign
@@ -181,6 +182,47 @@ def armed_badge() -> Badge:
     return Badge(KEEP, "Find a new object", "click or drag")
 
 
+class DraftPlace(Enum):
+    """What the pointer is over on a find draft, so the badge says what a press does there."""
+
+    HANDLE = "handle"
+    POINT = "point"
+    INSIDE_BOX = "inside box"
+    ELSEWHERE = "elsewhere"
+
+
+DRAFT_WAITING = "Waiting for the model"
+"""On a new object's outline while SAM loads: it decodes as soon as the model is ready."""
+
+DRAFT_TITLE = "New object"
+DRAFT_HINT = "Click adds ＋, Ctrl-click adds −, drag for a box"
+DRAFT_STEP = "new object step"
+"""What Ctrl+Z takes back while a new object waits: its last point or box."""
+
+
+def draft_keep(document: Document, base: int | None) -> str:
+    """The draft bar's button: Keep, or for a Ctrl click or box "Cut from Person"."""
+    return f"Cut from {name(document, base)}" if base is not None else "Keep"
+
+
+def draft_badge(place: DraftPlace, sign: PointSign) -> Badge:
+    """Over an open find draft: a click adds a point or takes one away, a drag works the box."""
+    if place is DraftPlace.HANDLE:
+        return Badge("", "Drag to resize the box")
+    if place is DraftPlace.POINT:
+        return Badge("", "Remove this point")
+    glyph, text = ((KEEP, "Add this to the new object") if sign is PointSign.PLUS
+                   else (CUT, "Take this out of the new object"))
+    drag = "drag moves the box" if place is DraftPlace.INSIDE_BOX else "drag draws a box"
+    return Badge(glyph, text, drag)
+
+
+def draft_status(document: Document, base: int | None) -> str:
+    """The footer while a find draft is open: how to refine it, and how to keep it."""
+    keeps = "keeps it" if base is None else f"cuts it from {name(document, base)}"
+    return f"{DRAFT_HINT} · Ctrl+Z steps back · Enter {keeps}"
+
+
 def waiting_badge() -> Badge:
     """A click now waits behind Find all."""
     return Badge("", "Waiting for Find all", "Esc cancels the scan")
@@ -282,6 +324,7 @@ class Waiting(Enum):
 
     NOTHING = ""
     EDIT_OPEN = "Apply or discard the edit"
+    DRAFT_OPEN = "Keep or discard the new object"
     NOTHING_KEPT = "Keep an object to save"
     RENDERING = "Updating the result"
     FINDING = "Waiting for the find"

@@ -8,6 +8,7 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -90,6 +91,13 @@ class Toast:
         self.dismissed = True
 
 
+class Sam(Enum):
+    """Whether the window's SAM is loaded, or still loading until the test says it's done."""
+
+    READY = "ready"
+    LOADING = "loading"
+
+
 @dataclass
 class Host:
     """The window's side of the page, recording what the page asks of the worker."""
@@ -101,6 +109,8 @@ class Host:
     toasts: list = field(default_factory=list)
     saved: list = field(default_factory=list)
     footer: object = None
+    sam: Sam = Sam.READY
+    loads: list = field(default_factory=list)      # ready() of each wait for SAM
 
     def send_segment(self, request):
         self.sent.append(request)
@@ -110,7 +120,16 @@ class Host:
         self.abandoned.extend(rids)
 
     def ensure_seg_loaded(self, ready, failed):
+        if self.sam is Sam.LOADING:
+            self.loads.append(ready)
+            return
         ready()
+
+    def sam_loaded(self):
+        self.sam = Sam.READY
+        loads, self.loads = self.loads, []
+        for ready in loads:
+            ready()
 
     def segment_input(self):
         return "input.png"
@@ -281,6 +300,148 @@ def test_matting_solves_the_kept_edge_and_result_reads_the_matte(page, tmp_path)
     spin(lambda: any(shape.get("leaf", {}).get("alpha", {}).get("path") == str(matte)
                      for _, req in host.requests("seg_render")
                      for shape in req["recipe"]["shapes"]))
+
+
+class DragGesture:
+    """The canvas's GestureDrag, as its handlers read it: where the press began."""
+
+    def __init__(self, x, y):
+        self.start = (x, y)
+
+    def get_start_point(self):
+        return True, *self.start
+
+    def get_current_event_state(self):
+        return Gdk.ModifierType(0)
+
+
+def canvas_drag(canvas, start, end, steps=8, moved=lambda: None):
+    """A press, motions and a release on the canvas, in source pixels, through its handlers.
+
+    ``moved`` runs after the motions, before the release.
+    """
+    x0, y0 = canvas.image_to_widget(*start)
+    x1, y1 = canvas.image_to_widget(*end)
+    gesture = DragGesture(x0, y0)
+    canvas._on_press(gesture, x0, y0)
+    for step in range(1, steps + 1):
+        canvas._on_drag(gesture, (x1 - x0) * step / steps, (y1 - y0) * step / steps)
+    moved()
+    canvas._on_release(gesture, x1 - x0, y1 - y0)
+
+
+def drafts(host):
+    return [(rid, req) for rid, req in host.requests("seg_refine") if req.get("draft")]
+
+
+def test_a_dragged_box_waits_in_its_bar_decodes_when_it_rests_and_enter_keeps_it(page):
+    page, host = page
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    hovers = []
+    canvas.on_hover = lambda hover, x, y: hovers.append(hover)
+
+    def no_badge_while_dragged():
+        # The press resolved what a click would do; once the box latched, nothing more.
+        latched = hovers.index(None)
+        assert [hover for hover in hovers[latched:] if hover is not None] == [], (
+            "a box drag moves only the box: no hit test, no badge")
+    canvas_drag(canvas, (8.0, 4.0), (40.0, 28.0), moved=no_badge_while_dragged)
+    assert page.bars.get_visible_child_name() == "draft"
+    assert page.draft_keep_btn.get_label() == "Keep"
+    assert host.requests("seg_refine") == [], "the decode waits for the box to rest"
+    spin(lambda: drafts(host))
+    (rid, draft), = drafts(host)
+    assert draft["box"] == list(page.binding.find_draft.box)
+    contour = [[[8, 4], [40, 4], [40, 28], [8, 28]]]
+    page.on_reply(rid, {"type": "seg_mask", "mask": "draft.png", "contour": contour,
+                        "draft": True, "id": rid})
+    assert page.binding.find_draft.outline == (((8.0, 4.0), (40.0, 4.0), (40.0, 28.0),
+                                               (8.0, 28.0)),)
+    canvas.do_snapshot(Gtk.Snapshot())          # the outline, labelled Draft, and the handles
+    assert page.confirm() is True, "Enter keeps the box"
+    (_, find), = [(rid, req) for rid, req in host.requests("seg_refine") if not req.get("draft")]
+    assert find["box"] == [8, 4, 40, 28] and find["purpose"] == "find"
+    assert page.bars.get_visible_child_name() == "pick"
+    assert len(page.binding.session.history.slots) == 1, "the kept box is one Undo step"
+
+
+def test_a_box_changed_before_its_decode_lands_asks_again_and_drops_the_old_answer(page):
+    page, host = page
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    canvas_drag(canvas, (8.0, 4.0), (40.0, 28.0))
+    spin(lambda: drafts(host))
+    (old, _), = drafts(host)
+    canvas_drag(canvas, (40.0, 28.0), (56.0, 30.0))   # the bottom-right handle
+    spin(lambda: len(drafts(host)) == 2)
+    assert old in host.abandoned, "the older box's decode is stopped"
+    stale = [[[0, 0], [1, 0], [1, 1]]]
+    page.on_reply(old, {"type": "seg_mask", "mask": "old.png", "contour": stale, "draft": True,
+                        "id": old})
+    assert page.binding.find_draft.outline == (), "an answer for the older draft never shows"
+
+
+def test_a_box_drawn_while_sam_loads_waits_for_the_model_then_decodes_and_keeps(page):
+    page, host = page
+    host.sam = Sam.LOADING
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    canvas_drag(canvas, (8.0, 4.0), (40.0, 28.0))
+    spin(lambda: host.loads)                    # its decode asked for the model
+    assert page.binding.find_draft.box == (8, 4, 40, 28), "the box stays while SAM loads"
+    assert canvas.draft_note == "Waiting for the model"
+    assert drafts(host) == []
+    canvas.do_snapshot(Gtk.Snapshot())          # the box, saying it waits for the model
+    host.sam_loaded()
+    (_, draft), = drafts(host)
+    assert draft["box"] == [8, 4, 40, 28], "the decode goes the moment the model is ready"
+    assert canvas.draft_note == ""
+    assert page.confirm() is True
+    (_, find), = [(rid, req) for rid, req in host.requests("seg_refine") if not req.get("draft")]
+    assert find["box"] == [8, 4, 40, 28], "Keep finds the box"
+
+
+def test_keep_while_sam_loads_finds_the_box_once_the_model_is_ready(page):
+    page, host = page
+    host.sam = Sam.LOADING
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    canvas_drag(canvas, (8.0, 4.0), (40.0, 28.0))
+    assert page.confirm() is True               # Enter before the decode even went out
+    assert page.binding.find_draft is None
+    assert len(page.binding.session.history.slots) == 1, "the find waits in history"
+    host.sam_loaded()
+    (_, find), = [(rid, req) for rid, req in host.requests("seg_refine") if not req.get("draft")]
+    assert find["box"] == [8, 4, 40, 28]
+
+
+def test_a_click_on_nothing_previews_its_draft_and_esc_drops_it(page):
+    page, host = page
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    canvas_drag(canvas, (20.5, 10.5), (20.5, 10.5), steps=1)     # a click
+    assert page.bars.get_visible_child_name() == "draft"
+    spin(lambda: drafts(host))
+    (_, draft), = drafts(host)
+    assert draft["points"] == [[20.5, 10.5, 1]] and "box" not in draft
+    canvas.do_snapshot(Gtk.Snapshot())          # its ＋ point
+    assert page.escape() is True
+    assert page.binding.find_draft is None and page.bars.get_visible_child_name() == "pick"
+    assert [req for _, req in host.requests("seg_refine") if not req.get("draft")] == [], (
+        "a discarded draft finds nothing")
+
+
+def test_the_first_use_strip_hides_while_a_new_object_waits(page):
+    page, _host = page
+    canvas = page.canvas
+    spin(lambda: canvas.get_width() > 0)
+    assert page.strip.get_reveal_child(), "a first use shows how to start"
+    canvas_drag(canvas, (20.5, 10.5), (20.5, 10.5), steps=1)     # a click
+    assert not page.strip.get_reveal_child(), (
+        "'Click an object, or drag a box' would contradict the draft's own bar")
+    page.escape()
+    assert page.strip.get_reveal_child(), "the strip comes back until it's done teaching"
 
 
 def test_the_badge_names_the_click_and_edit_shape_swaps_the_bar(page, tmp_path):

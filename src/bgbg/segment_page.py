@@ -5,7 +5,8 @@ reaches it only through SegmentHost. What each input does is decided in
 segment_binding, so the canvas and the list run the very same actions.
 
 Top to bottom: a banner only for "Model work paused · Resume"; the action
-bar, which crossfades to Edit shape's tools or Combine's bar; then the
+bar, which crossfades to Edit shape's tools, Combine's bar or a new
+object's Discard and Keep; then the
 Objects list beside Source, and Result. In a narrow window the list slides
 over Source, and narrower still Source and Result become a switcher.
 
@@ -46,7 +47,7 @@ from segment_binding import (
     strokes_on,
 )
 from segment_brush import SnapJob, Snaps
-from segment_canvas import Scene, SegmentCanvas
+from segment_canvas import BoxDecode, Scene, SegmentCanvas
 from segment_controller import (
     CutTarget,
     Output,
@@ -77,7 +78,7 @@ from segment_hints import (
     Teaching,
 )
 from segment_history import EditRequest
-from segment_jobs import NO_WORKER
+from segment_jobs import NO_WORKER, draft_request
 from segment_matte import (
     Edges,
     Failed,
@@ -96,7 +97,6 @@ from segment_matte import (
 from segment_recipe import AssetStore, compile_recipe
 from segment_rows import CutState, Kind, ListRow, Look, inside, path_to, project
 from segment_work import (
-    draft_request,
     edit_request,
     record_of,
 )
@@ -125,8 +125,8 @@ SWITCHER_BELOW_PX = 580
 RENDER_DELAY_MS = 150
 """Result follows a change once the changes rest this long."""
 
-DRAFT_DELAY_MS = 60
-"""While a box is dragged, how long it rests before its draft decode goes out."""
+DRAFT_DELAY_MS = 150
+"""A find draft's decode goes out once it rests this long after its last change."""
 
 NOTE_MS = 4000
 """How long "Nothing found here · try a box" stays at its click."""
@@ -345,6 +345,13 @@ class _Kind(Enum):
 
 
 @dataclass(frozen=True)
+class _DraftDecode:
+    """A find draft's decode waiting for SAM to load: the draft's revision it was for."""
+
+    revision: int
+
+
+@dataclass(frozen=True)
 class _Job:
     kind: _Kind
     key: object = None
@@ -426,7 +433,6 @@ class SegmentPage:
         # Finds' last replies, in the order they came, while their crops are read.
         self._replies: deque[_Reply] = deque()
         self._draft_timer = 0
-        self._draft_box: tuple[float, float, float, float] | None = None
         self._notice = ""
         self._model_text = ""
         self._hover: Hover | None = None
@@ -477,6 +483,7 @@ class SegmentPage:
         self.bars.add_named(self._build_pick_bar(), "pick")
         self.bars.add_named(self._build_edit_bar(), "edit")
         self.bars.add_named(self._build_combine_bar(), "combine")
+        self.bars.add_named(self._build_draft_bar(), "draft")
         page.append(self.bars)
 
         self.split = Adw.OverlaySplitView(sidebar_width_unit=Adw.LengthUnit.PX,
@@ -677,6 +684,29 @@ class SegmentPage:
         bar.append(self.combine_btn)
         return bar
 
+    def _build_draft_bar(self) -> Gtk.Widget:
+        """A new object waits here: refine it on the canvas, then Keep, as Edit shape's bar."""
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("action-bar")
+        title = Gtk.Label(label=words.DRAFT_TITLE)
+        title.add_css_class("heading")
+        bar.append(title)
+        hint = Gtk.Label(label=words.DRAFT_HINT, ellipsize=Pango.EllipsizeMode.END)
+        hint.add_css_class("dim-label")
+        bar.append(hint)
+        bar.append(Gtk.Box(hexpand=True))
+        discard = Gtk.Button(label="Discard", tooltip_text="Drop it; nothing is found · Esc")
+        discard.add_css_class("pill")
+        discard.connect("clicked", lambda *_: self._bound(lambda b: b.discard_draft()))
+        self.draft_keep_btn = Gtk.Button(label="Keep", tooltip_text="Find the object the outline "
+                                                                    "shows · Enter")
+        self.draft_keep_btn.add_css_class("pill")
+        self.draft_keep_btn.add_css_class("suggested-action")
+        self.draft_keep_btn.connect("clicked", lambda *_: self._bound(lambda b: b.keep_draft()))
+        bar.append(discard)
+        bar.append(self.draft_keep_btn)
+        return bar
+
     def _build_list(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.set_margin_end(8)
@@ -795,7 +825,6 @@ class SegmentPage:
         self.canvas.on_view = self._place_chips
         self.canvas.on_key = self._on_canvas_key
         self.canvas.on_released = self._on_released
-        self.canvas.on_dragged = self._dragged
         frame = Gtk.Frame(vexpand=True)
         frame.add_css_class("view-frame")
         frame.set_child(self.canvas)
@@ -927,9 +956,12 @@ class SegmentPage:
         rows = (
             ("↩", "Put back", "A click on a hole a cut left puts that cut back."),
             ("○", "Un-keep", "A click inside a kept object takes the largest one out, whole."),
-            ("＋", "Keep", "A click on a found object keeps it; on nothing, finds one there."),
+            ("＋", "Keep", "A click on a found object keeps it; on nothing, starts a new object."),
             ("−", "Cut · Ctrl-click", "Cuts the next object down out of the kept one under it."),
-            ("▭", "Drag a box", "Finds the object inside it and keeps it; Ctrl-drag cuts it."),
+            ("▭", "Drag a box", "Starts a new object in the box; its handles resize it. "
+                                "Ctrl-drag cuts it from the kept one."),
+            ("◌", "New object", "Its outline shows first. Click adds ＋, Ctrl-click adds −, "
+                                "drag sets the box, Ctrl+Z steps back; Keep or Enter keeps it."),
             ("◆", "Shift+scroll · Up/Down", "Walk through the objects under the pointer."),
             ("✎", "E · Enter on a row", "Edit shape: points, a box, Paint in and Paint out."),
             ("⇧", "Paint · Shift+paint", "The paint stops at the photo's edges: keep the "
@@ -939,8 +971,9 @@ class SegmentPage:
             ("⋯", "Right-click", "Objects here, Find object here, Cut from, Edit shape, "
                                  "Delete, Show in list, Fit, 100%."),
             ("✋", "Space+drag · middle-drag", "Pan. Scroll zooms."),
-            ("⎋", "Esc", "New find or a choice first, then the edit, then a running job."),
-            ("⌘", "Ctrl+Return · Ctrl+Z · Ctrl+Shift+Z",
+            ("⎋", "Esc", "New find, a new object or a choice first, then the edit, then a "
+                         "running job."),
+            ("⌘", "Ctrl+Return · Ctrl+Z · Ctrl+Shift+Z or Ctrl+Y",
              "Find all objects · undo · redo, naming each step."),
         )
         for glyph, title, subtitle in rows:
@@ -1023,7 +1056,7 @@ class SegmentPage:
             self.session, self._link, self, self.teaching,
             lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
-            start_png=self._asset_png)
+            start_png=self._asset_png, on_draft=self._draft_changed)
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
@@ -1046,10 +1079,11 @@ class SegmentPage:
             if self.binding is not None and self.binding.held is Held.PAUSED:
                 self.binding.resume()
             self._sync()
+            self._draft_changed()         # a find draft's decode, stopped on leaving, goes again
             return
         self._load = _Load.IDLE
-        # Result needs no model: its render goes on; a box's draft is for a drag that's over.
-        self._abandon([rid for rid, job in self._jobs.items() if job.kind is _Kind.DRAFT])
+        # Result needs no model: its render goes on; a find draft decodes again on return.
+        self._stop_draft_decode()
         if self.binding is not None:
             self.binding.leave_page()
         self.host.set_footer_extra(None)
@@ -1108,11 +1142,17 @@ class SegmentPage:
         return True
 
     def confirm(self) -> bool:
-        """Enter: apply the edit."""
-        if self.binding is None or self.binding.editing is None:
+        """Enter: apply the edit, or keep the new object."""
+        binding = self.binding
+        if binding is None:
             return False
-        self.binding.apply_edit()
-        return True
+        if binding.editing is not None:
+            binding.apply_edit()
+            return True
+        if binding.find_draft is not None:
+            binding.keep_draft()
+            return True
+        return False
 
     def undo(self) -> bool:
         if self.binding is None:
@@ -1178,10 +1218,8 @@ class SegmentPage:
         self._sync_status()
 
     def _on_released(self, result: object) -> None:
-        self._abandon([rid for rid, job in self._jobs.items() if job.kind is _Kind.DRAFT])
-        self._draft_box = None
-        self.canvas.draft = None
-        self.canvas.scene = self._scene()
+        if result is not None:
+            self.canvas.scene = self._scene()
         self.canvas.queue_draw()
 
     def _on_canvas_key(self, keyval: int, state: Gdk.ModifierType) -> bool:
@@ -1189,6 +1227,10 @@ class SegmentPage:
         if binding is None or state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK):
             return False
         pointer = self.canvas.pointer_position
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter):
+            # NOTE: with the canvas focused, Enter never reached the window's Enter shortcut
+            # in real-app runs (Esc did), so the draft stayed open; the canvas takes it here.
+            return self.confirm()
         if binding.editing is not None:
             tools = {Gdk.KEY_1: Tool.POINTS, Gdk.KEY_2: Tool.PAINT_IN, Gdk.KEY_3: Tool.PAINT_OUT}
             if keyval in tools:
@@ -1708,8 +1750,7 @@ class SegmentPage:
         self.placeholder.set_visible(not has_image)
         editing = binding.editing if binding is not None else None
         combining = binding is not None and binding.combine is not None
-        self.bars.set_visible_child_name("edit" if editing else "combine" if combining
-                                         else "pick")
+        self._sync_bar()
         if binding is None:
             for widget in (self.find_all_btn, self.undo_btn, self.redo_btn, self.save_btn):
                 widget.set_sensitive(False)
@@ -1735,12 +1776,9 @@ class SegmentPage:
         self.undo_btn.set_tooltip_text(words.undo_tooltip(undo))
         self.redo_btn.set_sensitive(redo is not None)
         self.redo_btn.set_tooltip_text(words.redo_tooltip(redo))
-        waiting, where = self._waiting()
-        self.waiting_lbl.set_text(waiting if where is Said.BESIDE_SAVE else "")
-        self.save_btn.set_tooltip_text(waiting or None)
-        self.save_btn.set_sensitive(not waiting)
+        self._sync_save()
         self.banner.set_revealed(binding.held is Held.PAUSED)
-        self.strip.set_reveal_child(self.teaching.show_strip())
+        self._sync_strip()
         self.new_find_lbl.set_visible(binding.pointer.armed.value == "new find")
         if editing is not None:
             self.editing_lbl.set_text(words.editing(binding.document, editing.target))
@@ -1759,6 +1797,27 @@ class SegmentPage:
         self._sync_choice()
         self._sync_status()
         self.canvas.rehover()
+
+    def _sync_bar(self) -> None:
+        """The action bar: Edit shape's, Combine's, the find draft's, or the page's own."""
+        binding = self.binding
+        name = "pick"
+        if binding is not None and binding.editing is not None:
+            name = "edit"
+        elif binding is not None and binding.combine is not None:
+            name = "combine"
+        elif binding is not None and binding.find_draft is not None:
+            name = "draft"
+            base = binding.find_draft.base
+            self.draft_keep_btn.set_label(words.draft_keep(binding.document, base))
+        self.bars.set_visible_child_name(name)
+
+    def _sync_save(self) -> None:
+        """Save, and why it waits: beside it, or only in its tooltip when Result says it."""
+        waiting, where = self._waiting()
+        self.waiting_lbl.set_text(waiting if where is Said.BESIDE_SAVE else "")
+        self.save_btn.set_tooltip_text(waiting or None)
+        self.save_btn.set_sensitive(not waiting)
 
     def _waiting(self) -> tuple[str, Said]:
         """Why Save waits, empty when it can save, and where the page says it."""
@@ -1817,6 +1876,8 @@ class SegmentPage:
             state = self._model_text
         elif binding.editing is not None:
             state = "Click adds ＋, Ctrl-click adds −, drag draws a box · Enter applies"
+        elif binding.find_draft is not None:
+            state = words.draft_status(binding.document, binding.find_draft.base)
         elif hover is not None and hover.badge is not None:
             state = hover.badge.line()
         elif self._notice:
@@ -1852,6 +1913,12 @@ class SegmentPage:
         offered = undo is Undo.OFFERED
         toast = self.host.toast(text, "Undo" if offered else "", undo_it if offered else None)
         self._undo_toast = (toast, seq) if offered and toast is not None else None
+
+    def _sync_strip(self) -> None:
+        """The first-use strip, hidden while a new object waits: the draft's bar says what to do."""
+        binding = self.binding
+        drafting = binding is not None and binding.find_draft is not None
+        self.strip.set_reveal_child(self.teaching.show_strip() and not drafting)
 
     def _finish_strip(self) -> None:
         self.teaching.finish_strip()
@@ -2005,6 +2072,7 @@ class SegmentPage:
         self._load = _Load.LOADING
         self._model_text = ""
         self.host.ensure_seg_loaded(self._loaded, self._load_failed)
+        self._sync_draft_note()
 
     def _loaded(self) -> None:
         self._load = _Load.IDLE
@@ -2013,6 +2081,7 @@ class SegmentPage:
         for _key, run in queue:
             run()
         self.model_ready()
+        self._sync_draft_note()
         self._sync_status()
 
     def _load_failed(self, text: str) -> None:
@@ -2023,6 +2092,9 @@ class SegmentPage:
         for key, _run in queue:
             if isinstance(key, EditRequest) and self.binding is not None:
                 self.binding.edit_failed(key, text)
+            elif isinstance(key, _DraftDecode):
+                self._draft_decoded(key.revision, {"type": "error", "message": text})
+        self._sync_draft_note()
 
     def _send(self, request: dict[str, Any], job: _Job) -> int:
         rid = self.host.send_segment(request)
@@ -2045,6 +2117,8 @@ class SegmentPage:
             return
         if job.kind is _Kind.EDIT and isinstance(job.key, EditRequest):
             binding.edit_failed(job.key, text)
+        elif job.kind is _Kind.DRAFT and isinstance(job.key, int):
+            self._draft_decoded(job.key, {"type": "error", "message": text})
         elif job.kind is _Kind.MATTE and isinstance(job.key, MatteJob) and self._live is not None:
             self._live.answer(job.key, Failed(MatteWorkerError(text)))
             self._schedule_render()
@@ -2078,8 +2152,9 @@ class SegmentPage:
                 if record is not None:
                     self._remember_asset(record)
                     binding.edited(job.key, record)
-        elif job.kind is _Kind.DRAFT and kind == "seg_mask":
-            self._draft_shown(reply)
+        elif job.kind is _Kind.DRAFT and isinstance(job.key, int) and kind in ("seg_mask",
+                                                                                "error"):
+            self._draft_decoded(job.key, reply)
         elif job.kind is _Kind.MATTE and isinstance(job.key, MatteJob) and kind in _ENDS:
             self._matted(job.key, reply)
         elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob) and kind in _ENDS:
@@ -2146,43 +2221,84 @@ class SegmentPage:
         asset = self._assets.get(mask)
         return asset[0] if asset is not None and asset[1] == alpha else None
 
-    # ---------- box drafts ----------
-    def _dragged(self, action: object) -> None:
-        """While a box is dragged: its draft decode, at most one out, newest first."""
-        binding = self.binding
-        box = getattr(action, "box", None)
-        if binding is None or box is None or not binding.dragging_box():
-            return
-        self._draft_box = box
-        if self._draft_timer:
-            return
-        self._draft_timer = GLib.timeout_add(DRAFT_DELAY_MS, self._send_draft)
+    # ---------- the find draft ----------
+    def _draft_changed(self) -> None:
+        """Only the find draft changed: its bar, its words and its decode, never the scene.
 
-    def _send_draft(self) -> bool:
+        The document is the same, so neither the list nor Result is rebuilt.
+        """
+        binding = self.binding
+        if binding is None:
+            return
+        self._sync_bar()
+        self._sync_save()
+        self._sync_status()
+        self._sync_strip()
+        draft = binding.find_draft
+        if draft is None or not draft.decoding:
+            self._stop_draft_decode()
+        elif not binding.dragging_box() and self._shown is Visibility.SHOWN:
+            # Each change restarts the wait: clicks or a box adjusted in a row ask only once.
+            if self._draft_timer:
+                GLib.source_remove(self._draft_timer)
+            self._draft_timer = GLib.timeout_add(DRAFT_DELAY_MS, self._send_draft_decode)
+        self.canvas.set_box_decode(BoxDecode.RUNNING if draft is not None and draft.decoding
+                                   else BoxDecode.IDLE)
+        self._sync_draft_note()
+        self.canvas.rehover()
+
+    def _send_draft_decode(self) -> bool:
+        """The draft rested: decode it, in place of any decode of an older revision."""
         self._draft_timer = 0
         binding = self.binding
-        if binding is None or not binding.dragging_box():
+        draft = binding.find_draft if binding is not None else None
+        if draft is None or not draft.decoding:
             return GLib.SOURCE_REMOVE
-        if any(job.kind is _Kind.DRAFT for job in self._jobs.values()):
-            self._draft_timer = GLib.timeout_add(DRAFT_DELAY_MS, self._send_draft)
-            return GLib.SOURCE_REMOVE
-        box = self._draft_box
-        if box is not None and box[2] > box[0] and box[3] > box[1]:
-            def go() -> None:
-                self._send({**self.host.seg_cleanup(), **draft_request(box)}, _Job(_Kind.DRAFT))
-            self._when_loaded(None, go)
+        self._drop_draft_decodes()
+        revision, request = draft.revision, draft_request(draft.find())
+
+        def go() -> None:
+            current = self.binding.find_draft if self.binding is not None else None
+            if current is not None and current.revision == revision:
+                self._send({**self.host.seg_cleanup(), **request}, _Job(_Kind.DRAFT, revision))
+        # While SAM loads, it waits; it goes the moment the model is ready.
+        self._when_loaded(_DraftDecode(revision), go)
         return GLib.SOURCE_REMOVE
 
-    def _draft_shown(self, reply: Mapping[str, Any]) -> None:
+    def _sync_draft_note(self) -> None:
+        """While SAM loads, the draft says it waits for the model, so it never looks lost."""
         binding = self.binding
-        if binding is None or not binding.dragging_box():
+        draft = binding.find_draft if binding is not None else None
+        waiting = draft is not None and draft.decoding and self._load is _Load.LOADING
+        note = words.DRAFT_WAITING if waiting else ""
+        if note != self.canvas.draft_note:
+            self.canvas.draft_note = note
+            self.canvas.queue_box_redraw()
+
+    def _stop_draft_decode(self) -> None:
+        if self._draft_timer:
+            GLib.source_remove(self._draft_timer)
+            self._draft_timer = 0
+        self._drop_draft_decodes()
+
+    def _drop_draft_decodes(self) -> None:
+        """Stop every draft decode out, or waiting for SAM: the draft moved on, or went."""
+        self._queue = [(key, run) for key, run in self._queue
+                       if not isinstance(key, _DraftDecode)]
+        self._abandon([rid for rid, job in self._jobs.items() if job.kind is _Kind.DRAFT])
+
+    def _draft_decoded(self, revision: int, reply: Mapping[str, Any]) -> None:
+        """A draft decode's answer: its outline, if the draft is still the one it decoded."""
+        binding = self.binding
+        if binding is None:
             return
-        try:
-            texture = Gdk.Texture.new_from_filename(reply["mask"])
-        except GLib.Error:
+        if reply.get("type") == "error":
+            self._set_notice(words.find_failed(str(reply.get("message", ""))))
+            binding.draft_decoded(revision, ())
             return
-        self.canvas.draft = texture
-        self.canvas.queue_draw()
+        outline = tuple(tuple((float(x), float(y)) for x, y in poly)
+                        for poly in reply.get("contour") or ())
+        binding.draft_decoded(revision, outline)
 
     # ---------- the cut's hatch ----------
     def _clear_hatch(self) -> None:

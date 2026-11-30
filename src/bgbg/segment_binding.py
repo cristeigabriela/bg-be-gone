@@ -5,6 +5,11 @@ every input through segment_controller and records it in the image's
 history. So a row's eye and a click on the canvas dispatch the very same
 action, and the badge names the action the release will take.
 
+A click or a box that would ask SAM for a new object opens a FindDraft
+instead: its outline previews it, more clicks and the box's handles refine
+it, and Keep sends the find as one Undo step. Clicks on known objects act
+at once, as their outline and hatch already show what they'll do.
+
 The page draws what this module answers (hover, scene, markers) and sends
 finds and Find alls through segment_jobs.SegmentJobs, and Edit shape's
 decodes through a segment_work.Work. Widget positions
@@ -88,6 +93,13 @@ MARKER_GRAB_PX = 9.0
 HANDLE_GRAB_PX = 10.0
 """A press this near a box handle, in widget pixels, takes the handle."""
 
+DRAFT_LATCH_PX = 3.0
+"""A press on a draft's handle or inside its box moves the box past this many widget px.
+
+Far below the 12 px that makes a new box, so a handle follows the hand at
+once; but a still press is a click, adding a point, and nudges nothing.
+"""
+
 EDIT_HINT_MS = 4000.0
 """"E to edit shape" shows for this long after a keep."""
 
@@ -149,12 +161,20 @@ class Escape(Enum):
 
     NOTHING = ""
     NEW_FIND = "Esc disarms New find"
+    DRAFT = "Esc discards the new object"
     COMBINE = "Esc cancels Combine"
     CHOICE = "Esc drops the new find"
     EDIT = "Esc discards the edit"
     SCAN = "Esc cancels Find all"
     SCAN_WITH_CLICK = "Esc cancels the scan, then your click runs"
     FINDS = "Esc cancels the find"
+
+
+class DraftStep(Enum):
+    """Whether a draft change is a step its Ctrl+Z takes back, or Ctrl+Z itself restoring one."""
+
+    RECORDED = "recorded"
+    RESTORED = "restored"
 
 
 class Switch(Enum):
@@ -201,6 +221,50 @@ class Hover:
     stack: tuple[int, ...] = ()
     # Shown by the peek's hairlines, after the rest delay.
     peek: tuple[int, ...] = ()
+
+
+Box = tuple[int, int, int, int]
+"""A box in source pixels: its corners (x0, y0) and (x1, y1), as seg_refine takes it."""
+
+# A draft decode's outline: closed polylines of (x, y) source pixels.
+Outline = tuple[tuple[tuple[float, float], ...], ...]
+
+
+@dataclass(frozen=True)
+class FindDraft:
+    """A find not kept yet: a click's points or a dragged box, adjusted, then kept by Keep.
+
+    ``prompts`` are its ＋ and − points and ``box`` its box; either may be
+    empty, never both. ``base`` is the kept object a Ctrl click or drag
+    began over, which Keep cuts the found object from.
+
+    ``revision`` counts its changes. ``outline`` is the newest draft decode
+    shown, which answers the draft as it was at ``outline_revision``.
+    """
+
+    prompts: tuple[Prompt, ...]
+    box: Box | None
+    base: int | None
+    revision: int = 0
+    outline: Outline = ()
+    outline_revision: int = -1
+
+    @property
+    def decoding(self) -> bool:
+        """Whether the outline shown is for an older draft: a decode is owed or out."""
+        return self.outline_revision != self.revision
+
+    def find(self) -> Find:
+        """The find Keep sends; its marker goes at the first ＋ point, else the box's centre."""
+        plus = next((prompt for prompt in self.prompts if prompt.sign is PointSign.PLUS), None)
+        if plus is not None:
+            point = (plus.x, plus.y)
+        elif self.box is not None:
+            x0, y0, x1, y1 = self.box
+            point = ((x0 + x1) // 2, (y0 + y1) // 2)
+        else:
+            point = (self.prompts[0].x, self.prompts[0].y)
+        return Find(point, self.base, self.box, self.prompts)
 
 
 @dataclass(frozen=True)
@@ -273,6 +337,8 @@ class _EditPress:
     sign: PaintSign = PaintSign.IN
     edge: Edge = Edge.FOLLOW
     drag: Drag = Drag.CLICK
+    # 2 for a double-click's second press.
+    count: int = 1
 
 
 # A box's handles: which edges each moves, as (x edge, y edge).
@@ -293,7 +359,9 @@ class SegmentBinding:
 
     ``on_change`` runs after anything the page shows changed; ``on_toast``
     for a bulk, destructive or off-screen outcome, with or without Undo;
-    ``on_notice`` for a short refusal or note in the footer.
+    ``on_notice`` for a short refusal or note in the footer. ``on_draft``
+    runs when only the find draft changed: the document didn't, so the page
+    redraws the draft and asks for its decode, and rebuilds nothing else.
     """
 
     def __init__(self, session: SegmentSession, link: Link, work: Work, teaching: Teaching,
@@ -303,6 +371,7 @@ class SegmentBinding:
                  on_toast: Callable[[str, Undo], None] = lambda text, undo: None,
                  on_notice: Callable[[str], None] = lambda text: None,
                  start_png: Callable[[HitMask, Alpha | None], str | None] = lambda m, a: None,
+                 on_draft: Callable[[], None] = lambda: None,
                  ) -> None:
         self.session = session
         # Finds and Find alls: one worker request per pending attempt, sent and stopped here.
@@ -314,6 +383,7 @@ class SegmentBinding:
         self._on_toast = on_toast
         self._on_notice = on_notice
         self._start_png = start_png
+        self._on_draft = on_draft
         self.labels = words.Labels.AUTO
         self.scale = 1.0                  # widget pixels per source pixel
         self._steps: dict[int, str] = {}  # slot seq -> its undo step's name
@@ -326,6 +396,13 @@ class SegmentBinding:
         self.combine: list[int] | None = None
         self.editing: Editing | None = None
         self._edit_press: _EditPress | None = None
+        # A find waiting for Keep, and the press refining it.
+        self.find_draft: FindDraft | None = None
+        self._draft_press: _EditPress | None = None
+        self._draft_revision = 0
+        # The draft's own Ctrl+Z: its earlier states, newest last, and the ones undone.
+        self._draft_back: list[FindDraft] = []
+        self._draft_forward: list[FindDraft] = []
         self._last_target: Action | None = None
         self._kept_at = -1e18
         self._zoomed_at = -1e18
@@ -348,12 +425,16 @@ class SegmentBinding:
     def undo_label(self) -> str | None:
         if self.editing is not None and self.editing.edit.dirty:
             return "edit step"
+        if self.find_draft is not None:
+            return words.DRAFT_STEP
         slots = self.session.history.slots
         return self._steps.get(slots[-1].seq, "last step") if slots else None
 
     def redo_label(self) -> str | None:
         if self.editing is not None:
             return None
+        if self.find_draft is not None:
+            return words.DRAFT_STEP if self._draft_forward else None
         return self._steps.get(self._undone[-1], "step") if self._undone else None
 
     def scanning(self) -> Slot | None:
@@ -372,6 +453,8 @@ class SegmentBinding:
     def escape_meaning(self) -> Escape:
         if self.pointer.armed is Armed.NEW_FIND:
             return Escape.NEW_FIND
+        if self.find_draft is not None:
+            return Escape.DRAFT
         if self.combine is not None:
             return Escape.COMBINE
         if self.choice() is not None:
@@ -390,6 +473,8 @@ class SegmentBinding:
         """Why Save can't run yet, said beside it."""
         if self.editing is not None:
             return words.Waiting.EDIT_OPEN
+        if self.find_draft is not None:
+            return words.Waiting.DRAFT_OPEN
         if any(slot.status in (Status.PENDING, Status.WAITING) and isinstance(
                 slot.intent, PendingFind) for slot in self.session.history.slots):
             return words.Waiting.FINDING
@@ -455,6 +540,10 @@ class SegmentBinding:
         document = self.pointer.doc
         if self.editing is not None:
             return Hover(None, None)
+        draft = self.find_draft
+        if draft is not None:
+            sign = PointSign.MINUS if keys is Keys.CTRL else PointSign.PLUS
+            return Hover(None, words.draft_badge(self.draft_place(source)[0], sign))
         x, y = source
         inside = 0 <= x < document.width and 0 <= y < document.height
         point = (floor(x), floor(y))
@@ -564,7 +653,7 @@ class SegmentBinding:
 
     def arm_new_find(self) -> None:
         """N: the next click or box is a fresh find, even over known objects."""
-        if self.editing is not None:
+        if self.editing is not None or self.find_draft is not None:
             return
         if self.combine is None:
             self.pointer.armed = Armed.NEW_FIND
@@ -579,19 +668,78 @@ class SegmentBinding:
             return
         if self.combine is not None:
             return
+        self._draft_press = None
+        draft = self.find_draft
+        if draft is not None:
+            # Every press refines the open draft, as in Edit shape; none acts on the scene.
+            # A double-click's second press still drags (a handle grabbed again right after
+            # a release), but its click adds or removes no point.
+            place, handle = self.draft_place(source)
+            gesture = {words.DraftPlace.HANDLE: _Gesture.HANDLE,
+                       words.DraftPlace.POINT: _Gesture.REMOVE_POINT,
+                       words.DraftPlace.INSIDE_BOX: _Gesture.MOVE_BOX}.get(place, _Gesture.POINT)
+            self._draft_press = _EditPress(gesture, widget, source, keys, handle=handle,
+                                           box=draft.box,
+                                           marker=self._marker_at(draft.prompts, source),
+                                           count=count)
+            return
         self._armed_at_press = self.pointer.armed
         self.pointer.begin(widget, source, keys, count)
 
     def drag(self, widget: Widget, source: Source) -> Action | None:
-        """The press moved: what its release would do, a box once it latched."""
+        """The press moved: what its release would do, a box once it latched.
+
+        Cheap on purpose, as it runs for every motion: no hit test, no badge.
+        """
         if self.editing is not None:
             self._edit_motion(widget, source)
+            return None
+        press = self._draft_press
+        if press is not None:
+            # A handle or the box moves as soon as the hand does; a new box needs the latch.
+            adjusts = press.gesture in (_Gesture.HANDLE, _Gesture.MOVE_BOX)
+            moved = max(abs(now - then) for now, then in zip(widget, press.widget))
+            if moved >= (DRAFT_LATCH_PX if adjusts else BOX_LATCH_PX):
+                press.drag = Drag.BOX
+                if not adjusts:
+                    press.gesture = _Gesture.NEW_BOX
             return None
         return self.pointer.motion(widget, source)
 
     def dragging_box(self) -> bool:
+        """A box being dragged: a new one, or the draft's by a handle or its inside."""
+        press, draft = self.pointer.press, self._draft_press
+        return (press is not None and press.drag is Drag.BOX) or \
+            (draft is not None and draft.drag is Drag.BOX)
+
+    def live_box(self, source: Source | None) -> Box | None:
+        """The box to draw with the pointer at ``source``: one being dragged, else the draft's.
+
+        ``source`` is None when no drag is going on.
+        """
+        draft = self._draft_press
+        if source is not None and draft is not None and draft.drag is Drag.BOX:
+            return self._dragged_box(draft, source)
         press = self.pointer.press
-        return press is not None and press.drag is Drag.BOX
+        if source is not None and press is not None and press.drag is Drag.BOX:
+            x0, y0 = press.point
+            x = max(0, min(self.document.width, floor(source[0])))
+            y = max(0, min(self.document.height, floor(source[1])))
+            return min(x, x0), min(y, y0), max(x, x0), max(y, y0)
+        return self.find_draft.box if self.find_draft is not None else None
+
+    def draft_place(self, source: Source) -> tuple[words.DraftPlace, str]:
+        """What ``source`` is on the find draft, and the box handle there ("" off the handles)."""
+        draft = self.find_draft
+        box = draft.box if draft is not None else None
+        handle = self._handle_at(box, source)
+        if handle:
+            return words.DraftPlace.HANDLE, handle
+        if draft is not None and self._marker_at(draft.prompts, source) is not None:
+            return words.DraftPlace.POINT, ""
+        if self._in_box(box, source):
+            return words.DraftPlace.INSIDE_BOX, ""
+        return words.DraftPlace.ELSEWHERE, ""
 
     def release(self, widget: Widget, source: Source, count: int = 1) -> Result:
         """The release acts on what the press promised, or on nothing; never on another target."""
@@ -601,6 +749,9 @@ class SegmentBinding:
         if self.combine is not None:
             if count == 1:
                 self._combine_click(source)
+            return None
+        if self.find_draft is not None:
+            self._draft_release(source)
             return None
         press = self.pointer.press
         scan = self.scanning()
@@ -615,12 +766,121 @@ class SegmentBinding:
             self._changed()
             return slot
         action = self.pointer.release(widget, source)
+        if isinstance(action, Find):
+            # A find is a draft first: its outline previews it, more clicks refine it, Keep keeps.
+            prompts = () if action.box is not None else (Prompt(PointSign.PLUS, *action.point),)
+            if action.box is None or _has_area(action.box):
+                self._draft_change(FindDraft(prompts, action.box, action.base))
+            return None
         if action is None:
             return None
         if isinstance(action, Blocked):
             self._on_notice(words.refusal(action.reason))
             return Rejected(action.reason)
         return self.dispatch(action)
+
+    # ---------- the find draft ----------
+    def _draft_release(self, source: Source) -> None:
+        """A press on the open draft: a click adds or removes a point, a drag sets its box."""
+        press, self._draft_press = self._draft_press, None
+        draft = self.find_draft
+        if press is None or draft is None:
+            return
+        if press.drag is Drag.BOX:
+            box = self._dragged_box(press, source)
+            if _has_area(box) and box != draft.box:
+                self._draft_change(replace(draft, box=box))
+            return
+        if press.count != 1:
+            return
+        if press.gesture is _Gesture.REMOVE_POINT and press.marker is not None:
+            prompts = draft.prompts[:press.marker] + draft.prompts[press.marker + 1:]
+            if prompts or draft.box is not None:
+                self._draft_change(replace(draft, prompts=prompts))
+            else:
+                self.discard_draft()            # its last point gone: nothing is left to find
+            return
+        x, y = source
+        if press.gesture is _Gesture.HANDLE or \
+                not (0 <= x < self.document.width and 0 <= y < self.document.height):
+            return
+        sign = PointSign.MINUS if press.keys is Keys.CTRL else PointSign.PLUS
+        point = Prompt(sign, floor(x), floor(y))
+        self._draft_change(replace(draft, prompts=(*draft.prompts, point)))
+
+    def _draft_change(self, draft: FindDraft, step: DraftStep = DraftStep.RECORDED) -> None:
+        """The draft is new or changed: a new revision, so no older decode answers it.
+
+        A recorded change of an open draft is a step its own Ctrl+Z takes back.
+        """
+        current = self.find_draft
+        if current is None:
+            self._draft_back.clear()
+            self._draft_forward.clear()
+        elif step is DraftStep.RECORDED:
+            self._draft_back.append(current)
+            self._draft_forward.clear()
+        self._draft_revision += 1
+        self.find_draft = replace(draft, revision=self._draft_revision)
+        self._on_draft()
+
+    def _draft_undo(self) -> None:
+        """Ctrl+Z in a draft: its last point or box goes; with nothing earlier, the draft goes."""
+        draft = self.find_draft
+        if draft is None:
+            return
+        if not self._draft_back:
+            self.discard_draft()
+            return
+        self._draft_forward.append(draft)
+        self._draft_change(_shown_over(self._draft_back.pop(), draft), DraftStep.RESTORED)
+
+    def _draft_redo(self) -> None:
+        """Ctrl+Shift+Z in a draft: the step its Ctrl+Z took back comes again."""
+        draft = self.find_draft
+        if draft is None or not self._draft_forward:
+            return
+        self._draft_back.append(draft)
+        self._draft_change(_shown_over(self._draft_forward.pop(), draft), DraftStep.RESTORED)
+
+    def keep_draft(self) -> Result:
+        """Keep, or Enter: find the draft's object and keep it (or cut it), as one Undo step."""
+        draft = self.find_draft
+        if draft is None:
+            return None
+        self.discard_draft()
+        base = draft.base
+        if base is not None and not self._kept(base):
+            # The object a Ctrl draft began over was un-kept meanwhile: nothing to cut from.
+            self._on_notice(words.refusal(Refusal.BASE_HIDDEN))
+            return Rejected(Refusal.BASE_HIDDEN)
+        return self.dispatch(draft.find())
+
+    def discard_draft(self) -> None:
+        """Discard, or Esc: the draft goes, and nothing is found."""
+        self._draft_press = None
+        self._draft_back.clear()
+        self._draft_forward.clear()
+        if self.find_draft is not None:
+            self.find_draft = None
+            self._on_draft()
+
+    def draft_decoded(self, revision: int, outline: Outline) -> Outcome:
+        """A draft decode's outline, for the draft as it was at ``revision``.
+
+        An answer for an older revision is dropped: the draft moved on since.
+        """
+        draft = self.find_draft
+        if draft is None or revision != draft.revision:
+            return Outcome.IGNORED
+        self.find_draft = replace(draft, outline=outline, outline_revision=revision)
+        self._on_draft()
+        return Outcome.APPLIED
+
+    def _kept(self, ident: int) -> bool:
+        if ident == WHOLE_PHOTO:
+            return self.document.photo is Eye.ON
+        return ident in self.document.rows and self.document.eye(ident) is Eye.ON
 
     # ---------- every action, from the canvas or a row ----------
     def dispatch(self, action: Action | None, label: str | None = None) -> Result:
@@ -773,6 +1033,7 @@ class SegmentBinding:
         """Combine…: start picking; chosen again while picking, it leaves Combine."""
         if self.editing is not None:
             return
+        self.discard_draft()
         self.combine = [] if self.combine is None else None
         self._on_change()
 
@@ -910,6 +1171,9 @@ class SegmentBinding:
         history = self.session.history
         if meaning is Escape.NEW_FIND:
             self.pointer.armed = Armed.NOTHING
+        elif meaning is Escape.DRAFT:
+            self.discard_draft()
+            return meaning            # only the draft changed: nothing else to redo
         elif meaning is Escape.CHOICE:
             self.choose(None)
         elif meaning is Escape.COMBINE:
@@ -934,6 +1198,9 @@ class SegmentBinding:
             self._edit_send(self.editing.edit.undo())
             self._on_change()
             return
+        if self.find_draft is not None:
+            self._draft_undo()
+            return
         slots = self.session.history.slots
         if not slots:
             return
@@ -946,6 +1213,9 @@ class SegmentBinding:
         if self.editing is not None:
             self._edit_send(self.editing.edit.redo())
             self._on_change()
+            return
+        if self.find_draft is not None:
+            self._draft_redo()
             return
         slot = self.jobs.redo()
         if slot is not None and self._undone:
@@ -988,6 +1258,7 @@ class SegmentBinding:
             if editing.edit.dirty:
                 return Question(editing.target, row)
             self.discard_edit()
+        self.discard_draft()
         self.combine = None
         self.pointer.escape()
         edit = Edit(self.session.history, row)
@@ -1069,24 +1340,21 @@ class SegmentBinding:
         editing = self.editing
         if editing is None:
             return ""
-        editing.selected = self._marker_at(source)
+        editing.selected = self._marker_at(editing.draft.prompts, source)
         return "Remove point" if editing.selected is not None else ""
 
-    def _marker_at(self, source: Source) -> int | None:
-        editing = self.editing
-        if editing is None:
-            return None
+    def _marker_at(self, prompts: tuple[Prompt, ...], source: Source) -> int | None:
+        """The index of the point within grab reach of ``source``, nearest first; None for none."""
         reach = MARKER_GRAB_PX / max(self.scale, 1e-6)
         best = None
-        for index, prompt in enumerate(editing.draft.prompts):
+        for index, prompt in enumerate(prompts):
             gap = dist(source, (prompt.x + 0.5, prompt.y + 0.5))
             if gap <= reach and (best is None or gap < best[0]):
                 best = (gap, index)
         return best[1] if best else None
 
-    def _handle_at(self, source: Source) -> str:
-        editing = self.editing
-        box = editing.draft.box if editing is not None else None
+    def _handle_at(self, box: Box | None, source: Source) -> str:
+        """The handle of ``box`` within grab reach of ``source``; "" for none."""
         if box is None:
             return ""
         x0, y0, x1, y1 = box
@@ -1098,9 +1366,7 @@ class SegmentBinding:
                 return name
         return ""
 
-    def _in_box(self, source: Source) -> bool:
-        editing = self.editing
-        box = editing.draft.box if editing is not None else None
+    def _in_box(self, box: Box | None, source: Source) -> bool:
         return box is not None and box[0] <= source[0] <= box[2] and box[1] <= source[1] <= box[3]
 
     def _edit_begin(self, widget: Widget, source: Source, keys: Keys, count: int) -> None:
@@ -1114,13 +1380,13 @@ class SegmentBinding:
             self._edit_press = _EditPress(_Gesture.STROKE, widget, source, keys, sign=sign,
                                           stroke=[source], edge=self.brush_edge)
             return
-        marker = self._marker_at(source)
-        handle = self._handle_at(source)
+        marker = self._marker_at(editing.draft.prompts, source)
+        handle = self._handle_at(editing.draft.box, source)
         if handle:
             gesture = _Gesture.HANDLE
         elif marker is not None:
             gesture = _Gesture.REMOVE_POINT
-        elif self._in_box(source):
+        elif self._in_box(editing.draft.box, source):
             gesture = _Gesture.MOVE_BOX
         else:
             gesture = _Gesture.POINT
@@ -1379,6 +1645,16 @@ class SegmentBinding:
     def edit_preview_text(self) -> str:
         editing = self.editing
         return words.edit_preview(self.document, editing.target) if editing else ""
+
+
+def _shown_over(earlier: FindDraft, shown: FindDraft) -> FindDraft:
+    """An earlier state of a draft, coming back: the outline shown stays until its own decode."""
+    return replace(earlier, outline=shown.outline, outline_revision=shown.outline_revision)
+
+
+def _has_area(box: Box) -> bool:
+    """A box flattened against the photo's edge has nothing inside it to find."""
+    return box[2] > box[0] and box[3] > box[1]
 
 
 def _stack(document: Document, x: int, y: int) -> tuple[int, ...]:

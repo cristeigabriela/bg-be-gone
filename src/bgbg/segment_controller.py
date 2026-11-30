@@ -158,11 +158,16 @@ class Restore:
 
 @dataclass(frozen=True)
 class Find:
-    """Ask SAM for an object: at ``point``, or in ``box``; cut from ``base`` if it's set."""
+    """Ask SAM for an object: at ``point``, or in ``box``; cut from ``base`` if it's set.
+
+    ``prompts`` are a draft's ＋ and − points, kept with Keep; with them,
+    ``point`` only says where the find's marker goes.
+    """
 
     point: Pixel
     base: int | None = None
     box: tuple[int, int, int, int] | None = None
+    prompts: tuple[Prompt, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -600,7 +605,9 @@ class SegmentSession:
         if not isinstance(request, Find):
             return Outcome.IGNORED
         row = answer if isinstance(answer, Row) else self._row(answer)
-        prompts = (Prompt(PointSign.PLUS, *request.point),) if request.box is None else ()
+        prompts = request.prompts
+        if not prompts and request.box is None:
+            prompts = (Prompt(PointSign.PLUS, *request.point),)
         row = replace(row, draft=Draft(prompts=prompts, box=request.box))
         relation = self.history.allocate_id() if request.base is not None else None
         action = found(self.history.before(slot), request, row, relation)

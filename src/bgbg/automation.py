@@ -1505,7 +1505,6 @@ def _segment_state(page: Any) -> dict[str, Any]:
     out: dict[str, Any] = {
         "status": page.status.get_label(),
         "jobs": len(getattr(page, "_jobs", {})),
-        "box_draft": getattr(page, "_draft_box", None),
         "image": binding is not None,
         "view": view_state(page.canvas),
     }
@@ -1541,11 +1540,9 @@ def _segment_state(page: Any) -> dict[str, Any]:
         "redo": binding.redo_label(),
         "held": binding.held.name,
     })
-    # A box or click being drafted: the box branch calls it find_draft, main box_draft.
-    for name in ("find_draft", "box_draft"):
-        draft = getattr(binding, name, None)
-        if draft is not None:
-            out[name] = _plain(draft)
+    # A click or box waiting for Keep: its points, box and outline.
+    if binding.find_draft is not None:
+        out["find_draft"] = _plain(binding.find_draft)
     return out
 
 

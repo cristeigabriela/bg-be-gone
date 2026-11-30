@@ -38,6 +38,7 @@ from segment_history import (
     Status,
     Ticket,
 )
+from segment_work import prompt_points
 
 NO_WORKER = -1
 """What Link.send returns when no worker is there to answer."""
@@ -104,13 +105,23 @@ class Candidate:
 
 
 def find_request(find: Find) -> Message:
-    """A find's seg_refine request: its box, or else its click."""
+    """A find's seg_refine request: its draft's points and box, or else its click."""
     req: Message = {"op": "seg_refine", "purpose": "find"}
+    if find.prompts:
+        req["points"] = prompt_points(find.prompts)
+    elif find.box is None:
+        req["points"] = [[*find.point, 1]]
     if find.box is not None:
         req["box"] = list(find.box)
-    else:
-        req["points"] = [[*find.point, 1]]
     return req
+
+
+def draft_request(find: Find) -> Message:
+    """A quick decode of what Keep would find, for its outline labelled Draft.
+
+    The very request the find will send, so the preview is the find's own.
+    """
+    return {**find_request(find), "draft": True}
 
 
 def scan_request(scan: FindAll) -> Message:

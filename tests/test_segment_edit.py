@@ -5,7 +5,7 @@ switching rows with changes asks first; leaving pauses unfinished work.
 """
 from __future__ import annotations
 
-from segbinding import at, bind, click, found, kept_person, record
+from segbinding import at, bind, find_at, found, kept_person, record
 from segment_binding import (
     Escape,
     Held,
@@ -82,7 +82,7 @@ def test_brush_strokes_need_no_decode_and_ctrl_paints_out():
 
 def test_leaving_during_a_pending_find_pauses_it_and_resume_sends_a_new_attempt(tmp_path):
     binding, work = bind(Document(32, 1))
-    click(binding, 5)
+    find_at(binding, 5)
     (first, _), = work.finds
     assert binding.leave_page() is Held.PAUSED
     assert work.stopped == [first], "the find's request is stopped"
@@ -119,8 +119,8 @@ def test_edit_points_toggle_by_clicking_a_marker():
 
 
 def found_row(binding, work, tmp_path, name, x, width):
-    """A row found by a click and answered with a strip: it has its decode's asset."""
-    click(binding, x)
+    """A row found by a click and Keep, answered with a strip: it has its decode's asset."""
+    find_at(binding, x)
     rid, _ = work.finds[-1]
     found(binding, rid, record(tmp_path, name, x, width))
     return binding.document.order[-1]
@@ -164,7 +164,7 @@ def test_a_decode_gives_the_row_its_new_asset(tmp_path):
 
 def test_cancel_stops_a_find_left_paused_so_nothing_stays_stuck(tmp_path):
     binding, work = bind(Document(32, 1))
-    click(binding, 5)
+    find_at(binding, 5)
     binding.leave_page()
     assert binding.escape_meaning() is Escape.FINDS, "Cancel reaches a paused find too"
     binding.escape()
@@ -175,7 +175,7 @@ def test_cancel_stops_a_find_left_paused_so_nothing_stays_stuck(tmp_path):
 def test_esc_leaves_combine_first_even_with_a_found_again_choice_open(tmp_path):
     binding, work = bind(person_scene())
     binding.arm_new_find()
-    click(binding, 5)
+    find_at(binding, 5)
     (rid, _), = work.finds
     found(binding, rid, record(tmp_path, "shirt-again", 3, 14))    # 14 of Shirt's 15 px
     assert binding.choice() is not None, "a near re-find asks Replace or Keep separate"

@@ -30,25 +30,64 @@ BADGE_SIDE_CHANGES = 1
 SHIMMER_FRAMES = 50
 
 
-def test_a_click_on_an_object_keeps_it(app):
+def test_a_click_opens_a_draft_and_keep_keeps_its_object(app):
     seg = app()
     seg.open_on(Page.SEGMENT)
 
-    seg.find_at(RED)
+    seg.draft_at(RED)
+    seg.settle()
+    draft = seg.draft()
+    seg.keep()
     seg.settle()
 
+    assert draft is not None and len(draft["prompts"]) == 1, "a click on nothing is a draft"
+    assert draft["outline"], "the draft shows its decoded outline before Keep"
     rows = seg.segment()["rows"]
-    assert [row["eye"] for row in rows] == ["ON"], "a click keeps what it found"
+    assert [row["eye"] for row in rows] == ["ON"], "Keep keeps what it found"
+    assert seg.draft() is None
 
 
-def test_a_dragged_box_keeps_the_object_inside_it(app):
+def test_a_dragged_box_waits_as_a_draft_and_enter_keeps_the_object_inside(app):
     seg = app()
     seg.open_on(Page.SEGMENT)
 
     seg.session.drag([{"image": BLUE_BOX[0]}, {"image": BLUE_BOX[1]}], ms=400)
     seg.settle()
+    drafted = seg.rows()
+    seg.keep()
+    seg.settle()
 
-    assert seg.rows() == ["Object 1"], "a box makes one find, kept"
+    assert drafted == [], "a dragged box finds nothing until Keep"
+    assert seg.rows() == ["Object 1"], "Keep makes one find, kept"
+
+
+def test_escape_drops_a_draft_and_finds_nothing(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+
+    seg.draft_at(RED)
+    seg.settle()
+    seg.session.key("Escape")
+    seg.settle(STEP_MS)
+
+    assert seg.draft() is None, "Esc drops the new object"
+    assert seg.rows() == [] and seg.slots() == [], "nothing was found or recorded"
+
+
+def test_more_clicks_refine_a_draft_and_ctrl_z_takes_one_back(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+
+    seg.draft_at(RED)
+    seg.draft_at(PURPLE)
+    seg.settle()
+    refined = seg.draft()
+    seg.session.key("z", mods=["ctrl"])
+    seg.settle(STEP_MS)
+
+    assert len(refined["prompts"]) == 2, "a second click adds a point to the same draft"
+    assert len(seg.draft()["prompts"]) == 1, "Ctrl+Z takes the last point back"
+    assert seg.rows() == [], "nothing is found before Keep"
 
 
 def test_escape_while_the_model_loads_drops_the_find_and_the_next_click_works(app):
