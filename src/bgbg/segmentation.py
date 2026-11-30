@@ -1567,12 +1567,25 @@ def publish_mask(mask, layer, path, feather=0.8):
     }
 
 
+def _centre(layer):
+    """The mean (x, y) of a Layer's pixels, in image px; it has at least one.
+
+    From per-column and per-row counts: np.nonzero's coordinate lists took
+    9 ms for a 1 MP object. Each sum is an exact integer, so the mean is the
+    same float as theirs, and the colour it picks stays the same.
+    """
+    crop = layer.crop
+    h, w = crop.shape
+    area = np.count_nonzero(crop)
+    sum_x = int(np.count_nonzero(crop, axis=0) @ np.arange(w))
+    sum_y = int(np.count_nonzero(crop, axis=1) @ np.arange(h))
+    return layer.x + sum_x / area, layer.y + sum_y / area
+
+
 def _object_record(oid, mask, layer, path):
     """What the window gets for one object: its colour, box, area, outline and PNG."""
-    ys, xs = np.nonzero(layer.crop)
-    cx, cy = layer.x + float(xs.mean()), layer.y + float(ys.mean())
-    return {"id": oid, "color": "#%02x%02x%02x" % _obj_color(cx, cy),
-            "bbox": layer.bbox, "area": int(xs.size), "mask": path,
+    return {"id": oid, "color": "#%02x%02x%02x" % _obj_color(*_centre(layer)),
+            "bbox": layer.bbox, "area": layer.area, "mask": path,
             "contour": contour(mask)}
 
 

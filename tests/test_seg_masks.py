@@ -118,3 +118,19 @@ def test_a_box_is_where_the_set_pixels_are(make):
                 (xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1))
     assert seg._bbox(mask) == tuple(int(v) for v in expected), \
         "x, y, width and height of the set pixels; zeros when none are"
+
+
+@pytest.mark.parametrize("make", [
+    two_islands_and_a_hole,
+    diagonal_touch,
+    at_the_edges,
+    speckled,
+    # The odd one out: every pixel set, so the box is the whole mask.
+    lambda: np.ones((9, 9), bool),
+], ids=["two islands and a hole", "diagonal touch", "at the edges", "speckled", "full"])
+def test_an_objects_centre_is_the_mean_of_its_pixels(make):
+    """An object's colour comes from its centre: off by one ulp, it could change colour."""
+    layer = seg.Layer.of(make())
+    ys, xs = np.nonzero(layer.crop)
+    expected = (layer.x + float(xs.mean()), layer.y + float(ys.mean()))
+    assert seg._centre(layer) == expected, "the same floats as np.nonzero's mean, exactly"
