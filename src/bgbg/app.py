@@ -57,6 +57,8 @@ from engines.describe import (  # noqa: E402  (standard library only)
 import offmain  # noqa: E402
 import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
+from segment_page import SegmentPage, Visibility  # noqa: E402
+from segment_matte import Matting as SegmentMatting  # noqa: E402
 from widgets import action_bar, pill_button, primary_button, save_button  # noqa: E402
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
@@ -99,6 +101,8 @@ class Job(enum.Enum):
     SEG_PREVIEW = "seg_preview"
     SEG_SAVE = "seg_save"
     RECOMPOSITE = "recomposite"  # the shown result, put onto a changed background
+    # The Segment page's own work: finds, Find all, Edit shape decodes and Result.
+    SEGMENT_PAGE = "segment_page"
 
 
 # Reply types that belong to one request; any other reply is window-wide state.
@@ -106,13 +110,14 @@ _JOB_REPLIES = {
     "loading", "done_single", "gif_progress", "gif_done", "canceled", "progress",
     "done_batch", "converted", "frames", "seg_ready", "seg_download", "seg_step",
     "seg_progress", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
-    "download", "recomposited", "batch_file", "seg_matte",
+    "download", "recomposited", "batch_file", "seg_matte", "seg_found", "seg_rendered",
+    "seg_effect",
 }
 # Reply types that end their request.
 _JOB_ENDS = {
     "done_single", "gif_done", "canceled", "done_batch", "converted", "frames",
     "seg_ready", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
-    "recomposited", "seg_matte",
+    "recomposited", "seg_matte", "seg_found", "seg_rendered", "seg_effect",
 }
 # How long a background setting rests before the shown result follows it.
 _RECOMPOSITE_DELAY_MS = 150
@@ -1255,12 +1260,21 @@ class Window(Adw.ApplicationWindow):
         self.batch_status = self.batch.status
         self.batch_page = self.stack.add_titled_with_icon(
             self.batch.widget, "batch", "Batch", "view-grid-symbolic")
+        # NOTE: the old Segment page is built but never shown: its handlers still
+        # reach its widgets until its code is removed.
+        self._old_segment = self._build_segment()
+        self.segment = SegmentPage(self)
+        self.segment.settings_rows(self.seg_grp, self.seg_focus_row, self.seg_detail_row,
+                                   self.seg_alpha_row)
+        # Loading the model reports on the old page's label: the page shows it while it waits.
+        self.seg_status.connect("notify::label", lambda *_: self.segment.model_status(
+            self.seg_status.get_text()))
         self.seg_page = self.stack.add_titled_with_icon(
-            self._build_segment(), "segment", "Segment", "edit-select-all-symbolic")
+            self.segment.widget, "segment", "Segment", "edit-select-all-symbolic")
         self.stack.connect("notify::visible-child-name", self._on_page_changed)
         # mirror each page's status label into the shared footer
         self._mirror_status(self.status, "single")
-        self._mirror_status(self.seg_status, "segment")
+        self._mirror_status(self.segment.status, "segment")
         self._mirror_status(self.batch_status, "batch")
         # BGBG_START_PAGE: for development and screenshots only (single, batch or segment).
         if os.environ.get("BGBG_START_PAGE"):
@@ -1287,6 +1301,8 @@ class Window(Adw.ApplicationWindow):
                 ("Return", self._accel_confirm),
                 ("KP_Enter", self._accel_confirm),
                 ("<Control>z", self._accel_undo),
+                ("<Control><Shift>z", self._accel_redo),
+                ("<Control><Shift>a", self._accel_keep_none),
                 ("<Control>q", lambda: self.close()),
                 ("<Control>w", lambda: self.close())):
             # An action that returns False hands the key on to whatever else wants it.
@@ -1297,6 +1313,9 @@ class Window(Adw.ApplicationWindow):
 
         self.connect("close-request", self._on_close)
         self._restore_settings()
+        # After the restore: the one-time "Segment changed" toast reads what was remembered.
+        self.segment.page_shown(Visibility.SHOWN if self._cur_page == "segment"
+                                else Visibility.HIDDEN)
         if not self.worker.ok:
             self._show_worker_down("Could not start the background process (%s)."
                                    % self.worker.error)
@@ -1345,6 +1364,7 @@ class Window(Adw.ApplicationWindow):
         self.precision_row.set_active(s.get("precision") == Precision.FULL.value)
         self._refresh_bg_costs()                   # in the precision restored
         self.batch.restore()
+        self.segment.restore()
 
         self.subject_row.connect("notify::selected", lambda *_: self._remember(
             subject=("custom" if self.subject_row.get_selected() >= len(SUBJECTS)
@@ -1564,6 +1584,8 @@ class Window(Adw.ApplicationWindow):
                 GObject.BindingFlags.SYNC_CREATE)
         centre.append(count)
         bar.set_center_widget(centre)
+        self._footer_centre = centre
+        self._footer_extra = None       # a page's own footer widget (set_footer_extra)
 
         self.footer_context = Gtk.Label(label="")
         self.footer_context.add_css_class("dim-label")
@@ -1615,7 +1637,7 @@ class Window(Adw.ApplicationWindow):
     def _update_footer(self):
         page = self.stack.get_visible_child_name()
         cur = {"single": getattr(self, "status", None),
-               "segment": getattr(self, "seg_status", None),
+               "segment": getattr(getattr(self, "segment", None), "status", None),
                "batch": getattr(self, "batch_status", None)}.get(page)
         if cur is not None:
             self.footer_status.set_text(cur.get_text())
@@ -1630,8 +1652,7 @@ class Window(Adw.ApplicationWindow):
             # The model actually loaded, once there is one: Auto, or a step-down
             # after a failure, may differ from the row's choice.
             model = self._seg_model_name()
-            mode = "Click" if self._seg_mode() == "point" else "Everything"
-            return "Segment · %s · %s" % (mode, model) if model else "Segment · %s" % mode
+            return "Segment · %s" % model if model else "Segment"
         if page == "batch":
             return "Batch"
         i = self.subject_row.get_selected()
@@ -2011,6 +2032,8 @@ class Window(Adw.ApplicationWindow):
         shutil.rmtree(kept.folder, ignore_errors=True)
 
     def _seg_bg_changed(self, *_):
+        if getattr(self, "segment", None) is not None:
+            self.segment.output_changed()
         if getattr(self, "seg_panel", None) is None:
             return
         if self.stack.get_visible_child_name() == "segment":
@@ -2168,6 +2191,11 @@ class Window(Adw.ApplicationWindow):
         new = self.stack.get_visible_child_name()
         old = getattr(self, "_cur_page", None)
         self._cur_page = new
+        if old is not None and old != new:
+            # Before the model is released: unfinished model work pauses, with Resume.
+            # (While the window is built, __init__ says so itself, after the restore.)
+            self.segment.page_shown(Visibility.SHOWN if new == "segment"
+                                    else Visibility.HIDDEN)
         if new == "segment" and getattr(self, "_seg_preview_stale", False):
             # Save selection waits for the preview of the settings it'll use.
             self._seg_preview_stale = False
@@ -2258,8 +2286,8 @@ class Window(Adw.ApplicationWindow):
         p = self.stack.get_visible_child_name()
         if p == "single" and self.save_btn.get_sensitive():
             self._on_save()
-        elif p == "segment" and self.seg_save_btn.get_sensitive():
-            self._on_seg_save()
+        elif p == "segment":
+            self.segment.save()
         return True
 
     def _accel_primary(self):
@@ -2267,10 +2295,7 @@ class Window(Adw.ApplicationWindow):
         if p == "single":
             self._on_generate()
         elif p == "segment":
-            # "Click to select" hides Segment everything, so Ctrl+Return must
-            # not start that minutes-long pass behind the user's back.
-            if self._seg_mode() == "everything":
-                self._on_seg_everything()
+            self.segment.find_all()
         elif p == "batch":
             self.batch.run()
         return True
@@ -2282,31 +2307,36 @@ class Window(Adw.ApplicationWindow):
         if p == "segment" and self.seg_busy and self.seg_cancel_btn.get_sensitive():
             self._on_seg_cancel()
             return True
-        if p == "segment" and not self.seg_busy:
-            if self._refine is not None:
-                self._end_refine("Left the object as it was.")
-                return True
-            if self._seg_mode() == "point" and self._seg_box is not None:
-                self._drop_seg_box()
-                return True
+        if p == "segment":
+            return self.segment.escape()
         if p in ("single", "batch") and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()
             return True
         return False
 
     def _accel_confirm(self):
-        """Enter: finish refining an object. False otherwise, so the key goes
-        on to a focused button or text field."""
-        if self.stack.get_visible_child_name() == "segment" and self._refine is not None:
-            self._on_refine_done()
-            return True
+        """Enter: apply Edit shape. False otherwise, so the key goes on to a
+        focused button or text field."""
+        if self.stack.get_visible_child_name() == "segment":
+            return self.segment.confirm()
         return False
 
     def _accel_undo(self):
-        """Ctrl+Z: take back the last refine step. False when there is none."""
+        """Ctrl+Z: Segment's history, naming the step. False on other pages."""
         if self.stack.get_visible_child_name() != "segment":
             return False
-        return self._refine_undo()
+        return self.segment.undo()
+
+    def _accel_redo(self):
+        if self.stack.get_visible_child_name() != "segment":
+            return False
+        return self.segment.redo()
+
+    def _accel_keep_none(self):
+        """Ctrl+Shift+A: Segment's Keep none."""
+        if self.stack.get_visible_child_name() != "segment":
+            return False
+        return self.segment.keep_none()
 
     def _on_paste(self):
         """Ctrl+V: open the clipboard's image, or the image file copied in a file manager."""
@@ -2523,6 +2553,7 @@ class Window(Adw.ApplicationWindow):
             self._seg_set_busy(False)
             self._report_failure("preparing the Segment input", e,
                                  "Could not prepare the image: %s." % plain_reason(e))
+            self._seg_load_failure("Could not prepare the image: %s." % plain_reason(e))
 
         self._prepare_input(Prep.SEGMENT, self.seg_panel.view, send, failed)
 
@@ -3213,11 +3244,13 @@ class Window(Adw.ApplicationWindow):
             self._toast_error("Could not save the selection: the background process "
                               "isn't running.")
 
-    def _seg_save_file(self, src, alpha):
-        """Offer the export at `src`, whose background `alpha` describes."""
+    def _seg_save_file(self, src, alpha, view=None):
+        """Offer the export at `src`, whose background `alpha` describes; `view`'s
+        rotate/flip goes into the file."""
+        view = view or self.seg_res_panel.view
+
         def save(target, choices):
             # The result panel's rotate/flip goes into the file, as on Single.
-            view = self.seg_res_panel.view
             transform, transformed = view.transform(), view.is_transformed()
 
             def render(path, png_options):
@@ -3233,12 +3266,14 @@ class Window(Adw.ApplicationWindow):
         if self._preparing.pop(Prep.SEGMENT, None) is not None:
             # Still preparing the image: nothing has reached the worker yet.
             self.seg_pending = None
+            self._seg_load_failure("Cancelled.")
             self._seg_set_busy(False)
             self.seg_status.set_text("Cancelled.")
             return
         # A load past its download can't be stopped. It still finishes, and
         # keeps its model for the next run, but runs nothing.
         self.seg_pending = None
+        self._seg_load_failure("Cancelled.")
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_SAVE)   # Save: while it mattes
         self.seg_cancel_btn.set_sensitive(False)
@@ -3377,8 +3412,99 @@ class Window(Adw.ApplicationWindow):
     def open_folder(self, path):
         self._open_folder(path)
 
-    def toast(self, text):
-        self._toast(text)
+    def toast(self, text, button="", clicked=None):
+        """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast."""
+        toast = Adw.Toast(title=GLib.markup_escape_text(text), timeout=3)
+        if button and clicked is not None:
+            toast.set_button_label(button)
+            toast.connect("button-clicked", lambda *_: clicked())
+        self.toasts.add_toast(toast)
+        return toast
+
+    # ---------- the Segment page's host (segment_page.SegmentHost) ----------
+    def send_segment(self, req):
+        return self._send_job(Job.SEGMENT_PAGE, req)
+
+    def abandon_segment(self, rids):
+        for rid in rids:
+            if rid in self._jobs:
+                self.worker.cancel(rid)
+                self._abandoned[rid] = self._jobs.pop(rid)
+        if not self._jobs:
+            GLib.idle_add(self._replace_worker_when_idle)
+
+    def ensure_seg_loaded(self, ready, failed):
+        """Load SAM for the open image, then ready(); failed(why) when it can't."""
+        if not self.source_path:
+            failed("Open an image first.")
+            return
+        if self._worker_state is WorkerState.DOWN:
+            failed("The background process isn't running.")
+            return
+        self._seg_load_failed = failed
+        if self.seg_busy and self.seg_pending is not None:
+            # A load is under way: this caller waits for it too.
+            earlier = self.seg_pending
+
+            def both():
+                earlier()
+                ready()
+            self.seg_pending = both
+            return
+        self._ensure_seg_loaded(ready)
+
+    def _seg_load_failure(self, text):
+        """The model the Segment page waits for won't load: tell it why."""
+        failed, self._seg_load_failed = getattr(self, "_seg_load_failed", None), None
+        if failed is not None:
+            failed(text)
+
+    def segment_input(self):
+        """The file Segment's masks are made from: the one the model loaded, else the source."""
+        if self._seg_input:
+            return self._seg_input
+        src = self.source_path
+        if (src and formats.is_readable(src)
+                and self._source_animation is formats.Animation.STILL):
+            return src
+        return None
+
+    def output_settings(self):
+        bg, blur = self._extract_bg()
+        matting = (SegmentMatting.ON if self.alpha_row.get_active()
+                   else SegmentMatting.OFF)
+        return bg, blur, matting
+
+    def output_button(self):
+        return self._output_button()
+
+    def result_view(self):
+        self.segment_result = Panel(
+            "Result", empty_icon="emblem-photos-symbolic",
+            empty_title="Your result appears here", empty_hint="Keep objects, then Save")
+        return self.segment_result
+
+    def save_segment(self, path, background):
+        self._seg_save_file(path, _alpha_of(background), self.segment_result.view)
+
+    def seg_detail(self):
+        return self._seg_detail()
+
+    def open_help(self):
+        self._on_help()
+
+    def set_footer_extra(self, widget):
+        if self._footer_extra is not None:
+            self._footer_centre.remove(self._footer_extra)
+        self._footer_extra = widget
+        if widget is not None:
+            self._footer_centre.append(widget)
+
+    def set_matting(self, matting):
+        self.alpha_row.set_active(matting is SegmentMatting.ON)
+
+    def seg_cleanup(self):
+        return self._seg_cleanup()
 
     # ---------- file dialogs ----------
     def _image_filters(self):
@@ -3564,6 +3690,7 @@ class Window(Adw.ApplicationWindow):
                 self.seg_panel.view.load_file(preview)    # its own still frame
             else:
                 self.seg_panel.view.show_still(source.pixbuf)   # the same decode of `preview`
+            self.segment.show_source(self.seg_panel.view.pixbuf)
             self.seg_res_panel.view.clear()
             self._seg_forget_overlays()
             self._seg_stash = {}            # the other mode's finds were for the old image
@@ -3957,6 +4084,9 @@ class Window(Adw.ApplicationWindow):
         if job is Job.BATCH_PREVIEW:
             self.batch.preview.on_reply(rid, msg)
             return False
+        if job is Job.SEGMENT_PAGE:
+            self.segment.on_reply(rid, msg)
+            return False
         if t == "worker_exited":
             self._show_worker_down("The background process stopped (exit code %s)."
                                    % _exit_code_text(msg["code"]))
@@ -4171,6 +4301,8 @@ class Window(Adw.ApplicationWindow):
             self.seg_panel.view.set_box_decode(
                 BoxDecode.RUNNING if self._has_job(Job.SEG_REFINE) else BoxDecode.IDLE)
         elif t == "seg_canceled":
+            if job is Job.SEG_LOAD:
+                self._seg_load_failure("Cancelled.")
             # The model stays loaded, so the next run starts at once; leaving
             # the page is what frees it.
             self._seg_set_busy(False)
@@ -4197,6 +4329,8 @@ class Window(Adw.ApplicationWindow):
             self._seg_preview_settled()
             self.seg_status.set_text(text)
         elif job in _SEG_JOBS:
+            if job is Job.SEG_LOAD:
+                self._seg_load_failure(text)
             self.seg_pending = None
             self._seg_set_busy(False)
             self.seg_panel.view.set_box_decode(
@@ -4246,27 +4380,16 @@ class Window(Adw.ApplicationWindow):
             ("view-grid-symbolic", "Batch a whole folder",
              "Choose the folders, untick the images to leave out, and Run batch."),
         ])
-        group("Segment objects", "The Segment tab", [
-            ("edit-select-all-symbolic", "Everything → pick layers",
-             "Segment everything, then click the objects to keep — the rest dim. "
-             "Double-click one to refine it; select several and Merge joins them."),
-            ("edit-find-symbolic", "Click to select",
-             "Drag a box around an object, or click it; drag the box's handles to "
-             "adjust. Ctrl-click or right-click removes. Keep adds it and starts the next."),
-            ("input-mouse-symbolic", "Hold Space to pan",
-             "Space + drag moves the image without selecting. Scroll to zoom."),
-            ("document-save-symbolic", "Save selection",
-             "Your picks composite live on the right; Save exports a PNG or WebP."),
-        ])
+        page.add(self.segment.help_group())
         group("Keyboard &amp; mouse", None, [
             ("document-open-symbolic", "Ctrl+O", "Open an image."),
             ("edit-paste-symbolic", "Ctrl+V",
              "Paste an image, or an image file copied in a file manager."),
             ("media-playback-start-symbolic", "Ctrl+Return",
-             "Generate · Segment everything · Run batch, on the page you're on."),
+             "Generate · Find all objects · Run batch, on the page you're on."),
             ("process-stop-symbolic", "Esc", "Cancel what the page is running."),
-            ("object-select-symbolic", "Enter · Ctrl+Z · Esc",
-             "While refining an object: keep it · step back · leave it as it was."),
+            ("object-select-symbolic", "Enter · Esc",
+             "In Segment's Edit shape: apply · discard."),
             ("document-save-symbolic", "Ctrl+S", "Save the result or the selection."),
             ("window-close-symbolic", "Ctrl+Q · Ctrl+W", "Quit."),
             ("input-keyboard-symbolic", "Space", "Hold to pan the canvas."),
@@ -4311,6 +4434,8 @@ class Window(Adw.ApplicationWindow):
                 self._on_save_reply(req.save, {
                     "type": "error", "message": "the background process stopped."})
         self.batch.requests_lost()
+        if getattr(self, "segment", None) is not None:
+            self.segment.requests_lost()
 
     def _restart_worker(self):
         self.worker.shutdown()

@@ -1,0 +1,359 @@
+"""The Segment page's GTK binding: rows, canvas and Result run the same actions.
+
+These need GTK 4, libadwaita and a display; without them they skip. The
+behaviour itself is tested without GTK in test_segment_binding.py.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+gi = pytest.importorskip("gi")
+try:
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    gi.require_version("Adw", "1")
+except ValueError:
+    pytest.skip("GTK 4 or libadwaita is missing", allow_module_level=True)
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+
+if not Gtk.init_check() or Gdk.Display.get_default() is None:
+    pytest.skip("no display to build GTK widgets on", allow_module_level=True)
+Adw.init()
+
+from segment_binding import Tool  # noqa: E402
+from segment_controller import Keys  # noqa: E402
+from segment_document import Eye  # noqa: E402
+from segment_matte import MATTE_VERSION, Matting  # noqa: E402
+from segment_page import SegmentPage, Visibility  # noqa: E402
+from segment_rows import Kind  # noqa: E402
+from viewer import ImageView  # noqa: E402
+
+WIDTH, HEIGHT = 64, 32
+DEADLINE_S = 10.0
+
+
+def spin(until, deadline=DEADLINE_S):
+    """Run the main loop until ``until()`` holds; the page works out geometry off the thread."""
+    end = time.monotonic() + deadline
+    context = GLib.MainContext.default()
+    while not until():
+        if time.monotonic() > end:
+            raise AssertionError("the page didn't get there in time")
+        context.iteration(False)
+        time.sleep(0.005)
+
+
+class Panel:
+    """Result's panel, as the window makes it: a box with an ImageView."""
+
+    def __init__(self):
+        self.box = Gtk.Box()
+        self.view = ImageView()
+        self.box.append(self.view)
+
+    def add_tool(self, widget):
+        self.box.append(widget)
+
+
+@dataclass
+class Host:
+    """The window's side of the page, recording what the page asks of the worker."""
+
+    tmpdir: str
+    sent: list = field(default_factory=list)
+    abandoned: list = field(default_factory=list)
+    settings: dict = field(default_factory=dict)
+    toasts: list = field(default_factory=list)
+    saved: list = field(default_factory=list)
+    footer: object = None
+
+    def send_segment(self, request):
+        self.sent.append(request)
+        return len(self.sent)
+
+    def abandon_segment(self, rids):
+        self.abandoned.extend(rids)
+
+    def ensure_seg_loaded(self, ready, failed):
+        ready()
+
+    def segment_input(self):
+        return "input.png"
+
+    matting: Matting = Matting.OFF
+
+    def output_settings(self):
+        return "transparent", 30, self.matting
+
+    def output_button(self):
+        return Gtk.Button(label="Output")
+
+    def result_view(self):
+        return Panel()
+
+    def save_segment(self, path, background):
+        self.saved.append((path, background))
+
+    def seg_detail(self):
+        return None
+
+    def setting(self, key):
+        return self.settings.get(key)
+
+    def remember(self, **values):
+        self.settings.update(values)
+
+    def toast(self, text, button="", clicked=None):
+        self.toasts.append(text)
+        return None
+
+    def open_help(self):
+        pass
+
+    def set_footer_extra(self, widget):
+        self.footer = widget
+
+    def set_matting(self, matting):
+        self.matting = matting
+
+    def seg_cleanup(self):
+        return {}
+
+    def requests(self, op):
+        return [(rid, req) for rid, req in enumerate(self.sent, 1) if req["op"] == op]
+
+
+def strip_record(tmp_path, name, x, width):
+    """A publish_mask record for a strip over the photo's top row."""
+    stride = (width + 7) // 8
+    bits = sum(1 << col for col in range(width)).to_bytes(stride, "little")
+    hit = tmp_path / f"{name}.bits"
+    hit.write_bytes(bits)
+    alpha = tmp_path / f"{name}.alpha8"
+    alpha.write_bytes(bytes([255]) * width)
+    box = [x, 0, width, 1]
+    return {"hit": {"path": str(hit), "box": box, "stride": stride, "area": width},
+            "alpha": {"path": str(alpha), "box": box}, "mask": str(tmp_path / f"{name}.png"),
+            "contour": []}
+
+
+@pytest.fixture
+def page(tmp_path):
+    host = Host(str(tmp_path))
+    page = SegmentPage(host)
+    page.restore()
+    window = Gtk.Window(child=page.widget)
+    window.set_default_size(1200, 700)
+    window.present()
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+    pixbuf.fill(0x808080FF)
+    page.show_source(pixbuf)
+    page.page_shown(Visibility.SHOWN)
+    yield page, host
+    window.destroy()
+
+
+def found_all(page, host, tmp_path):
+    """Find all, answered with Person (x 0-39) and Shirt (x 10-19) inside it."""
+    page.find_all()
+    (rid, request), = host.requests("seg_everything")
+    objects = [strip_record(tmp_path, "person", 0, 40), strip_record(tmp_path, "shirt", 10, 10)]
+    page.on_reply(rid, {"type": "seg_objects", "objects": objects, "id": rid})
+    spin(lambda: page.binding.pointer.doc is page.binding.document)
+    return page.binding.document.order
+
+
+def rendered(page, rid, render):
+    """The worker's seg_rendered for a render request: a PNG at its output."""
+    picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+    picture.fill(0x00000000)
+    picture.savev(render["output"], "png", [], [])
+    page.on_reply(rid, {"type": "seg_rendered", "output": render["output"], "id": rid})
+    spin(lambda: page.can_save())
+
+
+def rows(page):
+    return [page.tree.get_row(i).get_item().row for i in range(page.tree.get_n_items())]
+
+
+def test_find_all_fills_the_list_nested_and_unticked(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    listed = rows(page)
+    assert [row.kind for row in listed] == [Kind.PHOTO, Kind.OBJECT, Kind.OBJECT]
+    assert [row.ident for row in listed[1:]] == [person, shirt], "Shirt nests under Person"
+    assert page.binding.document.contributors() == (), "suggestions arrive unticked"
+    assert page.status.get_text().startswith("Click an object")
+
+
+def test_a_rows_eye_and_a_click_run_the_same_action_and_result_follows(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    eye = page._row_widgets[("object", person)].get_first_child().get_next_sibling()
+    eye.emit("clicked")
+    assert page.binding.document.eye(person) is Eye.ON
+    name = page.binding.document.rows[person].name
+    assert page.binding.undo_label() == f"Keep {name}"
+    spin(lambda: host.requests("seg_render"))
+    (rid, render), = host.requests("seg_render")
+    shapes = {shape["id"]: shape for shape in render["recipe"]["shapes"]}
+    assert render["recipe"]["result"] == [person]
+    assert shapes[person]["leaf"]["hit"]["path"] == str(tmp_path / "person.bits"), (
+        "the recipe names the worker's own crop file")
+    rendered(page, rid, render)
+    assert page.save() is True, "Save writes the render on screen"
+    (saved, _), = host.saved
+    assert Path(saved).read_bytes() == Path(render["output"]).read_bytes()
+    page.canvas.binding.press((5.5, 0.5), (5.5, 0.5))
+    page.canvas.binding.release((5.5, 0.5), (5.5, 0.5))
+    assert page.binding.document.eye(person) is Eye.OFF
+    assert page.binding.undo_label() == f"Un-keep {name}"
+    assert page.undo_btn.get_tooltip_text() == f"Undo Un-keep {name} · Ctrl+Z"
+
+
+def test_a_cut_renders_as_a_cut_in_the_recipe(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    page.binding.cut_from(person, shirt)
+    spin(lambda: any(shirt in shape.get("cuts", ())
+                     for _, req in host.requests("seg_render")
+                     for shape in req["recipe"]["shapes"]))
+    recipe = host.requests("seg_render")[-1][1]["recipe"]
+    shapes = {shape["id"]: shape for shape in recipe["shapes"]}
+    assert shapes[person]["cuts"] == [shirt], "Person's Result has Shirt cut out, soft-edged"
+
+
+def test_matting_solves_the_kept_edge_and_result_reads_the_matte(page, tmp_path):
+    page, host = page
+    host.matting = Matting.ON
+    page.output_changed()
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_matte"))
+    (rid, request), = host.requests("seg_matte")
+    assert request["asset"]["hit"]["path"] == str(tmp_path / "person.bits")
+    matte = tmp_path / "person-matte.alpha8"
+    matte.write_bytes(bytes([200]) * 40)
+    page.on_reply(rid, {"type": "seg_matte", "source": request["asset"]["hit"]["path"],
+                        "version": MATTE_VERSION,
+                        "alpha": {"path": str(matte), "box": [0, 0, 40, 1]}, "id": rid})
+    spin(lambda: any(shape.get("leaf", {}).get("alpha", {}).get("path") == str(matte)
+                     for _, req in host.requests("seg_render")
+                     for shape in req["recipe"]["shapes"]))
+
+
+def test_the_badge_names_the_click_and_edit_shape_swaps_the_bar(page, tmp_path):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: page.binding.pointer.doc is page.binding.document)
+    name = page.binding.document.rows[person].name
+    page._on_hover(page.binding.hover((5.5, 0.5), (5.5, 0.5)), 40.0, 40.0)
+    assert page.badge.get_visible() and page.badge_lbl.get_text() == f"○ Un-keep {name}"
+    page.edit(person)
+    assert page.bars.get_visible_child_name() == "edit"
+    assert page.editing_lbl.get_text() == f"✎ Editing {name}"
+    assert page.waiting_lbl.get_text() == "Apply or discard the edit"
+    assert page.status.get_text().endswith("Esc discards the edit")
+    assert page.escape() is True
+    assert page.bars.get_visible_child_name() == "pick"
+
+
+def labels(menu):
+    return [menu.get_item_attribute_value(i, "label").unpack() for i in range(menu.get_n_items())]
+
+
+def test_the_right_click_menu_lists_the_objects_here_then_the_targets_actions(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: page.binding.pointer.doc is page.binding.document)
+    page._on_menu(20.0, 20.0, (12.5, 0.5))
+    model = page.menu.get_menu_model()
+    first = model.get_item_link(0, Gio.MENU_LINK_SECTION)
+    assert labels(first) == ["Objects here", "Find object here"]
+    here = first.get_item_link(0, Gio.MENU_LINK_SUBMENU)
+    names = [page.binding.document.rows[ident].name for ident in (person, shirt)]
+    assert labels(here) == names, "the stack at the pixel, largest first"
+    actions = model.get_item_link(1, Gio.MENU_LINK_SECTION)
+    assert labels(actions)[0] == "Un-keep", "the badge's target: a click here un-keeps Person"
+
+
+def test_the_changed_toast_shows_once(page, tmp_path):
+    page, host = page
+    assert host.toasts.count("Segment changed: one workspace, drag draws a box, Space pans") == 1
+    page.page_shown(Visibility.HIDDEN)
+    page.page_shown(Visibility.SHOWN)
+    assert len(host.toasts) == 1
+
+
+def tree_row(page, ident):
+    return next(page.tree.get_row(i) for i in range(page.tree.get_n_items())
+                if page.tree.get_row(i).get_item().row.key == ("object", ident))
+
+
+def test_a_branch_collapses_only_by_hand_and_stays_so_when_the_list_changes(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    page.binding.cut_from(person, shirt)        # a cut sub-row: the list's shape changes
+    assert tree_row(page, person).get_expanded(), "a rebuild never collapses a branch"
+    tree_row(page, person).set_expanded(False)
+    page.binding.undo()                         # the shape changes back
+    assert not tree_row(page, person).get_expanded(), "a collapsed branch is remembered"
+
+
+def test_every_canvas_state_draws_without_error(page, tmp_path):
+    """A drawing error inside GTK's own snapshot only prints; called here, it fails the test."""
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: page.binding.pointer.doc is page.binding.document and page.canvas.get_width())
+    canvas = page.canvas
+    canvas._pointer = canvas.image_to_widget(15.5, 0.5)
+    canvas._keys = Keys.CTRL                   # a cut's ants, and its hatch from the worker
+    canvas.rehover()
+    spin(lambda: any("proposed" in req for _, req in host.requests("seg_render")))
+    rid, hatch = next((rid, req) for rid, req in host.requests("seg_render") if "proposed" in req)
+    x, y, width, height = hatch["box"]
+    Path(hatch["output"]).write_bytes(bytes([2]) * (width * height))   # every pixel REMOVED
+    page.on_reply(rid, {"type": "seg_effect", "box": hatch["box"], "output": hatch["output"],
+                        "id": rid})
+    assert canvas.hatch is not None, "the hatch shows the worker's own effect tile"
+    canvas.do_snapshot(Gtk.Snapshot())
+    page.binding.cut_from(person, shirt)
+    canvas._pointer = canvas.image_to_widget(30.5, 0.5)
+    canvas.rehover()
+    canvas.do_snapshot(Gtk.Snapshot())
+    page.binding.find_here((50.5, 0.5))         # a numbered pending find
+    canvas.do_snapshot(Gtk.Snapshot())
+    page.edit(person)
+    binding = page.binding
+    binding.press((0.0, 0.0), (2.0, 0.2))      # a box drawn in Edit shape, with handles
+    binding.drag((40.0, 20.0), (30.0, 10.0))
+    binding.release((40.0, 20.0), (30.0, 10.0))
+    binding.press((5.0, 0.0), (35.5, 0.5))     # a ＋ point
+    binding.release((5.0, 0.0), (35.5, 0.5))
+    binding.set_tool(Tool.PAINT_IN)             # the brush ring
+    canvas._keys = Keys.PLAIN
+    assert binding.editing.draft.box is not None and binding.editing.draft.prompts
+    canvas.do_snapshot(Gtk.Snapshot())
+
+
+def test_resting_the_pointer_shows_the_peek_after_its_delay(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: page.binding.pointer.doc is page.binding.document and page.canvas.get_width())
+    canvas = page.canvas
+    canvas.peek_ms = 1
+    canvas._pointer = canvas.image_to_widget(15.5, 0.5)
+    canvas._restart_rest()                      # what each pointer motion does
+    spin(lambda: canvas.hover_state is not None and canvas.hover_state.peek)
+    assert canvas.hover_state.peek == (shirt,), "the other object under the pointer, outlined"
