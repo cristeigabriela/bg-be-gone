@@ -427,8 +427,9 @@ jobs:
           exit $LASTEXITCODE
 
       # Each test's session folder (screenshots, state dumps, recordings,
-      # protocol), its instance's app.out and worker log, and ui.log; not the
-      # models linked into each instance.
+      # protocol), its instance's app.out and worker log, and ui.log. Not the
+      # models linked into each instance, nor pytest's "<test>current" links,
+      # which would upload each test's folder twice.
       - name: Upload the UI sessions
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -437,4 +438,5 @@ jobs:
           path: |
             ${{ runner.temp }}/ui-run
             !${{ runner.temp }}/ui-run/**/models/**
+            !${{ runner.temp }}/ui-run/pytest/*current/**
           if-no-files-found: ignore
