@@ -1099,7 +1099,8 @@ class SegmentPage:
             self.session, self._link, self, self.teaching,
             lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
-            start_png=self._asset_png, on_draft=self._draft_changed)
+            start_png=self._asset_png, on_draft=self._draft_changed,
+            on_brush=self.canvas.queue_draw)
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
