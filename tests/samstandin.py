@@ -13,6 +13,7 @@ answer with masks a test can predict:
   MobileSAM's answers one.
 
 Shared by the in-process tests and testdata/standin_seg_worker.py.
+samstandin_torch.py puts the same decoder behind the PyTorch engine.
 """
 from dataclasses import dataclass, field
 
