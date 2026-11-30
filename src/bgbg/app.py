@@ -1750,6 +1750,7 @@ class Window(Adw.ApplicationWindow):
         # The old worker's abandoned requests will never answer now.
         for req in self._abandoned.values():
             self._remove_temp_input(req.input)
+            self._drop_kept(req.kept)
         self._abandoned.clear()
         self._start_worker(first_id=old.next_id)
         threading.Thread(target=old.shutdown, daemon=True).start()
