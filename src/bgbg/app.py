@@ -41,7 +41,7 @@ from viewer import (  # noqa: E402
 )
 import background  # noqa: E402
 import formats  # noqa: E402
-from gi.repository import GObject, Graphene, Gsk, Pango  # noqa: E402
+from gi.repository import GObject, Graphene, Pango  # noqa: E402
 import modelinfo  # noqa: E402
 from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
@@ -60,7 +60,9 @@ import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
 from segment_page import SegmentPage, Visibility  # noqa: E402
 from segment_matte import Matting as SegmentMatting  # noqa: E402
-from widgets import action_bar, pill_button, primary_button, save_button  # noqa: E402
+from widgets import (  # noqa: E402
+    ProgressMotion, action_bar, pill_button, primary_button, save_button,
+)
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -782,99 +784,6 @@ def _after_next_frame(widget, callback, *args):
         callback(*args)
     handler = clock.connect("after-paint", run)
     clock.request_phase(Gdk.FrameClockPhase.AFTER_PAINT)
-
-
-class Motion(enum.Enum):
-    """What a progress bar's motion says; each is a CSS class with its own animation."""
-
-    RUNNING = "running"        # a known fraction: a sheen sweeps the filled part, on the GPU
-    UNKNOWN = "unknown"        # no fraction yet: a pulse sweeps the whole bar
-
-
-class ProgressMotion:
-    """How a progress bar moves: eased steps, a sheen on the GPU while work runs, a fade-out.
-
-    Every motion runs on the frame clock, as CSS or libadwaita animations,
-    never as an idle or timeout per frame: idle callbacks once starved the
-    worker's replies. Both kinds follow gtk-enable-animations, so with
-    animations off the bar jumps and nothing moves. A hidden bar runs nothing.
-    """
-
-    EASE_MS = 250
-    FADE_MS = 300
-    SHEEN = "sheen"                 # the CSS class that adds the sweep to RUNNING
-
-    def __init__(self, bar):
-        self._bar = bar
-        self._mode = None               # the Motion shown, or None while hidden
-        self._target = 0.0              # the fraction the bar shows or eases to
-        self._last_step_us = 0          # when move_to last ran, monotonic microseconds
-        self._ease = Adw.TimedAnimation.new(
-            bar, 0.0, 0.0, self.EASE_MS,
-            Adw.CallbackAnimationTarget.new(lambda value: bar.set_fraction(value)))
-        self._ease.set_easing(Adw.Easing.EASE_OUT_CUBIC)
-        self._fade = Adw.TimedAnimation.new(
-            bar, 1.0, 0.0, self.FADE_MS, Adw.PropertyAnimationTarget.new(bar, "opacity"))
-        self._fade.connect("done", self._on_faded)
-
-    def move_to(self, fraction):
-        """Show the bar heading to `fraction`; it never eases backwards."""
-        # A new run, one after the pulse, or one that started over: jump there.
-        restart = self._mode is not Motion.RUNNING or fraction < self._target
-        # Steps closer together than an ease already look smooth, and easing
-        # each of them would redraw every frame for as long as they keep coming.
-        now = GLib.get_monotonic_time()
-        frequent = now - self._last_step_us < self.EASE_MS * 1000
-        self._last_step_us = now
-        self._show(Motion.RUNNING)
-        if restart or frequent:
-            self._ease.reset()
-            self._bar.set_fraction(fraction)
-        else:
-            self._ease.set_value_from(self._bar.get_fraction())
-            self._ease.set_value_to(fraction)
-            self._ease.play()
-        self._target = fraction
-
-    def unknown(self):
-        """Show work with no fraction yet: a soft pulse across the whole bar."""
-        self._show(Motion.UNKNOWN)
-        self._ease.reset()
-        self._bar.set_fraction(1.0)
-
-    def fade_out(self):
-        if self._mode is None:
-            return
-        self._mode = None
-        for motion in Motion:
-            self._bar.remove_css_class(motion.value)
-        self._fade.play()
-
-    def _show(self, mode):
-        self._fade.reset()              # a run that starts while the last one fades out
-        self._bar.set_opacity(1.0)
-        for motion in Motion:
-            self._bar.remove_css_class(motion.value)
-        self._bar.add_css_class(mode.value)
-        # Cairo paints the whole window in software for every frame of the
-        # sweep (a quarter of a core on Windows), so it only runs on the GPU.
-        if self._drawn_on_gpu():
-            self._bar.add_css_class(self.SHEEN)
-        else:
-            self._bar.remove_css_class(self.SHEEN)
-        self._bar.set_visible(True)
-        self._mode = mode
-
-    def _drawn_on_gpu(self):
-        native = self._bar.get_native()
-        renderer = native.get_renderer() if native is not None else None
-        return renderer is not None and not isinstance(renderer, Gsk.CairoRenderer)
-
-    def _on_faded(self, *_):
-        self._bar.set_visible(False)
-        self._bar.set_opacity(1.0)
-        self._ease.reset()
-        self._target = 0.0
 
 
 def _descendants(widget):
