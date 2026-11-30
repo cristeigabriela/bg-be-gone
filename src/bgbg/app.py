@@ -45,7 +45,7 @@ from gi.repository import GObject, Graphene, Gsk, Pango  # noqa: E402
 import modelinfo  # noqa: E402
 from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
-from engines import TorchModel  # noqa: E402
+from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
 from engines.describe import (  # noqa: E402  (standard library only)
     ROW_PURPOSE,
     EngineReport,
@@ -1163,6 +1163,10 @@ class Window(Adw.ApplicationWindow):
         # What Automatic picked and why, from "ready", and how PyTorch's start-up went.
         self._engine_report = EngineReport(selection.Engine.AUTO, selection.Engine.ORT)
         self._engine_used = {}         # model -> the engine its session was made on
+        # Whether the worker's GPU holds up in fp16 (engine_started, or a
+        # "precision" reply), and model -> what its PyTorch session runs in.
+        self._half = HalfPrecision.USABLE
+        self._precision_used = {}
         self.seg_busy = False
         self.seg_objects = []
         self.seg_points = []           # accumulated [x, y, label] in point mode
@@ -1336,6 +1340,8 @@ class Window(Adw.ApplicationWindow):
         blur = s.get("blur_strength")
         if isinstance(blur, (int, float)) and not isinstance(blur, bool) and math.isfinite(blur):
             self.blur_row.set_value(blur)          # the row clamps it to its range
+        self.precision_row.set_active(s.get("precision") == Precision.FULL.value)
+        self._refresh_bg_costs()                   # in the precision restored
         self.batch.restore()
 
         self.subject_row.connect("notify::selected", lambda *_: self._remember(
@@ -1349,6 +1355,7 @@ class Window(Adw.ApplicationWindow):
             custom_colour=self.color_btn.get_rgba().to_string()))
         self.blur_row.connect("notify::value", lambda *_: self._remember(
             blur_strength=int(self.blur_row.get_value())))
+        self.precision_row.connect("notify::active", self._on_precision_changed)
 
     def _remember(self, **values):
         """Save the `values` that changed; a failure is logged once and shown once."""
@@ -1424,6 +1431,10 @@ class Window(Adw.ApplicationWindow):
         self._engine_handler = self.engine_row.connect("notify::selected", self._on_engine_changed)
         self._engine_saved = self.engine_row.get_selected()   # the row's last saved choice
         self.model_adv.add_row(self.engine_row)
+        # Off: BiRefNet runs in fp16 on PyTorch. It reaches the worker in each
+        # request, so the worker's sessions follow it without a restart.
+        self.precision_row = Adw.SwitchRow(title="Full precision")
+        self.model_adv.add_row(self.precision_row)
         self.model_adv.set_visible(False)
         model_grp.add(self.model_adv)
         self.model_grp = model_grp
@@ -1733,22 +1744,59 @@ class Window(Adw.ApplicationWindow):
         label = next(s[0] for s in SUBJECTS if s[1] == key)
         info = modelinfo.BG_MODELS[key]
         return label, label, modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(key),
-                                                    stack=self._torch_stack)
+                                                    stack=self._torch_stack,
+                                                    precision=self._precision_of(key))
 
     def _describe_bg_model(self, key):
         info = modelinfo.BG_MODELS[key]
         return info.short, info.name, modelinfo.entry_subtitle(info, self._engine_of(key),
-                                                               self._torch_stack)
+                                                               self._torch_stack,
+                                                               self._precision_of(key))
 
     def _engine_of(self, key):
         """The engine that runs model `key`: the one its session was made on,
         else the one the worker chose at start-up."""
         return self._engine_used.get(key, self._bg_engine)
 
+    def _asked_precision(self):
+        """What Advanced > Full precision asks BiRefNet to run in; requests carry it."""
+        row = getattr(self, "precision_row", None)
+        return Precision.FULL if row is not None and row.get_active() else Precision.HALF
+
+    def _precision_of(self, key):
+        """What model `key` runs in on PyTorch: what its session was made in,
+        else what the setting asks, in fp32 once fp16 broke on this GPU."""
+        if key in self._precision_used:
+            return self._precision_used[key]
+        if self._half is HalfPrecision.UNUSABLE:
+            return Precision.FULL
+        return self._asked_precision()
+
+    def _on_precision_changed(self, *_):
+        self._remember(precision=self._asked_precision().value)
+        self._precision_used.clear()       # the next request's session is made in the new one
+        self._refresh_bg_costs()
+        self._mark_stale()
+
+    def _on_half_off(self, msg):
+        """The worker's fp16 broke on a result: BiRefNet runs in fp32 until it restarts."""
+        self._half = HalfPrecision.UNUSABLE
+        self._precision_used.clear()
+        self._refresh_bg_costs()
+
+    def _refresh_precision_subtitle(self):
+        """Say under Full precision what BiRefNet runs in, and what switching costs."""
+        info = modelinfo.BG_MODELS[self._bg_model_key()]
+        engine = info.engine_for(self._engine_of(info.key))
+        self.precision_row.set_subtitle(modelinfo.precision_row_subtitle(
+            self._asked_precision(), self._half, engine,
+            modelinfo.precision_switch_cost(info, engine)))
+
     def _set_bg_engine(self, engine):
         """A worker is ready: BiRefNet runs on `engine`, and no model has a session yet."""
         self._bg_engine = engine
         self._engine_used.clear()
+        self._precision_used.clear()
         self._refresh_bg_costs()
 
     def _set_seg_engine(self, engine):
@@ -1768,6 +1816,7 @@ class Window(Adw.ApplicationWindow):
             failed = dict.fromkeys(TorchModel, detail)
         if start is TorchStart.READY:
             self._torch_stack = modelinfo.torch_stack(detail)
+            self._half = HalfPrecision(msg.get("half", HalfPrecision.USABLE.value))
             self._refresh_bg_costs()
             if getattr(self, "seg_model_row", None) is not None:
                 self._refresh_seg_subtitles()
@@ -1786,12 +1835,14 @@ class Window(Adw.ApplicationWindow):
                                      setting=ENGINES[self.engine_row.get_selected()][1])
         self.engine_row.set_subtitle(engine_row_subtitle(report))
 
-    def _note_engine_used(self, model, engine):
-        """A session for `model` was made on `engine`, which can differ from the
-        start-up choice: PyTorch failed for it, say, and ONNX Runtime took over."""
-        if self._engine_used.get(model) is engine:
+    def _note_engine_used(self, model, engine, precision):
+        """A session for `model` was made on `engine` in `precision`, which can
+        differ from the start-up choice: PyTorch failed for it, say, and ONNX
+        Runtime took over, or its fp16 broke."""
+        if self._engine_used.get(model) is engine and self._precision_used.get(model) is precision:
             return
         self._engine_used[model] = engine
+        self._precision_used[model] = precision
         self._refresh_bg_costs()
 
     def _refresh_bg_costs(self):
@@ -1807,11 +1858,15 @@ class Window(Adw.ApplicationWindow):
             self.subject_row.set_subtitle("The model chosen below")
             self.model_row.set_subtitle(
                 modelinfo.row_subtitle(Pick.MANUAL, info, self._engine_of(info.key),
-                                       stack=self._torch_stack))
+                                       stack=self._torch_stack,
+                                       precision=self._precision_of(info.key)))
         else:
             self.subject_row.set_subtitle(
                 modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(info.key),
-                                       stack=self._torch_stack))
+                                       stack=self._torch_stack,
+                                       precision=self._precision_of(info.key)))
+        if getattr(self, "precision_row", None) is not None:
+            self._refresh_precision_subtitle()
 
     def _sync_color(self):
         bg = BGS[self.bg_row.get_selected()][1]
@@ -3256,7 +3311,8 @@ class Window(Adw.ApplicationWindow):
     # ---------- the Batch page's link to the window (batchpage.BatchHost) ----------
     def run_batch(self, req):
         self._set_busy(True, spin=False, cancel=True)
-        rid = self._send_job(Job.BATCH, req)
+        # Full precision is Model > Advanced's, which the Batch page doesn't own.
+        rid = self._send_job(Job.BATCH, dict(req, precision=self._asked_precision().value))
         if rid < 0:
             self._set_busy(False, spin=False)
         return rid
@@ -3772,6 +3828,7 @@ class Window(Adw.ApplicationWindow):
             self._send_job(Job.SINGLE, {
                 "op": "single", "input": inp, "output": out,
                 "model": model, "alpha": alpha, "bg": bg, "blur": blur,
+                "precision": self._asked_precision().value,
                 "keep_dir": kept.folder,
                 # The result panel draws its own checkerboard behind a still.
                 "preview": False,
@@ -3807,6 +3864,7 @@ class Window(Adw.ApplicationWindow):
         self._send_job(Job.SINGLE, {
             "op": "gif", "input": self.source_path, "output": out,
             "model": model, "alpha": alpha, "bg": bg, "blur": blur,
+            "precision": self._asked_precision().value,
             "rot": v.rot, "fh": v.fh, "fv": v.fv, "keep_dir": kept.folder},
             alpha=_alpha_of(bg), kept=kept)
 
@@ -3881,6 +3939,7 @@ class Window(Adw.ApplicationWindow):
                 self._show_worker_up()      # whatever started it, a worker is up
             self._offer_engines(msg.get("engines") or ["ort"], msg.get("settings"))
             engine = selection.Engine(msg.get("engine", "ort"))
+            self._half = HalfPrecision.USABLE          # a new worker tries fp16 again
             self._set_bg_engine(engine)
             self._set_seg_engine(engine)
             self._engine_report = EngineReport(selection.Engine.AUTO, engine,
@@ -3914,12 +3973,16 @@ class Window(Adw.ApplicationWindow):
                     "Loading %s… (the first run is slower)" % msg["model"])
         elif t == "engine_started":
             self._on_engine_started(msg)
+        elif t == "precision":
+            self._on_half_off(msg)
         elif t == "notice":
             # Stays: it explains a slow run, or why files were left out.
             self.toasts.add_toast(Adw.Toast(title=msg["message"], timeout=0))
         elif t == "device":
             if msg.get("model") in modelinfo.BG_MODELS and msg.get("engine"):
-                self._note_engine_used(msg["model"], selection.Engine(msg["engine"]))
+                # No precision on ONNX Runtime's: it runs fp32.
+                self._note_engine_used(msg["model"], selection.Engine(msg["engine"]),
+                                       Precision(msg.get("precision", Precision.FULL.value)))
             self._set_device(msg["provider"], msg["label"])
             if msg.get("gpu") and not self._gpu_notified:
                 self._gpu_notified = True

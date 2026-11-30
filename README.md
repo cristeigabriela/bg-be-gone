@@ -244,6 +244,8 @@ If PowerShell says "running scripts is disabled on this system", run `powershell
 
 With PyTorch installed, **Model → Advanced → Engine** switches BiRefNet and Segment between PyTorch and ONNX Runtime. On **Automatic**, PyTorch runs whenever it's installed, and ONNX Runtime takes over when PyTorch can't start or a model can't load on it. The row says which one runs, and why.
 
+On PyTorch, BiRefNet runs in half precision (fp16), in about half the VRAM. **Model → Advanced → Full precision** runs it in fp32 instead. A GPU whose fp16 gives a broken result runs fp32 until bg-be-gone restarts.
+
 > 💡 **Gotcha.** Install paths may hold spaces, accents and even `%` signs. One Windows limit remains: the shell expands `%VAR%` in a file handed to a shortcut. So a photo under a folder named like `%TEMP%` has to be opened from the app, not dropped on its Start Menu entry. With `-Msys2Root`, the install folder itself must not hold a `%`.
 
 **Uninstall** with `.\uninstall.ps1`.
