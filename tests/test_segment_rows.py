@@ -47,3 +47,11 @@ def test_origin_subtitles():
     document.replace(1, strip(0, 3))
     assert [row.subtitle for row in project(document)[1:]] == [
         "Edited", "From a click", "From a box"]
+
+
+def test_a_cut_row_says_what_it_was_cut_from():
+    document = person_scene()
+    document.set_eye(PERSON, Eye.ON)
+    document.add_cut(10, PERSON, POCKET)
+    cut = next(row for row in project(document)[1].walk() if row.kind is Kind.CUT)
+    assert cut.subtitle == "Cut out of Person", "a cut, not a second Pocket"

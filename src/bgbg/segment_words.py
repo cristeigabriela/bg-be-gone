@@ -117,6 +117,11 @@ def names(document: Document, idents: Sequence[int]) -> str:
     return ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
+def cut_from(document: Document, base: int) -> str:
+    """A cut sub-row's subtitle: "Cut out of Dog"."""
+    return f"Cut out of {name(document, base)}"
+
+
 def _inside(count: int) -> str:
     return f"and {count} inside" if count else ""
 

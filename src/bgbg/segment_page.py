@@ -26,7 +26,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
 
 import offmain
 import segment_paint as paint
@@ -93,10 +93,19 @@ _log = logging.getLogger("bgbg")
 LIST_WIDTH = 220
 """The Objects list's width, in px."""
 
+SUBTITLE_LINES = 2
+"""A list row's subtitle wraps to this many lines before it ellipsizes."""
+
+MIN_PANE_PX = 440
+"""The least width Source and Result each keep while the list docks beside them."""
+
 # The spec's ~1000 px and ~700 px are window widths. These are the page's own:
-# the window's 360 px settings sidebar sits beside it.
-OVERLAY_BELOW_PX = 820
-"""Narrower than this, the list slides over Source instead of docking."""
+# the window's settings sidebar sits beside it.
+OVERLAY_BELOW_PX = LIST_WIDTH + 60 + 2 * MIN_PANE_PX + 40
+"""Narrower than this, the list slides over Source instead of docking.
+
+The list at its widest, both panes at their least, and the gaps between.
+"""
 SWITCHER_BELOW_PX = 580
 """Narrower than this, Source and Result become a switcher."""
 
@@ -111,7 +120,10 @@ NOTE_MS = 4000
 
 TEACHING_SAVE_MS = 1500
 
-THUMB_PX = 28
+THUMB_PX = 32
+
+EYE_SLOT_PX = 34
+"""The eye button's width: a cut's mark takes the same slot, so cut rows line up."""
 
 PAUSED_OPACITY = 0.55
 """A paused cut's row is dimmed, besides its "Paused · Dog hidden" subtitle."""
@@ -235,6 +247,13 @@ class SegmentHost(Protocol):
 
     def seg_cleanup(self) -> Mapping[str, Any]:
         """The fields every find, scan and decode carries for Clean up specks and holes."""
+
+
+class Image(Enum):
+    """Whether the page has an image open."""
+
+    NONE = "none"
+    OPEN = "open"
 
 
 class Visibility(Enum):
@@ -618,7 +637,7 @@ class SegmentPage:
         box.set_margin_end(8)
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         title = Gtk.Label(label="Objects", xalign=0, hexpand=True)
-        title.add_css_class("heading")
+        title.add_css_class("panel-title")
         header.append(title)
         menu = Gio.Menu()
         section = Gio.Menu()
@@ -646,6 +665,7 @@ class SegmentPage:
         factory.connect("bind", self._bind_row)
         factory.connect("unbind", self._unbind_row)
         self.listview = Gtk.ListView(model=selection, factory=factory)
+        self.listview.add_css_class("navigation-sidebar")
         self.listview.set_single_click_activate(False)
         self.listview.connect("activate", self._on_row_activate)
         keys = Gtk.EventControllerKey()
@@ -819,9 +839,18 @@ class SegmentPage:
         labels.connect("notify::selected", lambda row, _: self._set_labels(row.get_selected()))
         group.add(labels)
 
+    def _show_list(self, image: Image) -> None:
+        """The Objects list: closed with no image, since it has nothing to list; else as left.
+
+        Where it would slide over Source instead of docking, it waits to be asked.
+        """
+        self.list_btn.set_sensitive(image is Image.OPEN)
+        self.split.set_show_sidebar(image is Image.OPEN and not self.split.get_collapsed()
+                                    and self.host.setting("segment_list_shown") is not False)
+
     def _list_shown(self) -> None:
-        """Remember the list open or closed, but not when a narrow window closes it."""
-        if not self.split.get_collapsed():
+        """Remember the list open or closed, but not when a narrow window or no image closes it."""
+        if not self.split.get_collapsed() and self.binding is not None:
             self.host.remember(segment_list_shown=self.split.get_show_sidebar())
 
     def _set_peek(self, index: int) -> None:
@@ -943,6 +972,7 @@ class SegmentPage:
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
         self._notice = ""
+        self._show_list(Image.OPEN)
         self._changed()
 
     def page_shown(self, visibility: Visibility) -> None:
@@ -1265,19 +1295,29 @@ class SegmentPage:
         box.set_margin_bottom(2)
         operand = Gtk.CheckButton(valign=Gtk.Align.CENTER, visible=False)
         eye = Gtk.Button(valign=Gtk.Align.CENTER)
+        eye.set_size_request(EYE_SLOT_PX, -1)
         eye.add_css_class("flat")
         eye.add_css_class("circular")
-        glyph = Gtk.Label(label=words.CUT, width_chars=3, visible=False)
-        glyph.add_css_class("seg-glyph")
-        expander = Gtk.TreeExpander(hexpand=True)
+        glyph = Gtk.Image(icon_name="list-remove-symbolic", visible=False)
+        glyph.add_css_class("dim-label")
+        glyph.set_size_request(EYE_SLOT_PX, -1)
+        # The arrow's room is kept on every row, so each level indents by one step.
+        expander = Gtk.TreeExpander(hexpand=True, indent_for_icon=True, indent_for_depth=True)
         inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.COVER)
-        thumb.set_size_request(THUMB_PX, THUMB_PX)
+        # One square for every row, the object's crop fitted inside it.
+        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True)
+        thumb_frame = Gtk.AspectFrame(ratio=1.0, obey_child=False, child=thumb,
+                                      valign=Gtk.Align.CENTER)
+        thumb_frame.set_size_request(THUMB_PX, THUMB_PX)
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
                         hexpand=True)
         name = Gtk.EditableLabel()
         name.set_can_target(False)
-        subtitle = Gtk.Label(xalign=0, ellipsize=3)
+        # Two lines before it ellipsizes: "Keep everything; cut objects to leave holes"
+        # was cut to "Keep everything; c…". The row's tooltip has it whole.
+        subtitle = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, wrap=True,
+                             wrap_mode=Pango.WrapMode.WORD_CHAR, lines=SUBTITLE_LINES,
+                             max_width_chars=1)
         subtitle.add_css_class("dim-label")
         subtitle.add_css_class("caption")
         texts.append(name)
@@ -1288,15 +1328,20 @@ class SegmentPage:
         # A group's emblem, beside its thumbnail: Combine made it, and Separate undoes it.
         emblem = Gtk.Image(icon_name="view-paged-symbolic", visible=False,
                            tooltip_text="Group")
-        inner.append(thumb)
+        inner.append(thumb_frame)
         inner.append(emblem)
         inner.append(texts)
         inner.append(count)
         expander.set_child(inner)
-        put_back = Gtk.Button(label=words.PUT_BACK, valign=Gtk.Align.CENTER, visible=False)
+        put_back = Gtk.Button(icon_name="edit-undo-symbolic", valign=Gtk.Align.CENTER,
+                              visible=False)
         put_back.add_css_class("flat")
+        put_back.add_css_class("circular")
+        # ↩ takes ⋮'s slot on a cut row: one action column at one x.
+        put_back.set_size_request(EYE_SLOT_PX, -1)
         more = Gtk.MenuButton(icon_name="view-more-symbolic", valign=Gtk.Align.CENTER)
         more.add_css_class("flat")
+        more.set_size_request(EYE_SLOT_PX, -1)
         for widget in (operand, eye, glyph, expander, put_back, more):
             box.append(widget)
         motion = Gtk.EventControllerMotion()
@@ -1354,6 +1399,10 @@ class SegmentPage:
         cut = row.kind is Kind.CUT
         parts["eye"].set_visible(not cut)
         parts["glyph"].set_visible(cut)
+        # The "−" in the eye column: a cut, not a broken eye.
+        parts["glyph"].set_tooltip_text(
+            f"Cut out of {words.name(binding.document, row.base)}"
+            if cut and binding is not None and row.base is not None else None)
         eye = parts["eye"]
         icon = {Look.OPEN: "view-reveal-symbolic", Look.STRUCK: "view-conceal-symbolic",
                 Look.RETURNS: "insert-link-symbolic"}.get(row.look, "view-conceal-symbolic")
@@ -1363,8 +1412,11 @@ class SegmentPage:
         eye.set_tooltip_text(state)
         eye.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.name}: {state}"])
         parts["name"].set_text(row.name)
+        # A cut sub-row is that object cut out of its parent, not a second one: dimmed.
+        (parts["name"].add_css_class if cut else parts["name"].remove_css_class)("dim-label")
         parts["subtitle"].set_text(row.subtitle if row.look is not Look.RETURNS
                                    else f"{row.subtitle} · {row.tooltip}")
+        parts["subtitle"].set_tooltip_text(parts["subtitle"].get_text() or None)
         tree_row = cell.get_item()
         collapsed = bool(row.children) and not tree_row.get_expanded()
         parts["collapsed_text"] = words.inside(inside(row)) if collapsed else ""
@@ -1599,7 +1651,10 @@ class SegmentPage:
         if binding is None:
             for widget in (self.find_all_btn, self.undo_btn, self.redo_btn, self.save_btn):
                 widget.set_sensitive(False)
+            # Dimmed blue still reads as "press me": plain until there's an image.
+            self.find_all_btn.remove_css_class("suggested-action")
             self.find_cancel_btn.set_visible(False)
+            self._show_list(Image.NONE)
             self.waiting_lbl.set_text("")
             self.banner.set_revealed(False)
             self.strip.set_reveal_child(False)
@@ -1608,6 +1663,7 @@ class SegmentPage:
             self._sync_status()
             return
         scanning = binding.scanning() is not None
+        self.find_all_btn.add_css_class("suggested-action")
         self.find_all_btn.set_sensitive(not scanning and editing is None)
         self.find_all_content.set_label(words.finding(*self._scan_progress) if scanning
                                         else "Find all objects")

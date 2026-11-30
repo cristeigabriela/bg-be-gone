@@ -476,3 +476,23 @@ def test_a_stroke_out_at_a_worker_restart_asks_the_next_worker_and_apply_waits(p
     hard = binding.document.hard(person)
     assert [hard.covers(x, 0) for x in range(43, 48)] == [True, True, True, False, False], (
         "the row takes the coverage's pixels, not the whole disc")
+
+
+def test_with_no_image_the_list_is_closed_and_find_all_isnt_suggested(tmp_path):
+    host = Host(str(tmp_path))
+    page = SegmentPage(host)
+    page.restore()
+    window = Gtk.Window(child=page.widget)
+    window.set_default_size(1600, 700)          # wide enough for the list to dock
+    window.present()
+    spin(lambda: page.widget.get_width() > 0)
+    page.page_shown(Visibility.SHOWN)
+    empty = (page.split.get_show_sidebar(), page.find_all_btn.has_css_class("suggested-action"))
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+    page.show_source(pixbuf)
+    opened = (page.split.get_show_sidebar(), page.find_all_btn.has_css_class("suggested-action"))
+    window.destroy()
+    assert empty == (False, False), "nothing to list, and nothing to find in yet"
+    assert opened == (True, True), "an image brings the list back, as it was left"
+    remembered = host.settings.get("segment_list_shown")
+    assert remembered is not False, "closing it for no image isn't a choice to remember"
