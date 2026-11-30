@@ -44,8 +44,8 @@ SIZE = 256
 PERSON_BOX = (64, 64, 192, 192)
 HAT_BOX = (64, 64, 96, 96)
 # The replies that end each kind of request.
-ENDS = {"seg_found", "seg_objects", "seg_mask", "seg_rendered", "seg_matte", "seg_canceled",
-        "error"}
+ENDS = {"seg_found", "seg_objects", "seg_mask", "seg_rendered", "seg_matte", "seg_snap",
+        "seg_canceled", "error"}
 
 
 @dataclass
@@ -59,6 +59,7 @@ class WorkerLink:
     worker: object
     binding: SegmentBinding | None = None
     replies: list = field(default_factory=list)
+    snapped: list = field(default_factory=list)     # (SnapJob, its seg_snap reply)
 
     def send(self, req):
         reply, _ = self.worker.ask(dict(req), until=ENDS)
@@ -73,10 +74,17 @@ class WorkerLink:
         assert reply["type"] == "seg_mask", reply.get("message")
         self.binding.edited(request, record_of(reply))
 
+    def request_snap(self, job):
+        reply, _ = self.worker.ask(job.request(str(IMAGE)), until=ENDS)
+        self.snapped.append((job, reply))
+
     def deliver(self):
-        """Hand every waiting find's reply to the binding."""
+        """Hand every waiting find's reply, and every stroke's coverage, to the binding."""
         while self.replies:
             self.binding.reply(self.replies.pop(0))
+        while self.snapped:
+            job, reply = self.snapped.pop(0)
+            self.binding.snapped(job, job.answer(reply))
 
 
 @pytest.fixture
@@ -150,6 +158,9 @@ def test_a_stroke_replays_onto_the_matte_result_renders(page, tmp_path):
     binding.press((150.5, 150.5), (150.5, 150.5))
     binding.release((150.5, 150.5), (150.5, 150.5))
     binding.apply_edit()
+    assert binding.editing is not None, "Apply waits for the stroke's coverage"
+    link.deliver()
+    assert binding.editing is None, "the coverage came, so the waiting Apply went through"
     document = binding.document
     live = LiveMatting(object())
     plan = live.plan(document)
@@ -164,7 +175,8 @@ def test_a_stroke_replays_onto_the_matte_result_renders(page, tmp_path):
     solved = Alpha(x, y, width, height, open(matte.path, "rb").read())
 
     def alpha_of(row):
-        return strokes_on(row, solved, SIZE, SIZE) if row.id == person else row.alpha
+        return (strokes_on(row, solved, SIZE, SIZE, binding.snaps.coverage)
+                if row.id == person else row.alpha)
 
     result = render(w, tmp_path, document, alpha_of)
     painted, kept = (150, 150), (100, 100)

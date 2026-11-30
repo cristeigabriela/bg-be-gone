@@ -21,6 +21,7 @@ class FakeWork:
     stopped: list = field(default_factory=list)     # request ids canceled
     edits: list = field(default_factory=list)       # (EditRequest, start PNG, after PNG)
     canceled: list = field(default_factory=list)    # edit decodes canceled
+    snaps: list = field(default_factory=list)       # brush strokes' SnapJobs, as asked
     _next: int = 1
 
     def send(self, req):
@@ -33,6 +34,9 @@ class FakeWork:
 
     def request_edit(self, request, start, after):
         self.edits.append((request, start, after))
+
+    def request_snap(self, job):
+        self.snaps.append(job)
 
     def requests(self, op):
         """(request id, request) of every request with this op, in the order sent."""
@@ -55,12 +59,12 @@ class Clock:
         return self.now
 
 
-def bind(document: Document, start_png=lambda mask, alpha: None
-         ) -> tuple[SegmentBinding, FakeWork]:
+def bind(document: Document, start_png=lambda mask, alpha: None,
+         on_notice=lambda text: None) -> tuple[SegmentBinding, FakeWork]:
     """A binding over `document`; `start_png` names a shape's mask PNG, as the page's assets do."""
     work = FakeWork()
     binding = SegmentBinding(SegmentSession(document), work, work, Teaching(), Clock(),
-                             start_png=start_png)
+                             on_notice=on_notice, start_png=start_png)
     return binding, work
 
 

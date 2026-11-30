@@ -29,7 +29,7 @@ import segment_paint as paint
 from segment_binding import Hover, Mark, Marker, Peek, SegmentBinding, Tool
 from segment_controller import Keys
 from segment_document import WHOLE_PHOTO, Eye, PointSign, Shape
-from segment_words import COMPACT_REST_MS
+from segment_words import COMPACT_REST_MS, brush_badge
 from segment_geometry import HitMask
 from viewer import ImageView
 
@@ -229,6 +229,12 @@ class SegmentCanvas(ImageView):
     def _event_keys(self, gesture: Gtk.EventController) -> Keys:
         return self._keys_of(gesture.get_current_event_state())
 
+    def _brush_edge(self, state: Gdk.ModifierType) -> None:
+        """Shift held at a press: the stroke paints the brush's whole disc, not to the edges."""
+        if self.binding is not None:
+            self.binding.set_brush_edge(paint.Edge.EXACT if state & Gdk.ModifierType.SHIFT_MASK
+                                        else paint.Edge.FOLLOW)
+
     def _count(self, x: float, y: float) -> int:
         """1 for a press, 2 for a double-click's second press (it does nothing)."""
         settings = Gtk.Settings.get_default()
@@ -253,6 +259,7 @@ class SegmentCanvas(ImageView):
         if source is None or self.binding is None:
             return
         self._button = _Button.DOWN
+        self._brush_edge(gesture.get_current_event_state())
         self.binding.press((x, y), source, self._event_keys(gesture), self._count(x, y))
         self._refresh((x, y), source)
 
@@ -413,6 +420,9 @@ class SegmentCanvas(ImageView):
             self._keys = Keys.CTRL           # Ctrl before the press: the badge switches now
             self.rehover()
             return False
+        if keyval in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            self._brush_edge(state | Gdk.ModifierType.SHIFT_MASK)   # the brush's pill says so
+            return False
         if keyval in (Gdk.KEY_Up, Gdk.KEY_Down) and self.binding is not None \
                 and self._pointer is not None and self.binding.editing is None:
             source = self.widget_to_image(*self._pointer)
@@ -432,6 +442,8 @@ class SegmentCanvas(ImageView):
         if keyval in (Gdk.KEY_Control_L, Gdk.KEY_Control_R):
             self._keys = Keys.PLAIN
             self.rehover()
+        if keyval in (Gdk.KEY_Shift_L, Gdk.KEY_Shift_R):
+            self._brush_edge(state & ~Gdk.ModifierType.SHIFT_MASK)
         return False
 
     # ---------- the ants' second of motion ----------
@@ -738,7 +750,10 @@ class SegmentCanvas(ImageView):
             self._pill(snapshot, label, left + 24, top - 10)
 
     def _brush_ring(self, snapshot: Gtk.Snapshot, binding: SegmentBinding) -> None:
-        """A ring at the brush size, with ＋ or −: Ctrl shows Paint out."""
+        """A ring at the brush size, with ＋ or −: Ctrl shows Paint out, Shift "whole disc".
+
+        Without Shift, a dot marks the centre: the paint follows the photo's edges from it.
+        """
         editing = binding.editing
         if editing is None or self._pointer is None:
             return
@@ -749,5 +764,13 @@ class SegmentCanvas(ImageView):
         path = builder.to_path()
         snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
         snapshot.append_stroke(path, Gsk.Stroke.new(1.5), _LIGHT)
-        sign = "−" if binding.tool_now(self._keys) is Tool.PAINT_OUT else "＋"
-        self._pill(snapshot, sign, x + radius * 0.71 + 8, y - radius * 0.71 - 8)
+        if binding.brush_edge is paint.Edge.FOLLOW:
+            # The paint starts from what the centre passes over, so the centre shows.
+            dot = Gsk.PathBuilder.new()
+            dot.add_circle(Graphene.Point().init(x, y), 1.5)
+            snapshot.append_stroke(dot.to_path(), Gsk.Stroke.new(3.0), _DARK)
+            snapshot.append_fill(dot.to_path(), Gsk.FillRule.WINDING, _LIGHT)
+        sign = (paint.PaintSign.OUT if binding.tool_now(self._keys) is Tool.PAINT_OUT
+                else paint.PaintSign.IN)
+        self._pill(snapshot, brush_badge(sign, binding.brush_edge),
+                   x + radius * 0.71 + 8, y - radius * 0.71 - 8)

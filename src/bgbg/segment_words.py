@@ -24,6 +24,7 @@ from segment_document import (
     Eye,
     Refusal,
 )
+from segment_paint import Edge, PaintSign
 
 KEEP = "＋"
 UNKEEP = "○"
@@ -333,3 +334,14 @@ def combine_bar(count: int) -> str:
 
 def find_failed(cause: str) -> str:
     return f"{WARNING} {cause}"
+
+
+def brush_badge(sign: PaintSign, edge: Edge) -> str:
+    """The pill by Edit shape's brush ring: ＋ or −, and "whole disc" while Shift is held."""
+    glyph = KEEP if sign is PaintSign.IN else CUT
+    return f"{glyph} whole disc" if edge is Edge.EXACT else glyph
+
+
+def snap_failed(cause: str) -> str:
+    """Said when a stroke's edges couldn't be followed: it stays as the brush painted it."""
+    return f"{WARNING} Painted the whole disc: couldn't follow the edges ({cause})"

@@ -8,6 +8,7 @@ import pytest
 import segment_words as words
 from segment_controller import Find, Restore, SetEye
 from segment_document import Eye
+from segment_paint import Edge, PaintSign
 from segscene import PERSON, POCKET, SHIRT, person_scene
 
 
@@ -84,3 +85,8 @@ def test_find_badges():
     assert words.badge(document, Find((1, 0), PERSON, (0, 0, 4, 1))).line() == "− Cut from Person"
     assert words.badge(document, SetEye(SHIRT, Eye.ON, inside=PERSON)).line() == \
         "＋ Keep too · inside Person"
+
+
+def test_the_brush_pill_says_whole_disc_only_while_shift_is_held():
+    assert words.brush_badge(PaintSign.IN, Edge.FOLLOW) == "＋"
+    assert words.brush_badge(PaintSign.OUT, Edge.EXACT) == "− whole disc"

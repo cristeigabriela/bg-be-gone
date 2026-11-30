@@ -13,7 +13,7 @@ controller.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import (
     dataclass,
     field,
@@ -28,6 +28,7 @@ from typing import Any, Union
 
 import segment_paint as paint
 import segment_words as words
+from segment_brush import Answer, Canceled, Failed, SnapJob, Snaps, SnapWorkerError
 from segment_controller import (
     BOX_LATCH_PX,
     Action,
@@ -76,7 +77,7 @@ from segment_history import (
 )
 from segment_jobs import Candidate, Link, SegmentJobs
 from segment_matte import EditingShape
-from segment_paint import PaintSign, Stroke
+from segment_paint import Coverage, Edge, PaintSign, Stroke
 from segment_work import Work
 
 Source = tuple[float, float]
@@ -270,6 +271,7 @@ class _EditPress:
     marker: int | None = None
     stroke: list[tuple[float, float]] = field(default_factory=list)
     sign: PaintSign = PaintSign.IN
+    edge: Edge = Edge.FOLLOW
     drag: Drag = Drag.CLICK
 
 
@@ -329,6 +331,10 @@ class SegmentBinding:
         self._zoomed_at = -1e18
         self._armed_at_press = Armed.NOTHING
         self.held = Held.RUNNING
+        # Edit shape strokes' coverages, worked out by the worker: every replay paints these.
+        self.snaps = Snaps()
+        # Shift held: the next stroke paints its disc exactly. The canvas sets it.
+        self.brush_edge = Edge.FOLLOW
 
     # ---------- what the page reads ----------
     @property
@@ -877,6 +883,8 @@ class SegmentBinding:
         if editing is not None and editing.pending is not None:
             editing.pending = None
             editing.after_decode = AfterDecode.WAIT
+        # Strokes waiting for their coverage ask the next worker: the page sends once it's up.
+        self._ask_snaps(self.snaps.lost())
         self._on_change()
 
     def close(self) -> None:
@@ -1036,6 +1044,13 @@ class SegmentBinding:
             editing.radius = max(MIN_BRUSH_PX, min(MAX_BRUSH_PX, radius))
             self._on_change()
 
+    def set_brush_edge(self, edge: Edge) -> None:
+        """Shift down or up: whether the next stroke follows the photo's edges or paints exactly."""
+        if edge is not self.brush_edge:
+            self.brush_edge = edge
+            if self.editing is not None:
+                self._on_change()
+
     def remove_box(self) -> None:
         editing = self.editing
         if editing is not None and editing.draft.box is not None:
@@ -1097,7 +1112,7 @@ class SegmentBinding:
         if tool is not Tool.POINTS:
             sign = PaintSign.IN if tool is Tool.PAINT_IN else PaintSign.OUT
             self._edit_press = _EditPress(_Gesture.STROKE, widget, source, keys, sign=sign,
-                                          stroke=[source])
+                                          stroke=[source], edge=self.brush_edge)
             return
         marker = self._marker_at(source)
         handle = self._handle_at(source)
@@ -1166,7 +1181,7 @@ class SegmentBinding:
         editing = self.editing
         if press is None or editing is None or press.gesture is not _Gesture.STROKE:
             return None
-        return Stroke(press.sign, editing.radius, tuple(press.stroke))
+        return Stroke(press.sign, editing.radius, tuple(press.stroke), press.edge)
 
     def _edit_release(self, widget: Widget, source: Source) -> None:
         press, self._edit_press = self._edit_press, None
@@ -1176,7 +1191,7 @@ class SegmentBinding:
         draft = editing.draft
         if press.gesture is _Gesture.STROKE:
             press.stroke.append(source)
-            stroke = Stroke(press.sign, editing.radius, tuple(press.stroke))
+            stroke = Stroke(press.sign, editing.radius, tuple(press.stroke), press.edge)
             self._edit_change(replace(draft, strokes=(*draft.strokes, stroke)))
             return
         if press.drag is Drag.BOX:
@@ -1216,6 +1231,7 @@ class SegmentBinding:
         editing = self.editing
         if editing is None or request is None:
             return
+        self._ask_snaps(_strokes(request.draft))
         key = (request.draft.prompts, request.draft.box)
         if editing.pending is not None and (editing.pending != request
                                             or resend is Resend.ALWAYS):
@@ -1267,16 +1283,59 @@ class SegmentBinding:
         document = self.document
         # The strokes go into the shape, for picking and for SAM's own edge. The asset
         # stays the decode's: matting solves that, and strokes_on replays them onto it.
-        shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(_strokes(request.draft)),
-                                   document.width, document.height)
+        strokes = _strokes(request.draft)
+        shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(strokes),
+                                   document.width, document.height, self.snaps.coverage)
         target, asset = editing.target, decoded.asset
         editing.preview = (shaped, soft)
         editing.asset = asset
         editing.shown_png = decoded.png
+        if self.snaps.waiting(strokes):
+            # A stroke still paints its disc until its coverage lands: Apply waits for it,
+            # and snapped paints this revision again then.
+            return
         editing.edit.full(request, Command(lambda d: d.replace(target, shaped, soft, asset),
                                            (target,)))
         if editing.after_decode is AfterDecode.APPLY:
             self.apply_edit()
+
+    def _ask_snaps(self, strokes: Iterable[Stroke]) -> None:
+        """Ask the worker for the coverage of every stroke here still waiting for one."""
+        for job in self.snaps.wanted(strokes):
+            self.work.request_snap(job)
+
+    def snapped(self, job: SnapJob, answer: Answer) -> Outcome:
+        """The worker's answer to a stroke's seg_snap: the edit paints with it."""
+        outcome = self.snaps.answer(job, answer)
+        if outcome is Outcome.IGNORED:
+            return outcome
+        if isinstance(answer, Failed):
+            self._on_notice(words.snap_failed(str(answer.cause)))
+        elif isinstance(answer, Canceled):
+            self._ask_snaps((job.stroke,))
+        self._repaint(job.stroke)
+        return outcome
+
+    def snap_failed(self, job: SnapJob, cause: str) -> None:
+        """A stroke's seg_snap couldn't be sent or answered: the stroke paints its disc."""
+        if self.snaps.give_up(job, SnapWorkerError(cause)) is Outcome.IGNORED:
+            return
+        self._on_notice(words.snap_failed(cause))
+        self._repaint(job.stroke)
+
+    def _repaint(self, stroke: Stroke) -> None:
+        """Paint the edit's revision again when it holds ``stroke``, whose coverage changed."""
+        editing = self.editing
+        if editing is not None and stroke in editing.draft.strokes:
+            request = editing.edit.request()
+            draft = request.draft
+            known = editing.decoded.get((draft.prompts, draft.box))
+            if known is None and not draft.prompts and draft.box is None:
+                start = editing.edit.start
+                known = Decoded(start.mask, start.alpha, None, start.asset)
+            if known is not None:
+                self._edit_full(request, known)
+        self._on_change()
 
     def apply_edit(self) -> Outcome:
         """Enter, or Apply: the whole edit becomes one page step."""
@@ -1328,16 +1387,18 @@ def _stack(document: Document, x: int, y: int) -> tuple[int, ...]:
     return stack
 
 
-def strokes_on(row: Row, alpha: Alpha | None, width: int, height: int) -> Alpha | None:
+def strokes_on(row: Row, alpha: Alpha | None, width: int, height: int,
+               coverage: Coverage) -> Alpha | None:
     """A soft edge with the row's brush strokes replayed onto it, in a width x height photo.
 
     A matte is solved from the decode, before the strokes, so they replay on
-    it: Result and Save both read this, and a stroke never solves again.
+    it, each with its coverage (SegmentBinding.snaps): Result and Save both
+    read this, and a stroke never solves again.
     """
     strokes = _strokes(row.draft)
     if not strokes or alpha is None:
         return alpha
-    return paint.paint(row.mask, alpha, list(strokes), width, height)[1]
+    return paint.paint(row.mask, alpha, list(strokes), width, height, coverage)[1]
 
 
 def _strokes(draft: Draft) -> tuple[Stroke, ...]:
