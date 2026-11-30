@@ -396,6 +396,18 @@ class ImageView(Gtk.Widget):
         self._show_loaded(Transform.KEEP if keep_transform else Transform.RESET)
         return True
 
+    def show_still(self, pixbuf):
+        """Show `pixbuf` as load_file shows a still: another view's, decoded once
+        for both. Decoding a 4K PNG again took 0.17 s of the UI thread."""
+        self._load_gen += 1
+        self._stop_animation()
+        self.pixbuf = pixbuf
+        self._show_loaded(Transform.RESET)
+
+    def is_animated(self):
+        """Whether the view plays an animated GIF or WebP, not a still."""
+        return self._anim is not None
+
     def load_file_async(self, path, transform=Transform.RESET, done=None):
         """load_file for a still image, decoded on a background thread (a 4K PNG
         took ~240 ms of the UI thread). A newer load or clear() wins.

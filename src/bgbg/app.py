@@ -3336,17 +3336,6 @@ class Window(Adw.ApplicationWindow):
                         % (os.path.basename(first), rest))
         return True
 
-    def _animation_of(self, path):
-        if not formats.can_animate(path):
-            return formats.Animation.STILL
-        try:
-            anim = GdkPixbuf.PixbufAnimation.new_from_file(path)
-        except GLib.Error:
-            return formats.Animation.STILL
-        if anim.is_static_image():
-            return formats.Animation.STILL
-        return formats.Animation.ANIMATED
-
     def _load_source(self, path):
         """Open a source image.
 
@@ -3365,7 +3354,10 @@ class Window(Adw.ApplicationWindow):
             if formats.format_of(path) is formats.WEBP:
                 self._request_open(path, {"op": "frames", "input": path}, preview=path)
                 return
-            self._show_source(path, path, self._animation_of(path))
+            # The view decoded it already, as an animation if it is one.
+            animated = self.src_panel.view.is_animated()
+            self._show_source(path, path, formats.Animation.ANIMATED if animated
+                              else formats.Animation.STILL)
             return
         if not formats.is_readable(path):
             _log.warning("can't open %s: not a format bg-be-gone reads", path)
@@ -3468,7 +3460,11 @@ class Window(Adw.ApplicationWindow):
         self.status.set_text(os.path.basename(path) + tail)
         # Mirror into the Segment page and reset its state for the new image.
         if getattr(self, "seg_panel", None) is not None:
-            self.seg_panel.view.load_file(preview)
+            source = self.src_panel.view
+            if source.is_animated():
+                self.seg_panel.view.load_file(preview)    # its own still frame
+            else:
+                self.seg_panel.view.show_still(source.pixbuf)   # the same decode of `preview`
             self.seg_res_panel.view.clear()
             self._seg_forget_overlays()
             self._seg_stash = {}            # the other mode's finds were for the old image
