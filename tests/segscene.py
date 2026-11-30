@@ -32,6 +32,41 @@ def soft(x: int, values: Sequence[int]) -> Alpha:
     return Alpha(x, 0, len(values), 1, bytes(values))
 
 
+def block(x: int, y: int, width: int, height: int) -> HitMask:
+    """A filled rectangle's hard mask, for scenes taller than a strip."""
+    return HitMask.from_rows(x, y, [[True] * width] * height)
+
+
+def soft_block(x: int, y: int, row: Sequence[int], height: int) -> Alpha:
+    """A soft edge of ``height`` rows from (x, y), each row the same alpha bytes."""
+    return Alpha(x, y, len(row), height, bytes(row) * height)
+
+
+# Two objects touching at x = 3 | 4 across a 5-row photo, each feathered on its own
+# as publish_mask feathers (Pillow's GaussianBlur(0.8)): their max dips to 196 where they meet.
+LEFT_EDGE = (255, 255, 248, 196, 59, 7, 0, 0)
+RIGHT_EDGE = tuple(reversed(LEFT_EDGE))
+LEFT, RIGHT = 1, 2
+TOUCHING_SIZE = (8, 5)
+
+
+def touching_scene(left: Eye = Eye.ON, right: Eye = Eye.ON) -> Document:
+    """An 8 x 5 photo: Left's hard mask over x 0-3, Right's over 4-7, every row."""
+    width, height = TOUCHING_SIZE
+    document = Document(width, height)
+    document.add(Row(LEFT, "Left", block(0, 0, 4, height), left,
+                     alpha=soft_block(0, 0, LEFT_EDGE, height)))
+    document.add(Row(RIGHT, "Right", block(4, 0, 4, height), right,
+                     alpha=soft_block(0, 0, RIGHT_EDGE, height)))
+    return document
+
+
+def result_rows(document: Document) -> list[list[int]]:
+    """Result's alpha at every pixel, row by row."""
+    return [[document.result(x, y) for x in range(document.width)]
+            for y in range(document.height)]
+
+
 def piece(ident: int, x: int, width: int, eye: Eye = Eye.OFF,
           name: str | None = None) -> Row:
     return Row(ident, name or str(ident), strip(x, width), eye)

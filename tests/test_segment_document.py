@@ -15,15 +15,21 @@ from segment_document import (
 )
 from segment_geometry import HitMask
 from segscene import (
+    LEFT,
+    LEFT_EDGE,
     PERSON,
     POCKET,
+    RIGHT,
     SHIRT,
+    TOUCHING_SIZE,
     eyes,
     person_scene,
     piece,
+    result_rows,
     samples,
     soft,
     strip,
+    touching_scene,
 )
 
 
@@ -353,3 +359,24 @@ def test_a_row_from_a_seg_mask_record_keeps_that_decode_to_matte(tmp_path):
               "alpha": {"path": str(tmp_path / "wire.alpha8"), "box": [4, 0, 5, 1]}}
     row = Row.from_record(1, "Wire", record)
     assert row.asset is not None and row.asset.record() == record
+
+
+def test_two_kept_objects_that_touch_leave_no_see_through_seam():
+    """Each edge was feathered alone, so their max dipped to 196 where they meet."""
+    width, height = TOUCHING_SIZE
+    assert result_rows(touching_scene()) == [[OPAQUE] * width] * height, (
+        "two edges that fade into each other add up to an opaque pixel, up to the frame")
+
+
+def test_a_compound_of_touching_parts_has_no_seam_either():
+    document = touching_scene()
+    document.combine(3, "Pair", (LEFT, RIGHT))
+    width, height = TOUCHING_SIZE
+    assert result_rows(document) == [[OPAQUE] * width] * height, (
+        "a compound is the union of its parts, as seamless as Result's own union")
+
+
+def test_an_object_with_nothing_touching_it_keeps_its_own_edge():
+    _, height = TOUCHING_SIZE
+    assert result_rows(touching_scene(right=Eye.OFF)) == [list(LEFT_EDGE)] * height, (
+        "the seam fill only joins kept objects; an edge alone fades as it was feathered")

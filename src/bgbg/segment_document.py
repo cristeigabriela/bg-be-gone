@@ -28,6 +28,18 @@ OPAQUE = 255
 NEAR_MATCH_PERCENT = 85
 """An automatic cutter whose IoU with its base is above this is the base again."""
 
+SEAM_WEIGHTS = (3, 29, 64, 29, 3)
+"""One axis of the feather a union of hard masks gets where kept objects touch.
+
+A Gaussian of σ 0.8 px, publish_mask's feather, in whole 128ths of a pixel,
+so this scalar Result and the worker's tiled one (segment_render) add up
+the same integers. The weight at (dx, dy) is the two axes' weights multiplied.
+"""
+SEAM_REACH = len(SEAM_WEIGHTS) // 2
+"""How far, in pixels, the seam feather reads from the pixel it is for."""
+SEAM_TOTAL = sum(SEAM_WEIGHTS) ** 2
+"""The seam feather's sum over a window of covered pixels: full coverage."""
+
 # A source pixel as (x, y), and a box as (left, top, right, bottom).
 Point = tuple[int, int]
 Bounds = tuple[int, int, int, int]
@@ -775,6 +787,7 @@ class Document:
                       skip: Iterable[int] = ()) -> Callable[[int], float]:
         """Each row's coverage at one pixel, 0 to 1, after its cuts but those in ``skip``."""
         skipped = frozenset(skip)
+        seam = self._seam(x, y, skipped)
 
         @cache
         def value(ident: int) -> float:
@@ -783,6 +796,7 @@ class Document:
             elif ident in self.groups:
                 group = self.groups[ident]
                 coverage = max((value(part) for part in group.included), default=0.)
+                coverage = max(coverage, seam(group.included, value))
                 for edit in group.edits:
                     if edit.region.covers(x, y):
                         coverage = _value(edit.mask, edit.alpha, x, y)
@@ -794,6 +808,65 @@ class Document:
                     coverage *= 1 - value(cut.cutter)
             return coverage
         return value
+
+    def _seam(self, x: int, y: int,
+              skipped: frozenset[int]) -> Callable[[Sequence[int], Callable[[int], float]], float]:
+        """The seam fill at one pixel, for a union of pieces given their coverage there.
+
+        Each piece was feathered on its own, so where two kept objects touch,
+        both edges fade and a see-through line shows between them (255, 248,
+        196 | 196, 248, 255). Where the pieces' hard masks complement each
+        other, the union's feather sums more than any one piece's: there the
+        fill is the pieces' alpha added up, at most the union's feather. Two
+        edges that fade into each other add up to an opaque pixel again.
+        Anywhere else, at an outer edge, a hole or inside one object, the
+        fill is 0 and the pieces' own alpha, matted or painted, stays.
+        """
+        @cache
+        def hard(ident: int, px: int, py: int) -> bool:
+            """Whether a row's hard pixels, after its cuts but the skipped ones, cover a pixel."""
+            if ident == WHOLE_PHOTO:
+                covered = True
+            elif ident in self.groups:
+                group = self.groups[ident]
+                covered = any(hard(part, px, py) for part in group.included)
+                for edit in group.edits:
+                    if edit.region.covers(px, py):
+                        covered = edit.mask.covers(px, py)
+            else:
+                covered = self.rows[ident].mask.covers(px, py)
+            return covered and not any(
+                hard(cut.cutter, px, py) for relation, cut in self.cuts.items()
+                if cut.base == ident and relation not in skipped)
+
+        def near(ident: int) -> bool:
+            """Whether a row's hard box reaches the seam window around the pixel."""
+            if ident == WHOLE_PHOTO:
+                return True
+            box = self.hard(ident)
+            return (box.x - SEAM_REACH <= x < box.x + box.width + SEAM_REACH
+                    and box.y - SEAM_REACH <= y < box.y + box.height + SEAM_REACH)
+
+        def fill(pieces: Sequence[int], value: Callable[[int], float]) -> float:
+            nearby = [ident for ident in pieces if near(ident)]
+            if len(nearby) < 2:
+                return 0.
+            union, sums = 0, dict.fromkeys(nearby, 0)
+            # Past the photo's edge, the edge pixel repeats, as in the blur that
+            # feathered each piece: an object cut off by the frame stays opaque up to it.
+            for dy, weight_y in enumerate(SEAM_WEIGHTS, -SEAM_REACH):
+                py = min(max(y + dy, 0), self.height - 1)
+                for dx, weight_x in enumerate(SEAM_WEIGHTS, -SEAM_REACH):
+                    px = min(max(x + dx, 0), self.width - 1)
+                    covering = [ident for ident in nearby if hard(ident, px, py)]
+                    if covering:
+                        union += weight_x * weight_y
+                        for ident in covering:
+                            sums[ident] += weight_x * weight_y
+            if union <= max(sums.values()):
+                return 0.
+            return min(sum(value(ident) for ident in pieces), union / SEAM_TOTAL)
+        return fill
 
     def _contributors(self) -> Iterator[int]:
         """The rows Result is the union of: kept ones, but parts of a kept compound."""
@@ -815,9 +888,12 @@ class Document:
 
     def result(self, x: int, y: int, skip: Iterable[int] = ()) -> int:
         """Result's alpha at a pixel, 0 to OPAQUE, as if the cuts in ``skip`` were put back."""
+        skip = frozenset(skip)
         value = self._pixel_values(x, y, skip)
-        return round(self._scale(x, y) * max((value(i) for i in self._contributors()),
-                                             default=0.))
+        contributors = tuple(self._contributors())
+        coverage = max((value(i) for i in contributors), default=0.)
+        coverage = max(coverage, self._seam(x, y, skip)(contributors, value))
+        return round(self._scale(x, y) * coverage)
 
     def restore_at(self, x: int, y: int) -> tuple[int, tuple[int, ...]] | None:
         """The put-back a plain click makes at a pixel cuts made empty: (base, cut ids).
