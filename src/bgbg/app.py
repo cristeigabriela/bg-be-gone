@@ -1372,6 +1372,11 @@ class Window(Adw.ApplicationWindow):
                 Gtk.ShortcutTrigger.parse_string(trigger),
                 Gtk.CallbackAction.new(lambda *_, act=action: act() is not False)))
         self.add_controller(sc)
+        # Esc on Segment goes to the page's own order first, as its footer says: a
+        # toast took it before, so the first Esc only closed "Segment changed".
+        esc = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        esc.connect("key-pressed", lambda _c, key, _code, mods: self._capture_escape(key, mods))
+        self.add_controller(esc)
         # Tabs, as browsers and file managers switch theirs. Before the focused
         # widget sees the key, as libadwaita's tab view does: a scrolled window
         # that can scroll sideways would take Ctrl+Page Up/Down.
@@ -2447,6 +2452,22 @@ class Window(Adw.ApplicationWindow):
         elif p == "batch":
             self.batch.run()
         return True
+
+    def _capture_escape(self, keyval, mods):
+        """Esc, before anything else in the window, for Segment's escape order.
+
+        Only plain Esc on Segment, and not while a dialog is open or a text field
+        has focus: those keep theirs. False hands the key on as before.
+        """
+        if keyval != Gdk.KEY_Escape or mods & Gtk.accelerator_get_default_mod_mask():
+            return False
+        if self.stack.get_visible_child_name() != "segment" or self.get_visible_dialog():
+            return False
+        focus = self.get_focus()
+        if focus is not None and (isinstance(focus, Gtk.Editable)
+                                  or focus.get_ancestor(Gtk.Editable) is not None):
+            return False
+        return self.segment.escape()
 
     def _accel_cancel(self):
         """Esc: cancel what the current page is running. False when nothing

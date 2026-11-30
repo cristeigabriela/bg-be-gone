@@ -6,6 +6,10 @@ on pixels.
 """
 from __future__ import annotations
 
+import enum
+
+import pytest
+
 from drive import (
     BACKGROUND,
     STEP_TIMEOUT_MS as STEP_MS,
@@ -238,3 +242,44 @@ def test_a_box_drag_on_a_small_image_never_stalls_a_frame(app):
     assert during, "frames were painted during the drag"
     worst = max(frame["gap_ms"] for frame in during)
     assert worst <= DRAG_GAP_LIMIT_MS, f"a frame took {worst} ms during the drag"
+
+
+class When(enum.Enum):
+    """When the click comes, after the image opens."""
+
+    AT_ONCE = "at once"          # before the window has settled
+    SETTLED = "settled"          # after the worker is idle
+
+
+def presses_land_on(seg, pixel) -> list[str]:
+    """The widgets GTK gave a click's press to, from the driver's record of what it saw."""
+    x, y = seg.session.point({"image": pixel})
+    events = [{"kind": "mods", "held": []},
+              {"kind": "move", "at": [x, y], "after_ms": 30},
+              {"kind": "down", "button": "left", "at": [x, y], "after_ms": 60},
+              {"kind": "up", "button": "left", "at": [x, y], "after_ms": 40}]
+    seen = seg.client.request("input", events=events)["seen"]
+    return [entry["widget"] for entry in seen if entry["type"] == "button-press"]
+
+
+@pytest.mark.parametrize("size, when", [
+    ((1460, 845), When.AT_ONCE),     # her window: the list overlays below 1200 px of page
+    ((1460, 845), When.SETTLED),
+    ((1300, 820), When.AT_ONCE),     # the driver's default size, narrower still
+    ((1920, 1032), When.AT_ONCE),    # wide enough to dock: the list shows, beside Source
+], ids=["1460-at-once", "1460-settled", "1300-at-once", "1920-at-once"])
+def test_the_objects_list_never_opens_over_source_unasked(app, size, when):
+    seg = app(size=size)
+    seg.open_on(Page.SEGMENT)
+    if when is When.SETTLED:
+        seg.settle()
+    split = seg.widget(type="AdwOverlaySplitView")
+    listed = seg.session.find({"type": "GtkLabel", "text": "Objects"})
+    if split.get("collapsed"):
+        overlay = bool(split.get("show_sidebar")) or bool(listed)
+        assert not overlay, "an overlay list covers Source until it's asked for"
+    else:
+        assert listed, "where it docks, the list opens beside Source"
+    landed = presses_land_on(seg, RED)
+    on_canvas = bool(landed) and all("SegmentCanvas" in widget for widget in landed)
+    assert on_canvas, f"a click on Source reaches the canvas, not an overlay: {landed}"
