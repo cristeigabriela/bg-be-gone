@@ -61,7 +61,8 @@ A script is a JSON list of steps, each one key:
 | `click` | A place; `button`, `mods` (`["ctrl"]`), `count` (2 for a double click). |
 | `drag` | Press at the first place, move through the rest in `ms`, release at the last. `mods` held throughout. |
 | `hover` | Move through places in `ms`, no button. |
-| `key`, `text`, `wheel` | `{"key": "z", "mods": ["ctrl"]}`, `{"key": "Escape"}`; text by characters; `{"wheel": PLACE, "notches": -1}`. |
+| `key`, `text`, `wheel` | `{"key": "z", "mods": ["ctrl"]}`, `{"key": "Escape"}`; text by characters; `{"wheel": PLACE, "notches": 2}`: one wheel message a notch, positive away from you (on Segment, a zoom step in each). |
+| `zoom` | `{"zoom": 4, "at": [x, y]}`: set a canvas's zoom (1 fits the image), centred on an image pixel, for close-ups. `"view": "source"` for Single's. |
 | `activate` | Do what a click does, without input: toggles a switch, presses a button. `"select": "large"` picks a combo row's entry. |
 | `action` | Run a named action, as its menu item would: `{"action": "seg.combine"}`. |
 | `record` | `{"record": "name"}` starts recording into its own folder; `{"record": "stop"}` stops and analyses. |
@@ -80,8 +81,8 @@ A selector names widgets by any of: `text` (an exact label, title, subtitle or t
 
 | File | Holds |
 | --- | --- |
-| `NNN-name.png` | Screenshots, rendered by the window's own renderer. |
-| `NNN-name.json` | State dumps: page, worker, busy reasons, and Segment's rows, finds (`slots`), markers, mode, undo. |
+| `NNN-name.png` | Screenshots, rendered by the window's own renderer, open popovers (menus, dropdown lists) included. |
+| `NNN-name.json` | State dumps: page, worker, busy reasons, and Segment's rows, finds (`slots`), markers, mode, undo, and its canvas's zoom and pan (`view`). |
 | `NNN-name/` | A recording: `frames/`, `frames.json`, `contact.png`, `video.mp4` (when `ffmpeg` is on PATH). |
 | `steps.jsonl`, `protocol.jsonl` | Each step with its time; every request and reply. |
 | `app.out` | The app's output. |

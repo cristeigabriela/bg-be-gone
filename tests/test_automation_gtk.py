@@ -312,6 +312,35 @@ def test_a_posted_wheel_scrolls(server, target):
     assert target.seen.scroll[0] > 0   # a notch towards the user scrolls down
 
 
+def test_each_wheel_notch_zooms_the_canvas_a_step(server, target):
+    # GTK makes one scroll event of each WM_MOUSEWHEEL, and the canvas zooms a
+    # step (1.1x) per event: two notches in one message zoomed once.
+    target.canvas.reset_view()
+    at = centre(find_one(server, {"type": "ImageView"}))
+
+    def wheel(notches):
+        ask(server, {"op": "input", "events": [
+            {"kind": "move", "at": at, "after_ms": 20},
+            {"kind": "wheel", "at": at, "notches": notches, "after_ms": 20}]})
+        run_main_loop(0.1)
+        return target.canvas.zoom
+
+    assert wheel(2) == pytest.approx(1.1 ** 2), "two notches away from the user: two steps in"
+    assert wheel(-2) == pytest.approx(1.0), "two back: where it started"
+
+
+def test_zoom_centres_the_canvas_on_an_image_pixel(server, target):
+    canvas = find_one(server, {"type": "ImageView"})
+
+    (zoomed,) = ask(server, {"op": "zoom", "zoom": 4.0, "at": [25, 10]})
+    (mapped,) = ask(server, {"op": "map", "points": [[25, 10]]})
+    target.canvas.reset_view()
+
+    x, y, w, h = canvas["client"]
+    assert zoomed["view"]["zoom"] == 4.0
+    assert mapped["points"][0]["client"] == pytest.approx([x + w / 2, y + h / 2], abs=1)
+
+
 def test_posted_keys_arrive_with_their_modifiers(server, target):
     target.seen.keys.clear()
 

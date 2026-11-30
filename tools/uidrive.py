@@ -843,6 +843,17 @@ class Session:
         self._log({"activate": selector, **params}, reply, started)
         return reply
 
+    def zoom(self, zoom: float, at: list[float] | None = None,
+             view: str = "segment") -> dict[str, Any]:
+        """Set a canvas's zoom (1.0 fits the image), centred on image pixel ``at``."""
+        started = time.perf_counter()
+        params: dict[str, Any] = {"zoom": zoom, "view": view}
+        if at is not None:
+            params["at"] = at
+        reply = self.client.request("zoom", **params)
+        self._log({"zoom": zoom, "at": at, "view": view}, reply, started)
+        return reply
+
     def action(self, name: str, **params: Any) -> dict[str, Any]:
         started = time.perf_counter()
         reply = self.client.request("action", name=name, **params)
@@ -1516,6 +1527,8 @@ def run_script(session: Session, steps: list[dict[str, Any]],
             session.activate(arg, **opts)
         elif op == "action":
             session.action(arg, **opts)
+        elif op == "zoom":
+            session.zoom(arg, **opts)
         elif op == "click":
             session.click(arg, **opts)
         elif op == "drag":

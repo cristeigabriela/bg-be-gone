@@ -38,6 +38,7 @@ import dataclasses
 import enum
 import json
 import logging
+import math
 import os
 import queue
 import socket
@@ -60,6 +61,7 @@ if sys.platform == "win32":
     from gi.repository import GdkWin32  # noqa: E402
 
 import rawpng  # noqa: E402
+from viewer import MAX_ZOOM, MIN_ZOOM  # noqa: E402
 
 _log = logging.getLogger("bgbg.automation")
 
@@ -1003,11 +1005,20 @@ class _InputRun:
                 w.post(self.hwnd, up, self._mk(), _point_lparam(*self.at))
                 self._sync_keys()
         elif kind == "wheel":
-            # WM_MOUSEWHEEL: the delta in wParam's high word, screen coordinates in lParam.
-            delta = int(round(float(event.get("notches", 1)) * w.WHEEL_DELTA))
+            # One WM_MOUSEWHEEL a notch, as a wheel sends them: GTK makes one
+            # scroll event of each, and Segment zooms a step per event. Positive
+            # notches turn the wheel away from the user (up, zooming in). The
+            # delta is in wParam's high word; lParam holds screen coordinates.
+            notches = float(event.get("notches", 1))
+            whole = int(abs(notches))
+            steps = [math.copysign(1.0, notches)] * whole
+            if abs(notches) > whole:
+                steps.append(notches - math.copysign(whole, notches))
             sx, sy = w.to_screen(self.hwnd, *self.at)
-            w.post(self.hwnd, w.WM_MOUSEWHEEL, ((delta & 0xFFFF) << 16) | self._mk(),
-                   _point_lparam(sx, sy))
+            for step in steps:
+                delta = int(round(step * w.WHEEL_DELTA))
+                w.post(self.hwnd, w.WM_MOUSEWHEEL, ((delta & 0xFFFF) << 16) | self._mk(),
+                       _point_lparam(sx, sy))
         elif kind == "key":
             vk = virtual_key(event["key"])
             action = event.get("action", "press")
@@ -1084,7 +1095,7 @@ class Server:
             "activate": self._activate, "action": self._action, "open": self._open,
             "goto": self._goto,
             "close": self._close, "present": self._present, "region": self._region,
-            "map": self._map, "input": self._input,
+            "map": self._map, "zoom": self._zoom, "input": self._input,
             "record_start": self._record_start, "record_stop": self._record_stop,
         }
         threading.Thread(target=self._accept, daemon=True, name="automation-accept").start()
@@ -1316,6 +1327,25 @@ class Server:
         self.target.window.present()
         reply({"presented": True})
 
+    def _zoom(self, params: dict[str, Any], reply: Reply) -> None:
+        """Set a canvas's zoom (1.0 fits the image), centred on an image pixel when given:
+        a close-up that doesn't depend on wheel steps."""
+        view = self.target.view(params.get("view", "segment"))
+        zoom = float(params["zoom"])
+        if not MIN_ZOOM <= zoom <= MAX_ZOOM:
+            raise AutomationError(f"zoom {zoom} is outside {MIN_ZOOM}..{MAX_ZOOM}")
+        view.zoom = zoom
+        view.ox = view.oy = 0.0
+        if "at" in params:
+            # Pan so the image pixel lands in the middle of the canvas.
+            at = view.image_to_widget(float(params["at"][0]), float(params["at"][1]))
+            if at is None:
+                raise AutomationError("the canvas has no image, or isn't laid out")
+            view.ox = view.get_width() / 2 - at[0]
+            view.oy = view.get_height() / 2 - at[1]
+        view.queue_draw()
+        reply({"view": view_state(view)})
+
     def _map(self, params: dict[str, Any], reply: Reply) -> None:
         """Image pixels on a canvas -> client and screen pixels of its window."""
         view = self.target.view(params.get("view", "segment"))
@@ -1465,6 +1495,11 @@ def _plain(value: Any, depth: int = 3) -> Any:
     return str(value)
 
 
+def view_state(view: Gtk.Widget) -> dict[str, Any]:
+    """A canvas's zoom (1.0 fits the image to it) and pan, in widget pixels."""
+    return {"zoom": round(view.zoom, 4), "pan": [round(view.ox, 1), round(view.oy, 1)]}
+
+
 def _segment_state(page: Any) -> dict[str, Any]:
     binding = page.binding
     out: dict[str, Any] = {
@@ -1472,6 +1507,7 @@ def _segment_state(page: Any) -> dict[str, Any]:
         "jobs": len(getattr(page, "_jobs", {})),
         "box_draft": getattr(page, "_draft_box", None),
         "image": binding is not None,
+        "view": view_state(page.canvas),
     }
     if binding is None:
         return out
