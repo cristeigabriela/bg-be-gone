@@ -215,6 +215,9 @@ CSS = """
              padding: 4px 11px; font-size: 0.86em;
              box-shadow: 0 3px 10px alpha(black, 0.35); }
 .seg-badge .hint { opacity: 0.72; font-size: 0.92em; }
+/* The eye's own slot sits in the row's start padding, not after it. */
+listview.seg-objects.navigation-sidebar > row { padding-left: 0; padding-right: 2px;
+                                                 margin-left: 2px; }
 /* Adwaita's trough wants 150 px: Result's header has room for a short bar only. */
 progressbar.seg-edges-bar.horizontal > trough { min-width: 48px; }
 .seg-glyph { font-weight: 700; min-width: 16px; }
@@ -705,6 +708,7 @@ class SegmentPage:
         factory.connect("unbind", self._unbind_row)
         self.listview = Gtk.ListView(model=selection, factory=factory)
         self.listview.add_css_class("navigation-sidebar")
+        self.listview.add_css_class("seg-objects")
         self.listview.set_single_click_activate(False)
         self.listview.connect("activate", self._on_row_activate)
         keys = Gtk.EventControllerKey()
