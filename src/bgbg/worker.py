@@ -59,9 +59,13 @@ strength, 1-100, relative to the picture's size (background.py).
 
 Re-compositing a kept result onto another background, with no model, from
 the keep_dir its "single" or "gif" wrote:
-  {"op":"recomposite","keep_dir":D,"output":P,"bg":BG,"blur":S,"id":N}   # a still
+  {"op":"recomposite","keep_dir":D,"output":P,"bg":BG,"blur":S,"alpha":bool?,
+   "id":N}                                  # a still
   {"op":"recomposite","keep_dir":D,"input":P,"output":P,"bg":BG,"blur":S,
-   "rot":0..3,"fh":bool,"fv":bool,"id":N}   # an animation: its source, as for "gif"
+   "alpha":bool?,"rot":0..3,"fh":bool,"fv":bool,"id":N}
+      # an animation: its source, as for "gif"
+      # alpha: alpha matting, as for "single", whatever the Generate had:
+      # the keep_dir holds the model's own mask, so no model runs for it
 
 Responses (one JSON object per line on stdout):
   {"type":"ready","models":[...],"providers":[...],"seg":bool,"bgremove":bool,
@@ -347,10 +351,11 @@ def get_cpu_session(model, req_id):
     return _cpu_sessions[model]
 
 
-def _remove_resilient(model, req_id, img, alpha):
-    """Run rembg on the preferred (GPU) session; if it fails with a runtime error
-    — typically low VRAM — retry on CPU so the user still gets a result. The GPU
-    session is kept, so a later run recovers automatically once VRAM frees up."""
+def _mask_resilient(model, req_id, img):
+    """The model's mask of `img`, from the preferred (GPU) session; if that fails
+    with a runtime error — typically low VRAM — retry on CPU so the user still
+    gets a result. The GPU session is kept, so a later run recovers automatically
+    once VRAM frees up. _cutout_of cuts it out."""
     global _last_device
     session = get_session(model, req_id)
     try:
@@ -361,7 +366,7 @@ def _remove_resilient(model, req_id, img, alpha):
             # one warning to an error so it lands in the CPU-retry path below.
             warnings.filterwarnings("error", category=RuntimeWarning,
                                     message="invalid value encountered")
-            res = ort_engine.remove(img, session=session, alpha_matting=alpha)
+            res = ort_engine.remove(img, session=session, only_mask=True)
         _fallback_notified.discard(model)      # GPU healthy again
         _last_device = _device(model, session)
         return res
@@ -381,9 +386,31 @@ def _remove_resilient(model, req_id, img, alpha):
                             "to free memory, then try again.",
                  "id": req_id})
         session = get_cpu_session(model, req_id)
-        res = ort_engine.remove(img, session=session, alpha_matting=alpha)
+        res = ort_engine.remove(img, session=session, only_mask=True)
         _last_device = _device(model, session)
         return res
+
+
+class _KnownMask:
+    """A session for rembg's remove() whose one mask is already made.
+
+    So a kept mask is cut out by the same rembg code as one the model just
+    made, and turning alpha matting on or off later gives the file a
+    Generate with that setting writes.
+    """
+
+    def __init__(self, mask):
+        self._mask = mask
+
+    def predict(self, _img, *_args, **_kwargs):
+        return [self._mask]
+
+
+def _cutout_of(img, mask, alpha_matting):
+    """The cut-out of the model's `mask` of `img`, with alpha matting or without:
+    what Generate, a batch and a recomposite all compose."""
+    cut = ort_engine.remove(img, session=_KnownMask(mask), alpha_matting=alpha_matting)
+    return _straight_cutout(img, cut, alpha_matting)
 
 
 def _straight_cutout(img, cut, alpha_matting):
@@ -630,29 +657,57 @@ def process_one(model, req_id, src, dst, alpha, bg, blur=background.STRENGTH_DEF
                 want_preview=False, keep_dir=None):
     """Cut `src` out with `model` and write it onto background `bg` at `dst`.
 
-    `keep_dir`, when given, keeps the picture and its cut-out there, so
-    recomposite can put the result onto another background without the model.
+    `keep_dir`, when given, keeps the picture, the model's mask and the cut-out
+    there, so recomposite can put the result onto another background, or turn
+    alpha matting on or off, without the model.
     """
-    img, res = _cut_out(model, req_id, src, alpha)
+    img, mask, res = _cut_out(model, req_id, src, alpha)
     if keep_dir:
         os.makedirs(keep_dir, exist_ok=True)
         img.save(os.path.join(keep_dir, _KEPT_PICTURE))
-        res.save(os.path.join(keep_dir, _KEPT_CUTOUT))
+        mask.save(os.path.join(keep_dir, _KEPT_MASK))
+        res.save(_kept_cutout(keep_dir, alpha))
     return _write_result(img, res, dst, bg, blur, want_preview)
 
 
 def _cut_out(model, req_id, src, alpha):
-    """The upright picture at `src`, and its cut-out with the picture's own
-    colours: what Generate and a batch both composite."""
+    """The upright picture at `src`, the model's mask of it, and its cut-out
+    with the picture's own colours: what Generate and a batch both composite."""
     # Upright first: rembg would turn its mask by the EXIF orientation, and
     # the cut-out, kept picture and composite must all match that mask.
     img = _plain(ImageOps.exif_transpose(open_image(src)))
-    return img, _straight_cutout(img, _remove_resilient(model, req_id, img, alpha), alpha)
+    mask = _mask_resilient(model, req_id, img)
+    return img, mask, _cutout_of(img, mask, alpha)
 
 
-# A still's kept files, in its keep_dir; an animation keeps one cut-out per frame.
+# A still's kept files, in its keep_dir; an animation keeps a mask and a
+# cut-out per frame. The mask is the model's, before any alpha matting.
 _KEPT_PICTURE = "picture.png"
-_KEPT_CUTOUT = "cutout.png"
+_KEPT_MASK = "mask.png"
+
+
+def _matted_suffix(alpha):
+    """What tells a kept cut-out with alpha matting from one without."""
+    return "-matted" if alpha else ""
+
+
+def _kept_cutout(folder, alpha):
+    """Where a still's cut-out, with alpha matting or without, is kept."""
+    return os.path.join(folder, "cutout%s.png" % _matted_suffix(alpha))
+
+
+def _kept_cut(path, mask_path, picture, alpha):
+    """The kept cut-out at `path`; the first time this matting is asked for,
+    the one cut from the kept mask at `mask_path`, kept there for next time."""
+    if os.path.exists(path):
+        return Image.open(path).convert("RGBA")
+    with Image.open(mask_path) as mask:
+        cut = _cutout_of(picture, mask, alpha)
+    # Whole or not at all: a cut-out half written by a killed worker would be read back.
+    part = path + ".part"
+    cut.save(part, format="PNG")
+    os.replace(part, path)
+    return cut
 
 
 def _write_result(img, res, dst, bg, blur, want_preview):
@@ -751,7 +806,7 @@ def _batch_render(model, req_id, src, alpha, bg, blur):
     """One batch result, in memory, made as Generate makes it. Nothing is on
     disk yet, so a quit or a crash during the slow part, the model, leaves no
     file behind."""
-    img, res = _cut_out(model, req_id, src, alpha)
+    img, _mask, res = _cut_out(model, req_id, src, alpha)
     return _composite(img, res, bg, blur)
 
 
@@ -764,7 +819,8 @@ def _batch_animation(req, src, framedir, on_frame):
     with open_image(src) as im:
         on_frame(0, _frame_count(im))      # before the first, slowest frame
         return _render_frames(im, src, framedir,
-                              lambda _i, frame: _cut_frame(model, rid, frame, alpha),
+                              lambda _i, frame: _cutout_of(
+                                  frame, _mask_resilient(model, rid, frame), alpha),
                               req, on_frame)
 
 
@@ -1098,11 +1154,6 @@ def _write_animation(frames, dst, fmt, bg):
         _frames_to_gif(frames, dst, bg == "transparent")
 
 
-def _cut_frame(model, req_id, frame, alpha):
-    """One frame's cut-out, with the frame's own colours."""
-    return _straight_cutout(frame, _remove_resilient(model, req_id, frame, alpha), alpha)
-
-
 def _has_poster(im):
     """Whether animation `im` opens with a poster: an APNG's default image,
     which Pillow reads as frame 0 but isn't played."""
@@ -1168,8 +1219,9 @@ def handle_gif(req):
     during the slow per-frame inference. Progress is per frame; cancellable
     between frames.
 
-    With "keep_dir", each frame's cut-out is kept there too, for recomposite
-    to put onto another background later.
+    With "keep_dir", each frame's mask and cut-out are kept there too, for
+    recomposite to put onto another background, or turn alpha matting on or
+    off, later.
     """
     rid = req.get("id")
     model, alpha = req["model"], req.get("alpha", False)
@@ -1180,9 +1232,11 @@ def handle_gif(req):
         if not loaded:
             get_session(model, rid)        # once; reused for every frame
             loaded.append(True)
-        cut = _cut_frame(model, rid, frame, alpha)
+        mask = _mask_resilient(model, rid, frame)
+        cut = _cutout_of(frame, mask, alpha)
         if kept:
-            cut.save(_kept_frame(kept, i))
+            mask.save(_kept_frame_mask(kept, i))
+            cut.save(_kept_frame(kept, i, alpha))
         return cut
 
     if kept:
@@ -1203,9 +1257,15 @@ def _file_stamp(path):
     return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
-def _kept_frame(folder, i):
-    """Where frame `i`'s cut-out is kept for re-compositing."""
-    return os.path.join(folder, "f%05d.png" % i)
+def _kept_frame(folder, i, alpha):
+    """Where frame `i`'s cut-out, with alpha matting or without, is kept for
+    re-compositing."""
+    return os.path.join(folder, "f%05d%s.png" % (i, _matted_suffix(alpha)))
+
+
+def _kept_frame_mask(folder, i):
+    """Where frame `i`'s mask, as the model made it, is kept."""
+    return os.path.join(folder, "m%05d.png" % i)
 
 
 def _render_animation(req, cut_of, done_type, scope):
@@ -1251,13 +1311,15 @@ SOURCE_CHANGED = "The original file changed; press Generate again."
 def handle_recomposite(req):
     """Put a kept cut-out onto another background, without the model.
 
-    The cut-out is the one "single" or "gif" kept for this input, so the
+    The cut-out is the one "single" or "gif" kept for this input, or, for
+    the other alpha matting setting, one cut from its kept mask. So the
     result is the file Generate would write with these settings. A still is
     one compose; an animation recomposes every frame, with progress, and a
     cancel stops it between frames.
     """
     rid = req.get("id")
     folder = req["keep_dir"]
+    alpha = req.get("alpha", False)
     if "input" in req:                     # an animation, re-read from its source
         with open(os.path.join(folder, _KEPT_SOURCE), encoding="utf-8") as f:
             kept_stamp = json.load(f)
@@ -1266,11 +1328,12 @@ def handle_recomposite(req):
             out({"type": "error", "message": SOURCE_CHANGED, "id": rid})
             return
         _render_animation(
-            req, lambda i, _frame: Image.open(_kept_frame(folder, i)).convert("RGBA"),
+            req, lambda i, frame: _kept_cut(_kept_frame(folder, i, alpha),
+                                            _kept_frame_mask(folder, i), frame, alpha),
             "recomposited", "recomposite")
         return
     img = Image.open(os.path.join(folder, _KEPT_PICTURE))
-    res = Image.open(os.path.join(folder, _KEPT_CUTOUT)).convert("RGBA")
+    res = _kept_cut(_kept_cutout(folder, alpha), os.path.join(folder, _KEPT_MASK), img, alpha)
     preview = _write_result(img, res, req["output"], req.get("bg", "transparent"),
                             req.get("blur", background.STRENGTH_DEFAULT), want_preview=True)
     out({"type": "recomposited", "output": req["output"], "preview": preview,

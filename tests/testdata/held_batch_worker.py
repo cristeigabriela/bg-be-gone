@@ -37,7 +37,7 @@ def model_never_finishes(*_args, **_kwargs):
     threading.Event().wait()
 
 
-real_remove = worker._remove_resilient
+real_remove = worker._mask_resilient
 cut_outs = []
 
 
@@ -79,9 +79,9 @@ def failing_save(_im, dst):
 
 
 if STEP == "model":
-    worker._remove_resilient = model_never_finishes
+    worker._mask_resilient = model_never_finishes
 elif STEP == "second-frame":
-    worker._remove_resilient = second_frame_after_cancel
+    worker._mask_resilient = second_frame_after_cancel
 elif STEP == "write-during-exit":
     worker.save_image = save_during_exit
     worker._wait_for_write = wait_for_write_seen
