@@ -311,6 +311,23 @@ def kept_none(count: int) -> str:
     return f"Kept none · {count} object" + (" off" if count == 1 else "s off")
 
 
+NAMED_AT_MOST = 2
+"""A sentence about off-screen changes names this many objects; past it, it counts them."""
+
+
+def _few(parts: Sequence[str]) -> str:
+    """"Cat", "Cat and Dog", then "3 objects": a toast's line stays short."""
+    if len(parts) > NAMED_AT_MOST:
+        return f"{len(parts)} objects"
+    return " and ".join(parts)
+
+
+def apply_off_screen(edited: str, parts: Sequence[str]) -> tuple[str, str]:
+    """Apply's question when the edit changes objects off screen: (heading, body)."""
+    return (f"Editing {edited} also changes {_few(parts)}",
+            "That part of the result is off screen. Show takes you there; Enter applies.")
+
+
 def finding(done: int, total: int) -> str:
     return f"Finding… {done} / {total}" if total else "Finding…"
 

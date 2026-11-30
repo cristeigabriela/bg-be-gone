@@ -34,6 +34,8 @@ import offmain
 import segment_paint as paint
 import segment_words as words
 from segment_binding import (
+    ApplyAnswer,
+    AskApply,
     Escape,
     Held,
     Hover,
@@ -62,6 +64,7 @@ from segment_document import (
     OPAQUE,
     WHOLE_PHOTO,
     Alpha,
+    Bounds,
     Document,
     Eye,
     Loss,
@@ -1168,7 +1171,9 @@ class SegmentPage:
             lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
             start_png=self._asset_png, on_draft=self._draft_changed,
-            on_brush=self.canvas.queue_draw)
+            on_brush=self.canvas.queue_draw,
+            on_ask_apply=self._ask_apply)
+        self.binding.on_screen = self._on_screen
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
@@ -2099,6 +2104,57 @@ class SegmentPage:
         toast = self.host.toast(text, "Undo" if offered else "", undo_it if offered else None)
         self._undo_toast = (toast, seq) if offered and toast is not None else None
 
+    # ---------- changes off screen ----------
+    def _shown_views(self) -> tuple[Any, ...]:
+        """Source and Result, each while it's on screen with a picture in it."""
+        return tuple(view for view in (self.canvas, self.result.view)
+                     if view.get_mapped() and view.has_image())
+
+    def _on_screen(self) -> tuple[Bounds, ...]:
+        """The source rectangles Source and Result show now; each zooms on its own.
+
+        A pane the narrow switcher hides shows nothing. An empty Result on
+        screen shows the whole photo: its first render comes in fitted.
+        With no pane laid out there's no telling, and the whole photo counts
+        as seen.
+        """
+        binding = self.binding
+        if binding is None:
+            return ()
+        whole = (0, 0, binding.document.width, binding.document.height)
+        result = self.result.view
+        if result.get_mapped() and not result.has_image():
+            return (whole,)
+        shown = tuple(region for view in self._shown_views()
+                      if (region := view.visible_region()) is not None)
+        return shown or (whole,)
+
+    def _show_region(self, box: Bounds) -> None:
+        """Show: bring a change into Source and Result, panning and zooming out only as needed."""
+        for view in self._shown_views():
+            view.show_region(*box)
+        self._place_chips()
+        self.canvas.rehover()
+
+    def _ask_apply(self, question: AskApply) -> None:
+        """Apply's question; it reads as a notice: Enter applies, Esc keeps editing."""
+        dialog = Adw.AlertDialog(heading=question.heading, body=question.body)
+        dialog.add_response(ApplyAnswer.STAY.value, "Keep editing")
+        dialog.add_response(ApplyAnswer.SHOW.value, "Show")
+        dialog.add_response(ApplyAnswer.APPLY.value, "Apply")
+        dialog.set_response_appearance(ApplyAnswer.APPLY.value, Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response(ApplyAnswer.APPLY.value)
+        dialog.set_close_response(ApplyAnswer.STAY.value)
+
+        def answered(_dialog: Adw.AlertDialog, response: str) -> None:
+            answer = ApplyAnswer(response)
+            if answer is ApplyAnswer.SHOW:
+                self._show_region(question.off_screen.box)
+            self._bound(lambda binding: binding.answer_apply(answer))
+
+        dialog.connect("response", answered)
+        dialog.present(self.widget)
+
     def _sync_strip(self) -> None:
         """The first-use strip, hidden while a new object waits: the draft's bar says what to do."""
         binding = self.binding
@@ -2536,15 +2592,7 @@ class SegmentPage:
     def _render_document(self) -> Document | None:
         """The document Result shows: the one in history, with the edit's preview in place."""
         binding = self.binding
-        if binding is None:
-            return None
-        editing = binding.editing
-        if editing is None or editing.preview is None:
-            return binding.document
-        preview = binding.document.clone()
-        mask, alpha = editing.preview
-        preview.replace(editing.target, mask, alpha, editing.asset)
-        return preview
+        return binding.previewed() if binding is not None else None
 
     def _ensure_renders(self) -> Renders | None:
         """The image's Renders, once there is an input file for the worker to read."""

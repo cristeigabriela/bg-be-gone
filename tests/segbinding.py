@@ -3,10 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from segment_binding import SegmentBinding
+from segment_binding import SegmentBinding, Tool
 from segment_controller import Keys, SegmentSession
 from segment_document import Document, Eye
 from segment_hints import Teaching
+from segment_paint import Edge
 from segscene import PERSON, person_scene, piece
 
 
@@ -61,14 +62,16 @@ class Clock:
 
 def bind(document: Document, start_png=lambda mask, alpha: None,
          on_notice=lambda text: None, clock: Clock | None = None,
-         on_brush=lambda: None) -> tuple[SegmentBinding, FakeWork]:
+         on_brush=lambda: None, **hooks) -> tuple[SegmentBinding, FakeWork]:
     """A binding over `document`; `start_png` names a shape's mask PNG, as the page's assets do.
 
     `clock` is in milliseconds, as the page's; a test moves it on to space a drag's motions.
+    ``hooks`` are the binding's other page callbacks, such as ``on_toast``.
     """
     work = FakeWork()
     binding = SegmentBinding(SegmentSession(document), work, work, Teaching(), clock or Clock(),
-                             on_notice=on_notice, start_png=start_png, on_brush=on_brush)
+                             on_notice=on_notice, start_png=start_png, on_brush=on_brush,
+                             **hooks)
     return binding, work
 
 
@@ -125,3 +128,21 @@ def record(tmp_path, name: str, x: int, width: int) -> dict:
     return {"hit": {"path": str(hit), "box": box, "stride": mask.stride, "area": mask.area},
             "alpha": {"path": str(alpha) if width else None, "box": box if width else [0] * 4},
             "mask": str(tmp_path / f"{name}.png")}
+
+
+def painting_out(document: Document, target: int, x: int, shown: tuple,
+                 **hooks) -> SegmentBinding:
+    """An Edit shape of ``target`` that has painted out pixel (x, 0), the views showing ``shown``.
+
+    A stroke needs no decode, so Apply can record it at once.
+    """
+    binding, _ = bind(document, **hooks)
+    binding.on_screen = lambda: shown
+    binding.begin_edit(target)
+    binding.set_tool(Tool.PAINT_OUT)
+    binding.set_brush_edge(Edge.EXACT)
+    assert binding.editing is not None
+    binding.editing.radius = 0.5                 # a one-pixel stroke
+    binding.press(at(x), at(x))
+    binding.release(at(x), at(x))
+    return binding
