@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 import pytest
+from PIL import Image, ImageFilter
 
 import segmentation as seg
 from workerpipe import TESTDATA
@@ -93,3 +94,27 @@ def test_outlines_come_out_as_with_the_flood_fill(make, monkeypatch):
 def test_an_island_and_a_hole_each_get_an_outline():
     polys = seg.contour(two_islands_and_a_hole(), min_area=10)
     assert len(polys) == 3, "the two islands' outlines and the hole's"
+
+
+@pytest.mark.parametrize("feather", [0.8, 2, 5],
+                         ids=["the feather every caller uses", "wider", "widest"])
+@MASKS
+def test_a_soft_mask_is_the_whole_image_blurred(make, feather, tmp_path):
+    """Only the object's box is blurred; the PNG must be the same file."""
+    mask = make()
+    fast, full = tmp_path / "fast.png", tmp_path / "full.png"
+    seg._save_soft(mask, str(fast), feather)
+    Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), "L").filter(
+        ImageFilter.GaussianBlur(feather)).save(full)
+    assert fast.read_bytes() == full.read_bytes(), \
+        "the blur reaches no further than the pad around the box"
+
+
+@MASKS
+def test_a_box_is_where_the_set_pixels_are(make):
+    mask = make()
+    ys, xs = np.where(mask)
+    expected = ((0, 0, 0, 0) if xs.size == 0 else
+                (xs.min(), ys.min(), xs.max() - xs.min() + 1, ys.max() - ys.min() + 1))
+    assert seg._bbox(mask) == tuple(int(v) for v in expected), \
+        "x, y, width and height of the set pixels; zeros when none are"
