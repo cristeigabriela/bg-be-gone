@@ -23,8 +23,10 @@ What runs, each optional (--paths):
 Run it with any Python that has Pillow; the worker's own is simplest.
 
 With --engine torch, a worker that won't run the models on PyTorch is
-stopped before any job, and so is one that falls back to ONNX Runtime
-mid-run: that's a run not to record, not a slow one.
+stopped before any job. The worker runs with BGBG_STRICT_ENGINE=1, so a
+model PyTorch can't run fails its job instead of moving to ONNX Runtime:
+that's a run not to record, not a slow one. A worker from before that
+switch is stopped at its fallback notice instead.
 
 Results go to --out (a scratch folder by default), so two runs can be
 compared file by file. The worker gets its own LOCALAPPDATA there unless
@@ -241,7 +243,9 @@ def _stay_on_torch(model, args):
     then kills the worker at once (Worker.close(kill=True)).
 
     Not a slow run to record: on DirectML, birefnet-general peaks at about
-    10 GB of VRAM, which a shared desktop GPU may not have to spare.
+    10 GB of VRAM, which a shared desktop GPU may not have to spare. A
+    worker with BGBG_STRICT_ENGINE fails the job instead; this watch is for
+    one from before that switch, such as a "before" run's.
     """
     def watch(m):
         if args.engine != "torch" or not model.startswith("birefnet"):
@@ -263,13 +267,13 @@ def bench_single(w, res, args, out):
     for model in args.model:
         for i in range(args.repeats + 1):
             # As the window sends it: a keep_dir, for changing the background
-            # later, and no checkered preview, which it doesn't show. A worker
-            # from before "preview" ignores it.
+            # later, no checkered preview, which it doesn't show, and PNGs only
+            # it reads. A worker from before "preview" or "png" ignores them.
             dst = os.path.join(out, f"single-{model}-{i}.png")
             kept = os.path.join(out, f"kept-{model}-{i}")
             s, msg, _ = w.request("single", {"done_single"}, input=args.image, output=dst,
                                   model=model, alpha=False, bg="transparent",
-                                  keep_dir=kept, preview=False,
+                                  keep_dir=kept, preview=False, png="fast",
                                   watch=_stay_on_torch(model, args))
             if first:
                 res.add("start: launch to the first Generate's result",
@@ -282,7 +286,7 @@ def bench_single(w, res, args, out):
                 name = "white" if bg != "transparent" else "transparent"
                 s, _, _ = w.request("recomposite", {"recomposited"}, keep_dir=kept, bg=bg,
                                     output=os.path.join(out, f"live-{model}-{i}-{name}.png"),
-                                    preview=False)
+                                    preview=False, png="fast")
                 res.add(f"single {model}: background to {name}", s, cold=(i == 0))
 
 
@@ -345,11 +349,15 @@ def bench_seg(w, res, args, out):
                 s, msg, _ = w.request("seg_set_objects", {"seg_objects"}, objects=keep)
                 res.add(f"seg {rung}: set objects (one removed)", s, cold=(i == 0))
             masks = [o["mask"] for o in objects[:3]]
-            for i in range(args.repeats + 1):
-                dst = os.path.join(out, f"extract-{rung}-{i}.png")
-                s, msg, _ = w.request("seg_extract", {"seg_extracted"}, masks=masks,
-                                      input=args.image, bg="transparent", output=dst)
-                res.add(f"seg {rung}: extract 3 objects", s, cold=(i == 0))
+            # Save selection's extract, then the live preview's, which is only
+            # for the window to read.
+            for kind, fields in (("extract", {}), ("preview", {"png": "fast"})):
+                for i in range(args.repeats + 1):
+                    dst = os.path.join(out, f"{kind}-{rung}-{i}.png")
+                    s, msg, _ = w.request("seg_extract", {"seg_extracted"}, masks=masks,
+                                          input=args.image, bg="transparent", output=dst,
+                                          **fields)
+                    res.add(f"seg {rung}: {kind} 3 objects", s, cold=(i == 0))
 
 
 def _image_size(path):
@@ -399,6 +407,8 @@ def main(argv=None):
     env["PYTHONUTF8"] = "1"
     if args.engine != "auto":
         env["BGBG_ENGINE"] = args.engine
+    if args.engine == "torch":
+        env["BGBG_STRICT_ENGINE"] = "1"
 
     info = {"head": _git_head(args.repo), "image": os.path.basename(args.image),
             "size": "%dx%d" % _image_size(args.image), "python": args.python,

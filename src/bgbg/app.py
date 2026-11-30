@@ -1855,6 +1855,7 @@ class Window(Adw.ApplicationWindow):
             req["output"] = os.path.join(self.tmpdir, "live-%d.png" % self._live_made)
             # The result panel draws its own checkerboard behind a still.
             req["preview"] = False
+            req["png"] = "fast"              # as for Generate
         else:
             self._animations_made += 1
             req["output"] = os.path.join(
@@ -3049,8 +3050,11 @@ class Window(Adw.ApplicationWindow):
     def _do_seg_prerender(self):
         self._seg_preview_timer = None
         if self._seg_has_selection():
-            self._send_job(Job.SEG_PREVIEW, self._seg_extract_req(
-                os.path.join(self.tmpdir, "seg_preview.png")))
+            req = self._seg_extract_req(os.path.join(self.tmpdir, "seg_preview.png"))
+            # Only the window reads it. Save selection's own extract, which may
+            # be copied to the user's file as it is, keeps the usual compression.
+            req["png"] = "fast"
+            self._send_job(Job.SEG_PREVIEW, req)
         return False
 
     def _seg_preview_after_decode(self):
@@ -3336,17 +3340,6 @@ class Window(Adw.ApplicationWindow):
                         % (os.path.basename(first), rest))
         return True
 
-    def _animation_of(self, path):
-        if not formats.can_animate(path):
-            return formats.Animation.STILL
-        try:
-            anim = GdkPixbuf.PixbufAnimation.new_from_file(path)
-        except GLib.Error:
-            return formats.Animation.STILL
-        if anim.is_static_image():
-            return formats.Animation.STILL
-        return formats.Animation.ANIMATED
-
     def _load_source(self, path):
         """Open a source image.
 
@@ -3365,7 +3358,10 @@ class Window(Adw.ApplicationWindow):
             if formats.format_of(path) is formats.WEBP:
                 self._request_open(path, {"op": "frames", "input": path}, preview=path)
                 return
-            self._show_source(path, path, self._animation_of(path))
+            # The view decoded it already, as an animation if it is one.
+            animated = self.src_panel.view.is_animated()
+            self._show_source(path, path, formats.Animation.ANIMATED if animated
+                              else formats.Animation.STILL)
             return
         if not formats.is_readable(path):
             _log.warning("can't open %s: not a format bg-be-gone reads", path)
@@ -3468,7 +3464,11 @@ class Window(Adw.ApplicationWindow):
         self.status.set_text(os.path.basename(path) + tail)
         # Mirror into the Segment page and reset its state for the new image.
         if getattr(self, "seg_panel", None) is not None:
-            self.seg_panel.view.load_file(preview)
+            source = self.src_panel.view
+            if source.is_animated():
+                self.seg_panel.view.load_file(preview)    # its own still frame
+            else:
+                self.seg_panel.view.show_still(source.pixbuf)   # the same decode of `preview`
             self.seg_res_panel.view.clear()
             self._seg_forget_overlays()
             self._seg_stash = {}            # the other mode's finds were for the old image
@@ -3762,7 +3762,9 @@ class Window(Adw.ApplicationWindow):
                 "model": model, "alpha": alpha, "bg": bg, "blur": blur,
                 "keep_dir": kept.folder,
                 # The result panel draws its own checkerboard behind a still.
-                "preview": False},
+                "preview": False,
+                # Only the window reads these PNGs: Save encodes the result again.
+                "png": "fast"},
                 alpha=_alpha_of(bg), input=inp, kept=kept)
 
         def failed(e):
