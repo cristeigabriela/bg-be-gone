@@ -9,6 +9,8 @@ Standard library and ctypes only; Windows. tools/uidrive.md has the guide.
     uidrive.py stop PORT                          close an instance this tool started
     uidrive.py analyze RECORDING                  redo a recording's frame analysis
     uidrive.py diff SESSION_A SESSION_B           compare their matching screenshots
+    uidrive.py compare BEFORE AFTER --out DIR     before | after pictures, MP4 and GIF
+    uidrive.py run SCRIPT.json --baseline main    the script on main and here, compared
     uidrive.py hidden --log FILE -- CMD...        run CMD on a hidden desktop (GTK tests)
 
 Every instance gets its own application id, port and app folders, so it never
@@ -1130,6 +1132,9 @@ _GLYPHS = {
     " ": ("000", "000", "000", "000", "000"),
     "m": ("000", "000", "111", "111", "101"), "+": ("000", "010", "111", "010", "000"),
     "f": ("011", "010", "111", "010", "010"),
+    "a": ("000", "011", "101", "101", "011"), "b": ("100", "110", "101", "101", "110"),
+    "e": ("000", "111", "111", "100", "011"), "o": ("000", "010", "101", "101", "010"),
+    "r": ("000", "101", "110", "100", "100"), "t": ("010", "111", "010", "010", "001"),
 }
 
 
@@ -1264,6 +1269,204 @@ def diff(a: Path, b: Path, out: Path | None = None) -> list[dict[str, Any]]:
     return results
 
 
+# ---------- before and after ----------
+
+GIF_LIMIT_BYTES = 8 * 1024 * 1024   # GitHub shows a GIF this size inline in a PR body
+_COMPARE_GAP = 8
+
+
+def _crop(image: rawpng.Image, box: tuple[int, int, int, int] | None) -> rawpng.Image:
+    if box is None:
+        return image
+    x, y, w, h = box
+    x, y = max(0, x), max(0, y)
+    w, h = min(w, image.width - x), min(h, image.height - y)
+    c = image.layout.channels
+    rows = b"".join(image.row(y + r)[x * c:(x + w) * c] for r in range(h))
+    return rawpng.Image(w, h, image.layout, rows)
+
+
+def _rgb(image: rawpng.Image) -> rawpng.Image:
+    if image.layout is rawpng.Layout.RGB:
+        return image
+    out = bytearray()
+    for y in range(image.height):
+        row = image.row(y)
+        out += b"".join(row[i:i + 3] for i in range(0, len(row), 4))
+    return rawpng.Image(image.width, image.height, rawpng.Layout.RGB, bytes(out))
+
+
+def side_by_side(before: rawpng.Image, after: rawpng.Image) -> rawpng.Image:
+    """``before`` and ``after`` next to each other, each labelled above it, on grey."""
+    before, after = _rgb(before), _rgb(after)
+    header = 7 * 3 + 2 * _COMPARE_GAP
+    width = before.width + after.width + 3 * _COMPARE_GAP
+    height = header + max(before.height, after.height) + _COMPARE_GAP
+    canvas = bytearray(b"\x40" * (width * height * 3))
+    x = _COMPARE_GAP
+    for name, image in (("before", before), ("after", after)):
+        _label(canvas, width, x, _COMPARE_GAP, name)
+        for row in range(image.height):
+            start = ((header + row) * width + x) * 3
+            canvas[start:start + image.width * 3] = image.row(row)
+        x += image.width + _COMPARE_GAP
+    return rawpng.Image(width, height, rawpng.Layout.RGB, bytes(canvas))
+
+
+def _recordings(session: Path) -> dict[str, Path]:
+    return {p.name.split("-", 1)[1]: p for p in sorted(session.glob("[0-9][0-9][0-9]-*"))
+            if (p / "recording.json").exists()}
+
+
+def _ffmpeg_ok(command: list[str], log: Path) -> bool:
+    result = subprocess.run(command, capture_output=True, text=True,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode != 0:
+        log.write_text(result.stderr, encoding="utf-8")
+    return result.returncode == 0
+
+
+def _compare_video(before: Path, after: Path, out: Path,
+                   crop: tuple[int, int, int, int] | None, ffmpeg: str) -> dict[str, Any]:
+    """An MP4 and a GIF of two recordings side by side, each at its own real timing,
+    under a "before | after" header."""
+    for folder in (before, after):
+        if not (folder / "frames.ffconcat").exists():
+            analyze(folder)
+    shrink = float(json.loads((before / "recording.json").read_text(encoding="utf-8"))
+                   .get("shrink", 1.0))
+    box = None if crop is None else tuple(round(v * shrink) for v in crop)
+    chain = "" if box is None else f"crop={box[2]}:{box[3]}:{box[0]}:{box[1]},"
+    first = _crop(rawpng.read(next((before / "frames").glob("*.png"))), box)
+    blank = rawpng.Image(first.width, 1, rawpng.Layout.RGB, bytes(first.width * 3))
+    full = side_by_side(blank, blank)
+    header_rows = 7 * 3 + 2 * _COMPARE_GAP
+    header = out.with_name(out.name + "-header.png")
+    rawpng.write(header, _crop(full, (0, 0, full.width, header_rows)))
+    # Each side starts at its own first frame; the shorter one holds its last.
+    graph = (f"[0:v]{chain}setpts=PTS-STARTPTS[a];[1:v]{chain}setpts=PTS-STARTPTS[b];"
+             f"[a][b]hstack=inputs=2:shortest=0[s];"
+             f"[s]pad=iw+{3 * _COMPARE_GAP}:ih+{_COMPARE_GAP}:{_COMPARE_GAP}:0:0x404040[p];"
+             f"[2:v][p]vstack=inputs=2:shortest=1[v]")
+    inputs = ["-f", "concat", "-safe", "0", "-i", str(before / "frames.ffconcat"),
+              "-f", "concat", "-safe", "0", "-i", str(after / "frames.ffconcat"),
+              "-loop", "1", "-i", str(header)]
+    log = out.with_name(out.name + "-ffmpeg.log")
+    made: dict[str, Any] = {}
+    mp4 = out.with_name(out.name + ".mp4")
+    if _ffmpeg_ok([ffmpeg, "-y", "-loglevel", "error", *inputs, "-filter_complex",
+                   graph + ";[v]pad=ceil(iw/2)*2:ceil(ih/2)*2[o]", "-map", "[o]",
+                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "28",
+                   "-fps_mode", "vfr", str(mp4)], log):
+        made["mp4"] = str(mp4)
+    gif = out.with_name(out.name + ".gif")
+    # Smaller and slower until it fits: GitHub won't show a bigger one inline.
+    for width, fps in ((960, 15), (720, 12), (560, 10), (420, 8)):
+        palette = (f";[v]fps={fps},scale={width}:-1:flags=lanczos,split[p1][p2];"
+                   "[p1]palettegen=stats_mode=diff[pal];[p2][pal]paletteuse=dither=bayer[o]")
+        if not _ffmpeg_ok([ffmpeg, "-y", "-loglevel", "error", *inputs, "-filter_complex",
+                           graph + palette, "-map", "[o]", str(gif)], log):
+            break
+        if gif.stat().st_size <= GIF_LIMIT_BYTES:
+            made["gif"] = str(gif)
+            made["gif_bytes"] = gif.stat().st_size
+            break
+    header.unlink(missing_ok=True)
+    if made:
+        log.unlink(missing_ok=True)
+    else:
+        made["video"] = f"ffmpeg failed; see {log}"
+    return made
+
+
+def compare(before: Path, after: Path, out: Path,
+            crop: tuple[int, int, int, int] | None = None) -> list[dict[str, Any]]:
+    """Before | after pictures for the screenshots two sessions took at steps of the
+    same name, and videos (MP4 and GIF, with ffmpeg) for their recordings of the same
+    name. ``crop`` is x, y, w, h in screenshot pixels."""
+    out.mkdir(parents=True, exist_ok=True)
+
+    def shots(folder: Path) -> dict[str, Path]:
+        return {p.stem.split("-", 1)[1]: p
+                for p in sorted(folder.glob("[0-9][0-9][0-9]-*.png"))}
+
+    results: list[dict[str, Any]] = []
+    left, right = shots(before), shots(after)
+    for name in [n for n in left if n in right]:
+        path = out / f"{name}.png"
+        rawpng.write(path, side_by_side(_crop(rawpng.read(left[name]), crop),
+                                        _crop(rawpng.read(right[name]), crop)),
+                     rawpng.Speed.SMALL)
+        results.append({"step": name, "image": str(path)})
+    ffmpeg = shutil.which("ffmpeg")
+    left_rec, right_rec = _recordings(before), _recordings(after)
+    for name in [n for n in left_rec if n in right_rec]:
+        entry: dict[str, Any] = {"recording": name}
+        a, b = left_rec[name] / "contact.png", right_rec[name] / "contact.png"
+        if a.exists() and b.exists():
+            sheet = out / f"{name}-contact.png"
+            rawpng.write(sheet, side_by_side(rawpng.read(a), rawpng.read(b)),
+                         rawpng.Speed.SMALL)
+            entry["contact"] = str(sheet)
+        if ffmpeg is None:
+            entry["video"] = "ffmpeg isn't on PATH: contact sheets only"
+        else:
+            entry.update(_compare_video(left_rec[name], right_rec[name], out / name, crop,
+                                        ffmpeg))
+        results.append(entry)
+    (out / "compare.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
+    return results
+
+
+# Where app.py starts the automation server, for a baseline that predates it:
+# each line that's there already -> it with the server's lines added.
+_HOOK = {
+    "import offmain  # noqa: E402\n":
+        "import automation  # noqa: E402\nimport offmain  # noqa: E402\n",
+    "        super().__init__(application_id=INSTANCE_ID, flags=flags)\n":
+        "        super().__init__(application_id=INSTANCE_ID, flags=flags)\n"
+        "        automation.add_option(self)\n"
+        "        self._automation_port = None\n",
+    "    def do_startup(self):\n":
+        "    def do_handle_local_options(self, options):\n"
+        "        self._automation_port = automation.port_of(options)\n"
+        "        return -1\n\n"
+        "    def do_startup(self):\n",
+    "        plat.frontend_window(win)\n":
+        "        plat.frontend_window(win)\n"
+        "        if self._automation_port is not None:\n"
+        "            automation.serve(win, self._automation_port)\n",
+}
+
+
+def baseline_tree(ref: str) -> Path:
+    """A checkout of ``ref`` to run as "before": a git worktree in uidrive's temp
+    folder, with the automation server added when ``ref`` predates it."""
+    sha = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", ref],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    tree = ROOT / "baselines" / sha
+    if not tree.exists():
+        subprocess.run(["git", "-C", str(REPO), "worktree", "add", "--detach", str(tree), sha],
+                       capture_output=True, text=True, check=True)
+    bgbg = tree / "src" / "bgbg"
+    if (bgbg / "automation.py").exists():
+        return tree
+    for name in ("automation.py", "rawpng.py"):
+        shutil.copy2(REPO / "src" / "bgbg" / name, bgbg / name)
+    with open(bgbg / "app.py", encoding="utf-8", newline="") as f:
+        app = f.read()
+    newline = "\r\n" if "\r\n" in app else "\n"
+    for line, hooked in _HOOK.items():
+        line, hooked = line.replace("\n", newline), hooked.replace("\n", newline)
+        if app.count(line) != 1:
+            raise UidriveError(f"{ref}'s app.py changed where the server hooks in: "
+                               f"add it by hand in {tree}")
+        app = app.replace(line, hooked)
+    with open(bgbg / "app.py", "w", encoding="utf-8", newline="") as f:
+        f.write(app)
+    return tree
+
+
 # ---------- scripts ----------
 
 def run_script(session: Session, steps: list[dict[str, Any]],
@@ -1376,6 +1579,8 @@ def main(argv: list[str]) -> int:
     p.add_argument("--input", choices=[w.value for w in InputWay], default=InputWay.POSTED.value)
     p.add_argument("--lock-timeout", type=float, default=300.0,
                    help="seconds to wait for another real-input session")
+    p.add_argument("--baseline", metavar="REF",
+                   help="run the script on REF too (e.g. main) and compare: before | after")
     _launch_args(p)
     p = sub.add_parser("call")
     p.add_argument("port", type=int)
@@ -1383,6 +1588,11 @@ def main(argv: list[str]) -> int:
     p.add_argument("params", nargs="?", default="{}")
     p = sub.add_parser("stop")
     p.add_argument("port", type=int)
+    p = sub.add_parser("compare", help="before | after pictures and videos of two sessions")
+    p.add_argument("before", type=Path)
+    p.add_argument("after", type=Path)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--crop", help="x,y,w,h in screenshot pixels")
     p = sub.add_parser("hidden", help="run a command on a hidden desktop, e.g. GTK tests")
     p.add_argument("--log", type=Path, required=True)
     p.add_argument("--timeout", type=float, default=900.0)
@@ -1410,6 +1620,11 @@ def main(argv: list[str]) -> int:
             raise UidriveError(f"port {args.port} isn't an instance this tool started")
         stop(instance)
         return 0
+    if args.command == "compare":
+        crop = tuple(int(v) for v in args.crop.split(",")) if args.crop else None
+        for entry in compare(args.before, args.after, args.out, crop):
+            print(json.dumps(entry))
+        return 0
     if args.command == "hidden":
         command = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
         code = run_hidden(command, args.log.resolve(), Path.cwd(), args.timeout)
@@ -1423,7 +1638,25 @@ def main(argv: list[str]) -> int:
             print(json.dumps(entry))
         return 0
 
+    if args.baseline:
+        return _run_with_baseline(args)
     return _run(args, args.out)
+
+
+def _run_with_baseline(args: argparse.Namespace) -> int:
+    """The script on ``--baseline`` as "before", then on ``--tree`` as "after", and
+    the comparison of the two."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    folder = args.out or ROOT / "sessions" / f"{stamp}-{args.script.stem}-vs-{args.baseline}"
+    after_tree = args.tree
+    args.tree = baseline_tree(args.baseline)
+    _run(args, folder / "before")
+    args.tree = after_tree
+    _run(args, folder / "after")
+    for entry in compare(folder / "before", folder / "after", folder / "compare"):
+        print(json.dumps(entry))
+    print(folder)
+    return 0
 
 
 def _run(args: argparse.Namespace, out: Path | None) -> int:

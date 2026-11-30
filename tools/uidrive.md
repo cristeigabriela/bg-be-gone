@@ -95,6 +95,15 @@ A selector names widgets by any of: `text` (an exact label, title, subtitle or t
 
 `contact.png` tiles 16 evenly spaced frames, each labelled with its number and time, so one image shows an animation's motion.
 
+## Before and after
+
+`uidrive.py compare BEFORE AFTER --out DIR` puts two sessions side by side:
+- **Screenshots** taken at steps of the same name: one `before | after` picture each.
+- **Recordings** of the same name: their contact sheets side by side, and with `ffmpeg` on PATH an MP4 (H.264) and a GIF of both playing at their real timing. The GIF shrinks until it's under 8 MB, so a PR body can show it inline.
+- **`--crop x,y,w,h`** cuts both to one region, in screenshot pixels.
+
+`uidrive.py run SCRIPT --baseline main` does it in one go. It checks out `main` into a worktree in uidrive's temp folder (adding the automation server when `main` predates it), runs the script there as `before/` and on `--tree` as `after/`, and writes `compare/`.
+
 `uidrive.py diff SESSION_A SESSION_B` compares the screenshots two sessions took at steps of the same name: changed pixels, their box, and a picture with the changes in magenta.
 
 ## Input, and what reaches GTK
