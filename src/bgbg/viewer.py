@@ -7,6 +7,7 @@ gets processed or saved. Zoom and pan are view-only and never exported.
 """
 import enum
 import math
+import os
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -186,6 +187,15 @@ def _append_union(snapshot, textures, rect):
         snapshot.pop()                   # its top: the next mask
 
 
+def _file_key(path):
+    """What tells a file from a rewrite of it: (mtime, size), or None when it can't be read."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
 def _normalized(box):
     x0, y0, x1, y1 = box
     return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
@@ -248,6 +258,7 @@ class ImageView(Gtk.Widget):
         # ---- segmentation overlay state ----
         self._seg_mode = None            # None | "everything" | "point"
         self._seg_masks = {}             # id -> Gdk.Texture (per-object mask)
+        self._seg_mask_files = {}        # mask PNG -> (its _file_key, its Gdk.Texture)
         self._seg_colors = {}            # id -> Gdk.RGBA (tint)
         self._seg_selected = set()       # ids kept for output
         self._seg_hover_id = 0           # object under the cursor (glow)
@@ -560,7 +571,9 @@ class ImageView(Gtk.Widget):
 
         The decoding runs on a background thread: on a 4K photo it held the UI
         thread for ~650 ms. The old layers stay up until the new ones are ready;
-        a newer load or clear_seg() wins.
+        a newer load or clear_seg() wins. A mask PNG the current layers already
+        show, unchanged on disk, keeps its texture: an edit of one object
+        decodes only the masks it made.
 
         done(Loaded) always runs once the decode ends: DROPPED when it failed
         or a newer load or clear_seg() replaced it, so whoever waits on it can
@@ -568,17 +581,25 @@ class ImageView(Gtk.Widget):
         """
         self._seg_gen += 1
         gen = self._seg_gen
+        shown_files = dict(self._seg_mask_files)
 
         def build():
             layers = {"masks": {}, "colors": {}, "paths": {}, "centroids": {},
-                      "radius": {}, "morph": {}, "sec_paths": {}}
+                      "radius": {}, "morph": {}, "sec_paths": {}, "files": {}}
             for o in objects:
                 oid = o["id"]
-                try:
-                    tex = Gdk.Texture.new_from_filename(o["mask"])
-                except GLib.Error:
-                    continue
+                path = o["mask"]
+                key = _file_key(path)
+                known = shown_files.get(path)
+                if key is not None and known is not None and known[0] == key:
+                    tex = known[1]
+                else:
+                    try:
+                        tex = Gdk.Texture.new_from_filename(path)
+                    except GLib.Error:
+                        continue
                 layers["masks"][oid] = tex
+                layers["files"][path] = (key, tex)
                 c = Gdk.RGBA()
                 c.parse(o["color"])
                 layers["colors"][oid] = c
@@ -611,6 +632,7 @@ class ImageView(Gtk.Widget):
                 raise layers
             self.clear_seg(keep_mode=True)
             self._seg_masks = layers["masks"]
+            self._seg_mask_files = layers["files"]
             self._seg_colors = layers["colors"]
             self._seg_paths = layers["paths"]
             self._seg_centroids = layers["centroids"]
@@ -806,6 +828,7 @@ class ImageView(Gtk.Widget):
     def clear_seg(self, keep_mode=False):
         self._seg_gen += 1
         self._seg_masks = {}
+        self._seg_mask_files = {}
         self._seg_colors = {}
         self._seg_selected = set()
         self._seg_hover_id = 0
