@@ -1796,7 +1796,10 @@ class SegmentPage:
         else:
             state = "Click an object to keep it, or drag a box around it"
         meaning = binding.escape_meaning()
-        self.status.set_text(f"{state} · {meaning.value}" if meaning.value else state)
+        if binding.choice() is not None and binding.combine is None:
+            # The choice's own group fills the footer: only what Esc does stays beside it.
+            state = ""
+        self.status.set_text(" · ".join(part for part in (state, meaning.value) if part))
 
     def _set_notice(self, text: str) -> None:
         self._notice = text
@@ -1835,21 +1838,24 @@ class SegmentPage:
             self.host.set_footer_extra(None)
             return
         _slot, match = choice
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        label = Gtk.Label(label="Found again:")
-        label.add_css_class("dim-label")
-        box.append(label)
         document = binding.document
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        found = words.names(document, match.existing)
+        label = Gtk.Label(label=f"Found {found} again")
+        label.add_css_class("heading")
+        box.append(label)
+        # Real buttons, side by side as one choice, so it reads as a question.
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        buttons.add_css_class("linked")
         for ident in match.existing:
             replace = Gtk.Button(label=f"Replace {words.name(document, ident)}")
-            replace.add_css_class("flat")
             replace.connect("clicked", lambda *_, i=ident: self._bound(lambda b: b.choose(i)))
-            box.append(replace)
+            buttons.append(replace)
         separate = Gtk.Button(label="Keep separate")
-        separate.add_css_class("flat")
         new = match.separate.row.id
         separate.connect("clicked", lambda *_: self._bound(lambda b: b.choose(new)))
-        box.append(separate)
+        buttons.append(separate)
+        box.append(buttons)
         # Combine is the mode on screen: the choice waits until it's left.
         box.set_sensitive(binding.combine is None)
         self.host.set_footer_extra(box)

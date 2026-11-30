@@ -550,3 +550,43 @@ def test_while_edges_finish_result_keeps_sams_edges_for_every_object(page, tmp_p
     assert "Finishing edges" in (page.save_btn.get_tooltip_text() or "")
     assert matte not in render_alphas(provisional), \
         "Person matted and Shirt not looked half done: until both are, neither is"
+
+
+def test_a_found_again_choice_gets_the_footer_with_real_buttons(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.find_here((15.5, 0.5))           # the menu's Find object here
+    spin(lambda: host.requests("seg_refine"))
+    (rid, _), = host.requests("seg_refine")
+    again = strip_record(tmp_path, "shirt-again", 10, 9)          # 9 of Shirt's 10 px
+    page.on_reply(rid, {"type": "seg_found", "id": rid, "best_index": 0,
+                        "candidates": [{**again, "output": 0, "score": 0.9}]})
+    spin(lambda: page.binding.choice() is not None)
+    assert page.status.get_text() == "Esc drops the new find", \
+        "the choice fills the footer: only what Esc does stays beside it"
+    buttons = host.footer.get_last_child()
+    assert buttons.has_css_class("linked"), "Replace and Keep separate read as one question"
+    labels = []
+    child = buttons.get_first_child()
+    while child is not None:
+        labels.append(child.get_label())
+        child = child.get_next_sibling()
+    shirt_name = page.binding.document.rows[shirt].name
+    assert labels == [f"Replace {shirt_name}", "Keep separate"]
+
+
+def test_a_found_again_choice_waits_out_combine_then_can_be_answered(page, tmp_path):
+    page, host = page
+    _person, shirt = found_all(page, host, tmp_path)
+    page.binding.find_here((15.5, 0.5))
+    spin(lambda: host.requests("seg_refine"))
+    (rid, _), = host.requests("seg_refine")
+    again = strip_record(tmp_path, "shirt-again", 10, 9)
+    page.on_reply(rid, {"type": "seg_found", "id": rid, "best_index": 0,
+                        "candidates": [{**again, "output": 0, "score": 0.9}]})
+    spin(lambda: page.binding.choice() is not None)
+    page.binding.start_combine()
+    assert not host.footer.get_sensitive(), "Combine is the mode on screen: the choice waits"
+    page.binding.cancel_combine()
+    assert host.footer.get_sensitive() and page.binding.choice() is not None, \
+        "Combine closed: the choice is there, and answerable"
