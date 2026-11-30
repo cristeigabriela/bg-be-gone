@@ -445,6 +445,8 @@ class SegmentPage:
         self._undo_toast: tuple[Any, int] | None = None
         self._thumbs: dict[tuple[int, int, int, int], Gdk.Texture] = {}
         self._shown = Visibility.HIDDEN
+        # "Segment changed", while it's up: it's about Segment, so it goes when Segment does.
+        self._changed_toast: Any = None
         self._labels = words.Labels.AUTO
         self._peek_row: Adw.ComboRow | None = None
         self._labels_row: Adw.ComboRow | None = None
@@ -1033,7 +1035,8 @@ class SegmentPage:
         self._shown = visibility
         if visibility is Visibility.SHOWN:
             if self.teaching.take_toast():
-                self.host.toast(CHANGED_TOAST, CHANGED_BUTTON, self.host.open_help)
+                self._changed_toast = self.host.toast(CHANGED_TOAST, CHANGED_BUTTON,
+                                                      self.host.open_help)
                 self._save_teaching()
             # Back on Segment, what leaving held goes on by itself: a find left
             # paused looked stuck, with only the banner's Resume to free it.
@@ -1047,6 +1050,10 @@ class SegmentPage:
         if self.binding is not None:
             self.binding.leave_page()
         self.host.set_footer_extra(None)
+        # A toast's timeout pauses while the window isn't active: it followed onto Single.
+        if self._changed_toast is not None:
+            self._changed_toast.dismiss()
+            self._changed_toast = None
 
     def model_status(self, text: str) -> None:
         """The window's word on loading the model, while this page waits for it."""
