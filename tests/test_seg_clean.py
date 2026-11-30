@@ -92,3 +92,28 @@ def test_a_decode_keeps_a_clicked_part_apart_from_the_box():
     assert with_click[150, 200], "the box's object is there"
     assert with_click[280, 380], \
         "and so is the clicked part: 64 low-res px, under 2% of the object, kept for the click"
+
+
+def diagonal(low, x, y, length, value):
+    """A strand one cell wide from (x, y), down and to the right, touching corner to corner."""
+    for i in range(length):
+        low[y + i, x + i] = value
+
+
+def test_a_diagonal_strand_stays_with_the_object_it_leaves():
+    """A cable or a strap one cell wide: 4-connected, each cell was a speck of its own."""
+    low = np.full(SHAPE, OFF, np.float32)
+    low[40:110, 60:160] = ON
+    diagonal(low, 160, 110, 29, ON)        # from the body's bottom-right corner, diagonally
+    out = seg.clean_logits(low)
+    assert all(out[110 + i, 160 + i] > 0 for i in range(29)), "all 29 cells of the strand stay"
+
+
+def test_a_diagonal_crack_reaching_the_edge_is_the_outside_not_a_pinhole():
+    """An opening that meets the outside only corner to corner is still open."""
+    low = np.full(SHAPE, OFF, np.float32)
+    low[40:110, 60:160] = ON
+    low[60:64, 100:104] = OFF              # a 16-cell opening, under the pinhole floor
+    diagonal(low, 104, 64, 46, OFF)        # a crack from its corner to the body's edge
+    out = seg.clean_logits(low)
+    assert out[62, 102] < 0, "the opening the crack joins to the outside isn't filled"

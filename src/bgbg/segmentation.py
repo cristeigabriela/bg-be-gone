@@ -391,7 +391,8 @@ def _nms(records, iou_thresh=0.7, max_objects=256, cancel=None):
 #
 # All three are 0 (off) by default there, and count pixels; SAM 2's video
 # predictor fills holes up to 8 low-res px. Here the cleanup is on, and sized
-# to the image and the object instead.
+# to the image and the object instead. Parts and holes are 8-connected, as
+# Meta's.
 #
 # A part is a speck below the larger of these two shares:
 SPECK_SHARE_OF_OBJECT = 0.02     # of the object's largest part
@@ -405,46 +406,18 @@ _CLEAN_LOGIT = 10.0
 
 
 def _components(mask):
-    """The 4-connected parts of a bool array: (labels, sizes), label 0 outside.
+    """The 8-connected parts of a bool array: (labels, sizes), label 0 outside.
 
-    Union-find over row runs: a run joins every run it overlaps in the row
-    below. A 256x192 mask with specks has a few thousand runs, so this takes
-    milliseconds where a flood fill per pixel took a third of a second.
+    8-connected, as Meta's SAM labels them (utils/amg.py's
+    remove_small_regions), for parts and holes alike. 4-connected, a strand
+    one pixel wide running diagonally (a cable, a strap, a whisker) falls
+    apart at every step, and its pieces go as specks: all 29 cells of one
+    such strand on a 256x144 frame.
     """
-    h, w = mask.shape
-    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
-    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
-    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
-    parent = list(range(len(run_x0)))
-
-    def root(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    row_start = np.searchsorted(run_y, np.arange(h + 1))
-    for y in range(h - 1):
-        below0, below1 = row_start[y + 1], row_start[y + 2]
-        if row_start[y] == below0 or below0 == below1:
-            continue
-        below_x0, below_x1 = run_x0[below0:below1], run_x1[below0:below1]
-        for i in range(row_start[y], below0):
-            # The runs below that overlap this one: they end after it starts
-            # and start before it ends.
-            lo = np.searchsorted(below_x1, run_x0[i], side="right")
-            hi = np.searchsorted(below_x0, run_x1[i], side="left")
-            for j in range(lo, hi):
-                parent[root(below0 + j)] = root(i)
-    roots = np.array([root(i) for i in range(len(run_x0))], np.int64)
-    ids = np.unique(roots, return_inverse=True)[1].reshape(-1).astype(np.int32) + 1
-    lengths = run_x1 - run_x0
-    labels = np.zeros(h * w, np.int32)
-    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
-    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
-    labels[np.arange(lengths.sum()) + firsts] = np.repeat(ids, lengths)
-    sizes = np.bincount(ids, weights=lengths, minlength=int(ids.max()) + 1 if ids.size else 1)
-    return labels.reshape(h, w), sizes.astype(np.int64)
+    labels, count = _label(mask, connectivity=8)
+    sizes = np.bincount(labels.reshape(-1), minlength=count + 1).astype(np.int64)
+    sizes[0] = 0                                 # the outside is no part
+    return labels, sizes
 
 
 def clean_logits(low, keep=(), cut=(), box=None):
@@ -1395,7 +1368,7 @@ def _label(mask, connectivity=8):
     from 1 in the order their first pixel comes in row-major order, as a
     flood fill from each unlabelled pixel in turn would number them.
 
-    Union-find over row runs, as _components does: a run joins every run it
+    Union-find over row runs: a run joins every run it
     touches in the row below. A 480 px outline mask has a few thousand runs,
     so this takes about 3 ms where a flood fill per pixel takes 0.16 s.
     """
