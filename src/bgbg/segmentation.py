@@ -1576,6 +1576,44 @@ def publish_mask(mask, layer, path, feather=0.8):
     }
 
 
+def read_hit(hit, size):
+    """A publish_mask ``hit`` crop as the bool mask of the whole (W, H) image."""
+    W, H = size
+    x, y, w, h = hit["box"]
+    mask = np.zeros((H, W), bool)
+    if w and h:
+        packed = np.fromfile(hit["path"], np.uint8).reshape(h, hit["stride"])
+        mask[y:y + h, x:x + w] = np.unpackbits(packed, axis=1, count=w,
+                                               bitorder="little").astype(bool)
+    return mask
+
+
+def read_alpha(alpha, size):
+    """A publish_mask ``alpha`` crop as the uint8 alpha of the whole (W, H) image."""
+    W, H = size
+    x, y, w, h = alpha["box"]
+    out = np.zeros((H, W), np.uint8)
+    if alpha["path"]:
+        out[y:y + h, x:x + w] = np.fromfile(alpha["path"], np.uint8).reshape(h, w)
+    return out
+
+
+def save_alpha_crop(alpha, path):
+    """Write a uint8 HxW alpha's nonzero box, one byte a pixel, as publish_mask's ``alpha``.
+
+    The file is opened to be created, never rewritten. Returns ``{"path",
+    "box"}``; the path is None and the box all 0 when no pixel is set.
+    """
+    rows = np.flatnonzero(alpha.any(axis=1))
+    if rows.size == 0:
+        return {"path": None, "box": [0, 0, 0, 0]}
+    cols = np.flatnonzero(alpha.any(axis=0))
+    y0, y1, x0, x1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+    with open(path, "xb") as stream:
+        stream.write(np.ascontiguousarray(alpha[y0:y1, x0:x1], np.uint8).tobytes())
+    return {"path": path, "box": [x0, y0, x1 - x0, y1 - y0]}
+
+
 def _centre(layer):
     """The mean (x, y) of a Layer's pixels, in image px; it has at least one.
 
