@@ -535,9 +535,9 @@ button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.
   min-width: 11px; min-height: 11px; border-radius: 999px;
   background: #8a8a8a; box-shadow: 0 0 0 2px alpha(black, 0.15);
 }
-.dev-nvidia { background: #76b900; box-shadow: 0 0 8px alpha(#76b900, 0.7); }
-.dev-amd    { background: #ed1c24; box-shadow: 0 0 8px alpha(#ed1c24, 0.6); }
-.dev-dml    { background: #0a84ff; box-shadow: 0 0 8px alpha(#0a84ff, 0.6); }
+/* The dot says a GPU is working, the label names it: never red against green,
+   which reads as an error to a colourblind eye. */
+.dev-nvidia, .dev-amd, .dev-dml { background: #0a84ff; box-shadow: 0 0 8px alpha(#0a84ff, 0.6); }
 .dev-cpu    { background: #9aa0a6; }
 
 /* footer progress (ProgressMotion): a sheen sweeps the filled part while work
