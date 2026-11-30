@@ -106,10 +106,12 @@ class Target:
     def note(self) -> str | None:
         """A few words on why the result isn't in its source's format, for
         the name preview: "JPEG has no transparency". None when it is."""
-        if self.reason is Reason.NO_TRANSPARENCY:
-            if self.source.transparency is Transparency.ON_OFF:
-                return "%s can't keep soft edges" % self.source.name
-            return "%s has no transparency" % self.source.name
+        source = self.source
+        # still_target makes an unknown source NOT_WRITABLE, so this one has a source.
+        if self.reason is Reason.NO_TRANSPARENCY and source is not None:
+            if source.transparency is Transparency.ON_OFF:
+                return "%s can't keep soft edges" % source.name
+            return "%s has no transparency" % source.name
         if self.reason is Reason.NOT_WRITABLE:
             return "bg-be-gone can't write %s" % _name(self.source)
         return None

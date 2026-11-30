@@ -106,15 +106,9 @@ ignore = [
     # NOTE: files with errors still to fix (the count, when this list was made).
     # Each leaves the list once it passes.
     "src/bgbg/app.py",  # 61
-    "src/bgbg/batchformat.py",  # 3
     "src/bgbg/batchpage.py",  # 19
-    "src/bgbg/engines/describe.py",  # 2
-    "src/bgbg/formats.py",  # 1
     "src/bgbg/gallery.py",  # 4
-    "src/bgbg/modelinfo.py",  # 2
     "src/bgbg/segment_canvas.py",  # 5
-    "src/bgbg/segment_geometry.py",  # 1
-    "src/bgbg/segment_jobs.py",  # 1
     "src/bgbg/segment_motion.py",  # 1
     "src/bgbg/segment_page.py",  # 23
     "src/bgbg/segmentation.py",  # 28

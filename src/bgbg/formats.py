@@ -249,7 +249,7 @@ def save_target(path, choices, default):
     transparency. Any other name gets the default's suffix appended.
     """
     typed = format_of(path)
-    if typed in choices:
+    if typed is not None and typed in choices:
         return SaveTarget(path, typed, SuffixChange.KEPT, typed)
     if typed is not None:
         stem = os.path.splitext(path)[0]

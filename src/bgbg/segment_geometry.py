@@ -70,7 +70,10 @@ class HitMask:
     def read(cls, asset):
         """A crop from a publish_mask record: its bytes if they were read ahead, else its file."""
         data = asset.get(PRELOADED)
-        return cls(*asset["box"], data if data is not None else Path(asset["path"]).read_bytes())
+        if data is None:
+            data = Path(asset["path"]).read_bytes()
+        x, y, width, height = asset["box"]
+        return cls(x, y, width, height, data)
 
     def covers(self, x, y):
         col, row = x - self.x, y - self.y
