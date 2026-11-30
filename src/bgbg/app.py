@@ -244,6 +244,24 @@ def seg_settings_visible(page: str, support: SegSupport) -> bool:
     return page == "segment" and support is not SegSupport.MISSING
 
 
+class PageStep(enum.IntEnum):
+    """Which way Ctrl+Page Up/Down moves through the tabs."""
+
+    PREVIOUS = -1
+    NEXT = 1
+
+
+def page_after(pages: list[str], current: str, step: PageStep) -> str | None:
+    """The tab a step from ``current`` lands on, among the ``pages`` shown.
+
+    Past either end it wraps around, as libadwaita's own tabs do; None when
+    there is no other tab to go to.
+    """
+    if len(pages) < 2:
+        return None
+    return pages[(pages.index(current) + step) % len(pages)]
+
+
 @dataclass
 class _PendingOpen:
     """A source the worker is decoding or probing before the app adopts it."""
@@ -1349,6 +1367,21 @@ class Window(Adw.ApplicationWindow):
                 Gtk.ShortcutTrigger.parse_string(trigger),
                 Gtk.CallbackAction.new(lambda *_, act=action: act() is not False)))
         self.add_controller(sc)
+        # Tabs, as browsers and file managers switch theirs. Before the focused
+        # widget sees the key, as libadwaita's tab view does: a scrolled window
+        # that can scroll sideways would take Ctrl+Page Up/Down.
+        tabs = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        tabs.set_scope(Gtk.ShortcutScope.MANAGED)
+        for trigger, action in (
+                ("<Control>Page_Down", lambda: self._accel_page_step(PageStep.NEXT)),
+                ("<Control>Page_Up", lambda: self._accel_page_step(PageStep.PREVIOUS)),
+                ("<Alt>1", lambda: self._accel_page_at(0)),
+                ("<Alt>2", lambda: self._accel_page_at(1)),
+                ("<Alt>3", lambda: self._accel_page_at(2))):
+            tabs.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string(trigger),
+                Gtk.CallbackAction.new(lambda *_, act=action: act() is not False)))
+        self.add_controller(tabs)
 
         self.connect("close-request", self._on_close)
         self._restore_settings()
@@ -2346,6 +2379,36 @@ class Window(Adw.ApplicationWindow):
         fixed = page == "segment" and self._sidebar_width > 0
         self.sidebar.set_propagate_natural_width(not fixed)
         self.sidebar.set_size_request(self._sidebar_width if fixed else SIDEBAR_MIN_PX, -1)
+
+    def _shown_pages(self):
+        """The names of the tabs on show, in order (Segment hides without SAM)."""
+        pages = self.stack.get_pages()
+        return [page.get_name() for page in (pages.get_item(i) for i in range(pages.get_n_items()))
+                if page.get_visible()]
+
+    def _accel_page_step(self, step):
+        name = page_after(self._shown_pages(), self.stack.get_visible_child_name(), step)
+        if name is None:
+            return False
+        self._show_page_from_keys(name)
+        return True
+
+    def _accel_page_at(self, index):
+        pages = self._shown_pages()
+        if index >= len(pages):
+            return False
+        self._show_page_from_keys(pages[index])
+        return True
+
+    def _show_page_from_keys(self, name):
+        self.stack.set_visible_child_name(name)
+        # From a page, the stack puts the focus back where it last was on the
+        # new one. From elsewhere it goes into the new page, so it isn't left
+        # on a sidebar row the change hid.
+        page, focus = self.stack.get_visible_child(), self.get_focus()
+        if focus is None or not focus.is_ancestor(page):
+            if not page.child_focus(Gtk.DirectionType.TAB_FORWARD):
+                self.set_focus(None)
 
     def _accel_save(self):
         p = self.stack.get_visible_child_name()
@@ -4459,6 +4522,8 @@ class Window(Adw.ApplicationWindow):
             ("media-playback-start-symbolic", "Ctrl+Return",
              "Generate · Find all objects · Run batch, on the page you're on."),
             ("process-stop-symbolic", "Esc", "Cancel what the page is running."),
+            ("view-paged-symbolic", "Ctrl+Page Up · Ctrl+Page Down · Alt+1…3",
+             "Switch between Single, Batch and Segment."),
             ("object-select-symbolic", "Enter · Esc",
              "In Segment's Edit shape: apply · discard."),
             ("document-save-symbolic", "Ctrl+S", "Save the result or the selection."),
