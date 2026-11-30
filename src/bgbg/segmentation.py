@@ -1219,10 +1219,17 @@ _STALE_KEYS = ("rung", "stepped_down_at")
 
 
 def _looks_like_oom(exc):
-    s = str(exc).lower()
-    return any(k in s for k in ("out of memory", "oom", "cuda", "cublas",
-                                "cudnn", "failed to allocate", "hipmalloc",
-                                "rocm", "miopen"))
+    """Whether ONNX Runtime failed for want of VRAM, so a smaller model may fit.
+
+    Only an allocation failure in so many words counts. A GPU stack's name
+    alone doesn't: "CUDA error: no kernel image is available" is a kernel the
+    GPU lacks, which every smaller model lacks too, so the ladder tries the
+    same model on the CPU instead of downloading each smaller one.
+    """
+    message = str(exc).lower()
+    # PyTorch's words, and ONNX Runtime's: a failed hipMalloc, cuBLAS's and cuDNN's ALLOC_FAILED.
+    words = _ALLOCATION_FAILURES + ("hipmalloc", "alloc_failed")
+    return any(w in message for w in words)
 
 
 # Words PyTorch and the GPU stacks under it use for a failed allocation, as
