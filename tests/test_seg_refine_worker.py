@@ -222,3 +222,25 @@ def test_a_full_box_reply_publishes_exact_hit_data_next_to_its_feathered_alpha(s
     width, height = reply["alpha"]["box"][2:]
     with open(reply["alpha"]["path"], "rb") as stream:
         assert len(stream.read()) == width * height, "the soft crop is one byte a pixel"
+
+
+class Speck(enum.Enum):
+    DROPPED = "dropped"
+    KEPT = "kept"
+
+
+@pytest.mark.parametrize("fields, speck", [
+    # Left out: cleanup is on, as it always was.
+    pytest.param({}, Speck.DROPPED, id="default"),
+    # The settings row off.
+    pytest.param({"cleanup": False}, Speck.KEPT, id="off"),
+])
+def test_a_decode_keeps_its_specks_only_when_cleanup_is_off(start, tmp_path, fields, speck):
+    start_mask = Image.new("L", (256, 256))
+    start_mask.paste(255, (64, 64, 192, 192))
+    start_mask.paste(255, (8, 8, 16, 16))         # a speck, which the stand-in decodes as is
+    start_mask.save(tmp_path / "flawed.png")
+    reply = refine(start(), mask=str(tmp_path / "flawed.png"), **fields)
+    mask = Image.open(reply["mask"])
+    assert (Speck.KEPT if mask.getpixel((12, 12)) else Speck.DROPPED) is speck
+    assert mask.getpixel((128, 128)) == 255, "the object stays either way"

@@ -1,5 +1,8 @@
 """Specks and pinholes taken out of SAM's low-res logits before they're scaled up."""
+import enum
+
 import numpy as np
+import pytest
 from PIL import Image
 
 import samstandin
@@ -92,6 +95,43 @@ def test_a_decode_keeps_a_clicked_part_apart_from_the_box():
     assert with_click[150, 200], "the box's object is there"
     assert with_click[280, 380], \
         "and so is the clicked part: 64 low-res px, under 2% of the object, kept for the click"
+
+
+def flawed_prior(session):
+    """A starting mask: a 200x150 object and an 8 px speck, which the stand-in decodes as is."""
+    alpha = np.zeros((300, 400), np.uint8)
+    alpha[50:200, 100:300] = 255
+    alpha[10:18, 370:378] = 255
+    return session.prior_from_mask(alpha)
+
+
+class Speck(enum.Enum):
+    DROPPED = "dropped"
+    KEPT = "kept"
+
+
+@pytest.mark.parametrize("clean, speck", [
+    # The default: the speck goes.
+    pytest.param(seg.Cleanup.ON, Speck.DROPPED, id="on"),
+    # The setting off: what SAM found stays, speck and all.
+    pytest.param(seg.Cleanup.OFF, Speck.KEPT, id="off"),
+])
+def test_a_decodes_cleanup_follows_the_setting(clean, speck):
+    session, _ = samstandin.session()
+    session.encode(Image.new("RGB", (400, 300)))
+    mask = session.full_mask(session.decode(prior=flawed_prior(session), clean=clean))
+    assert (Speck.KEPT if mask[14, 374] else Speck.DROPPED) is speck
+    assert mask[120, 200], "the object stays either way"
+
+
+def test_a_scan_with_cleanup_off_keeps_each_objects_specks():
+    session, _ = samstandin.session()
+    session.encode(Image.new("RGB", (400, 300)))
+    prior = flawed_prior(session)
+    session.backend.decode = lambda coords, labels, _prior=None: (
+        np.repeat(prior, len(coords), axis=0), np.full((len(coords), 1), 0.95, np.float32))
+    masks = session.everything(points_per_side=1, clean=seg.Cleanup.OFF)
+    assert masks and masks[0][14, 374], "the scan's object keeps its speck"
 
 
 def diagonal(low, x, y, length, value):

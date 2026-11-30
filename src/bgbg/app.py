@@ -1996,6 +1996,16 @@ class Window(Adw.ApplicationWindow):
             "active", self.seg_alpha_row, "active",
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
         grp.add(self.seg_alpha_row)
+
+        # SAM's masks come with specks around them and pinholes in them. The
+        # cleanup goes by size, so it can't tell a speck from a stud, or a
+        # pinhole from a buttonhole: this row turns it off (seg.Cleanup).
+        self.seg_cleanup_row = Adw.SwitchRow(
+            title="Clean up specks and holes",
+            subtitle="Drops stray dots and fills pinholes. "
+                     "Turn off to keep tiny parts and real openings.")
+        self.seg_cleanup_row.set_active(True)
+        grp.add(self.seg_cleanup_row)
         grp.set_visible(False)
         self._refresh_seg_subtitles()
         return grp
@@ -2070,6 +2080,10 @@ class Window(Adw.ApplicationWindow):
 
     def _seg_detail(self):
         return SEG_DETAIL[self.seg_detail_row.get_selected()][1] or None
+
+    def _seg_cleanup(self):
+        """The fields that tell a decode or a scan to keep its specks, when the row says so."""
+        return {} if self.seg_cleanup_row.get_active() else {"cleanup": False}
 
     def _seg_mode(self):
         return self.seg_mode_toggle.get_active_name() or "everything"
@@ -2517,7 +2531,7 @@ class Window(Adw.ApplicationWindow):
         self._seg_set_busy(True, cancel=True)
         self.seg_panel.view.set_scanning(True)
         self.seg_status.set_text("Finding objects…")
-        req = {"op": "seg_everything"}
+        req = {"op": "seg_everything", **self._seg_cleanup()}
         detail = self._seg_detail()
         if detail:
             req["points_per_side"] = detail
@@ -2641,6 +2655,7 @@ class Window(Adw.ApplicationWindow):
                 return
             if self._seg_quality is Quality.DRAFT:
                 req["draft"] = True
+            req.update(self._seg_cleanup())
             view.set_box_decode(BoxDecode.RUNNING)
             rev = self._refine.rev if self._refine is not None else self._seg_rev
             self._seg_preview_after_decode()

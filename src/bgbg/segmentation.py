@@ -405,6 +405,18 @@ PINHOLE_SHARE_OF_IMAGE = 0.0005
 _CLEAN_LOGIT = 10.0
 
 
+class Cleanup(enum.Enum):
+    """Whether a decode's specks and pinholes are cleaned out (clean_logits).
+
+    On by default. Off keeps tiny parts and real openings that the floors
+    below can't tell from specks and pinholes: on a 4K photo a pinhole is
+    up to about 64 px square.
+    """
+
+    ON = "on"
+    OFF = "off"
+
+
 def _components(mask):
     """The 8-connected parts of a bool array: (labels, sizes), label 0 outside.
 
@@ -912,7 +924,7 @@ class SamSession:
         logits[:vh, :vw] = small * (2 * _PRIOR_LOGIT) - _PRIOR_LOGIT
         return logits[None, None]
 
-    def decode(self, points=(), labels=(), box=None, prior=None):
+    def decode(self, points=(), labels=(), box=None, prior=None, clean=Cleanup.ON):
         """Decode one object from any mix of clicks, a box and a starting mask.
 
         Args:
@@ -922,6 +934,7 @@ class SamSession:
             prior: [1, 1, 256, 256] starting-mask logits (a previous Decoded's
                 `low`, or prior_from_mask), or None. Dropped on a decoder
                 without Prompt.MASK.
+            clean: whether clean_logits takes out specks and pinholes.
 
         Returns:
             A Decoded.
@@ -949,12 +962,19 @@ class SamSession:
         cleanup = {"keep": [p for p, v in clicks if v == 1],
                    "cut": [p for p, v in clicks if v == 0],
                    "box": None if box is None else tuple(v * low_px for v in box)}
+        if clean is Cleanup.OFF:
+            cleanup = None
         logits, scores = self.backend.decode(c, lab, prior)
         low, score = self._best(logits[0], scores[0])
         return Decoded(score, self._cleaned(low, cleanup))
 
     def _cleaned(self, low, cleanup):
-        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256]."""
+        """256x256 logits with clean_logits(**cleanup) on the image's part; [1, 1, 256, 256].
+
+        With cleanup None, the logits as the decoder gave them.
+        """
+        if cleanup is None:
+            return np.array(low, np.float32)[None, None]
         part = clean_logits(self._crop(low), **cleanup)
         vh, vw = part.shape
         low = np.array(low, np.float32)
@@ -990,7 +1010,7 @@ class SamSession:
 
     def scan_masks(self, points_per_side=32, pred_iou_thresh=0.86,
                    stability_thresh=0.90, min_area_frac=0.0008,
-                   cancel=None, progress=None):
+                   cancel=None, progress=None, clean=Cleanup.ON):
         """Grid-sampled automatic mask generation. Returns ``(count,
         masks)``: how many objects survived, and an iterator that scales each
         up to a bool mask (HxW) only when asked for it, best-scored first.
@@ -1000,7 +1020,7 @@ class SamSession:
         scaled up makes the iterator raise SegCanceled. ``progress(done,
         total)`` is called after every
         batch of grid points (the backend's ``batch``), whether or not one
-        found an object.
+        found an object. ``clean`` is decode's.
 
         Candidates are filtered and de-duplicated on their low-resolution masks
         (at most 256x256), and only the survivors are scaled to full size: at
@@ -1047,7 +1067,7 @@ class SamSession:
             for _, _, crop in kept:
                 if canceled():
                     raise SegCanceled("upscaling masks")
-                yield self._upscale(clean_logits(crop))
+                yield self._upscale(clean_logits(crop) if clean is Cleanup.ON else crop)
 
         return len(kept), survivors()
 

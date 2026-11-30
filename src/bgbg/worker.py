@@ -39,7 +39,9 @@ Requests (one JSON object per line on stdin):
   {"op":"models"}
   {"op":"seg_load","input":P,"model":"auto|large|base_plus|small|tiny|mobile",
    "maskdir":D,"id":N}
-  {"op":"seg_everything","points_per_side":int?,"id":N}
+  {"op":"seg_everything","points_per_side":int?,"cleanup":false?,"id":N}
+      # cleanup false: each mask keeps its specks and pinholes (seg.Cleanup);
+      #   seg_refine takes it too
   {"op":"seg_refine","points":[[x,y,label],...]?,"box":[x0,y0,x1,y1]?,
    "mask":P?,"draft":bool?,"id":N}
       # one decode from any mix: clicks (label 1 keeps, 0 removes), a box, and
@@ -1802,7 +1804,7 @@ def handle_seg_everything(req):
 
     t = time.time()
     total, masks = session.scan_masks(points_per_side=pps, cancel=_cancel,
-                                      progress=reporter("points"))
+                                      progress=reporter("points"), clean=_cleanup_of(req))
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return
@@ -1823,6 +1825,11 @@ def handle_seg_everything(req):
          "general_map": maps["general"], "depth_map": maps["depth"],
          "count": len(objs), "objects": objs,
          "seconds": round(time.time() - t, 2), "id": rid})
+
+
+def _cleanup_of(req):
+    """A seg_refine's or seg_everything's "cleanup": on unless it says false."""
+    return seg.Cleanup.OFF if req.get("cleanup") is False else seg.Cleanup.ON
 
 
 def _clamped_box(box, size):
@@ -1851,6 +1858,7 @@ def handle_seg_refine(req):
     points = [(float(p[0]), float(p[1])) for p in pts]
     labels = [int(p[2]) for p in pts]
     box = _clamped_box(req.get("box"), _seg["size"])
+    clean = _cleanup_of(req)
     prior = None
     if req.get("mask"):
         prior = session.prior_from_mask(seg.load_union([req["mask"]]))
@@ -1859,7 +1867,7 @@ def handle_seg_refine(req):
         ignored.append(seg.Prompt.MASK.value)
         prior = None
     try:
-        decoded = session.decode(points, labels, box=box, prior=prior)
+        decoded = session.decode(points, labels, box=box, prior=prior, clean=clean)
     except seg.NoPromptError as e:
         out({"type": "error", "message": e.user_message, "id": rid})
         return
