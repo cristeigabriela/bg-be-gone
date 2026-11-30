@@ -29,11 +29,15 @@ that's a run not to record, not a slow one. A worker from before that
 switch is stopped at its fallback notice instead.
 
 Results go to --out (a scratch folder by default), so two runs can be
-compared file by file. The worker gets its own LOCALAPPDATA there unless
+compared file by file: --compare DIR does it, against an earlier run's
+--out. Only runs on the CPU with u2netp are known to repeat byte for byte
+(tests/test_recomposite.py). The worker gets its own LOCALAPPDATA there unless
 --appdata names one that holds models already; a model it doesn't find is
 downloaded on first use, as in the app.
 """
 import argparse
+import enum
+import filecmp
 import json
 import os
 import shutil
@@ -393,6 +397,9 @@ def main(argv=None):
                     help="the checkout whose worker runs (default: this one)")
     ap.add_argument("--json", help="append the results to this JSON-lines file")
     ap.add_argument("--label", default="", help="a name for this run, in --json")
+    ap.add_argument("--compare", metavar="DIR",
+                    help="then compare each result file, byte for byte, with the one at its "
+                    "place in DIR, an earlier run's --out; exit 1 if any differs")
     args = ap.parse_args(argv)
     args.model = args.model or ["birefnet-general"]
     args.sam = args.sam or ["large"]
@@ -441,6 +448,41 @@ def main(argv=None):
     if args.json:
         with open(args.json, "a", encoding="utf-8") as f:
             f.write(json.dumps({**info, "rows": res.rows, "out": out}) + "\n")
+    if args.compare and _compare_results(out, os.path.abspath(args.compare)) is Match.DIFFERENT:
+        return 1
+
+
+class Match(enum.Enum):
+    """How two runs' result files compare."""
+
+    IDENTICAL = "identical"
+    DIFFERENT = "different"    # a file differs, or is in one run only
+
+
+def _results(out):
+    """A run's result files, by their path under `out`: all but its log and its LOCALAPPDATA."""
+    found = set()
+    for root, dirs, files in os.walk(out):
+        dirs[:] = [d for d in dirs if os.path.join(root, d) != os.path.join(out, "appdata")]
+        found.update(os.path.relpath(os.path.join(root, f), out) for f in files)
+    return found - {"worker.log"}
+
+
+def _compare_results(out, other):
+    """Whether two runs hold the same result files, byte for byte; prints those that don't."""
+    ours, theirs = _results(out), _results(other)
+    differ = sorted(rel for rel in ours & theirs
+                    if not filecmp.cmp(os.path.join(out, rel), os.path.join(other, rel),
+                                       shallow=False))
+    for rel in differ:
+        print(f"differs: {rel}")
+    for rel in sorted(ours - theirs):
+        print(f"only in this run: {rel}")
+    for rel in sorted(theirs - ours):
+        print(f"only in {other}: {rel}")
+    match = Match.IDENTICAL if ours == theirs and not differ else Match.DIFFERENT
+    print(f"compared {len(ours & theirs)} result files with {other}: {match.value}")
+    return match
 
 
 if __name__ == "__main__":
