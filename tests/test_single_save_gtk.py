@@ -245,3 +245,42 @@ def test_an_animation_turned_in_result_is_saved_turned(tmp_path, fixture, result
     assert Path(req["input"]).read_bytes() == path.read_bytes(), "from a copy of the result"
     assert Path(req["output"]).suffix == path.suffix, "in its own format"
     assert single.saved == [], "written once the worker is done"
+
+
+# ----- a background change -----
+
+
+@pytest.mark.parametrize(
+    "fixture, frames",
+    [
+        # A still, decoded off the UI thread.
+        ("subject.png", 1),
+        # An animation, loaded at once and played.
+        ("animated.gif", 3),
+    ],
+    ids=["still", "animation"],
+)
+def test_a_background_change_keeps_results_rotate_and_flip(tmp_path, fixture, frames):
+    """It reloaded the result upright, so Save wrote it unturned."""
+    single = Single(tmp_path)
+    shown = Path(single.tmpdir) / ("result-1" + Path(fixture).suffix)
+    shutil.copyfile(TESTDATA / fixture, shown)
+    single.show_result(shown)
+    view = single.res_panel.view
+    view.rot, view.fh = 1, True
+    kept = app._Kept(str(tmp_path / "kept"), "transparent", 20, app.Matting.OFF)
+    single._kept = kept
+    live = Path(single.tmpdir) / ("live-1" + Path(fixture).suffix)
+    shutil.copyfile(TESTDATA / fixture, live)
+    req = app._InFlight(
+        app.Job.RECOMPOSITE,
+        alpha=formats.Alpha.FLATTENED,
+        kept=app._Kept(kept.folder, "#ffffff", 20, app.Matting.OFF),
+    )
+    single.save_btn.set_sensitive(False)
+
+    single._on_recomposited(req, {"output": str(live), "preview": str(live), "frames": frames})
+
+    wait_for(single.save_btn.get_sensitive, "the new background shown")
+    assert single.result_output == str(live), "the new background is the result"
+    assert view.transform() == (1, True, False), "Result stays turned as the user left it"

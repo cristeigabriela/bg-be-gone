@@ -1532,10 +1532,12 @@ class Window(Adw.ApplicationWindow):
         if self._kept is None or req.kept.folder != self._kept.folder:
             _remove_quietly(output)       # for a result that's gone since
             return
+        # The same result on another background: Result keeps its rotate,
+        # flip and zoom, which Save bakes in.
         if msg["frames"] > 1:
             self._animations.add(output)
-            if not self.res_panel.view.load_file(output):
-                self.res_panel.view.load_file(msg["preview"])
+            if not self.res_panel.view.load_file(output, Transform.KEEP):
+                self.res_panel.view.load_file(msg["preview"], Transform.KEEP)
         else:
             self._live_results.add(output)
         self._replace_result(output)
@@ -1558,7 +1560,7 @@ class Window(Adw.ApplicationWindow):
             if loaded is Loaded.SHOWN and self.result_output == output \
                     and not self._has_job(Job.OPEN):
                 self.save_btn.set_sensitive(True)
-        self.res_panel.view.load_file_async(output, done=decoded)
+        self.res_panel.view.load_file_async(output, Transform.KEEP, done=decoded)
 
     def _recomposite_over(self):
         self.gen_cancel_btn.set_sensitive(self.busy and self._has_job(Job.SINGLE))
