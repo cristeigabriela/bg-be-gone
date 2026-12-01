@@ -64,7 +64,9 @@ button.pill {
 }
 button.pill:hover { box-shadow: 0 3px 10px alpha(black, 0.22); }
 button.pill:active { transform: scale(0.96); }
-button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.45); }
+/* The glow fits in its action bar's 8px padding: offset + blur <= 8px. A wider
+   one spilled past the bar, and the bar's edge cut it off in a hard line. */
+button.suggested-action.pill { box-shadow: 0 1px 7px alpha(@accent_bg_color, 0.75); }
 /* A button that can't be pressed doesn't glow as if it could. */
 button.pill:disabled, button.suggested-action.pill:disabled { box-shadow: none; }
 
