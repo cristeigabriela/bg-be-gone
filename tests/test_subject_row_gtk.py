@@ -152,6 +152,7 @@ def test_the_anime_subjects_subtitle_is_no_wider_than_the_one_that_fits(engine):
 def test_the_custom_model_row_offers_no_toonout():
     window = Window()
     model = window.model_row.get_model()
-    keys = [model.get_item(i).get_string() for i in range(model.get_n_items())]
+    assert isinstance(model, Gtk.StringList), "the picker lists plain model names"
+    keys = [model.get_string(i) for i in range(model.get_n_items())]
     assert modelinfo.TOONOUT not in keys, "only the Subject picks it, where PyTorch runs it"
     assert modelinfo.ISNET_ANIME in keys, "the rest of the list is still there"
