@@ -10,7 +10,8 @@ The first layer with an opinion wins:
    put in (``"engines": ["torch", "ort"]``), and PyTorch is its choice when
    it is there. Installs from before that name one (``"engine": "torch"``).
    ``BGBG_PROFILE`` names another file instead, as ``BGBG_GPU_ENV`` does for
-   ``gpu.env``.
+   ``gpu.env``. When adding PyTorch failed, the profile says why
+   (``"torch_failed": "<reason>"``; see ``install_failure``).
 4. PyTorch when it is installed, else ONNX Runtime
 
 PyTorch is always preferred and ONNX Runtime always the fallback: the
@@ -41,6 +42,8 @@ PROFILE_ENV_VAR = "BGBG_PROFILE"
 _ENGINE_KEY = "engine"
 # The profile's list of the engines installed, in place of _ENGINE_KEY.
 _ENGINES_KEY = "engines"
+# Why adding PyTorch to this worker failed, as Enable-PyTorch.ps1 recorded it.
+_TORCH_FAILED_KEY = "torch_failed"
 
 
 class Engine(enum.Enum):
@@ -168,6 +171,28 @@ def default_settings_path() -> str:
 
 def default_profile_path(environ=os.environ) -> str:
     return environ.get(PROFILE_ENV_VAR) or os.path.join(sys.prefix, "profile.json")
+
+
+def install_failure(profile_path: str | None = None, environ=os.environ) -> str | None:
+    """Why adding PyTorch to this worker failed, or None.
+
+    Enable-PyTorch.ps1 records it in the profile when it fails, so the
+    window can say why PyTorch is missing and how to retry. A later run that
+    succeeds writes the profile anew, without it.
+
+    Args:
+        profile_path: the installer's profile; by default the worker's.
+        environ: the environment to read ``BGBG_PROFILE`` from.
+    """
+    try:
+        data = _read_object(Source.PROFILE, profile_path or default_profile_path(environ))
+    except UnreadableSettingError:
+        # resolve() reports an unreadable profile; this one only adds a reason.
+        return None
+    reason = data.get(_TORCH_FAILED_KEY) if data else None
+    if not isinstance(reason, str) or not reason.strip():
+        return None
+    return reason.strip()
 
 
 def read_setting(settings_path: str | None = None) -> Engine:

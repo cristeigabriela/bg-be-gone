@@ -1,0 +1,7 @@
+{
+    "engines": [
+        "ort"
+    ],
+    "variant": "directml",
+    "torch_failed": "PyTorch can't run BiRefNet on this GPU: no HIP device. Update the graphics driver and retry; DirectML keeps running BiRefNet meanwhile."
+}

@@ -12,6 +12,7 @@ from engines.selection import (
     Source,
     UnknownEngineError,
     UnreadableSettingError,
+    install_failure,
     read_setting,
     resolve,
     save_setting,
@@ -220,6 +221,29 @@ def test_with_nothing_named_pytorch_is_preferred_when_installed(tmp_path, profil
     assert (choice.engine, choice.source) == (Engine.TORCH, Source.DEFAULT), (
         "Automatic prefers PyTorch; ONNX Runtime is the fallback"
     )
+
+
+@pytest.mark.parametrize(
+    "profile, expected",
+    [
+        # Enable-PyTorch.ps1 failed and said why.
+        pytest.param(
+            "profile-torch-failed.json",
+            "PyTorch can't run BiRefNet on this GPU: no HIP device. Update the graphics "
+            "driver and retry; DirectML keeps running BiRefNet meanwhile.",
+            id="failed",
+        ),
+        # PyTorch went in, or was never asked for: nothing failed.
+        pytest.param("profile-engines-torch-amd.json", None, id="torch-installed"),
+        pytest.param("profile-engines-ort.json", None, id="ort-only"),
+        # No profile, or one that can't be read: resolve() reports that, not this.
+        pytest.param(None, None, id="no-profile"),
+        pytest.param("profile-not-json.json", None, id="not-json"),
+    ],
+)
+def test_the_profile_says_why_adding_pytorch_failed(tmp_path, profile, expected):
+    path = str(ENGINE_DATA / profile) if profile else str(tmp_path / "absent.json")
+    assert install_failure(path) == expected
 
 
 def test_a_profile_without_pytorch_still_wins_over_the_preference(tmp_path):

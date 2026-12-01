@@ -2891,16 +2891,24 @@ def _settle_engine():
     engine's VRAM. Skipped layers go to the worker log.
 
     Returns:
-        Why PyTorch was asked for but can't run (switched off, or not
-        installed), for _apply_engine_choice to tell the user; else None.
+        What to tell the user, for _apply_engine_choice: why PyTorch was
+        asked for but can't run (switched off, or not installed), or that
+        adding it failed during install, unless the user chose ONNX Runtime
+        themselves. Else None.
     """
     global _engine, _engine_why
     installed, off = torch_birefnet.installed(), torch_birefnet.switched_off()
     usable = installed and not off
     choice = selection.resolve(
         pytorch=selection.PyTorch.USABLE if usable else selection.PyTorch.MISSING)
+    # Only a missing PyTorch has an install failure to explain.
+    failed_install = None if installed else selection.install_failure()
+    # Automatic, not a choice of ONNX Runtime the user made in the setting or BGBG_ENGINE.
+    automatic = choice.source in (selection.Source.PROFILE, selection.Source.DEFAULT)
     _engine_why = selection.AUTOMATIC_WHY.get(choice.source)
-    if _engine_why is None:
+    if failed_install and automatic:
+        _engine_why = _INSTALL_FAILED_WHY
+    elif _engine_why is None:
         if choice.engine is selection.Engine.TORCH:
             _engine_why = "it's installed"
         else:
@@ -2912,10 +2920,46 @@ def _settle_engine():
         off = torch_birefnet.switched_off()
         if off or not torch_birefnet.installed():
             _engine = selection.Engine.ORT
+            if failed_install and not off:
+                return _install_failed_notice(failed_install)
             why = f"{off} is set" if off else "this install doesn't have PyTorch"
             return (f"The PyTorch engine was asked for by {choice.source.value}, but {why}. "
                     "Using ONNX Runtime.")
+    elif failed_install and automatic:
+        return _install_failed_notice(failed_install)
     return None
+
+
+# The Engine row's reason on Automatic when adding PyTorch failed: "Automatic:
+# ONNX Runtime, because PyTorch's install failed". The notice says why.
+_INSTALL_FAILED_WHY = "PyTorch's install failed"
+# The Start menu entry Setup adds to retry it (packaging/bgbegone.iss, [Icons]).
+_RETRY_SHORTCUT = "Add PyTorch to bg-be-gone"
+
+
+def _install_failed_text(reason):
+    """"PyTorch setup failed during install: <reason>", without the reason's own full stop."""
+    return f"PyTorch setup failed during install: {reason.rstrip('. ')}"
+
+
+def _retry_hint():
+    """How to retry adding PyTorch, for the kind of install this worker is in.
+
+    Setup's release keeps Enable-PyTorch.ps1 in tools\\ beside the worker,
+    and adds a Start menu entry that runs it; a source install re-runs
+    install.ps1, which builds a new worker with PyTorch.
+    """
+    release = os.path.dirname(os.path.dirname(os.path.abspath(selection.default_profile_path())))
+    if os.path.isfile(os.path.join(release, "tools", "Enable-PyTorch.ps1")):
+        return f'close bg-be-gone, then run "{_RETRY_SHORTCUT}" from the Start menu'
+    return "run install.ps1 again"
+
+
+def _install_failed_notice(reason):
+    """What the toast says. The reason goes last: it can be long, and the toast's
+    one line cuts its end off, so how to retry comes before it."""
+    return (f"PyTorch setup failed during install, so ONNX Runtime runs instead. "
+            f"Retry: {_retry_hint()}. Why: {reason}")
 
 
 def _apply_engine_choice(refusal):
@@ -2947,7 +2991,13 @@ def _torch_status():
     """The PyTorch engine's own state, started now if the settings chose ONNX Runtime."""
     off = torch_birefnet.switched_off()
     if off or not torch_birefnet.installed():
-        why = f"{off} is set" if off else "this install doesn't have PyTorch"
+        failed_install = None if off else selection.install_failure()
+        if off:
+            why = f"{off} is set"
+        elif failed_install:
+            why = _install_failed_text(failed_install)
+        else:
+            why = "this install doesn't have PyTorch"
         return {"state": torch_birefnet.EngineState.FAILED.value, "reason": why, "device": None,
                 "failed": {}}
     _torch.start()
