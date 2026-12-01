@@ -1,0 +1,7 @@
+{
+    "engines": [
+        "ort"
+    ],
+    "variant": "directml",
+    "torch_failed": "Installing locks\\windows-torch-rocm-gfx1031.txt into worker.new-1a2b3c4d failed"
+}

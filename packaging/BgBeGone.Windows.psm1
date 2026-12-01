@@ -864,6 +864,32 @@ print(json.dumps({'python': platform.python_version(), 'packages': pkgs}))
     Write-Utf8File (Join-Path $WorkerDir 'versions.json') $versions
 }
 
+function Write-PyTorchFailure {
+    <#
+    .SYNOPSIS
+      Record in a worker's profile.json why adding PyTorch to it failed.
+
+    .DESCRIPTION
+      As "torch_failed": "<reason>", which the window reads
+      (engines/selection.py, install_failure) to say why PyTorch is missing
+      and how to retry, instead of just that it isn't there. The rest of the
+      profile stays. A later run that succeeds writes the profile anew
+      (Write-WorkerRecord), without it.
+
+      A worker with no profile.json gets none: a file its inventory doesn't
+      list would outlive an uninstall.
+    #>
+    param([Parameter(Mandatory)][string]$WorkerDir, [Parameter(Mandatory)][string]$Reason)
+    $path = Join-Path $WorkerDir 'profile.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $record = [ordered]@{}
+    foreach ($field in ([IO.File]::ReadAllText($path, $script:Utf8NoBom) | ConvertFrom-Json).PSObject.Properties) {
+        $record[$field.Name] = $field.Value
+    }
+    $record.torch_failed = $Reason
+    Write-Utf8File $path ($record | ConvertTo-Json -Depth 5)
+}
+
 function Complete-Worker {
     <#
     .SYNOPSIS
@@ -1344,7 +1370,7 @@ Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName
     Remove-Inventory, Assert-InstallIdle, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
     Get-WorkerPython, New-WorkerPython,
     Install-LockedPackage, New-WorkerStartInfo, Invoke-WorkerPython, Test-Worker,
-    ConvertTo-WorkerProfile, Write-WorkerRecord, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,
+    ConvertTo-WorkerProfile, Write-WorkerRecord, Write-PyTorchFailure, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,
     Get-GpuAdapter, Select-MainAdapter, Get-NvidiaGpuInfo, ConvertFrom-NvidiaSmi, Read-LockHeader,
     Get-PyTorchBuild, Find-PyTorchBuild, Format-DownloadSize,
     Get-LaunchCommand, Install-LaunchModule,

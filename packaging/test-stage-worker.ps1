@@ -55,6 +55,39 @@ try {
     if (-not ($out -match 'not a path inside the folder')) { $failures.Add('the failure was not the copy refusing the bad path') }
     if ($left.Count) { $failures.Add("the failed copy left $($left.Name -join ', ')") }
     if (-not (Test-Path -LiteralPath (Join-Path $broken 'Lib\site-packages\ours.py'))) { $failures.Add('the worker itself was touched') }
+
+    # --- The failure is recorded where the window reads it --------------------
+    $record = [IO.File]::ReadAllText((Join-Path $broken 'profile.json')) | ConvertFrom-Json
+    Write-Host "profile.json after the failure: torch_failed = $($record.torch_failed)"
+    if ($record.torch_failed -notmatch 'not a path inside the folder') {
+        $failures.Add("profile.json doesn't say why adding PyTorch failed (torch_failed: '$($record.torch_failed)')")
+    }
+    if ($record.variant -ne 'directml' -or (@($record.engines) -join ',') -ne 'ort') {
+        $failures.Add("recording the failure changed the rest of profile.json: $($record | ConvertTo-Json -Compress)")
+    }
+
+    # --- As Setup runs it: a console that waits, and the reason in its log ---
+    # Setup's arguments for this step (bgbegone.iss, PsConsoleArgs): not
+    # -NonInteractive, under which the wait for Enter throws and the console
+    # closes before anyone can read why.
+    $setupRun = Join-Path $work 'setup\worker'
+    New-StandInWorker $setupRun
+    Add-Content -LiteralPath (Join-Path $setupRun 'bg-be-gone-files.txt') -Value '..\outside.txt'
+    $log = Join-Path $work 'enable-pytorch.log'
+    # What a user would type before Enter. With stdin redirected, Read-Host
+    # reads it from there and echoes it, without printing its prompt.
+    $typed = 'enter-pressed'
+    $out = & { $ErrorActionPreference = 'Continue'
+               $typed | powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1') `
+                   -WorkerDir $setupRun -GfxArch gfx1031 -WaitOnExit -LogFile $log 2>&1 | ForEach-Object { "$_" } }
+    $code = $LASTEXITCODE
+    Write-Host "Enable-PyTorch.ps1 as Setup runs it: exit $code"
+    $out | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+    if ($code -ne 1) { $failures.Add("a failure under -WaitOnExit exited $code, not 1") }
+    if (-not ($out -contains $typed)) { $failures.Add('the console did not wait for Enter') }
+    if ($out -match 'NonInteractive') { $failures.Add('the wait for Enter failed: the console would close at once') }
+    $why = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Where-Object { $_ -like '!! *' })
+    if (-not ($why -match 'not a path inside the folder')) { $failures.Add("-LogFile has no '!! <why>' line for Setup to show") }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
 }

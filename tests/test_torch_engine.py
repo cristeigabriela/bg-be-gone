@@ -309,6 +309,82 @@ def test_the_probe_reports_a_pytorch_that_isnt_there(start_worker, settings_pin_
     assert "doesn't have PyTorch" in probe["reason"]
 
 
+class Install(enum.Enum):
+    """Where the worker whose profile says adding PyTorch failed lives."""
+
+    # Setup's release: tools\Enable-PyTorch.ps1 beside the worker, and a Start menu entry.
+    SETUP = TESTDATA / "torch-failed-release" / "worker" / "profile.json"
+    # A source install (install.ps1): no tools\ beside the worker.
+    SOURCE = TESTDATA / "engine" / "profile-torch-failed.json"
+
+
+# How each kind of install retries, as the notice words it.
+RETRY = {
+    Install.SETUP: (
+        'Retry: close bg-be-gone, then run "Add PyTorch to bg-be-gone" from the Start menu.'
+    ),
+    Install.SOURCE: "Retry: run install.ps1 again.",
+}
+
+
+def failed_install(env, install):
+    """`env` with no PyTorch, and the profile of a worker where adding it failed."""
+    env = {k: v for k, v in env.items() if k != "PYTHONPATH"}
+    return dict(env, BGBG_PROFILE=str(install.value))
+
+
+def startup_notices(w):
+    """The notices the worker sent by the time it answers a plain engine_status."""
+    _, seen = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
+    return [r["message"] for r in seen if r.get("type") == "notice"]
+
+
+@pytest.mark.parametrize("install", list(Install), ids=lambda i: i.name.lower())
+def test_pytorch_asked_for_after_its_install_failed_says_why_and_how_to_retry(
+    start_worker, torch_env, install
+):
+    """Not "this install doesn't have PyTorch": the user ticked it in Setup."""
+    env = dict(failed_install(torch_env, install), BGBG_ENGINE="torch")
+    reason = json.loads(install.value.read_text(encoding="utf-8"))["torch_failed"]
+    w = start_worker(env)
+    assert w.ready["engine"] == "ort", "BiRefNet runs on ONNX Runtime meanwhile"
+    notices = [m for m in startup_notices(w) if "PyTorch setup failed during install" in m]
+    assert notices, "the user learns that adding PyTorch failed"
+    assert RETRY[install] in notices[0], f"and how to retry it: {notices[0]}"
+    assert notices[0].endswith(f"Why: {reason}"), (
+        f"and why, last, since a long reason is cut off in the toast: {notices[0]}"
+    )
+
+
+def test_automatic_after_pytorchs_install_failed_says_so(start_worker, torch_env):
+    """The profile alone picks ONNX Runtime; the user still meant to have PyTorch."""
+    w = start_worker(failed_install(torch_env, Install.SETUP))
+    assert (w.ready["engine"], w.ready["engine_why"]) == ("ort", "PyTorch's install failed"), (
+        "the Engine row says why Automatic runs ONNX Runtime"
+    )
+    assert any("PyTorch setup failed during install" in m for m in startup_notices(w)), (
+        "and a notice says why, and how to retry"
+    )
+
+
+def test_onnx_runtime_chosen_in_the_setting_hides_a_failed_pytorch_install(
+    start_worker, settings_pin_ort
+):
+    """Whoever picked ONNX Runtime themselves doesn't need telling at every start."""
+    w = start_worker(failed_install(settings_pin_ort, Install.SETUP))
+    assert w.ready["engine"] == "ort"
+    assert not any("PyTorch" in m for m in startup_notices(w)), "nothing to tell"
+
+
+def test_the_probe_reports_why_adding_pytorch_failed(start_worker, settings_pin_ort):
+    w = start_worker(failed_install(settings_pin_ort, Install.SETUP))
+    probe, _ = w.ask({"op": "engine_status", "engine": "torch", "id": 1}, until={"engine_status"})
+    assert (probe["engine"], probe["state"]) == ("torch", "failed"), "no PyTorch, no ready"
+    assert probe["reason"].startswith("PyTorch setup failed during install: Installing"), (
+        "the reason is the install's own"
+    )
+
+
 def test_a_birefnet_job_without_a_gpu_runs_on_onnx_runtime_and_says_why(
     start_worker, torch_env, tmp_path
 ):
