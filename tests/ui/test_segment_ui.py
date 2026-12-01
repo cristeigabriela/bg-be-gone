@@ -197,6 +197,25 @@ def test_space_held_over_result_pans_result_and_enter_still_keeps_the_draft(app)
     assert seg.wait_rows(2, KEY_TIMEOUT_S) == ["Object 1", "Object 2"], "Enter kept the draft"
 
 
+def test_space_let_go_on_another_tab_leaves_segment_unheld(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    seg.session.hover([{"image": RED}], ms=200)
+
+    seg.session.input([{"kind": "key", "key": "space", "action": "down"}], "hold Space")
+    held = seg.segment()
+    seg.goto(Page.SINGLE)
+    seg.on_page(Page.SINGLE)
+    seg.session.input([{"kind": "key", "key": "space", "action": "up"}], "let Space go on Single")
+    seg.goto(Page.SEGMENT)
+    seg.on_page(Page.SEGMENT)
+    back = seg.segment()
+
+    assert held["view"]["space_held"], "Space over Source holds Source's pan"
+    assert not back["view"]["space_held"], "Space let go on Single: a plain drag must not pan"
+    assert not back["result_view"]["space_held"]
+
+
 def test_escape_while_the_model_loads_drops_the_find_and_the_next_click_works(app):
     seg = app()
     seg.open_on(Page.SEGMENT)

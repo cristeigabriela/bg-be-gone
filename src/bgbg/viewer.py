@@ -333,6 +333,13 @@ class ImageView(Gtk.Widget):
         # pause GIF playback while this panel is off-screen (page switch / close)
         self.connect("map", self._resume_animation)
         self.connect("unmap", lambda *_: self._pause_animation())
+        # A key held for this view ends when the view goes or the window loses the
+        # keyboard: its release then goes elsewhere, and never comes here.
+        self.connect("unmap", lambda *_: self.release_held())
+        # The window, and the handler that watches whether it has the keyboard.
+        self._window_active: tuple[Gtk.Window, int] | None = None
+        self.connect("realize", self._watch_window)
+        self.connect("unrealize", self._unwatch_window)
 
         self._build_menu()
 
@@ -1111,6 +1118,32 @@ class ImageView(Gtk.Widget):
             self.set_cursor(None)
             return True
         return False
+
+    def release_held(self) -> None:
+        """Let go of every key held for this view, as if each was released.
+
+        For when a release can't come here: the view went off screen (another
+        tab), or the window lost the keyboard. A Space left held would keep the
+        view panning where a drag draws a box.
+        """
+        if self._space_down:
+            self.key_released(Gdk.KEY_space, Gdk.ModifierType.NO_MODIFIER_MASK)
+
+    def _watch_window(self, *_: object) -> None:
+        root = self.get_root()
+        if isinstance(root, Gtk.Window):
+            self._window_active = (root, root.connect("notify::is-active",
+                                                      self._on_window_active))
+
+    def _unwatch_window(self, *_: object) -> None:
+        if self._window_active is not None:
+            window, handler = self._window_active
+            window.disconnect(handler)
+            self._window_active = None
+
+    def _on_window_active(self, window: Gtk.Window, _pspec: object) -> None:
+        if not window.is_active():
+            self.release_held()
 
     def _emit_seg_click(self, x, y, value, kind):
         pt = self.widget_to_image(x, y)
