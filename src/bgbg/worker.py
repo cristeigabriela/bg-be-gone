@@ -441,9 +441,17 @@ class _PoochProgress:
         pass
 
 
+# What pooch's hash check says when a download's bytes aren't the model's
+# (pooch.utils.hash_matches; it raises a plain ValueError).
+_POOCH_HASH_MISMATCH = "does not match the known hash"
+
+
 @contextlib.contextmanager
-def _rembg_download_progress(progress):
-    """Report rembg's model downloads through `progress` while the block runs.
+def _rembg_download(model, progress):
+    """Report rembg's downloads of `model` through `progress` while the block runs.
+
+    A download that arrives cut off or damaged raises ModelDownloadError, so the
+    window says what happened and that trying again fixes it.
 
     HACK: rembg's sessions call ``pooch.retrieve(..., progressbar=True)``, which
     draws a tqdm bar on stderr, the log, so the window saw nothing during a
@@ -451,12 +459,22 @@ def _rembg_download_progress(progress):
     fix is a progress hook in rembg's ``download_models``.
     """
     import pooch
+    import requests      # what pooch downloads with
     real = pooch.retrieve
 
     def retrieve(*args, **kwargs):
         if kwargs.get("progressbar") is True:
             kwargs["progressbar"] = _PoochProgress(progress)
-        return real(*args, **kwargs)
+        try:
+            return real(*args, **kwargs)
+        except requests.exceptions.ChunkedEncodingError as err:
+            # The connection broke before the body's announced length.
+            raise ModelDownloadError(model, str(err)) from err
+        except ValueError as err:
+            # A body cut off with no length to check against, or the wrong bytes.
+            if _POOCH_HASH_MISMATCH not in str(err):
+                raise
+            raise ModelDownloadError(model, str(err)) from err
     pooch.retrieve = retrieve
     try:
         yield
@@ -480,7 +498,7 @@ def get_session(key, req_id):
             _torch_models.add(key)
             return session
         out({"type": "loading", "model": model, "id": req_id})
-        with _rembg_download_progress(_download_reporter(model, req_id)):
+        with _rembg_download(model, _download_reporter(model, req_id)):
             sess = ort_engine.new_session(model, ort_engine.preferred_providers())
         _sessions[key] = sess
         out({"type": "device", **_device(key, sess), "model": model, "engine": "ort",
@@ -519,7 +537,7 @@ def get_cpu_session(model, req_id):
     job when the GPU can't (e.g. not enough VRAM)."""
     if model not in _cpu_sessions:
         out({"type": "loading", "model": model, "id": req_id})
-        with _rembg_download_progress(_download_reporter(model, req_id)):
+        with _rembg_download(model, _download_reporter(model, req_id)):
             _cpu_sessions[model] = ort_engine.new_session(model, ["CPUExecutionProvider"])
     # Tell the UI the run moved to the CPU. Without this the status bar keeps
     # claiming the GPU through every fallback, so a wrong-but-fast result and a
@@ -730,6 +748,21 @@ class TransparentJpegError(WorkerError, ValueError):
         super().__init__("a transparent batch can't be written as JPEG")
         self.user_message = ("JPEG can't keep a transparent background. Choose PNG or WebP, "
                              "or a background to flatten onto.")
+
+
+class ModelDownloadError(WorkerError):
+    """A model's first download arrived cut off or damaged, and none of it was kept.
+
+    The server answered, so this isn't the "no internet" case: the connection
+    dropped mid-body, or the bytes failed the model's hash check.
+    """
+
+    def __init__(self, model: str, reason: str):
+        super().__init__(f"download of {model} was cut off or damaged: {reason}")
+        self.model = model
+        self.reason = reason
+        self.user_message = (f"The {model} model's download was cut off or damaged, "
+                             "so none of it was kept. Try again.")
 
 
 def _causes(exc):
