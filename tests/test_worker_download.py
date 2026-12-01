@@ -1,47 +1,89 @@
-"""A model's first download is reported to the window, not only to the log.
+"""A model's first download, as the window sees it.
 
-Downloads rembg's smallest model (u2netp, ~4.5 MB) into an empty folder, so it
-needs the network.
+Each test downloads rembg's smallest model (u2netp, ~4.5 MB) into an empty
+folder, from a stand-in server on this machine (modelserver.py), never from
+GitHub. The stand-in serves the suite's own copy of u2netp, so the cut-out
+after the download is real.
 """
 
 import os
+import sys
+from pathlib import Path
 
-from workerpipe import TESTDATA
+import pytest
+
+from modelserver import Body, ModelServer
+from workerpipe import TESTDATA, WORKER
+
+LAUNCHER = TESTDATA / "local_download_worker.py"
 
 
-def test_the_first_use_of_a_model_reports_its_download(start_worker, tmp_path):
-    """The status said "Loading…" through a ~1 GB download, with no size or progress."""
-    worker = start_worker(dict(os.environ, U2NET_HOME=str(tmp_path / "models")))
-    reply, seen = worker.ask(
-        {
-            "op": "single",
-            "model": "u2netp",
-            "input": str(TESTDATA / "subject.png"),
-            "output": str(tmp_path / "out.png"),
-        },
-        until={"done_single", "error"},
+@pytest.fixture(scope="session")
+def u2netp() -> Path:
+    """The suite's u2netp: in CI, the cached copy in U2NET_HOME.
+
+    Only a cache miss downloads it, as test_worker.py's first cut-out would.
+    """
+    from rembg.sessions.u2netp import U2netpSession
+
+    return Path(U2netpSession.download_models())
+
+
+@pytest.fixture
+def serve_u2netp(u2netp):
+    """Start stand-in servers of u2netp; every one is closed after the test."""
+    servers = []
+
+    def serve(body: Body) -> ModelServer:
+        server = ModelServer(u2netp, body)
+        servers.append(server)
+        return server
+
+    yield serve
+    for server in servers:
+        server.close()
+
+
+def start_downloading(start_worker, server: ModelServer, models: Path):
+    """A worker with no models in `models` yet, which downloads them from `server`."""
+    return start_worker(
+        dict(os.environ, U2NET_HOME=str(models)),
+        command=[sys.executable, str(LAUNCHER), str(WORKER.parent), server.url],
     )
+
+
+def single_cutout(tmp_path):
+    """A cut-out of the test subject with u2netp, which the worker must download first."""
+    return {
+        "op": "single",
+        "model": "u2netp",
+        "input": str(TESTDATA / "subject.png"),
+        "output": str(tmp_path / "out.png"),
+    }
+
+
+def test_the_first_use_of_a_model_reports_its_download(start_worker, serve_u2netp, tmp_path):
+    """The status said "Loading…" through a ~1 GB download, with no size or progress."""
+    server = serve_u2netp(Body.WHOLE)
+    worker = start_downloading(start_worker, server, tmp_path / "models")
+    reply, seen = worker.ask(single_cutout(tmp_path), until={"done_single", "error"})
     assert reply["type"] == "done_single", "the cut-out still succeeds: %s" % reply.get("message")
+    assert server.requests == ["/u2netp.onnx"], "the model came from the stand-in, once"
     downloads = [r for r in seen if r.get("type") == "download"]
     assert downloads, "the download is reported while it runs"
     last = downloads[-1]
     assert last["model"] == "u2netp", "the report names the model"
-    assert last["total"] > 1_000_000, "the report has the size in bytes"
+    assert last["total"] == len(server.data), "the report has the size in bytes"
     assert last["done"] == last["total"], "the last report is the finished download"
 
 
-def test_a_cancel_stops_a_first_download_and_leaves_no_model(start_worker, tmp_path):
+def test_a_cancel_stops_a_first_download_and_leaves_no_model(start_worker, serve_u2netp, tmp_path):
     """Cancel did nothing during a download; the user waited out ~1 GB."""
     models = tmp_path / "models"
-    worker = start_worker(dict(os.environ, U2NET_HOME=str(models)))
-    rid = worker.send(
-        {
-            "op": "single",
-            "model": "u2netp",
-            "input": str(TESTDATA / "subject.png"),
-            "output": str(tmp_path / "out.png"),
-        }
-    )
+    # Slow, so the download is still running when the cancel arrives.
+    server = serve_u2netp(Body.SLOW)
+    worker = start_downloading(start_worker, server, models)
+    rid = worker.send(single_cutout(tmp_path))
     while True:
         reply = worker.next_reply()
         if reply.get("type") == "download":
@@ -49,7 +91,32 @@ def test_a_cancel_stops_a_first_download_and_leaves_no_model(start_worker, tmp_p
         if reply.get("type") in ("done_single", "canceled", "error"):
             break
     assert reply["type"] == "canceled", "the download stops: %s" % reply
+    assert server.requests == ["/u2netp.onnx"], "the model came from the stand-in, once"
     # Files only: rembg 2.0.88 keeps a model in <home>/models/<name>/, a folder
     # pooch makes before it downloads, and that folder is no model.
+    left = [p for p in models.rglob("*") if p.is_file()]
+    assert left == [], "neither the model nor a partial download is left"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # The connection drops before the length it announced: requests notices.
+        pytest.param(Body.CUT_SHORT_SIZED, id="cut-short-sized"),
+        # No length to check against, as in CI's failures: only the MD5 notices.
+        pytest.param(Body.CUT_SHORT_UNSIZED, id="cut-short-unsized"),
+    ],
+)
+def test_a_download_cut_short_says_so_and_leaves_no_model(
+    start_worker, serve_u2netp, tmp_path, body
+):
+    """A cut-off download said "Something went wrong: MD5 hash of downloaded file…"."""
+    models = tmp_path / "models"
+    worker = start_downloading(start_worker, serve_u2netp(body), models)
+    reply, _seen = worker.ask(single_cutout(tmp_path), until={"done_single", "error"})
+    assert reply["type"] == "error", "a damaged model never runs: %s" % reply
+    assert reply["message"] == (
+        "The u2netp model's download was cut off or damaged, so none of it was kept. Try again."
+    ), "the window names the model and the damage, and says what to do"
     left = [p for p in models.rglob("*") if p.is_file()]
     assert left == [], "neither the model nor a partial download is left"
