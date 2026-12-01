@@ -34,7 +34,7 @@ from segment_controller import Keys  # noqa: E402
 from segment_document import Alpha, Eye  # noqa: E402
 from segment_hints import CHANGED_TOAST  # noqa: E402
 from segment_matte import MATTE_VERSION, Matting  # noqa: E402
-from segment_page import BADGE_GAP_PX, SegmentPage, Side, Visibility, badge_side  # noqa: E402
+from segment_page import EDGE_PX, SegmentPage, Visibility, badge_start  # noqa: E402
 from segment_paint import Edge  # noqa: E402
 from segment_rows import Kind  # noqa: E402
 from viewer import ImageView  # noqa: E402
@@ -611,32 +611,34 @@ def test_segments_settings_show_on_its_page_before_the_worker_is_ready(page, sup
     assert visible == (shown is Visibility.SHOWN), "only a worker that lacks SAM hides them"
 
 
-def test_the_badge_stays_beside_the_pointer_as_it_moves(page, tmp_path):
+def test_the_badge_stays_centered_under_the_pointer_as_it_moves(page, tmp_path):
     page, host = page
     found_all(page, host, tmp_path)
     canvas = page.canvas
     spin(lambda: canvas.get_width() > 0)
     x, y = canvas.get_width() / 2, canvas.get_height() / 2
-    places = []
-    for step in range(3):                      # the same spot, moved over again
+    def center():
+        found, bounds = page.badge.compute_bounds(page.source_overlay)
+        return bounds.get_x() + bounds.get_width() / 2 if found else None
+
+    for step in range(3):                      # the pointer moves right, a pixel at a time
         canvas._refresh((x + step, y), canvas.widget_to_image(x + step, y))
-        spin(lambda: page.badge.get_visible())
-        places.append(page.badge.get_margin_start() - step)
-    assert places == [int(x) + BADGE_GAP_PX] * 3, "right of the pointer each time, never at an edge"
+        # The first text change is the one that jumped: placed with the old text's width.
+        pointer = x + step
+        spin(lambda pointer=pointer: page.badge.get_visible() and center() is not None
+             and abs(center() - pointer) <= 1)
 
 
-@pytest.mark.parametrize(("side", "x", "expected"), [
-    # Room to the right: it stays there.
-    (Side.RIGHT, 200, Side.RIGHT),
-    # Too near the right edge: it flips left.
-    (Side.RIGHT, 900, Side.LEFT),
-    # Back in the middle, it stays left while it fits: no jumping between sides.
-    (Side.LEFT, 500, Side.LEFT),
-    # Too near the left edge: it flips right.
-    (Side.LEFT, 100, Side.RIGHT),
-], ids=["right-fits", "right-edge-flips", "left-stays-in-middle", "left-edge-flips"])
-def test_the_badge_changes_side_only_when_it_no_longer_fits(side, x, expected):
-    assert badge_side(side, x, width=150, room=1000) is expected
+@pytest.mark.parametrize(("x", "expected"), [
+    # In the middle: centered under the pointer.
+    (500, 425),
+    # Near the left edge: it stops at the edge instead of spilling out.
+    (20, EDGE_PX),
+    # Near the right edge: likewise, its right side at the edge.
+    (990, 1000 - EDGE_PX - 150),
+], ids=["middle-centered", "left-edge-stops", "right-edge-stops"])
+def test_the_badge_sits_centered_under_the_pointer_inside_the_canvas(x, expected):
+    assert badge_start(x, width=150, room=1000) == expected
 
 
 def test_a_markers_label_stays_inside_the_canvas_at_its_right_edge(page, tmp_path):
