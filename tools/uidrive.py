@@ -40,7 +40,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -573,7 +573,8 @@ class GpuError(UidriveError):
 
 # What PyTorch and HIP print when a GPU can't run a model at all: a build for
 # another card ("device kernel image is invalid", hipErrorNoBinaryForGpu) or no
-# device. A find that fails this way fails the same way every time after.
+# device. A find that fails this way fails the same way every time after,
+# unless the worker gets past it (GPU_RECOVERED).
 GPU_FATAL = (
     "kernel image is invalid",
     "hipErrorNoBinaryForGpu",
@@ -583,30 +584,84 @@ GPU_FATAL = (
 )
 
 
-class WorkerLogWatch:
-    """Reads what an instance's worker logged since the last look, for GPU failures."""
+# What the worker logs once it got past a GPU fault; finds work again after either.
+GPU_RECOVERED = (
+    # A fresh GPU session ran it again (worker.py's _log_gpu_retried).
+    "ran on a fresh GPU session after the fault",
+    # The model moved to the CPU, in the notice the window shows too: "The GPU
+    # failed (...), so Segment runs on the CPU until bg-be-gone restarts."
+    # (worker.py's _gpu_fault_notice).
+    "runs on the CPU until bg-be-gone restarts",
+)
+# How long after a fatal line the worker has to log that it recovered. At
+# most, it loads the model afresh on the GPU, faults again, then loads and
+# encodes it on the CPU: seconds for SAM 2.1 Tiny, tens of seconds for Large.
+GPU_RECOVERY_S = 60.0
+# How often settle() reads the log again while it waits for a recovery.
+_RECOVERY_POLL_S = 0.5
 
-    def __init__(self, instance: Instance) -> None:
+
+@dataclass(frozen=True)
+class _Fault:
+    """A fatal line the worker hasn't yet said it recovered from."""
+
+    line: str
+    deadline: float  # by the watch's clock
+
+
+class WorkerLogWatch:
+    """Reads what an instance's worker logged since the last look, for GPU failures.
+
+    A fatal line stops the session, unless the worker logs that it got past
+    it (GPU_RECOVERED) within GPU_RECOVERY_S: then the session goes on.
+    """
+
+    def __init__(
+        self,
+        instance: Instance,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.log = instance.scratch / "localappdata" / "bg-be-gone" / "bg-be-gone-worker.log"
         self._read = 0
+        self._clock = clock
+        self._sleep = sleep
+        self._fault: _Fault | None = None
 
     def check(self, client: Client | None = None) -> None:
-        """Raise GpuError when the worker logged a fatal GPU error since the last
-        check, or (with ``client``) when a Segment marker shows one."""
+        """Raise GpuError for a fatal GPU error the worker hasn't recovered from
+        in time, or (with ``client``) when a Segment marker shows one."""
         if client is not None:
             markers = client.request("state")["state"].get("segment", {}).get("markers", [])
             for marker in markers:
                 if any(pattern in marker.get("text", "") for pattern in GPU_FATAL):
                     raise GpuError(marker["text"], self.log)
+        for line in self._new_lines():
+            if any(pattern in line for pattern in GPU_FATAL) and self._fault is None:
+                self._fault = _Fault(line, self._clock() + GPU_RECOVERY_S)
+            elif any(pattern in line for pattern in GPU_RECOVERED):
+                self._fault = None
+        if self._fault is not None and self._clock() >= self._fault.deadline:
+            fault, self._fault = self._fault, None
+            raise GpuError(fault.line, self.log)
+
+    def settle(self, client: Client | None = None) -> None:
+        """check(), then wait out a fault still waiting for its recovery: the
+        session's end must not pass for a recovery."""
+        self.check(client)
+        while self._fault is not None:
+            self._sleep(_RECOVERY_POLL_S)
+            self.check(client)
+
+    def _new_lines(self) -> list[str]:
+        """The lines logged since the last look."""
         if not self.log.exists():
-            return
+            return []
         with open(self.log, "rb") as f:
             f.seek(self._read)
             new = f.read()
         self._read += len(new)
-        for line in new.decode("utf-8", "replace").splitlines():
-            if any(pattern in line for pattern in GPU_FATAL):
-                raise GpuError(line, self.log)
+        return new.decode("utf-8", "replace").splitlines()
 
 
 # ---------- the protocol ----------
@@ -1932,7 +1987,7 @@ def run_script(
         else:
             raise UidriveError(f"unknown step {op!r}")
     if watch is not None:
-        watch.check(session.client)
+        watch.settle(session.client)
 
 
 def _launch_args(parser: argparse.ArgumentParser) -> None:

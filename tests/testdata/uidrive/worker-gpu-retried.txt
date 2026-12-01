@@ -1,0 +1,4 @@
+GPU fault in Segment:
+Traceback (most recent call last):
+torch.AcceleratorError: CUDA error: device kernel image is invalid
+Segment ran on a fresh GPU session after the fault

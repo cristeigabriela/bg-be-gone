@@ -17,7 +17,7 @@ python -X utf8 tools/uidrive.py run SCRIPT.json --worker-python WORKER_PY --out 
 
 Each instance gets its own application id, port, `LOCALAPPDATA`, `XDG_*` folders and temp folder. A bg-be-gone already running is never reached: it has no automation port. Several instances run at once.
 
-**The worker starts as an installed bg-be-gone starts it** (`plat.worker_env()`), from the environment `uidrive.py` runs in. On Windows nothing sets a GPU override: a ROCm worker's PyTorch is built for one card target, so `--worker-python` must be one built for this card. When the worker can't run on the GPU ("device kernel image is invalid"), the session stops at its next step with that line from the worker's log or a find's marker (`GpuError`), instead of leaving finds failing one by one.
+**The worker starts as an installed bg-be-gone starts it** (`plat.worker_env()`), from the environment `uidrive.py` runs in. On Windows nothing sets a GPU override: a ROCm worker's PyTorch is built for one card target, so `--worker-python` must be one built for this card. When the worker can't run on the GPU ("device kernel image is invalid"), the session stops at its next step with that line from the worker's log or a find's marker (`GpuError`), instead of leaving finds failing one by one. A fault the worker recovers from doesn't stop it: when the log says, within 60 s of the fault, that a fresh GPU session ran the model or that it runs on the CPU until bg-be-gone restarts, the session goes on. Its end waits out those 60 s.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
