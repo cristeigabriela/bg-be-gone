@@ -829,6 +829,18 @@ class Renders:
     def shown(self, purpose: Purpose) -> RenderTicket | None:
         return self._lanes[purpose].shown
 
+    def clear(self, purpose: Purpose) -> RenderChange:
+        """Its view shows nothing now: the next ask sends, even for the key last shown.
+
+        The attempt in flight comes back as the one to cancel; its reply is STALE.
+        """
+        lane = self._lanes[purpose]
+        pending, lane.pending, lane.wanted = lane.pending, None, None
+        if lane.shown is not None:
+            _release(lane.shown.output)
+            lane.shown = None
+        return RenderChange(cancel=pending)
+
     def close(self) -> tuple[RenderTicket, ...]:
         """The image closed: delete shown files; returns the attempts still in flight, to cancel.
 
