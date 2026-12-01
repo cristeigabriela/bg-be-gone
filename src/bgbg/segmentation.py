@@ -38,6 +38,7 @@ import onnxruntime as ort
 
 import background
 import modelinfo
+from engines.gpufault import ALLOCATION_FAILURES as _ALLOCATION_FAILURES
 from engines.selection import Engine
 from modelinfo import TorchStack
 from plat import config_dir, models_dir, probe_vram
@@ -1231,12 +1232,6 @@ def _looks_like_oom(exc):
     # PyTorch's words, and ONNX Runtime's: a failed hipMalloc, cuBLAS's and cuDNN's ALLOC_FAILED.
     words = _ALLOCATION_FAILURES + ("hipmalloc", "alloc_failed")
     return any(w in message for w in words)
-
-
-# Words PyTorch and the GPU stacks under it use for a failed allocation, as
-# opposed to a kernel the GPU lacks, which a smaller model would lack too.
-_ALLOCATION_FAILURES = ("out of memory", "failed to allocate", "miopenstatusallocfailed",
-                        "hiperroroutofmemory", "cuda_error_out_of_memory")
 
 
 def _torch_out_of_memory(exc):

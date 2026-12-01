@@ -182,6 +182,37 @@ def test_a_model_row_names_the_pick_and_its_cost(pick, info, engine, why, name, 
     assert got == expected, "the row must say what runs and what it costs on that engine"
 
 
+@pytest.mark.parametrize(
+    "pick, why, expected",
+    [
+        # Segment's row on Auto: the free VRAM it picked by goes too.
+        pytest.param(
+            Pick.AUTO,
+            "9.4 GB free",
+            "Auto · Both Model · on the CPU, since the GPU failed",
+            id="auto",
+        ),
+        # Single's Subject row: no VRAM figure in place of the size.
+        pytest.param(
+            Pick.PRESET,
+            None,
+            "Both Model · 928 MB · on the CPU, since the GPU failed",
+            id="preset",
+        ),
+        # Single's Model row, picked by name.
+        pytest.param(
+            Pick.MANUAL,
+            None,
+            "928 MB download · on the CPU, since the GPU failed",
+            id="manual",
+        ),
+    ],
+)
+def test_a_model_a_gpu_fault_moved_says_so_and_names_no_vram(pick, why, expected):
+    got = row_subtitle(pick, BOTH_ENGINES, Engine.ORT, why=why, device=Device.CPU_SINCE_GPU_FAILED)
+    assert got == expected, "nothing on the row may still claim the GPU"
+
+
 # BOTH_ENGINES, measured again on ROCm.
 REMEASURED = ModelInfo(
     "again",

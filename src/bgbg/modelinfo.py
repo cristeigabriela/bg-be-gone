@@ -439,6 +439,8 @@ class Device(enum.Enum):
 
     GPU = "gpu"
     CPU = "cpu"
+    # Moved there by a GPU fault, until the worker restarts: no VRAM figure applies.
+    CPU_SINCE_GPU_FAILED = "cpu since the gpu failed"
 
 
 def size_text(n_bytes: int) -> str:
@@ -513,6 +515,8 @@ def row_subtitle(
     """
     label = info.name if info else (name or "unknown model")
     vram = _vram_part(info, engine, device, stack, precision)
+    if device is Device.CPU_SINCE_GPU_FAILED:
+        why = None  # Auto's free VRAM: nothing on the row may still speak of the GPU
     size = info.download_bytes(engine) if info else None
     if pick is Pick.MANUAL:
         parts = [size_text(size) + " download"] if size else []
@@ -532,4 +536,6 @@ def _vram_part(
     """The VRAM a row names, the same in every row: "on the CPU" when it runs there."""
     if device is Device.CPU:
         return "on the CPU"
+    if device is Device.CPU_SINCE_GPU_FAILED:
+        return "on the CPU, since the GPU failed"
     return vram_text(info.vram_mib(engine, stack, precision) if info else None)

@@ -130,6 +130,10 @@ Responses (one JSON object per line on stdout):
   {"type":"device","provider":P,"label":L,"gpu":bool,"model":M,"engine":"ort"|"torch",
    "precision":"fp16"|"fp32"?,"id":N}       # a session made: what runs it, for that model
       # precision: on PyTorch only, what it runs in
+      # A GPU fault that a fresh session didn't fix moves the model, or
+      # Segment, to the CPU until the worker restarts: a "notice" says why,
+      # once, and a "device" names the CPU (model: Segment's rung, for SAM)
+      # with "gpu_failed": the fault in a few words, as each later one does
   {"type":"precision","half":"unusable","reason":str,"id":N}
       # an fp16 result came out non-finite: BiRefNet runs in fp32 from now
       # on, whatever is asked, until the worker restarts
@@ -156,6 +160,7 @@ Responses (one JSON object per line on stdout):
    "engine":"ort"|"torch","prompts":["box","mask","points"],"id":N}
       # vram_free: what Auto's pick was based on; null when nothing was probed
       # prompts: what seg_refine can use with this model
+      # gpu_failed: why Segment runs on the CPU, once a GPU fault moved it there
   {"type":"seg_progress","phase":"points|layers|matte","done":i,"total":n,"id":N}
   {"type":"seg_objects","label_map":P,"count":n,"objects":[...],"id":N}
       # an object: id, color, bbox, area, mask, contour; and hit and alpha,
@@ -252,11 +257,13 @@ from typing import Optional  # noqa: E402
 
 from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError, features  # noqa: E402
 # Imports onnxruntime, then rembg when it is installed.
-from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
+from engines import Device, HalfPrecision, Precision, TorchModel  # noqa: E402
+from engines import gpufault  # noqa: E402
 from engines import ort as ort_engine  # noqa: E402
 from engines import selection  # noqa: E402
 from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
-from engines.describe import TORCH_PROVIDER  # noqa: E402
+from engines.describe import CPU_PROVIDER, TORCH_PROVIDER  # noqa: E402
+from engines.gpufault import Failure  # noqa: E402
 import background  # noqa: E402
 import batchformat  # noqa: E402
 import batchnames  # noqa: E402
@@ -291,6 +298,10 @@ _sessions = {}
 _cpu_sessions = {}          # model -> CPU-only fallback session (low-VRAM path)
 _fallback_notified = set()  # models we've already warned about this session
 _torch_models = set()       # keys of _sessions whose session is PyTorch's
+# Background-removal models the GPU faulted on twice, each with why in a few
+# words: they run on the CPU until the worker restarts (_after_gpu_fault).
+_bg_gpu_faults = {}
+_torch_cpu_sessions = {}    # model -> its PyTorch session on the CPU, after such a fault
 
 # The engine BiRefNet runs on, from engines/selection.py; see _settle_engine.
 _engine = selection.Engine.ORT
@@ -532,9 +543,10 @@ def _device(key, session):
 _last_device = None
 
 
-def get_cpu_session(model, req_id):
+def get_cpu_session(model, req_id, gpu_failed=None):
     """A CPU-only session for `model`, built once and cached. Used to complete a
-    job when the GPU can't (e.g. not enough VRAM)."""
+    job when the GPU can't (e.g. not enough VRAM). `gpu_failed`: why a GPU
+    fault moved it here for good, for its device reply."""
     if model not in _cpu_sessions:
         out({"type": "loading", "model": model, "id": req_id})
         with _rembg_download(model, _download_reporter(model, req_id)):
@@ -542,9 +554,12 @@ def get_cpu_session(model, req_id):
     # Tell the UI the run moved to the CPU. Without this the status bar keeps
     # claiming the GPU through every fallback, so a wrong-but-fast result and a
     # correct-but-slow one look identical from the outside.
-    out({"type": "device", "provider": "CPUExecutionProvider",
-         "label": ort_engine.PROVIDER_LABELS["CPUExecutionProvider"],
-         "gpu": False, "model": model, "engine": "ort", "id": req_id})
+    reply = {"type": "device", "provider": "CPUExecutionProvider",
+             "label": ort_engine.PROVIDER_LABELS["CPUExecutionProvider"],
+             "gpu": False, "model": model, "engine": "ort", "id": req_id}
+    if gpu_failed is not None:
+        reply["gpu_failed"] = gpu_failed
+    out(reply)
     return _cpu_sessions[model]
 
 
@@ -552,26 +567,125 @@ def _mask_resilient(model, asked, req_id, img):
     """The model's mask of `img`, from the preferred (GPU) session, in `asked` precision.
 
     A non-finite fp16 result is redone in fp32, from the checkpoint, and fp16
-    stays off for this worker's life. Any other runtime error, typically low
-    VRAM, is retried on the CPU so the user still gets a result. The GPU
-    session is kept, so a later run recovers once VRAM frees up. _cutout_of
-    cuts the mask out.
+    stays off for this worker's life. A GPU fault gets _after_gpu_fault's
+    retry, then the CPU for the rest of the run. Any other runtime error,
+    typically low VRAM, is retried on the CPU so the user still gets a
+    result. The GPU session is kept, so a later run recovers once VRAM frees
+    up. _cutout_of cuts the mask out.
     """
+    if model in _bg_gpu_faults:
+        return _fault_cpu_mask(model, req_id, img)
     key = _session_key(model, asked)
     session = get_session(key, req_id)
     try:
         return _gpu_mask(key, session, img)
     except torch_birefnet.NonFiniteMaskError as err:
         if err.precision is not Precision.HALF:
-            return _cpu_mask(key, req_id, img, err)
+            return _after_gpu_failure(key, req_id, img, err)
         key = _give_up_half(key, err, req_id)
         session = get_session(key, req_id)
         try:
             return _gpu_mask(key, session, img)
         except Exception as again:  # noqa: BLE001  (_cpu_mask raises what isn't a run failure)
-            return _cpu_mask(key, req_id, img, again)
+            return _after_gpu_failure(key, req_id, img, again)
     except Exception as err:  # noqa: BLE001  (_cpu_mask raises what isn't a run failure)
-        return _cpu_mask(key, req_id, img, err)
+        return _after_gpu_failure(key, req_id, img, err)
+
+
+def _after_gpu_failure(key, req_id, img, err):
+    """`img`'s mask after the GPU's run failed with `err`: a GPU fault's
+    retry, or else a one-off CPU retry (_cpu_mask)."""
+    if gpufault.classify(err) is Failure.GPU_FAULT:
+        return _after_gpu_fault(key, req_id, img, err)
+    return _cpu_mask(key, req_id, img, err)
+
+
+def _after_gpu_fault(key, req_id, img, err):
+    """`img`'s mask after a GPU fault, `err`: once more on a fresh GPU session,
+    as some faults pass; then on the CPU, for this model until the worker
+    restarts, which the user hears once.
+
+    A retry that fails another way (say, a broken fp32 result) takes
+    _cpu_mask's one-off CPU retry instead.
+    """
+    model = key[0]
+    _log_gpu_fault(model, err)
+    _drop_sessions_of(model)
+    try:
+        mask = _gpu_mask(key, get_session(key, req_id), img)
+    except _Canceled:
+        raise
+    except Exception as again:  # noqa: BLE001  (sorted just below)
+        if gpufault.classify(again) is Failure.OTHER:
+            return _cpu_mask(key, req_id, img, again)
+        err = again.with_traceback(None)
+    else:
+        _log_gpu_retried(model)
+        return mask
+    _log_gpu_fault(model, err)
+    _drop_sessions_of(model)
+    reason = gpufault.reason(err)
+    _bg_gpu_faults[model] = reason
+    _notice(_gpu_fault_notice(_model_name(model), reason), req_id)
+    try:
+        return _fault_cpu_mask(model, req_id, img)
+    except _Canceled:
+        raise
+    except Exception as cpu_err:
+        raise CpuFallbackFailedError(_model_name(model), reason, cpu_err) from cpu_err
+
+
+def _model_name(model):
+    """A background-removal model's name, as the window shows it."""
+    info = modelinfo.BG_MODELS.get(model)
+    return info.name if info else model
+
+
+def _gpu_fault_notice(what, reason):
+    """What the window tells the user, once, when a GPU fault moved `what` to the CPU."""
+    return (f"The GPU failed ({reason}), so {what} runs on the CPU until bg-be-gone "
+            "restarts.")
+
+
+def _log_gpu_fault(what, err):
+    sys.stderr.write(f"GPU fault in {what}:\n")
+    traceback.print_exception(err, file=sys.stderr)
+    sys.stderr.flush()
+
+
+def _log_gpu_retried(what):
+    """Log that a GPU fault passed: a fresh GPU session ran `what` again. uidrive
+    reads this line, as it reads the CPU notice, as the worker having recovered."""
+    sys.stderr.write(f"{what} ran on a fresh GPU session after the fault\n")
+    sys.stderr.flush()
+
+
+# Where a model runs once a GPU fault moved it to the CPU, as replies name it.
+_CPU_DEVICE = {"provider": CPU_PROVIDER, "label": ort_engine.PROVIDER_LABELS[CPU_PROVIDER],
+               "gpu": False}
+
+
+def _fault_cpu_mask(model, req_id, img):
+    """`img`'s mask on the CPU, where a GPU fault moved `model` (_bg_gpu_faults)."""
+    global _last_device
+    session = _fault_cpu_session(model, req_id)
+    res = ort_engine.remove(img, session=session, only_mask=True)
+    _last_device = dict(_CPU_DEVICE)
+    return res
+
+
+def _fault_cpu_session(model, req_id):
+    """`model`'s CPU session after a GPU fault: on the engine it ran on, so
+    PyTorch's checkpoint serves and no ONNX model has to download."""
+    if not _on_torch(model):
+        return get_cpu_session(model, req_id, gpu_failed=_bg_gpu_faults[model])
+    if model not in _torch_cpu_sessions:
+        out({"type": "loading", "model": model, "id": req_id})
+        _torch_cpu_sessions[model] = _torch.new_session(
+            model, Precision.FULL, progress=_download_reporter(model, req_id), device=Device.CPU)
+    out({"type": "device", **_CPU_DEVICE, "model": model, "engine": selection.Engine.TORCH.value,
+         "precision": Precision.FULL.value, "gpu_failed": _bg_gpu_faults[model], "id": req_id})
+    return _torch_cpu_sessions[model]
 
 
 def _gpu_mask(key, session, img):
@@ -741,6 +855,19 @@ class FallbackRefusedError(WorkerError):
         self.reason = reason
         self.user_message = (f"The PyTorch engine can't run {model}: {reason}. "
                              f"{STRICT_ENGINE_ENV} is set, so it doesn't use ONNX Runtime.")
+
+
+class CpuFallbackFailedError(WorkerError):
+    """The GPU faulted on a model twice, and the CPU it moved to failed too."""
+
+    def __init__(self, what, gpu_reason, cpu_err):
+        cpu_reason = (str(cpu_err).splitlines() or [""])[0] or type(cpu_err).__name__
+        super().__init__(f"{what} failed on the gpu ({gpu_reason}), then on the cpu: "
+                         f"{cpu_reason}")
+        self.what = what
+        self.gpu_reason = gpu_reason
+        self.user_message = (f"The GPU failed ({gpu_reason}), and {what} failed on the CPU "
+                             f"too: {cpu_reason}")
 
 
 class TransparentJpegError(WorkerError, ValueError):
@@ -1949,12 +2076,16 @@ def _seg_ready(rid):
     prov = session.provider()
     label = (_torch.device if prov == TORCH_PROVIDER
              else ort_engine.PROVIDER_LABELS.get(prov, prov))
-    out({"type": "seg_ready", "rung": _seg["rung"], "model": seg.MODELS[_seg["rung"]]["label"],
-         "provider": prov, "label": label, "engine": _seg["engine"].value,
-         "gpu": _on_gpu(session), "mode": _seg["mode"],
-         "family": session.family, "vram_free": _seg["vram_free"],
-         "prompts": sorted(p.value for p in session.prompts),
-         "id": rid})
+    reply = {"type": "seg_ready", "rung": _seg["rung"],
+             "model": seg.MODELS[_seg["rung"]]["label"],
+             "provider": prov, "label": label, "engine": _seg["engine"].value,
+             "gpu": _on_gpu(session), "mode": _seg["mode"],
+             "family": session.family, "vram_free": _seg["vram_free"],
+             "prompts": sorted(p.value for p in session.prompts),
+             "id": rid}
+    if _sam_fault is not None:
+        reply["gpu_failed"] = _sam_fault.reason     # on the CPU since: its row says why
+    out(reply)
 
 
 def _keeps_model(want):
@@ -2018,9 +2149,12 @@ def handle_seg_load(req):
         gc.collect()
         _torch.release_memory()
     try:
-        pick = seg.auto_select_session(
-            ort_engine.preferred_providers(), _gpu_hint(), want=want, probe_image=pil,
-            on_step=on_step, on_progress=on_progress, **_sam_on_torch(rid))
+        if _sam_fault is not None:
+            pick = _sam_cpu_load(pil, want, on_progress)
+        else:
+            pick = seg.auto_select_session(
+                ort_engine.preferred_providers(), _gpu_hint(), want=want, probe_image=pil,
+                on_step=on_step, on_progress=on_progress, **_sam_on_torch(rid))
     except _Canceled:
         out({"type": "seg_canceled", "id": rid})
         return
@@ -2076,13 +2210,113 @@ def _require_seg(rid):
     return True
 
 
+# ---- a GPU fault in Segment: one retry on a fresh model, then the CPU ----
+@dataclass(frozen=True)
+class _SamFault:
+    """The GPU fault that moved Segment to the CPU, until the worker restarts."""
+
+    reason: str                  # why, in a few words, as the user heard it
+    rung: str                    # the model it moved; Auto keeps it on the next image
+    engine: selection.Engine     # the engine it ran on, which runs it on the CPU too
+
+
+_sam_fault = None
+
+
+def _sam_model(rung, engine, device, progress=None):
+    """A fresh SamSession for `rung` on `engine` and `device`, no image encoded yet."""
+    if engine is selection.Engine.TORCH:
+        return seg.SamSession(rung, seg.MODELS[rung]["family"],
+                              _torch.new_sam(rung, progress=progress, device=device))
+    providers = ort_engine.preferred_providers() if device is Device.GPU else [CPU_PROVIDER]
+    return seg.SamSession.load(rung, providers, progress=progress)
+
+
+def _sam_afresh(device):
+    """Segment's model loaded again on `device`, with this image encoded in it.
+
+    The model that failed goes first, so its memory is free for the new one.
+    Its prompts' logits (_seg["steps"]) stay good: the same model encodes
+    the same image.
+    """
+    _seg["session"] = None
+    gc.collect()
+    _torch.release_memory()
+    session = _sam_model(_seg["rung"], _seg["engine"], device)
+    _encode(session, _seg["image"])
+    _seg["session"] = session
+    return session
+
+
+def _on_sam(rid, run):
+    """`run(session)` on Segment's model, and what it returns.
+
+    A GPU fault gets one retry on a fresh model on the GPU, as some pass. A
+    second fault, or running out of VRAM on the retry, moves Segment to the
+    CPU (_sam_to_cpu). Any other failure is raised as it is.
+    """
+    session = _seg["session"]
+    try:
+        return run(session)
+    except Exception as err:  # noqa: BLE001  (all but a GPU fault is raised again)
+        if not (_on_gpu(session) and gpufault.classify(err) is Failure.GPU_FAULT):
+            raise
+        _log_gpu_fault("Segment", err)
+    session = None
+    try:
+        result = run(_sam_afresh(Device.GPU))
+    except Exception as again:  # noqa: BLE001  (all but a GPU failure is raised again)
+        if gpufault.classify(again) is Failure.OTHER:
+            raise
+        fault = again.with_traceback(None)
+    else:
+        _log_gpu_retried("Segment")
+        return result
+    _log_gpu_fault("Segment", fault)
+    return _sam_to_cpu(rid, run, fault)
+
+
+def _sam_to_cpu(rid, run, fault):
+    """Move Segment to the CPU after `fault`, for good, and redo `run` there.
+
+    The window hears it once: a notice, and the CPU as where Segment runs.
+    A failure on the CPU too is CpuFallbackFailedError: no retry after it.
+    """
+    global _sam_fault
+    reason = gpufault.reason(fault)
+    _sam_fault = _SamFault(reason, _seg["rung"], _seg["engine"])
+    try:
+        session = _sam_afresh(Device.CPU)
+    except (_Canceled, seg.SegCanceled):
+        raise
+    except Exception as err:
+        raise CpuFallbackFailedError("Segment", reason, err) from err
+    _notice(_gpu_fault_notice("Segment", reason), rid)
+    out({"type": "device", **_CPU_DEVICE, "model": _seg["rung"],
+         "engine": _seg["engine"].value, "gpu_failed": reason, "id": rid})
+    try:
+        return run(session)
+    except (_Canceled, seg.SegCanceled):
+        raise
+    except Exception as err:
+        raise CpuFallbackFailedError("Segment", reason, err) from err
+
+
+def _sam_cpu_load(pil, want, on_progress):
+    """seg_load's pick once a GPU fault moved Segment to the CPU: no ladder,
+    no VRAM probe. A model picked by hand loads as it is; Auto keeps the one
+    the fault moved."""
+    rung = want if want in seg.LADDER else _sam_fault.rung
+    session = _sam_model(rung, _sam_fault.engine, Device.CPU, progress=on_progress)
+    _encode(session, pil)
+    mode = "manual" if want in seg.LADDER else "auto"
+    return seg.SamPick(session, rung, mode, None, _sam_fault.engine)
+
+
 def handle_seg_everything(req):
     rid = req.get("id")
     if not _require_seg(rid):
         return
-    session = _seg["session"]
-    auto = seg.POINTS_PER_SIDE if _on_gpu(session) else seg.POINTS_PER_SIDE_CPU
-    pps = int(req.get("points_per_side") or auto)
 
     def reporter(phase):
         """progress(done, total) for `phase`, sent at most every _SEG_REPORT_S and
@@ -2098,10 +2332,15 @@ def handle_seg_everything(req):
                  "total": total, "id": rid})
         return progress
 
+    def scan(session):
+        # The grid is the device's: one a GPU fault moved to the CPU takes the CPU's.
+        auto = seg.POINTS_PER_SIDE if _on_gpu(session) else seg.POINTS_PER_SIDE_CPU
+        return session.scan_masks(points_per_side=int(req.get("points_per_side") or auto),
+                                  cancel=_cancel, progress=reporter("points"),
+                                  clean=_cleanup_of(req), smooth=_smoothing_of(req))
+
     t = time.time()
-    total, masks = session.scan_masks(points_per_side=pps, cancel=_cancel,
-                                      progress=reporter("points"), clean=_cleanup_of(req),
-                                      smooth=_smoothing_of(req))
+    total, masks = _on_sam(rid, scan)
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return
@@ -2177,14 +2416,15 @@ def handle_seg_refine(req):
         _answer_find(rid, points, labels, box, prior, ignored, clean, smooth)
         return
     try:
-        decoded = session.decode(points, labels, box=box, prior=prior, clean=clean,
-                                 smooth=smooth)
+        decoded = _on_sam(rid, lambda model: model.decode(points, labels, box=box, prior=prior,
+                                                          clean=clean, smooth=smooth))
     except seg.NoPromptError as e:
         out({"type": "error", "message": e.user_message, "id": rid})
         return
     if _cancel.is_set():
         out({"type": "seg_canceled", "id": rid})
         return
+    session = _seg["session"]           # a fresh one, if a GPU fault replaced it
     mp = os.path.join(_seg["maskdir"], f"r{rid}.png")
     reply = {"type": "seg_mask", "mask": mp, "score": round(decoded.score, 3), "id": rid}
     if req.get("draft"):
@@ -2223,13 +2463,13 @@ def _answer_find(rid, points, labels, box, prior, ignored, clean, smooth):
     next best. Each full-size mask is written and dropped before the next
     is scaled up: three of them at 4K would hold 25 MB.
     """
-    session = _seg["session"]
     try:
-        candidates = session.decode_candidates(points, labels, box=box, prior=prior,
-                                               clean=clean, smooth=smooth)
+        candidates = _on_sam(rid, lambda model: model.decode_candidates(
+            points, labels, box=box, prior=prior, clean=clean, smooth=smooth))
     except seg.NoPromptError as e:
         out({"type": "error", "message": e.user_message, "id": rid})
         return
+    session = _seg["session"]           # a fresh one, if a GPU fault replaced it
     found = []
     for candidate in candidates:
         if _cancel.is_set():
@@ -2572,7 +2812,7 @@ def handle_unload(req):
     rid = req.get("id")
     scope = req.get("scope", "all")
     freed = []
-    if scope in ("bg", "all") and (_sessions or _cpu_sessions):
+    if scope in ("bg", "all") and (_sessions or _cpu_sessions or _torch_cpu_sessions):
         _drop_bg_sessions()
         freed.append("bg")
     if scope in ("seg", "all") and _seg is not None and _seg["session"] is not None:
@@ -2715,6 +2955,7 @@ _BG_OPS = {"single", "batch", "gif"}
 def _drop_bg_sessions():
     _sessions.clear()
     _cpu_sessions.clear()
+    _torch_cpu_sessions.clear()     # its model stays on the CPU (_bg_gpu_faults); it loads again
     _fallback_notified.clear()
     _torch_models.clear()
     _torch.release_memory()

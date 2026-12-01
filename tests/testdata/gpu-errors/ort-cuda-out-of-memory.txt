@@ -1,0 +1,1 @@
+[ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running Mul node. Name:'/decoder/aspp/Mul' Status Message: CUDA failure 2: out of memory ; GPU=0 ; hostname=host ; file=onnxruntime/core/providers/cuda/cuda_allocator.cc ; line=47 ; expr=cudaMalloc((void**)&p, size);

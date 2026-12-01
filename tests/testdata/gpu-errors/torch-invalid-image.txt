@@ -1,0 +1,3 @@
+CUDA error: device kernel image is invalid
+Search for `hipErrorInvalidImage' in https://rocm.docs.amd.com/projects/HIP/en/latest/index.html for more information.
+Device-side assertion tracking was not enabled by user.
