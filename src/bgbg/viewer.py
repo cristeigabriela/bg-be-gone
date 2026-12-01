@@ -69,6 +69,17 @@ class BoxDecode(enum.Enum):
     RUNNING = "running"      # a decode is out: the box's ants march
 
 
+class KeyRoute(enum.Enum):
+    """How a view gets its keys (Space, to hold the pan)."""
+
+    # Its own: the pointer coming over it takes the keyboard focus, so a key
+    # reaches it rather than a focused button. Single's views.
+    FOCUS = "focus"
+    # Its page hands them on, by where the pointer is: hovering leaves the focus
+    # where it was, so Enter still reaches the page. Segment's views.
+    PAGE = "page"
+
+
 class _Drag(enum.Enum):
     """What a drag on the view does."""
 
@@ -147,8 +158,9 @@ def transform_pixbuf(pb, transform):
 
 
 class ImageView(Gtk.Widget):
-    def __init__(self, on_change=None):
+    def __init__(self, on_change=None, keys=KeyRoute.FOCUS):
         super().__init__()
+        self._key_route = keys
         self.set_hexpand(True)
         self.set_vexpand(True)
         self.set_focusable(True)
@@ -284,17 +296,21 @@ class ImageView(Gtk.Widget):
         pointer.connect("enter", self._on_enter)
         pointer.connect("leave", self._on_leave)
         self.add_controller(pointer)
+        self._pointer_ctrl = pointer
 
         scroll = Gtk.EventControllerScroll(
             flags=Gtk.EventControllerScrollFlags.BOTH_AXES)
         scroll.connect("scroll", self._on_scroll)
         self.add_controller(scroll)
 
-        keys = Gtk.EventControllerKey()
-        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-        keys.connect("key-pressed", self._on_key_pressed)
-        keys.connect("key-released", self._on_key_released)
-        self.add_controller(keys)
+        if keys is KeyRoute.FOCUS:
+            key_ctrl = Gtk.EventControllerKey()
+            key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            key_ctrl.connect("key-pressed",
+                             lambda _c, keyval, _code, state: self.key_pressed(keyval, state))
+            key_ctrl.connect("key-released",
+                             lambda _c, keyval, _code, state: self.key_released(keyval, state))
+            self.add_controller(key_ctrl)
 
         drag = Gtk.GestureDrag()
         drag.connect("drag-begin", self._on_drag_begin)
@@ -1033,20 +1049,27 @@ class ImageView(Gtk.Widget):
 
     def _on_enter(self, ctrl, x, y):
         # Take keyboard focus so the Space-to-pan key controller receives keys.
-        if self.pixbuf is not None:
+        if self._key_route is KeyRoute.FOCUS and self.pixbuf is not None:
             self.grab_focus()
 
-    def _on_key_pressed(self, ctrl, keyval, keycode, state):
-        if keyval == Gdk.KEY_space and not self._space_down:
+    def has_pointer(self):
+        """Whether the pointer is over the view, for a page that routes keys by it."""
+        return self._pointer_ctrl.contains_pointer()
+
+    def key_pressed(self, keyval, state):
+        """A key for this view: Space holds the pan. True when it took the key."""
+        if keyval != Gdk.KEY_space:
+            return False
+        if not self._space_down:
             self._space_down = True
             self.set_cursor(self._grab_cursor)
             if self._seg_hover_id:
                 self._seg_hover_id = 0
                 self.queue_draw()
-            return True          # consume so a focused button isn't triggered
-        return False
+        # Consumed, its repeats too while it's held, so a focused button isn't triggered.
+        return True
 
-    def _on_key_released(self, ctrl, keyval, keycode, state):
+    def key_released(self, keyval, state):
         if keyval == Gdk.KEY_space:
             self._space_down = False
             self.set_cursor(None)

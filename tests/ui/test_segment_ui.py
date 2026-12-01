@@ -39,6 +39,10 @@ SHIMMER_FRAMES = 50
 KEY_TIMEOUT_S = 10.0
 # How long a draft's decode may take once the model is loaded, on a busy CPU.
 DECODE_TIMEOUT_S = 180.0
+# Result's view: the one ImageView on Segment (Source is a SegmentCanvas).
+RESULT = {"widget": {"type": "ImageView"}}
+# How far a pan drag on Result goes from its centre, in window pixels.
+PAN_DRAG_PX = (60, 40)
 
 
 def statuses(seg):
@@ -111,6 +115,86 @@ def test_more_clicks_refine_a_draft_and_ctrl_z_takes_one_back(app):
 
     seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "Ctrl+Z taking the last point back")
     assert seg.rows() == [], "nothing is found before Keep"
+
+
+def draft_with_the_pointer_over_result(seg):
+    """A kept object, so Result shows a picture, then a two-point draft; the pointer
+    ends over Result. The picture matters: the hover focus grab skipped an empty view,
+    so without one the hover would prove nothing."""
+    seg.find_at(BLUE)
+    seg.wait_rows(1)
+    seg.settle()
+    seg.draft_at(RED)
+    seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "the draft's first point")
+    seg.draft_at(PURPLE)
+    seg.wait_for(lambda: prompts(seg) == 2, KEY_TIMEOUT_S, "the draft's second point")
+    seg.session.hover([RESULT], ms=200)
+
+
+def test_hovering_result_leaves_the_keyboard_focus_where_it_was(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    focused = [widget["type"] for widget in seg.session.find({"has_focus": True})]
+
+    assert focused == ["SegmentCanvas"], (
+        f"the draft's clicks focused Source, and hovering Result must not move it: {focused}"
+    )
+
+
+def test_enter_keeps_the_draft_with_the_pointer_over_result(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    seg.keep()
+
+    assert seg.wait_rows(2, KEY_TIMEOUT_S) == ["Object 1", "Object 2"], "Enter kept the draft"
+
+
+def test_escape_drops_the_draft_with_the_pointer_over_result(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    seg.session.key("Escape")
+
+    seg.wait_for(lambda: seg.draft() is None, KEY_TIMEOUT_S, "Esc dropping the draft")
+    assert seg.rows() == ["Object 1"], "Esc found nothing new"
+
+
+def test_ctrl_z_takes_a_draft_point_back_with_the_pointer_over_result(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    seg.session.key("z", mods=["ctrl"])
+
+    seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "Ctrl+Z taking the last point back")
+
+
+def test_space_held_over_result_pans_result_and_enter_still_keeps_the_draft(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+    before = seg.segment()["result_view"]["pan"]
+    x, y = seg.session.point(RESULT)
+    panned_to = {"client": [x + PAN_DRAG_PX[0], y + PAN_DRAG_PX[1]]}
+
+    seg.session.input([{"kind": "key", "key": "space", "action": "down"}], "hold Space")
+    held = seg.segment()
+    seg.session.drag([RESULT, panned_to], ms=200)
+    panned = seg.segment()["result_view"]["pan"]
+    seg.session.input([{"kind": "key", "key": "space", "action": "up"}], "let Space go")
+    let_go = seg.segment()
+    seg.keep()
+
+    assert held["result_view"]["space_held"], "Space over Result holds Result's pan"
+    assert not held["view"]["space_held"], "Space over Result isn't Source's"
+    assert panned != before, "a drag with Space held panned Result"
+    assert not let_go["result_view"]["space_held"], "letting Space go ends the pan"
+    assert seg.wait_rows(2, KEY_TIMEOUT_S) == ["Object 1", "Object 2"], "Enter kept the draft"
 
 
 def test_escape_while_the_model_loads_drops_the_find_and_the_next_click_works(app):

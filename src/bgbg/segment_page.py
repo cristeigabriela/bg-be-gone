@@ -1278,6 +1278,31 @@ class SegmentPage:
         self.binding.redo()
         return True
 
+    def key_pressed(self, keyval: int, state: Gdk.ModifierType) -> bool:
+        """A key, before the focused widget sees it. True when the page took it.
+
+        Hovering Source or Result never moves the keyboard focus: if Result took it,
+        Enter wouldn't reach Source, and an open draft or edit would stay open.
+
+        So keys go by the pointer: they're the page's while it's over Source or
+        Result, or one of them has the focus. Space holds the pan of that view; the
+        rest are Source's.
+        """
+        views = (self.canvas, self.result.view)
+        view = next((v for v in views if v.has_pointer()), None) \
+            or next((v for v in views if v.has_focus()), None)
+        if view is None:
+            return False
+        if keyval == Gdk.KEY_space:
+            return view.key_pressed(keyval, state)
+        return self.canvas.key_pressed(keyval, state)
+
+    def key_released(self, keyval: int, state: Gdk.ModifierType) -> None:
+        """Both views see every release: a Space or Ctrl let go after the pointer
+        left still ends what its press began."""
+        self.canvas.key_released(keyval, state)
+        self.result.view.key_released(keyval, state)
+
     def keep_none(self) -> bool:
         if self.binding is None:
             return False

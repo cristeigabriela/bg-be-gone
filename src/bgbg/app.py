@@ -32,6 +32,7 @@ from viewer import (  # noqa: E402
     BoxChange,
     BoxDecode,
     ImageView,
+    KeyRoute,
     Loaded,
     Orientation,
     Transform,
@@ -433,7 +434,8 @@ class Panel:
 
     def __init__(self, title, on_change=None, transforms=True,
                  empty_icon="image-x-generic-symbolic",
-                 empty_title="Drop an image here", empty_hint="or click Open"):
+                 empty_title="Drop an image here", empty_hint="or click Open",
+                 keys=KeyRoute.FOCUS):
         self._ext_change = on_change
         self._last_pct = -1
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -469,7 +471,7 @@ class Panel:
         self._tools = tools
         self.box.append(header)
 
-        self.view = ImageView(on_change=self._changed)
+        self.view = ImageView(on_change=self._changed, keys=keys)
         self.view.on_paint = self._update_zoom
 
         frame = Gtk.Frame()
@@ -779,6 +781,14 @@ class Window(Adw.ApplicationWindow):
         esc = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         esc.connect("key-pressed", lambda _c, key, _code, mods: self._capture_escape(key, mods))
         self.add_controller(esc)
+        # Segment's keys go by the pointer, before the focused widget sees them:
+        # hovering Source or Result leaves the focus where it was (SegmentPage.key_pressed).
+        seg_keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        seg_keys.connect("key-pressed",
+                         lambda _c, key, _code, mods: self._capture_segment_key(key, mods))
+        seg_keys.connect("key-released",
+                         lambda _c, key, _code, mods: self._release_segment_key(key, mods))
+        self.add_controller(seg_keys)
         # Tabs, as browsers and file managers switch theirs. Before the focused
         # widget sees the key, as libadwaita's tab view does: a scrolled window
         # that can scroll sideways would take Ctrl+Page Up/Down.
@@ -1871,13 +1881,29 @@ class Window(Adw.ApplicationWindow):
         """
         if keyval != Gdk.KEY_Escape or mods & Gtk.accelerator_get_default_mod_mask():
             return False
+        if not self._segment_takes_keys():
+            return False
+        return self.segment.escape()
+
+    def _segment_takes_keys(self):
+        """Whether a key may go to Segment before the focused widget: Segment shows,
+        and no dialog is open and no text field has focus (those keep theirs)."""
         if self.stack.get_visible_child_name() != "segment" or self.get_visible_dialog():
             return False
         focus = self.get_focus()
-        if focus is not None and (isinstance(focus, Gtk.Editable)
-                                  or focus.get_ancestor(Gtk.Editable) is not None):
+        return focus is None or not (isinstance(focus, Gtk.Editable)
+                                     or focus.get_ancestor(Gtk.Editable) is not None)
+
+    def _capture_segment_key(self, keyval, mods):
+        """A key for Segment's views, by where the pointer is. False hands it on."""
+        if not self._segment_takes_keys():
             return False
-        return self.segment.escape()
+        return self.segment.key_pressed(keyval, mods)
+
+    def _release_segment_key(self, keyval, mods):
+        # Every release on Segment: a held Space or Ctrl ends even in a text field.
+        if self.stack.get_visible_child_name() == "segment":
+            self.segment.key_released(keyval, mods)
 
     def _accel_cancel(self):
         """Esc: cancel what the current page is running. False when nothing
@@ -3081,7 +3107,8 @@ class Window(Adw.ApplicationWindow):
     def result_view(self):
         self.segment_result = Panel(
             "Result", empty_icon="emblem-photos-symbolic",
-            empty_title="Your result appears here", empty_hint="Keep objects, then Save")
+            empty_title="Your result appears here", empty_hint="Keep objects, then Save",
+            keys=KeyRoute.PAGE)
         return self.segment_result
 
     def save_segment(self, path, background):
