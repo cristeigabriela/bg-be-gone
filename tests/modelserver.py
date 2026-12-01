@@ -44,8 +44,9 @@ class ModelServer:
         self.requests: list[str] = []
         self.closing = threading.Event()
         self._http = _Server(self)
-        self._thread = threading.Thread(target=self._http.serve_forever,
-                                         name="model-server", daemon=True)
+        self._thread = threading.Thread(
+            target=self._http.serve_forever, name="model-server", daemon=True
+        )
         self._thread.start()
 
     @property
@@ -54,7 +55,7 @@ class ModelServer:
         return f"http://{host}:{port}"
 
     def close(self) -> None:
-        self.closing.set()              # ends a slow body still being sent
+        self.closing.set()  # ends a slow body still being sent
         self._http.shutdown()
         self._http.server_close()
         self._thread.join()
@@ -73,7 +74,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     server: _Server
 
     def log_message(self, format, *args):  # noqa: A002  (the base class's name)
-        pass                               # keeps pytest's output to the test's own
+        pass  # keeps pytest's output to the test's own
 
     def do_GET(self):
         stand_in = self.server.stand_in
@@ -97,8 +98,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 for start in range(0, len(data), SLOW_PIECE):
                     if stand_in.closing.wait(SLOW_TICK_S):
                         return
-                    self.wfile.write(data[start:start + SLOW_PIECE])
+                    self.wfile.write(data[start : start + SLOW_PIECE])
             else:
                 self.wfile.write(data)
         except ConnectionError:
-            pass                        # the client stopped reading, as a cancel does
+            pass  # the client stopped reading, as a cancel does
