@@ -86,7 +86,9 @@ def test_the_batch_finished_toast_opens_the_output_folder(tmp_path):
     host = Host(str(tmp_path))
     page = BatchPage(host)
     outdir = str(tmp_path / "out")
-    page.on_done({"count": 3, "failed": [], "renamed": 0, "seconds": 1.5, "outdir": outdir})
+    page.on_done(
+        {"count": 3, "failed": [], "renamed": 0, "shortened": 0, "seconds": 1.5, "outdir": outdir}
+    )
     (toast,) = host.toasts
     title = toast.get_title()
     label = toast.get_button_label()
@@ -94,3 +96,18 @@ def test_the_batch_finished_toast_opens_the_output_folder(tmp_path):
     assert label == "Open folder", "the toast offers the folder the batch wrote to"
     toast.emit("button-clicked")
     assert host.opened == [outdir], "the button opens exactly the batch's output folder"
+
+
+def test_the_batch_finished_toast_says_which_names_were_changed(tmp_path):
+    """A name cut to fit the file system is a renamed file too: the user hears of it."""
+    host = Host(str(tmp_path))
+    page = BatchPage(host)
+    page.on_done(
+        {"count": 2, "failed": [], "renamed": 1, "shortened": 1, "seconds": 1.5, "outdir": "out"}
+    )
+    (toast,) = host.toasts
+    assert toast.get_title() == (
+        "Batch finished: 2 done (1 numbered, so nothing was overwritten; "
+        "1 shortened to fit the file system's name limit)"
+    ), "the summary counts both kinds of changed name"
+
