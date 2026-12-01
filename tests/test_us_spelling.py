@@ -3,6 +3,7 @@
 Reads the string literals in src/bgbg. Docstrings, comments and names aren't
 checked: no user sees them.
 """
+
 from __future__ import annotations
 
 import ast
@@ -80,6 +81,6 @@ def shown_strings() -> list[tuple[str, str]]:
 def test_no_string_the_app_shows_uses_a_british_spelling(british: str, us: str) -> None:
     pattern = re.compile(rf"\b{british}", re.IGNORECASE)
     british_ones = [f"{where}: {text!r}" for where, text in shown_strings() if pattern.search(text)]
-    assert not british_ones, (
-        f"the app's strings are in US English, so write {us!r}:\n" + "\n".join(british_ones)
+    assert not british_ones, f"the app's strings are in US English, so write {us!r}:\n" + "\n".join(
+        british_ones
     )
