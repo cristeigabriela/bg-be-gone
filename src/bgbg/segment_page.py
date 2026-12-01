@@ -1111,7 +1111,7 @@ class SegmentPage:
             ("◆", "Shift+scroll · Up/Down", "Walk through the objects under the pointer."),
             ("✎", "E · Enter on a row", "Edit shape: points, a box, Paint in and Paint out."),
             ("⇧", "Paint · Shift+paint", "The paint stops at the photo's edges: keep the "
-                                         "brush's centre on what you paint. Shift paints "
+                                         "brush's center on what you paint. Shift paints "
                                          "the whole disc."),
             ("N", "N", "The next click or box is a fresh find, even over known objects."),
             ("⋯", "Right-click", "Objects here, Find object here, Cut from, Edit shape, "

@@ -62,15 +62,15 @@ A script is a JSON list of steps, each one key:
 | `drag` | Press at the first place, move through the rest in `ms`, release at the last. `mods` held throughout. |
 | `hover` | Move through places in `ms`, no button. |
 | `key`, `text`, `wheel` | `{"key": "z", "mods": ["ctrl"]}`, `{"key": "Escape"}`; text by characters; `{"wheel": PLACE, "notches": 2}`: one wheel message a notch, positive away from you (on Segment, a zoom step in each). |
-| `zoom` | `{"zoom": 4, "at": [x, y]}`: set a canvas's zoom (1 fits the image), centred on an image pixel, for close-ups. `"view": "source"` for Single's. |
+| `zoom` | `{"zoom": 4, "at": [x, y]}`: set a canvas's zoom (1 fits the image), centered on an image pixel, for close-ups. `"view": "source"` for Single's. |
 | `activate` | Do what a click does, without input: toggles a switch, presses a button. `"select": "large"` picks a combo row's entry. |
 | `action` | Run a named action, as its menu item would: `{"action": "seg.combine"}`. |
-| `record` | `{"record": "name"}` starts recording into its own folder; `{"record": "stop"}` stops and analyses. |
+| `record` | `{"record": "name"}` starts recording into its own folder; `{"record": "stop"}` stops and analyzes. |
 | `sleep_ms`, `input` | A pause; raw input events (as the protocol takes them). |
 
 A place is one of:
 - `{"image": [x, y]}`: a pixel of the open image on Segment's Source canvas (`"view": "source"` for Single's).
-- `{"widget": SELECTOR}`: the centre of a widget.
+- `{"widget": SELECTOR}`: the center of a widget.
 - `{"client": [x, y]}`: a window pixel.
 
 A selector names widgets by any of: `text` (an exact label, title, subtitle or tooltip), `contains` (part of one, any case), `type` (`GtkButton`, `AdwSwitchRow`), `name`, `class` (a CSS class), `path` (as `tree` prints it), or a property (`"active": true`). `index` picks among several matches. `"visible": "any"` includes widgets not on screen.
@@ -94,7 +94,7 @@ A selector names widgets by any of: `text` (an exact label, title, subtitle or t
 
 > **Recording slows the app.** Under Cairo a captured frame costs 20 to 60 ms. Frames are half size by default (`"shrink": 1.0` for full size). For timing numbers, record with `"capture": "times"`: no pixels, no cost.
 
-`contact.png` tiles 16 evenly spaced frames, each labelled with its number and time, so one image shows an animation's motion.
+`contact.png` tiles 16 evenly spaced frames, each labeled with its number and time, so one image shows an animation's motion.
 
 ## Before and after
 
@@ -124,7 +124,7 @@ A selector names widgets by any of: `text` (an exact label, title, subtitle or t
 > **HACK:** GDK reads three things from the real mouse that a posted message doesn't change. In a driven instance only, the server makes each agree with the posted input:
 > - **Where the pointer is:** GDK stamps each message with the real cursor's position, so GTK saw every posted move leave again and clicks went nowhere. GDK's cursor queries answer with the posted pointer instead (`follow_posted_pointer()`).
 > - **The mouse-leave:** Windows sends one because the real cursor isn't over the window. The server drops it (`keep_pointer_inside()`).
-> - **Which buttons and modifiers are down:** GDK reads them from the GTK thread's key state, for modifiers and for the motion it makes up during a press. Without the button there, GTK cancelled the click. The server sets that state while it holds a button or modifier (`set_keys_down()`).
+> - **Which buttons and modifiers are down:** GDK reads them from the GTK thread's key state, for modifiers and for the motion it makes up during a press. Without the button there, GTK canceled the click. The server sets that state while it holds a button or modifier (`set_keys_down()`).
 >
 > The real fix would be an input API in GTK, which GTK 4 doesn't have on Windows (it dropped `gdk_test_simulate_*`). Real input (`--input real`) needs none of this.
 >

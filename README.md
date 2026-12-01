@@ -119,7 +119,7 @@ bg-be-gone has three pages: **Single**, **Batch** and **Segment**. Open an image
 3. **Click Generate.** The footer shows the device, the step, and progress.
 4. **Save the result.** You get PNG or WebP, which keep the transparency, or JPEG once the background is flattened.
 
-- **Background:** transparent, a blur of the original, or a solid colour (white, black, green screen, or your own).
+- **Background:** transparent, a blur of the original, or a solid color (white, black, green screen, or your own).
 - **Animations:** every frame is cut out, and the result saves in the source's format. GIF only has on/off transparency, so a transparent GIF gets hard edges; animated WebP keeps soft ones.
 - **The panels:** scroll to zoom, drag to pan, and right-click to rotate, flip or reset. Each side has its own view.
 - **Alpha matting**, under the model in the sidebar, gives cleaner edges, a little slower. Switching it changes the result on screen without running the model again. Batch uses it too.
@@ -130,8 +130,8 @@ bg-be-gone has three pages: **Single**, **Batch** and **Segment**. Open an image
 Choose an input folder (or drop one on the page) and an output folder. Its images show as tiles: untick the ones to leave out, choose how each is written, and click **Run batch**.
 
 - **The gallery** shows 20 images at a time; the **+** tile shows 20 more. Click a tile, or its check, to keep it or leave it out.
-- **Output** is the batch's own: remove the background, blur it, or put the subject on a colour. The preview shows it on a sample picture. The model and alpha matting are the sidebar's, shared with Single.
-- **Format:** **Original**, the default, keeps each image's own format. An image becomes PNG only when its format can't hold the result: JPEG, BMP and GIF with a transparent background, and HEIC, which bg-be-gone reads but can't write. The Output card counts those, and the name preview says why. PNG, WebP and JPEG write every image in that one format (JPEG only with a blur or a colour).
+- **Output** is the batch's own: remove the background, blur it, or put the subject on a color. The preview shows it on a sample picture. The model and alpha matting are the sidebar's, shared with Single.
+- **Format:** **Original**, the default, keeps each image's own format. An image becomes PNG only when its format can't hold the result: JPEG, BMP and GIF with a transparent background, and HEIC, which bg-be-gone reads but can't write. The Output card counts those, and the name preview says why. PNG, WebP and JPEG write every image in that one format (JPEG only with a blur or a color).
 - **Name pattern:** `{name}` is the original file name, and `{n}` the file's number. Beside it, the first image's result name shows as you type.
 - **Nothing is ever overwritten.** If a name is taken, the result gets ` (2)`, ` (3)` and so on. That holds even when the output folder is the input folder.
 - **A bad file doesn't stop the run.** Each tile shows how its image went, and a finished one flips to show its result. The summary lists what failed or was skipped, and why.
@@ -152,7 +152,7 @@ Open an image, then pick a mode with the toggle under the buttons.
 
 The **Model** row picks the SAM model. On **Auto**, it checks your free VRAM every time it loads and takes the biggest model that fits, and the row says which one and why.
 
-### Errors and cancelling
+### Errors and canceling
 
 - **Cancel or Esc** stops any run: single, animation, batch, segmentation, or a first model download.
 - **Errors stay on screen** until you dismiss them, in plain words, with **Open log** for the details.

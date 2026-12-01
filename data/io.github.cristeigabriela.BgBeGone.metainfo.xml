@@ -29,7 +29,7 @@
       <li>Automatic SAM model selection by GPU/VRAM, with a cancel/break control</li>
       <li>Interactive panels: zoom, pan, rotate, flip</li>
       <li>Drag and drop</li>
-      <li>Transparent or solid-colour output</li>
+      <li>Transparent or solid-color output</li>
       <li>Subject presets and an advanced model picker</li>
     </ul>
   </description>
