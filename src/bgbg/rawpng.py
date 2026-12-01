@@ -161,7 +161,7 @@ def decode(data: bytes) -> Image:
     try:
         layout = Layout(colour)
     except ValueError:
-        raise PngError(f"PNG colour type {colour} isn't RGB or RGBA") from None
+        raise PngError(f"PNG color type {colour} isn't RGB or RGBA") from None
     if depth != 8 or interlace != 0:
         raise PngError("only 8-bit, non-interlaced PNGs are read")
     raw = zlib.decompress(b"".join(compressed))

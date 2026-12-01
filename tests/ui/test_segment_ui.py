@@ -39,6 +39,10 @@ SHIMMER_FRAMES = 50
 KEY_TIMEOUT_S = 10.0
 # How long a draft's decode may take once the model is loaded, on a busy CPU.
 DECODE_TIMEOUT_S = 180.0
+# Result's view: the one ImageView on Segment (Source is a SegmentCanvas).
+RESULT = {"widget": {"type": "ImageView"}}
+# How far a pan drag on Result goes from its centre, in window pixels.
+PAN_DRAG_PX = (60, 40)
 
 
 def statuses(seg):
@@ -111,6 +115,86 @@ def test_more_clicks_refine_a_draft_and_ctrl_z_takes_one_back(app):
 
     seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "Ctrl+Z taking the last point back")
     assert seg.rows() == [], "nothing is found before Keep"
+
+
+def draft_with_the_pointer_over_result(seg):
+    """A kept object, so Result shows a picture, then a two-point draft; the pointer
+    ends over Result. The picture matters: the hover focus grab skipped an empty view,
+    so without one the hover would prove nothing."""
+    seg.find_at(BLUE)
+    seg.wait_rows(1)
+    seg.settle()
+    seg.draft_at(RED)
+    seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "the draft's first point")
+    seg.draft_at(PURPLE)
+    seg.wait_for(lambda: prompts(seg) == 2, KEY_TIMEOUT_S, "the draft's second point")
+    seg.session.hover([RESULT], ms=200)
+
+
+def test_hovering_result_leaves_the_keyboard_focus_where_it_was(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    focused = [widget["type"] for widget in seg.session.find({"has_focus": True})]
+
+    assert focused == ["SegmentCanvas"], (
+        f"the draft's clicks focused Source, and hovering Result must not move it: {focused}"
+    )
+
+
+def test_enter_keeps_the_draft_with_the_pointer_over_result(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    seg.keep()
+
+    assert seg.wait_rows(2, KEY_TIMEOUT_S) == ["Object 1", "Object 2"], "Enter kept the draft"
+
+
+def test_escape_drops_the_draft_with_the_pointer_over_result(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    seg.session.key("Escape")
+
+    seg.wait_for(lambda: seg.draft() is None, KEY_TIMEOUT_S, "Esc dropping the draft")
+    assert seg.rows() == ["Object 1"], "Esc found nothing new"
+
+
+def test_ctrl_z_takes_a_draft_point_back_with_the_pointer_over_result(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+
+    seg.session.key("z", mods=["ctrl"])
+
+    seg.wait_for(lambda: prompts(seg) == 1, KEY_TIMEOUT_S, "Ctrl+Z taking the last point back")
+
+
+def test_space_held_over_result_pans_result_and_enter_still_keeps_the_draft(app):
+    seg = app()
+    seg.open_on(Page.SEGMENT)
+    draft_with_the_pointer_over_result(seg)
+    before = seg.segment()["result_view"]["pan"]
+    x, y = seg.session.point(RESULT)
+    panned_to = {"client": [x + PAN_DRAG_PX[0], y + PAN_DRAG_PX[1]]}
+
+    seg.session.input([{"kind": "key", "key": "space", "action": "down"}], "hold Space")
+    held = seg.segment()
+    seg.session.drag([RESULT, panned_to], ms=200)
+    panned = seg.segment()["result_view"]["pan"]
+    seg.session.input([{"kind": "key", "key": "space", "action": "up"}], "let Space go")
+    let_go = seg.segment()
+    seg.keep()
+
+    assert held["result_view"]["space_held"], "Space over Result holds Result's pan"
+    assert not held["view"]["space_held"], "Space over Result isn't Source's"
+    assert panned != before, "a drag with Space held panned Result"
+    assert not let_go["result_view"]["space_held"], "letting Space go ends the pan"
+    assert seg.wait_rows(2, KEY_TIMEOUT_S) == ["Object 1", "Object 2"], "Enter kept the draft"
 
 
 def test_escape_while_the_model_loads_drops_the_find_and_the_next_click_works(app):
@@ -304,7 +388,7 @@ def presses_land_on(seg, pixel) -> list[str]:
 @pytest.mark.parametrize(
     "size, when",
     [
-        ((1460, 845), When.AT_ONCE),  # her window: the list overlays below 1200 px of page
+        ((1460, 845), When.AT_ONCE),  # her window: the panel docks after Result
         ((1460, 845), When.SETTLED),
         ((1300, 820), When.AT_ONCE),  # the driver's default size, narrower still
         ((1920, 1032), When.AT_ONCE),  # wide enough to dock: the list shows, beside Source
@@ -329,7 +413,7 @@ def test_the_objects_list_never_opens_over_source_unasked(app, size, when):
 
 
 # Every row's thumbnail tile, in logical pixels: segment_page.THUMB_PX.
-THUMB_PX = 32
+THUMB_PX = 28
 # The Objects list's hint while Whole photo is its only row: segment_page.LIST_HINT.
 LIST_HINT = "Click an object, or drag a box around it, to add it here"
 
@@ -341,15 +425,22 @@ class Listed(enum.Enum):
     ONE_FOUND = "one found"  # a found object below it: no hint
 
 
+def overlay_of(seg, rect) -> list[int]:
+    """The view (Source's or Result's overlay) that ``rect`` is drawn in."""
+    middle = rect[0] + rect[2] // 2
+    overlays = [found["client"] for found in seg.session.find({"type": "GtkOverlay"})]
+    return next(r for r in overlays if r[0] <= middle < r[0] + r[2] and r[1] <= rect[1])
+
+
 @pytest.mark.parametrize(
     "listed",
     [Listed.WHOLE_PHOTO, Listed.ONE_FOUND],
     ids=["whole-photo-only", "one-found"],
 )
-def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
-    """The pane reads as one sidebar: its title over the names, one tile size, a hint
-    only while there's nothing to list."""
-    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+def test_the_objects_panel_keeps_its_rows_on_one_grid(app, listed):
+    """One row height, one tile size, the title over the eyes, the hint under the names,
+    and a found object's row on one line."""
+    seg = app(size=(1920, 1032))  # wide enough that the panel docks after Result
     seg.open_on(Page.SEGMENT)
     names = ["Whole photo"]
     if listed is Listed.ONE_FOUND:
@@ -357,47 +448,86 @@ def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
         names += seg.wait_rows(1)
         seg.quiet()
     title = seg.widget(type="GtkLabel", text="Objects")["client"]
-    for name in names:
-        row = seg.widget(type="GtkLabel", text=name)["client"]
-        assert row[0] == title[0], f"the title heads the names' column: {name!r} at {row}"
+    eyes = [eye["client"] for eye in seg.session.find({"class": "seg-eye"})]
+    assert all(eye[0] == title[0] for eye in eyes), f"the title heads the eyes: {title}, {eyes}"
     tiles = [tile["client"][2:] for tile in seg.session.find({"class": "seg-thumb"})]
     assert len(tiles) == len(names), f"one thumbnail per row: {tiles}"
     square = [THUMB_PX, THUMB_PX]
-    assert all(tile == square for tile in tiles), f"a taller row doesn't grow its tile: {tiles}"
+    assert all(tile == square for tile in tiles), f"every tile is one size: {tiles}"
+    starts = {seg.widget(type="GtkLabel", text=name)["client"][0] for name in names}
+    assert len(starts) == 1, f"top-level names start at one x: {starts}"
     hint = seg.session.find({"type": "GtkLabel", "text": LIST_HINT})
     if listed is Listed.WHOLE_PHOTO:
-        assert hint, "with only Whole photo listed, the pane says how objects get there"
+        assert hint, "with only Whole photo listed, the panel says how objects get there"
+        assert hint[0]["client"][0] in starts, "the hint lines up with the names"
     else:
         assert not hint, "once an object is listed, the hint goes"
+        found = seg.session.find({"type": "GtkLabel", "text": "Found"})
+        assert not found, "where an object came from isn't a second line"
 
 
-def test_the_docked_objects_pane_meets_the_settings_sidebar(app):
-    """No strip of page between the two sidebars: they read as one edge, not two tones."""
-    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+@pytest.mark.parametrize(
+    "size",
+    [(1460, 845), (1920, 1032)],
+    ids=["1460", "1920"],  # her two window sizes: both dock it
+)
+def test_the_docked_objects_panel_sits_after_result_at_the_page_edge(app, size):
+    """As a layers panel: right of Result, out to the page's right edge."""
+    seg = app(size=size)
     seg.open_on(Page.SEGMENT)
-    settings, objects = sorted(
-        (pane["client"] for pane in seg.session.find({"class": "sidebar-pane"})),
-        key=lambda rect: rect[0],
-    )
-    settings_end = settings[0] + settings[2]
-    assert objects[0] == settings_end, f"the panes touch: {settings} then {objects}"
+    view = seg.widget(type="AdwOverlaySplitView")
+    assert not view.get("collapsed"), "her window docks the panel, not over Result's tools"
+    split = view["client"]
+    # The settings sidebar is a sidebar pane too: the Objects panel is the rightmost.
+    panes = [pane["client"] for pane in seg.session.find({"class": "sidebar-pane"})]
+    panel = max(panes, key=lambda rect: rect[0])
+    result = overlay_of(seg, seg.widget(type="GtkLabel", text="Your result appears here")["client"])
+    assert panel[0] >= result[0] + result[2], f"the panel comes after Result: {result}, {panel}"
+    assert panel[0] + panel[2] == split[0] + split[2], f"it reaches the edge: {panel}, {split}"
 
 
-def test_the_hint_pill_sits_in_the_part_of_source_the_overlaid_list_leaves(app):
-    """Over Source, the list covers its left part: the pill moves right of it, whole."""
-    seg = app(size=(1460, 845))  # her window: the list overlays Source
+def test_the_hint_pill_stays_clear_of_the_overlaid_panel(app):
+    """The panel slides in over Result from the right: the pill stays whole in Source."""
+    seg = app(size=(1300, 820))  # narrower than her window: the panel overlays Result
     seg.open_on(Page.SEGMENT)
     seg.session.activate({"text": "Objects list"})
     seg.wait_for(
-        lambda: seg.session.find({"class": "overlay-pane"}), KEY_TIMEOUT_S, "the list opening"
+        lambda: seg.session.find({"class": "overlay-pane"}), KEY_TIMEOUT_S, "the panel opening"
     )
     seg.quiet()
-    pane = seg.widget(**{"class": "overlay-pane"})["client"]
+    panel = seg.widget(**{"class": "overlay-pane"})["client"]
     pill = seg.widget(**{"class": "seg-strip"})["client"]
-    # Source's view: the overlay the pill is drawn in.
-    middle = pill[0] + pill[2] // 2
-    overlays = [found["client"] for found in seg.session.find({"type": "GtkOverlay"})]
-    source = next(r for r in overlays if r[0] <= middle < r[0] + r[2] and r[1] <= pill[1])
-    pane_end, source_end = pane[0] + pane[2], source[0] + source[2]
-    assert pill[0] >= pane_end, f"the pill starts right of the list: {pill}, list ends {pane_end}"
-    assert pill[0] + pill[2] <= source_end, f"the pill ends inside Source: {pill}, {source}"
+    source = overlay_of(seg, pill)
+    pill_end, source_end = pill[0] + pill[2], source[0] + source[2]
+    assert pill_end <= panel[0], f"the pill ends left of the panel: {pill}, panel {panel}"
+    assert pill[0] >= source[0] and pill_end <= source_end, f"the pill is in Source: {pill}"
+
+
+class Opens(enum.Enum):
+    """How a row's menu is asked for."""
+
+    RIGHT_CLICK = "right-click"
+    SHIFT_F10 = "shift+F10"  # the keyboard's way, on the focused row
+
+
+@pytest.mark.parametrize("opens", [Opens.RIGHT_CLICK, Opens.SHIFT_F10], ids=["click", "keys"])
+def test_a_rows_actions_open_from_the_row_itself(app, opens):
+    """No ⋮ on each row: right-click or Shift+F10 on it opens the object's menu."""
+    seg = app(size=(1920, 1032))
+    seg.open_on(Page.SEGMENT)
+    seg.find_at(RED)
+    name = seg.wait_rows(1)[0]
+    seg.quiet()
+    header = seg.widget(type="GtkLabel", text="Objects")["client"]
+    below = header[1] + header[3]
+    buttons = [b["client"] for b in seg.session.find({"type": "GtkMenuButton"})]
+    in_rows = [b for b in buttons if b[0] >= header[0] and b[1] >= below]
+    assert not in_rows, f"rows carry no ⋮, only the header does: {in_rows}"
+    label = {"widget": {"type": "GtkLabel", "text": name}}
+    if opens is Opens.RIGHT_CLICK:
+        seg.session.click(label, button="right")
+    else:
+        seg.session.click(label)
+        seg.session.key("F10", mods=["shift"])
+    seg.wait_for(lambda: seg.session.find({"text": "Edit shape"}), KEY_TIMEOUT_S, "the row's menu")
+    seg.session.key("Escape")
