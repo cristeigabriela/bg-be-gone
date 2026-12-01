@@ -115,8 +115,11 @@ def _on_height_changed(
     scrollbars" on, GTK draws a classic scrollbar there, over 15 px of the rows'
     right edge, unless the policy is ALWAYS, which asks for its width.
     """
-    overlay = window.get_overlay_scrolling() and Gtk.Settings.get_default().get_property(
-        "gtk-overlay-scrolling"
+    settings = Gtk.Settings.get_default()
+    overlay = (
+        window.get_overlay_scrolling()
+        and settings is not None
+        and settings.get_property("gtk-overlay-scrolling")
     )
     scrolls = adjustment.get_upper() > adjustment.get_page_size()
     wanted = Gtk.PolicyType.ALWAYS if scrolls and not overlay else Gtk.PolicyType.AUTOMATIC
