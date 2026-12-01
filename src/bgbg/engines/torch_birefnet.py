@@ -42,6 +42,10 @@ from engines import Device, EngineError, HalfPrecision, Precision, TorchModel
 from engines.describe import TORCH_AMD, TORCH_NVIDIA
 
 _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
+# ToonOut's Hugging Face repository, pinned to the revision its checkpoint was checked at.
+_TOONOUT = (
+    "https://huggingface.co/joelseytre/toonout/resolve/cbf720eca394edcde66b861a8a8c20fbabe9c748/"
+)
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,8 @@ class Checkpoint:
 
 # Model key -> its checkpoint. rembg's models come from BiRefNet's v1 release;
 # their checkpoint names are the stems of rembg 2.0.76's ONNX file names.
+# ToonOut is BiRefNet fine-tuned on anime (MIT), with no ONNX export: it runs
+# on this engine only (modelinfo.ONNX_STAND_INS).
 MODELS = {
     "birefnet-general": Checkpoint(
         _RELEASE,
@@ -102,6 +108,12 @@ MODELS = {
         "BiRefNet-massive-TR_DIS5K_TR_TEs-epoch_420.pth",
         "swin_v1_l",
         "36e932fb35a7b96c9dc1c5f9522b7156cdad241fb40e3a82fe8ea6b0adfbd673",
+    ),
+    "toonout": Checkpoint(
+        _TOONOUT,
+        "birefnet_finetuned_toonout.pth",
+        "swin_v1_l",
+        "8c7f8a0bc24400f4caade76622f75ff22ca1e93e169add9d2b70093e2487fbe5",
     ),
 }
 

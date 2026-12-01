@@ -870,7 +870,7 @@ class Window(Adw.ApplicationWindow):
             self.subject_row.set_selected(subjects.index(s["subject"]))
         elif s.get("subject") == "custom":
             self.subject_row.set_selected(len(SUBJECTS))
-        models = list(modelinfo.BG_MODELS)
+        models = list(modelinfo.PICKER_MODELS)
         if s.get("model") in models:
             self.model_row.set_selected(models.index(s["model"]))
         backgrounds = [v for _, v in BGS]
@@ -956,7 +956,8 @@ class Window(Adw.ApplicationWindow):
 
         self.model_row, self._refresh_model_entries = model_picker(
             "Model",
-            [(family.value, keys) for family, keys in modelinfo.by_family(modelinfo.BG_MODELS)],
+            [(family.value, keys)
+             for family, keys in modelinfo.by_family(modelinfo.PICKER_MODELS)],
             self._describe_bg_model)
         self.model_row.set_visible(False)
         self.model_row.connect("notify::selected", self._on_bg_model_changed)
