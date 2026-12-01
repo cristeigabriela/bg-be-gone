@@ -736,6 +736,36 @@ def test_a_render_out_when_nothing_is_kept_any_more_is_stopped(page, tmp_path):
     assert rid in host.abandoned, "its reply would fill the empty Result with an un-kept object"
 
 
+class RenderLoss(Enum):
+    """How Result's render out ends without a picture."""
+
+    # The worker exited with it out.
+    WORKER_LOST = "worker_lost"
+    # The worker answered it with an error.
+    ERROR = "error"
+
+
+@pytest.mark.parametrize("matting", list(Matting))
+@pytest.mark.parametrize("loss", list(RenderLoss))
+def test_a_render_lost_on_the_way_is_asked_again(page, tmp_path, loss, matting):
+    page, host = page
+    host.matting = matting
+    page.output_changed()
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    (rid, _render), = host.requests("seg_render")
+    if loss is RenderLoss.WORKER_LOST:
+        page.requests_lost()
+    else:
+        page.on_reply(rid, {"type": "error", "message": "out of memory", "id": rid})
+        page.output_changed()            # any later ask for Result: the same one
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    (_, first), (_, again) = host.requests("seg_render")
+    assert again["recipe"] == first["recipe"], (
+        "the lost render goes out again, not remembered as asked for until another change")
+
+
 def test_with_no_image_result_offers_no_edges_actions(tmp_path):
     page = SegmentPage(Host(str(tmp_path)))
     page.restore()

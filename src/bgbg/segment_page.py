@@ -2501,6 +2501,9 @@ class SegmentPage:
         elif job.kind in (_Kind.RENDER, _Kind.HATCH) and self._renders is not None \
                 and isinstance(job.key, RenderTicket):
             self._renders.finish(job.key, {"type": "error", "message": text})
+            revision = self._revisions.pop(job.key, None)
+            if revision is not None and self._live is not None:
+                self._live.failed(revision)
             self._set_notice(text)
 
     def on_reply(self, rid: int, reply: Mapping[str, Any]) -> None:
@@ -2834,6 +2837,8 @@ class SegmentPage:
             return
         outcome = renders.finish(ticket, reply)
         if outcome is Rendered.FAILED:
+            if revision is not None:
+                live.failed(revision)
             self._set_notice(str(reply.get("message") or "Couldn't update the result"))
         if outcome is not Rendered.SHOWN:
             self._sync()
