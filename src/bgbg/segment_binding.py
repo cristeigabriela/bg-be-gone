@@ -1013,6 +1013,8 @@ class SegmentBinding:
         preview = self.document.clone()
         mask, alpha = editing.preview
         preview.replace(editing.target, mask, alpha, editing.asset)
+        # As Apply records it: Result replays the draft's strokes onto a matte (strokes_on).
+        preview.remember_draft(editing.target, editing.draft)
         return preview
 
     def _edit_off_screen(self, editing: Editing) -> OffScreen | None:
@@ -1865,10 +1867,15 @@ def strokes_on(row: Row, alpha: Alpha | None, width: int, height: int,
     it, each with its coverage (SegmentBinding.snaps): Result and Save both
     read this, and a stroke never solves again.
     """
-    strokes = _strokes(row.draft)
+    strokes = replayed_strokes(row)
     if not strokes or alpha is None:
         return alpha
     return paint.paint(row.mask, alpha, list(strokes), width, height, coverage)[1]
+
+
+def replayed_strokes(row: Row) -> tuple[Stroke, ...]:
+    """The brush strokes strokes_on replays onto a row's matte."""
+    return _strokes(row.draft)
 
 
 def _strokes(draft: Draft) -> tuple[Stroke, ...]:

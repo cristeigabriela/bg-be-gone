@@ -48,6 +48,7 @@ from segment_binding import (
     Switch,
     Tool,
     Undo,
+    replayed_strokes,
     strokes_on,
 )
 from segment_brush import SnapJob, Snaps
@@ -2779,7 +2780,7 @@ class SegmentPage:
             self.result.view.clear()
             self._sync()
             return GLib.SOURCE_REMOVE
-        scene = self._scene_key(document)
+        scene = self._scene_key(document, plan)
         wanted = live.want(live.revision(plan, scene))
         if wanted is None:
             self._sync()
@@ -2804,10 +2805,16 @@ class SegmentPage:
         # The strength matters only for a blurred background; elsewhere it'd re-render for nothing.
         return Output(bg, blur if bg == BLUR_BACKGROUND else None)
 
-    def _scene_key(self, document: Document) -> object:
-        """What a Result revision shows besides its mattes: its recipe, with SAM's edges."""
+    def _scene_key(self, document: Document, plan: MattePlan) -> object:
+        """What a Result revision shows besides its mattes: its recipe, with SAM's edges,
+        and the strokes _alpha_of replays onto each matte.
+
+        A stroke can change a matte and leave SAM's edge as it was, such as
+        paint in where SAM's edge is already opaque: it renders all the same.
+        """
         assert self._store is not None
-        return compile_recipe(document, self._store).digest, self._output()
+        replayed = tuple((row, replayed_strokes(document.row(row))) for row, _key in plan.leaves)
+        return compile_recipe(document, self._store).digest, self._output(), replayed
 
     def _alpha_of(self, document: Document,
                   mattes: Mapping[int, MatteAsset]) -> Callable[[Row], Alpha | None]:
@@ -2952,7 +2959,8 @@ class SegmentPage:
         if binding is None or live is None or document is None or self._store is None:
             return None
         plan = self._plan or live.plan(document, binding.editing_shape())
-        return live.save(document, plan, self._scene_key(document), binding.editing_shape())
+        return live.save(document, plan, self._scene_key(document, plan),
+                         binding.editing_shape())
 
     def save(self) -> bool:
         """Save writes exactly what Result shows: the final render on screen."""
