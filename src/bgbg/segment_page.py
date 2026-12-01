@@ -2751,6 +2751,10 @@ class SegmentPage:
         self._plan = plan = live.plan(document, binding.editing_shape())
         self._next_matte(plan)
         if not document.contributors():
+            # Renders and live matting forget what Result showed: keeping the same
+            # again renders it again, and a render still out never fills the empty view.
+            self._apply(renders.clear(Purpose.RESULT), _Kind.RENDER)
+            live.clear()
             self.result.view.clear()
             self._sync()
             return GLib.SOURCE_REMOVE
