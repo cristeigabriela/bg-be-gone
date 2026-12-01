@@ -1606,8 +1606,9 @@ class Window(Adw.ApplicationWindow):
         # gave it (seg.Smoothing).
         self.seg_smooth_row = Adw.SwitchRow(
             title="Smooth edges",
-            subtitle="Evens out the dotted fringe where the model is unsure. "
-                     "Turn off to keep its edge exactly as found.")
+            subtitle="Evens out the dotted fringe where the model is unsure, "
+                     "on objects you find from now on. "
+                     "Turn off to keep the edge exactly as found.")
         self.seg_smooth_row.set_active(True)
         grp.add(self.seg_smooth_row)
 

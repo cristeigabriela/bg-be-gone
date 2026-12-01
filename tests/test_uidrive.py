@@ -143,6 +143,33 @@ class FakeClient:
     trace: list = []
 
 
+class UnlaidClient(FakeClient):
+    """A window whose page shows but isn't laid out yet: its widgets have no size.
+
+    The client rectangle is the one Batch's Blur toggle reported in a failed UI run.
+    """
+
+    def __init__(self):
+        self.ops: list[str] = []
+
+    def request(self, op, failure=None, **params):
+        self.ops.append(op)
+        if op == "find":
+            return {"ok": True, "widgets": [{"label": "Blur", "client": [429, 71, 16, 0]}]}
+        return super().request(op, failure, **params)
+
+
+def test_a_click_on_a_widget_with_no_size_fails_instead_of_aiming_at_a_guess(tmp_path):
+    client = UnlaidClient()
+    session = uidrive.Session(client, tmp_path)
+
+    with pytest.raises(uidrive.UidriveError, match="has no size yet"):
+        session.click({"widget": {"text": "Blur"}})
+    session.close()
+
+    assert "input" not in client.ops, "nothing was posted to the window"
+
+
 @pytest.fixture
 def lock_name(monkeypatch):
     monkeypatch.setattr(uidrive.RealInput, "MUTEX", f"Local\\bgbg-uidrive-test-{id(object())}")

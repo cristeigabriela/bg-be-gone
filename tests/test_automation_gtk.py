@@ -89,6 +89,7 @@ class Target:
         self.canvas.set_valign(Gtk.Align.START)
         self.canvas.set_halign(Gtk.Align.START)
         pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, IMAGE_W, IMAGE_H)
+        assert pixbuf is not None, "GdkPixbuf returns None only when out of memory"
         pixbuf.fill(0x3366CCFF)
         self.canvas.set_pixbuf(pixbuf)
         box.append(self.canvas)
@@ -113,7 +114,12 @@ class Target:
         self._window.add_controller(keys)
         # A menu button whose popover is one flat colour, to find in a capture.
         swatch = Gtk.DrawingArea(content_width=POPOVER_W, content_height=POPOVER_H)
-        swatch.set_draw_func(lambda _area, cr, _w, _h: (cr.set_source_rgb(*SWATCH), cr.paint()))
+
+        def paint_swatch(_area, cr, _w, _h):
+            cr.set_source_rgb(*SWATCH)
+            cr.paint()
+
+        swatch.set_draw_func(paint_swatch)
         self.menu = Gtk.MenuButton(label="Menu", popover=Gtk.Popover(child=swatch))
         side.append(self.menu)
         self._window.set_child(box)
@@ -138,6 +144,9 @@ class Target:
 
     def busy(self):
         return list(self.reasons)
+
+    def steady(self):
+        return False  # no steady loop: every paint counts
 
     def open(self, path):
         raise automation.AutomationError("no opening here")
@@ -510,6 +519,7 @@ class PageTarget(Target):
         self._window.set_default_size(1000, 600)
         self._window.present()
         pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+        assert pixbuf is not None, "GdkPixbuf returns None only when out of memory"
         pixbuf.fill(0x808080FF)
         self.page.show_source(pixbuf)
         self.page.page_shown(Visibility.SHOWN)
@@ -525,7 +535,9 @@ def test_clicks_in_a_row_on_segment_each_land_as_a_point_of_the_draft(tmp_path):
     server = automation.Server(target, 0)
 
     def points():
-        draft = target.page.binding.find_draft
+        binding = target.page.binding
+        assert binding is not None, "show_source gave the page its image"
+        draft = binding.find_draft
         return len(draft.prompts) if draft is not None else 0
 
     try:

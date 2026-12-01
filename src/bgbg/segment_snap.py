@@ -34,7 +34,7 @@ import numpy as np
 
 from segment_document import Alpha
 from segment_geometry import HitMask
-from segment_paint import Stroke, stroke_mask
+from segment_paint import Stroke, stretches, stroke_mask
 
 COLOUR_TOLERANCE = 0.16
 """How far, in RGB from 0 to 1 (black to white is 1.73), a pixel's colour may be from the path's."""
@@ -63,10 +63,6 @@ wider edge."""
 SMOOTH_REACH = 1
 """Colours are compared after a mean over (2 x this + 1)^2 pixels, so noise doesn't fray
 the fill."""
-
-STRETCH_RADII = 4.0
-"""A long stroke is worked out in stretches this many radii of path long, each in its own box,
-so a diagonal drag doesn't work over the whole rectangle it spans."""
 
 
 class SnapError(ValueError):
@@ -117,11 +113,12 @@ def snap(picture: np.ndarray, stroke: Stroke) -> Alpha:
     """
     if picture.ndim != 3 or picture.shape[2] != 3 or picture.dtype != np.uint8:
         raise PictureShapeError(picture.shape)
-    pieces = [_snap_stretch(picture, stretch) for stretch in _stretches(stroke)]
+    pieces = [_snap_stretch(picture, stretch) for stretch in stretches(stroke)]
     pieces = [(band, painted) for band, painted in pieces if band.width and band.height]
     if not pieces:
         return Alpha(0, 0, 0, 0, b"")
     # The stretches' discs together are the stroke's, so their boxes together are its box.
+    # The window merges stretches it asked for one at a time the same way (segment_paint.merge).
     left = min(band.x for band, _ in pieces)
     top = min(band.y for band, _ in pieces)
     right = max(band.x + band.width for band, _ in pieces)
@@ -132,25 +129,6 @@ def snap(picture: np.ndarray, stroke: Stroke) -> Alpha:
                           band.x - left:band.x - left + band.width]
         np.maximum(window, painted, out=window)
     return Alpha(left, top, right - left, bottom - top, coverage.tobytes())
-
-
-def _stretches(stroke: Stroke) -> Iterator[Stroke]:
-    """The stroke in pieces of at most STRETCH_RADII radii of path, sharing their end points.
-
-    Each piece's disc is the same dabs as the whole stroke's there, so the
-    pieces' discs together are exactly the stroke's.
-    """
-    points = stroke.points
-    longest = STRETCH_RADII * max(stroke.radius, 1.0)
-    first, length = 0, 0.0
-    for index in range(1, len(points)):
-        (x0, y0), (x1, y1) = points[index - 1], points[index]
-        length += ((x1 - x0) ** 2 + (y1 - y0) ** 2) ** 0.5
-        if length >= longest:
-            yield replace(stroke, points=points[first:index + 1])
-            first, length = index, 0.0
-    if first < len(points) - 1 or first == 0:
-        yield replace(stroke, points=points[first:])
 
 
 def _snap_stretch(picture: np.ndarray, stroke: Stroke) -> tuple[_Band, np.ndarray]:

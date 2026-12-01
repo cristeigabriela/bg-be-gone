@@ -135,8 +135,43 @@ TEACHING_SAVE_MS = 1500
 
 THUMB_PX = 32
 
-EYE_SLOT_PX = 34
+EYE_SLOT_PX = 28
 """The eye button's width: a cut's mark takes the same slot, so cut rows line up."""
+
+ROW_START_PX = 6 + 8
+"""Libadwaita's `.navigation-sidebar > row` margin and padding, before the eye."""
+
+ROW_GAP_PX = 2
+"""Between the eye and the rest of the row."""
+
+THUMB_GAP_PX = 8
+"""Between the thumbnail and the name."""
+
+EXPANDER_PX = 20
+"""A tree row's arrow and its margin, as Adwaita draws it (measured with the UI driver)."""
+
+
+class Branches(Enum):
+    """Whether any row in the Objects list has rows inside it."""
+
+    NONE = "none"
+    SOME = "some"
+
+
+def list_text_inset(branches: Branches) -> int:
+    """Where a row's name starts. The pane's title and hint line up with it."""
+    arrow = EXPANDER_PX if branches is Branches.SOME else 0
+    return ROW_START_PX + EYE_SLOT_PX + ROW_GAP_PX + arrow + THUMB_PX + THUMB_GAP_PX
+
+
+LIST_HINT = "Click an object, or drag a box around it, to add it here"
+"""Under Whole photo while it's the only row."""
+
+PAGE_MARGIN_PX = 10
+"""Around the page's bars and Source and Result; the Objects pane goes to the page's edge."""
+
+STRIP_SIDE_PX = 12
+"""The least gap between the hint pill and the edges of the part of Source in view."""
 
 PAUSED_OPACITY = 0.55
 """A paused cut's row is dimmed, besides its "Paused · Dog hidden" subtitle."""
@@ -215,9 +250,12 @@ CSS = """
              padding: 4px 11px; font-size: 0.86em;
              box-shadow: 0 3px 10px alpha(black, 0.35); }
 .seg-badge .hint { opacity: 0.72; font-size: 0.92em; }
-/* The eye's own slot sits in the row's start padding, not after it. */
-listview.seg-objects.navigation-sidebar > row { padding-left: 0; padding-right: 2px;
-                                                 margin-left: 2px; }
+/* The pane's top bar: as tall as Source's and Result's title rows. */
+.seg-objects-header { min-height: 34px; padding: 0 6px 0 0; }
+/* The eye: a flat icon button inside the row's start, no wider than its icon needs. */
+button.seg-eye { min-width: 28px; min-height: 28px; padding: 0; }
+/* Thumbnails: rounded square tiles, as Nautilus' and Loupe's thumbnails are. */
+image.seg-thumb { border-radius: 6px; background: alpha(currentColor, 0.08); }
 /* Adwaita's trough wants 150 px: Result's header has room for a short bar only. */
 progressbar.seg-edges-bar.horizontal > trough { min-width: 48px; }
 .seg-glyph { font-weight: 700; min-width: 16px; }
@@ -483,13 +521,16 @@ class SegmentPage:
     # ---------- building ----------
     def _build(self) -> Gtk.Widget:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        for side in ("top", "bottom", "start", "end"):
-            getattr(page, "set_margin_" + side)(10)
+        # No start margin: the docked Objects pane meets the settings sidebar, with no strip
+        # of page between. The bars and Source keep theirs (PAGE_MARGIN_PX below).
+        for side in ("top", "bottom", "end"):
+            getattr(page, "set_margin_" + side)(PAGE_MARGIN_PX)
         self._actions = self._build_actions()
         page.insert_action_group("seg", self._actions)
 
         self.banner = Adw.Banner(title="Model work paused", button_label="Resume")
         self.banner.connect("button-clicked", lambda *_: self._resume())
+        self.banner.set_margin_start(PAGE_MARGIN_PX)
         page.append(self.banner)
 
         self.bars = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
@@ -498,13 +539,16 @@ class SegmentPage:
         self.bars.add_named(self._build_edit_bar(), "edit")
         self.bars.add_named(self._build_combine_bar(), "combine")
         self.bars.add_named(self._build_draft_bar(), "draft")
+        self.bars.set_margin_start(PAGE_MARGIN_PX)
         page.append(self.bars)
 
         self.split = Adw.OverlaySplitView(sidebar_width_unit=Adw.LengthUnit.PX,
                                           min_sidebar_width=LIST_WIDTH,
                                           max_sidebar_width=LIST_WIDTH + 60)
         self.split.set_sidebar(self._build_list())
-        self.split.set_content(self._build_views())
+        views = self._build_views()
+        views.set_margin_start(PAGE_MARGIN_PX)
+        self.split.set_content(views)
         # Closed until an image opens where it docks (_show_list), or it's asked for: one
         # shown before the first layout collapsed the view slid out over Source.
         self.split.set_show_sidebar(False)
@@ -724,10 +768,15 @@ class SegmentPage:
         return bar
 
     def _build_list(self) -> Gtk.Widget:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        box.set_margin_end(8)
+        """The Objects pane, as libadwaita sidebars are built: a toolbar view, a top bar
+        for its title and menu, and the list on the sidebar's own surface."""
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        title = Gtk.Label(label="Objects", xalign=0, hexpand=True)
+        header.add_css_class("seg-objects-header")
+        # Over the rows' names: the title heads the column it names.
+        title = Gtk.Label(label="Objects", xalign=0, hexpand=True,
+                          margin_start=list_text_inset(Branches.NONE))
+        self._list_title = title
+        self._branches = Branches.NONE
         title.add_css_class("panel-title")
         header.append(title)
         menu = Gio.Menu()
@@ -744,7 +793,6 @@ class SegmentPage:
         more.add_css_class("flat")
         more.set_tooltip_text("Objects list menu")
         header.append(more)
-        box.append(header)
 
         self.store = Gio.ListStore(item_type=_Item)
         # Every row is its own item (no passthrough), and every parent starts expanded.
@@ -763,10 +811,22 @@ class SegmentPage:
         keys = Gtk.EventControllerKey()
         keys.connect("key-pressed", self._on_list_key)
         self.listview.add_controller(keys)
-        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
-        scroller.set_child(self.listview)
-        box.append(scroller)
-        return box
+        self._list_scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                                 vexpand=True, propagate_natural_height=True)
+        self._list_scroller.set_child(self.listview)
+        # With only Whole photo listed, a word on how objects get here, not a void.
+        self._list_hint = Gtk.Label(label=LIST_HINT, xalign=0, wrap=True, valign=Gtk.Align.START,
+                                    vexpand=True, visible=False,
+                                    margin_start=list_text_inset(Branches.NONE),
+                                    margin_end=12, margin_top=6)
+        self._list_hint.add_css_class("dim-label")
+        self._list_hint.add_css_class("caption")
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(self._list_scroller)
+        content.append(self._list_hint)
+        pane = Adw.ToolbarView(content=content)
+        pane.add_top_bar(header)
+        return pane
 
     def _build_views(self) -> Gtk.Widget:
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -852,7 +912,9 @@ class SegmentPage:
         self.source_overlay.add_overlay(self.placeholder)
         strip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         strip.add_css_class("seg-strip")
-        strip.append(Gtk.Label(label=STRIP_TEXT))
+        # Wraps where the overlaid list leaves Source too narrow for one line.
+        strip.append(Gtk.Label(label=STRIP_TEXT, wrap=True, justify=Gtk.Justification.CENTER,
+                               natural_wrap_mode=Gtk.NaturalWrapMode.NONE))
         close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text="Hide")
         close.add_css_class("flat")
         close.add_css_class("circular")
@@ -862,6 +924,12 @@ class SegmentPage:
                                   transition_type=Gtk.RevealerTransitionType.CROSSFADE)
         self.strip.set_margin_top(10)
         self.source_overlay.add_overlay(self.strip)
+        # The pill centres in the part of Source the overlaid list leaves in view.
+        self._strip_left = 0
+        self._list_follow: tuple[Gdk.FrameClock, int] | None = None
+        self.source_overlay.connect("get-child-position", self._place_strip)
+        self.source_overlay.connect("realize", self._strip_follows_list)
+        self.source_overlay.connect("unrealize", self._strip_stops_following)
         self._badge_side = Side.RIGHT
         self.badge = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1,
                              halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
@@ -1099,7 +1167,8 @@ class SegmentPage:
             self.session, self._link, self, self.teaching,
             lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
-            start_png=self._asset_png, on_draft=self._draft_changed)
+            start_png=self._asset_png, on_draft=self._draft_changed,
+            on_brush=self.canvas.queue_draw)
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
@@ -1452,25 +1521,26 @@ class SegmentPage:
         return item
 
     def _setup_row(self, _factory: Gtk.SignalListItemFactory, cell: Gtk.ListItem) -> None:
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        box.set_margin_top(2)
-        box.set_margin_bottom(2)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=ROW_GAP_PX)
+        box.set_margin_top(3)
+        box.set_margin_bottom(3)
         operand = Gtk.CheckButton(valign=Gtk.Align.CENTER, visible=False)
         eye = Gtk.Button(valign=Gtk.Align.CENTER)
         eye.set_size_request(EYE_SLOT_PX, -1)
         eye.add_css_class("flat")
         eye.add_css_class("circular")
+        eye.add_css_class("seg-eye")
         glyph = Gtk.Image(icon_name="list-remove-symbolic", visible=False)
         glyph.add_css_class("dim-label")
         glyph.set_size_request(EYE_SLOT_PX, -1)
-        # The arrow's room is kept on every row, so each level indents by one step.
+        # While any row has an arrow, every row keeps its room, so each level indents by one step.
         expander = Gtk.TreeExpander(hexpand=True, indent_for_icon=True, indent_for_depth=True)
-        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        # One square for every row, the object's crop fitted inside it.
-        thumb = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, can_shrink=True)
-        thumb_frame = Gtk.AspectFrame(ratio=1.0, obey_child=False, child=thumb,
-                                      valign=Gtk.Align.CENTER)
-        thumb_frame.set_size_request(THUMB_PX, THUMB_PX)
+        inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=THUMB_GAP_PX)
+        # One rounded square tile per row, the object's crop fitted whole inside it. A fixed
+        # pixel size: a tall row must not grow it, as it grew a Picture in a frame.
+        thumb = Gtk.Image(pixel_size=THUMB_PX, valign=Gtk.Align.CENTER,
+                          overflow=Gtk.Overflow.HIDDEN)
+        thumb.add_css_class("seg-thumb")
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER,
                         hexpand=True)
         name = Gtk.EditableLabel()
@@ -1490,7 +1560,7 @@ class SegmentPage:
         # A group's emblem, beside its thumbnail: Combine made it, and Separate undoes it.
         emblem = Gtk.Image(icon_name="view-paged-symbolic", visible=False,
                            tooltip_text="Group")
-        inner.append(thumb_frame)
+        inner.append(thumb)
         inner.append(emblem)
         inner.append(texts)
         inner.append(count)
@@ -1521,6 +1591,8 @@ class SegmentPage:
         item = tree_row.get_item()
         parts = cell.parts  # type: ignore[attr-defined]
         parts["expander"].set_list_row(tree_row)
+        # The arrow's room only while some row has one: a flat list sits tight.
+        parts["expander"].set_indent_for_icon(self._branches is Branches.SOME)
         handlers = parts["handlers"]
         handlers.append((item, item.connect("notify::revision",
                                             lambda *_: self._fill_row(cell, item))))
@@ -1596,7 +1668,52 @@ class SegmentPage:
         parts["more"].set_visible(not cut)
         cell.get_child().set_opacity(PAUSED_OPACITY if row.cut_state is CutState.PAUSED
                                      else 1.0)
-        parts["thumb"].set_paintable(self._thumb(row))
+        parts["thumb"].set_from_paintable(self._thumb(row))
+
+    def _place_strip(self, overlay: Gtk.Overlay, widget: Gtk.Widget,
+                     rect: Gdk.Rectangle) -> bool:
+        """Centre the hint pill in the part of Source the overlaid list leaves in view.
+
+        Returns False for every other overlay child, which keeps its own placement.
+        """
+        if widget is not self.strip:
+            return False
+        left = self._strip_left = self._list_covers(overlay)
+        room = max(0, overlay.get_width() - left - 2 * STRIP_SIDE_PX)
+        least, most, _, _ = widget.measure(Gtk.Orientation.HORIZONTAL, -1)
+        width = max(least, min(most, room))
+        height, _, _, _ = widget.measure(Gtk.Orientation.VERTICAL, width)
+        rect.x = left + max(0, (overlay.get_width() - left - width) // 2)
+        rect.y, rect.width, rect.height = 0, width, height
+        return True
+
+    def _list_covers(self, overlay: Gtk.Overlay) -> int:
+        """How far the overlaid Objects list reaches into ``overlay``, as last laid out;
+        0 while it docks or is closed."""
+        pane = self.split.get_sidebar()
+        if pane is None or not (self.split.get_collapsed() and pane.get_mapped()):
+            return 0
+        found, bounds = pane.compute_bounds(overlay)
+        return max(0, round(bounds.get_x() + bounds.get_width())) if found else 0
+
+    def _follow_list(self, _clock: Gdk.FrameClock) -> None:
+        """Place the pill again when the list's edge moved since: it slides in and out, and
+        it can be laid out after Source in a frame. Only a move costs a layout."""
+        if self._list_covers(self.source_overlay) != self._strip_left:
+            self.source_overlay.queue_allocate()
+
+    def _strip_follows_list(self, _overlay: Gtk.Overlay) -> None:
+        """Watch the list's edge from each frame, once Source has a frame clock."""
+        clock = self.source_overlay.get_frame_clock()
+        if clock is not None:
+            self._list_follow = (clock, clock.connect("after-paint", self._follow_list))
+
+    def _strip_stops_following(self, _overlay: Gtk.Overlay) -> None:
+        """Stop watching: the frame clock goes with Source's window."""
+        if self._list_follow is not None:
+            clock, handler = self._list_follow
+            clock.disconnect(handler)
+            self._list_follow = None
 
     def _thumb(self, row: ListRow) -> Gdk.Texture | None:
         return self._thumb_of(row.ident)
@@ -1621,10 +1738,16 @@ class SegmentPage:
             x, y, w, h = box
             crop = pixbuf.new_subpixbuf(x, y, max(1, w), max(1, h))
             side = max(w, h)
-            scale = (2 * THUMB_PX) / side if side else 1.0
-            small = crop.scale_simple(max(1, round(w * scale)), max(1, round(h * scale)),
-                                      GdkPixbuf.InterpType.BILINEAR)
-            texture = self._thumbs[box] = Gdk.Texture.new_for_pixbuf(small)
+            tile = 2 * THUMB_PX
+            scale = tile / side if side else 1.0
+            fit_w, fit_h = max(1, round(w * scale)), max(1, round(h * scale))
+            small = crop.add_alpha(False, 0, 0, 0).scale_simple(
+                fit_w, fit_h, GdkPixbuf.InterpType.BILINEAR)
+            # Centred on a clear square, so the row's tile shows the whole object unstretched.
+            square = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, tile, tile)
+            square.fill(0)
+            small.copy_area(0, 0, fit_w, fit_h, square, (tile - fit_w) // 2, (tile - fit_h) // 2)
+            texture = self._thumbs[box] = Gdk.Texture.new_for_pixbuf(square)
         return texture
 
     def _eye_clicked(self, row: ListRow) -> None:
@@ -1765,6 +1888,17 @@ class SegmentPage:
         self._hot_target = None             # rows may be new widgets: light them again
         binding = self.binding
         rows = project(binding.document) if binding is not None else ()
+        only_photo = len(rows) <= 1
+        self._list_hint.set_visible(only_photo)
+        branches = Branches.SOME if any(top.children for top in rows) else Branches.NONE
+        if branches is not self._branches:
+            self._branches = branches
+            inset = list_text_inset(branches)
+            self._list_title.set_margin_start(inset)
+            self._list_hint.set_margin_start(inset)
+            self._shape = None                # rebind every row: its arrow room changed
+        # Rows fill the pane; with the hint, they take their own height and it sits below.
+        self._list_scroller.set_vexpand(not only_photo)
         shape = _structure(rows)
         if shape != self._shape:
             self._shape = shape
@@ -2103,10 +2237,12 @@ class SegmentPage:
             mask, alpha, *self._size()), send)
 
     def request_snap(self, job: SnapJob) -> None:
-        """segment_work.Work: one stroke's coverage, on the worker's brush lane.
+        """segment_work.Work: one stretch's coverage, on the worker's brush lane.
 
         Sent from the main loop's next turn: after a worker restart, the
-        binding asks again before the new worker is up.
+        binding asks again before the new worker is up. That turn comes at
+        the worker replies' priority, not when the loop is idle: a drag keeps
+        it busy drawing, and its stretches must go out while it's drawn.
         """
         binding = self.binding
 
@@ -2119,7 +2255,7 @@ class SegmentPage:
             else:
                 self._send(job.request(source), _Job(_Kind.SNAP, job))
             return GLib.SOURCE_REMOVE
-        GLib.idle_add(send)
+        GLib.idle_add(send, priority=GLib.PRIORITY_DEFAULT)
 
     def cancel(self, job: object) -> None:
         """segment_work.Work: stop an edit's decode."""
