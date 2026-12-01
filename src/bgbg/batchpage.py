@@ -582,8 +582,8 @@ class BatchPage:
         self.bg_toggle.add(
             Adw.Toggle(
                 name=Background.COLOUR.value,
-                label="Colour",
-                tooltip="Put the subject on a flat colour",
+                label="Color",
+                tooltip="Put the subject on a flat color",
             )
         )
         self.bg_toggle.set_homogeneous(True)
@@ -603,7 +603,7 @@ class BatchPage:
         )
         rows.append(self.blur_row)
 
-        self.colour_row = Adw.ActionRow(title="Colour")
+        self.colour_row = Adw.ActionRow(title="Color")
         self._swatches = []
         for i, (name, colour) in enumerate(SWATCHES):
             swatch = Gtk.Button(valign=Gtk.Align.CENTER)
@@ -617,7 +617,7 @@ class BatchPage:
             self._swatches.append((colour, mark))
         self.colour_btn = Gtk.ColorDialogButton.new(Gtk.ColorDialog(with_alpha=False))
         self.colour_btn.set_valign(Gtk.Align.CENTER)
-        self.colour_btn.set_tooltip_text("Any colour")
+        self.colour_btn.set_tooltip_text("Any color")
         self.colour_row.add_suffix(self.colour_btn)
         rows.append(self.colour_row)
 
@@ -760,7 +760,7 @@ class BatchPage:
         if out.format is not out.chosen:
             hint = (
                 "JPEG can't keep a transparent background, so this writes PNG. "
-                "Pick Blur or Colour to write JPEG."
+                "Pick Blur or Color to write JPEG."
             )
         elif out.chosen is BatchFormat.ORIGINAL:
             targets = (

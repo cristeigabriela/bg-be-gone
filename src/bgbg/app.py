@@ -975,7 +975,7 @@ class Window(Adw.ApplicationWindow):
         self.bg_row.connect("notify::selected", lambda *_: self._sync_color())
         self.output_list.append(self.bg_row)
 
-        self.color_row = Adw.ActionRow(title="Custom colour")
+        self.color_row = Adw.ActionRow(title="Custom color")
         self.color_btn = Gtk.ColorDialogButton.new(Gtk.ColorDialog())
         rgba = Gdk.RGBA()
         rgba.parse("#00b140")
@@ -1885,7 +1885,7 @@ class Window(Adw.ApplicationWindow):
         p = self.stack.get_visible_child_name()
         if p == "segment":
             # The page's own Esc, as its footer says. The old page's cancel
-            # failed every find waiting for the model with "Cancelled.".
+            # failed every find waiting for the model with "Canceled.".
             return self.segment.escape()
         if p == "single" and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()
@@ -2860,18 +2860,18 @@ class Window(Adw.ApplicationWindow):
         if self._preparing.pop(Prep.SEGMENT, None) is not None:
             # Still preparing the image: nothing has reached the worker yet.
             self.seg_pending = None
-            self._seg_load_failure("Cancelled.")
+            self._seg_load_failure("Canceled.")
             self._seg_set_busy(False)
-            self.seg_status.set_text("Cancelled.")
+            self.seg_status.set_text("Canceled.")
             return
         # A load past its download can't be stopped. It still finishes, and
         # keeps its model for the next run, but runs nothing.
         self.seg_pending = None
-        self._seg_load_failure("Cancelled.")
+        self._seg_load_failure("Canceled.")
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_SAVE)   # Save: while it mattes
         self.seg_cancel_btn.set_sensitive(False)
-        self.seg_status.set_text("Cancelling…")
+        self.seg_status.set_text("Canceling…")
 
     def _on_seg_mode_changed(self, *_):
         mode = self._seg_mode()
@@ -2980,7 +2980,7 @@ class Window(Adw.ApplicationWindow):
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.BATCH)
         self.batch.offer_cancel(Cancel.NOT_OFFERED)
-        self.batch_status.set_text("Cancelling…")
+        self.batch_status.set_text("Canceling…")
 
     def send_batch_thumb(self, req):
         return self._send_job(Job.THUMB, req)
@@ -3646,12 +3646,12 @@ class Window(Adw.ApplicationWindow):
         if self._preparing.pop(Prep.SINGLE, None) is not None:
             # Still preparing the image: nothing has reached the worker yet.
             self._set_busy(False)
-            self.status.set_text("Cancelled.")
+            self.status.set_text("Canceled.")
             return
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.SINGLE)
         self.gen_cancel_btn.set_sensitive(False)
-        self.status.set_text("Cancelling…")
+        self.status.set_text("Canceling…")
 
     # ---------- worker replies ----------
     def _on_worker_message(self, msg):
@@ -3756,7 +3756,7 @@ class Window(Adw.ApplicationWindow):
             self._set_device(msg["provider"], msg["label"])
             if msg.get("gpu") and not self._gpu_notified:
                 self._gpu_notified = True
-                self._toast("%s ready — the first run optimises GPU kernels and "
+                self._toast("%s ready — the first run optimizes GPU kernels and "
                             "is slower; later runs are fast." % msg["label"])
         elif t == "done_single":
             self._replace_result(msg["output"])
@@ -3806,7 +3806,7 @@ class Window(Adw.ApplicationWindow):
             self._on_recomposited(req, msg)
         elif t == "canceled" and job is Job.RECOMPOSITE:
             self._recomposite_over()
-            self.status.set_text("Cancelled: the result keeps its last background.")
+            self.status.set_text("Canceled: the result keeps its last background.")
         elif t == "canceled":
             batch = msg.get("scope") == "batch"
             self._set_busy(False, spin=Spinner.STILL if batch else Spinner.SPINS)
@@ -3814,10 +3814,10 @@ class Window(Adw.ApplicationWindow):
                 self.batch.on_canceled(msg)
                 self.batch_status.set_text(
                     # No count when it stopped before the first file, say in a download.
-                    "Cancelled after %d / %d." % (msg["done"], msg["total"])
-                    if "total" in msg else "Cancelled.")
+                    "Canceled after %d / %d." % (msg["done"], msg["total"])
+                    if "total" in msg else "Canceled.")
             else:
-                self.status.set_text("Cancelled.")
+                self.status.set_text("Canceled.")
         elif t == "progress":
             total = max(msg["total"], 1)
             self._footer_progress(msg["done"], total)
@@ -3916,11 +3916,11 @@ class Window(Adw.ApplicationWindow):
                 BoxDecode.RUNNING if self._has_job(Job.SEG_REFINE) else BoxDecode.IDLE)
         elif t == "seg_canceled":
             if job is Job.SEG_LOAD:
-                self._seg_load_failure("Cancelled.")
+                self._seg_load_failure("Canceled.")
             # The model stays loaded, so the next run starts at once; leaving
             # the page is what frees it.
             self._seg_set_busy(False)
-            self.seg_status.set_text("Cancelled.")
+            self.seg_status.set_text("Canceled.")
         elif t == "error":
             self._on_job_error(job, msg["message"])
         return False
@@ -3990,7 +3990,7 @@ class Window(Adw.ApplicationWindow):
             ("applications-graphics-symbolic", "Pick a subject or model",
              "General, portrait, anime — or an exact model with Subject → Custom model…"),
             ("image-x-generic-symbolic", "Generate, then Save",
-             "Output transparent, blurred, or a solid colour."),
+             "Output transparent, blurred, or a solid color."),
             ("view-grid-symbolic", "Batch a whole folder",
              "Choose the folders, untick the images to leave out, and Run batch."),
         ])

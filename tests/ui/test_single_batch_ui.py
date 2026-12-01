@@ -29,14 +29,20 @@ def test_generate_puts_a_cutout_in_result(app):
     assert save["sensitive"], "the cutout can be saved"
 
 
-def flat_background(batch):
-    """Pick Blur, and wait until the Format row offers JPEG for it."""
+def flat_background(batch, toggle="Blur"):
+    """Pick a background with no transparency (Blur or Color), and wait until
+    the Format row offers JPEG for it."""
     batch.goto(Page.BATCH)
     batch.on_page(Page.BATCH)
-    batch.session.click({"widget": {"text": "Blur"}})
+    batch.session.click({"widget": {"text": toggle}})
     batch.wait_for(
-        lambda: batch.widget(text="JPEG")["sensitive"], KEY_TIMEOUT_S, "Blur offering JPEG"
+        lambda: batch.widget(text="JPEG")["sensitive"], KEY_TIMEOUT_S, f"{toggle} offering JPEG"
     )
+
+
+def test_a_flat_color_offers_jpeg_as_the_hint_says(app):
+    """The JPEG hint says "Pick Blur or Color to write JPEG": Color does that too."""
+    flat_background(app(), "Color")
 
 
 def shows(batch, key):
