@@ -27,12 +27,10 @@ def release(tmp_path, monkeypatch):
     served = tmp_path / "release"
     served.mkdir()
     (served / "model.pth").write_bytes(GOOD)
-    monkeypatch.setattr(torch_birefnet, "_RELEASE", served.as_uri() + "/")
-    monkeypatch.setattr(
-        torch_birefnet,
-        "MODELS",
-        {"birefnet-test": ("model.pth", "swin_v1_t", hashlib.sha256(GOOD).hexdigest())},
+    checkpoint = torch_birefnet.Checkpoint(
+        served.as_uri() + "/", "model.pth", "swin_v1_t", hashlib.sha256(GOOD).hexdigest()
     )
+    monkeypatch.setattr(torch_birefnet, "MODELS", {"birefnet-test": checkpoint})
     return served
 
 
@@ -580,3 +578,32 @@ def test_unloading_segment_hands_pytorchs_cache_back(checks_worker, torch_env):
     assert calls.read_text(encoding="utf-8").count("empty_cache") > before, (
         "PyTorch's cache is emptied once Segment's model is gone"
     )
+
+
+class Asked(Exception):
+    """What the stand-in urlopen raises once it has noted the URL: no network."""
+
+
+@pytest.mark.parametrize(
+    "model, url",
+    [
+        # rembg's BiRefNet models: BiRefNet's own v1 release.
+        pytest.param(
+            "birefnet-general",
+            "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
+            "BiRefNet-general-epoch_244.pth",
+            id="birefnet",
+        ),
+    ],
+)
+def test_each_checkpoint_downloads_from_its_own_source(tmp_path, monkeypatch, model, url):
+    asked = []
+
+    def urlopen(requested):
+        asked.append(requested)
+        raise Asked()
+
+    monkeypatch.setattr(torch_birefnet.urllib.request, "urlopen", urlopen)
+    with pytest.raises(Asked):
+        torch_birefnet.ensure_checkpoint(model, str(tmp_path))
+    assert asked == [url], "the download asks the model's own source, once"

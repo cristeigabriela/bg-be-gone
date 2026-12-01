@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import urllib.request
+from dataclasses import dataclass
 
 import plat
 from engines import Device, EngineError, HalfPrecision, Precision, TorchModel
@@ -42,40 +43,62 @@ from engines.describe import TORCH_AMD, TORCH_NVIDIA
 
 _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
 
-# rembg model name -> (checkpoint in BiRefNet's v1 release, backbone, sha256).
-# The checkpoint names are the stems of rembg 2.0.76's ONNX file names.
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """One BiRefNet checkpoint the PyTorch engine loads: where it comes from, and what it is."""
+
+    source: str  # the folder URL it downloads from; the file is source + fname
+    fname: str
+    backbone: str
+    sha256: str
+
+    @property
+    def url(self) -> str:
+        return self.source + self.fname
+
+
+# Model key -> its checkpoint. rembg's models come from BiRefNet's v1 release;
+# their checkpoint names are the stems of rembg 2.0.76's ONNX file names.
 MODELS = {
-    "birefnet-general": (
+    "birefnet-general": Checkpoint(
+        _RELEASE,
         "BiRefNet-general-epoch_244.pth",
         "swin_v1_l",
         "11341a6a1c12646627e8d28da025bfec8aad027929d377cbe8fd4759636cc77c",
     ),
-    "birefnet-general-lite": (
+    "birefnet-general-lite": Checkpoint(
+        _RELEASE,
         "BiRefNet-general-bb_swin_v1_tiny-epoch_232.pth",
         "swin_v1_t",
         "6a1e050c6ec2697e5ed268455df544782b023acf8643ab771250979094875ab1",
     ),
-    "birefnet-portrait": (
+    "birefnet-portrait": Checkpoint(
+        _RELEASE,
         "BiRefNet-portrait-epoch_150.pth",
         "swin_v1_l",
         "5f942b1d2196fd4c3dfd8e9335d4ea8e7d7541346450c04c0cf4405ed66adfd7",
     ),
-    "birefnet-dis": (
+    "birefnet-dis": Checkpoint(
+        _RELEASE,
         "BiRefNet-DIS-epoch_590.pth",
         "swin_v1_l",
         "31602ac94f0bc994b88e4226077db345a35b32890b1e0c1b9f7cfa2802c5ee13",
     ),
-    "birefnet-hrsod": (
+    "birefnet-hrsod": Checkpoint(
+        _RELEASE,
         "BiRefNet-HRSOD_DHU-epoch_115.pth",
         "swin_v1_l",
         "8e5141259a566b94ebe83e6306dd2e9ebcaa1e0c2d217311bc676b4d6ed1701d",
     ),
-    "birefnet-cod": (
+    "birefnet-cod": Checkpoint(
+        _RELEASE,
         "BiRefNet-COD-epoch_125.pth",
         "swin_v1_l",
         "f6feaae33dc7d8f32bcb77226547ce3ff7099b772917acebf5955b3299614bb8",
     ),
-    "birefnet-massive": (
+    "birefnet-massive": Checkpoint(
+        _RELEASE,
         "BiRefNet-massive-TR_DIS5K_TR_TEs-epoch_420.pth",
         "swin_v1_l",
         "36e932fb35a7b96c9dc1c5f9522b7156cdad241fb40e3a82fe8ea6b0adfbd673",
@@ -278,9 +301,13 @@ def ensure_checkpoint(model, models_dir=None, progress=None):
     A cached file is checked too: one that no longer matches its SHA-256
     (cut short, or changed on disk) is downloaded again.
     """
-    fname, _, digest = MODELS[model]
+    checkpoint = MODELS[model]
     return _ensure_verified(
-        _RELEASE + fname, fname, digest, models_dir or checkpoint_dir(), progress
+        checkpoint.url,
+        checkpoint.fname,
+        checkpoint.sha256,
+        models_dir or checkpoint_dir(),
+        progress,
     )
 
 
@@ -447,11 +474,10 @@ class TorchEngine:
             raise TorchEngineError(self.why_not(TorchModel.BIREFNET))
         from engines import torch_session
 
-        fname, backbone, _ = MODELS[model]
         return torch_session.TorchSession(
             model,
             ensure_checkpoint(model, progress=progress),
-            backbone,
+            MODELS[model].backbone,
             device=device.value,
             precision=precision,
         )
