@@ -48,6 +48,11 @@ class Orientation(enum.Enum):
     TURNED = "turned"        # turned and flipped upright, as its EXIF Orientation says
 
 
+# The animated formats GdkPixbuf can play: it has no APNG loader, so an animated
+# PNG shows its default image, still.
+_PIXBUF_ANIMATES = (formats.GIF, formats.WEBP)
+
+
 def _decode_upright(path):
     """A still at `path`, upright as its EXIF Orientation says, and whether it was turned.
 
@@ -356,19 +361,27 @@ class ImageView(Gtk.Widget):
 
     # ---------- public API ----------
     def load_file(self, path, transform=Transform.RESET):
-        self._load_gen += 1
-        self._stop_animation()
+        """Show the image at `path`; False when it won't decode.
+
+        It decodes before anything shown is let go: a file that fails leaves
+        the view as it was, an animation playing on.
+        """
         anim = self._open_animation(path)
-        if anim is not None:               # animated GIF or WebP: play it back
+        if anim is None:
+            try:
+                still = _decode_upright(path)
+            except GLib.Error:
+                return False
+            self._load_gen += 1
+            self._stop_animation()
+            self.pixbuf, self.orientation = still
+        else:                              # animated GIF or WebP: play it back
+            self._load_gen += 1
+            self._stop_animation()
             self._anim = anim
             self._anim_iter = anim.get_iter(None)
             self.pixbuf = self._anim_iter.get_pixbuf()
             self.orientation = Orientation.AS_STORED
-        else:
-            try:
-                self.pixbuf, self.orientation = _decode_upright(path)
-            except GLib.Error:
-                return False
         self._show_loaded(transform)
         return True
 
@@ -421,8 +434,10 @@ class ImageView(Gtk.Widget):
     def _open_animation(self, path):
         """Return a PixbufAnimation if `path` is an animated GIF or WebP we
         should play (not on the Segment view, which needs a stable frame), else
-        None. WebP plays only where GdkPixbuf has its loader."""
-        if self._seg_mode is not None or not formats.can_animate(path):
+        None. Read by content, as formats.animated_format reads it, so a name
+        can't make a still play or an animation sit still. WebP plays only
+        where GdkPixbuf has its loader."""
+        if self._seg_mode is not None or formats.animated_format(path) not in _PIXBUF_ANIMATES:
             return None
         try:
             anim = GdkPixbuf.PixbufAnimation.new_from_file(path)

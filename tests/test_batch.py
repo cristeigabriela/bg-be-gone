@@ -279,9 +279,33 @@ def test_an_animation_comes_out_as_the_single_page_writes_it(
     assert frames[:3] == [1, 2, 3], "the tile counts the frames as they're cut out"
 
 
+@pytest.mark.parametrize(
+    "fixture, suffix",
+    [
+        # Two frames, named as a still PNG is.
+        ("animated.png", ".png"),
+        # A poster, then two frames, looping three times.
+        ("poster.apng", ".apng"),
+    ],
+    ids=["png", "apng"],
+)
+def test_single_writes_an_animated_png_as_a_batch_writes_it(
+    worker, folders, tmp_path, fixture, suffix
+):
+    """Single's Generate wrote an APNG's frames as a GIF's, palette and 1-bit
+    alpha, under a .png name: it must be the APNG a batch writes."""
+    indir, outdir = folders
+    source = add_image(indir, "walk" + suffix, fixture=fixture)
+    run_request(worker, batch_request(indir, outdir))
+    single = single_animation(worker, source, tmp_path / ("single" + suffix))
+    assert single.read_bytes() == (outdir / ("walk_nobg" + suffix)).read_bytes(), (
+        "every frame with its soft edges, the poster and the loop count, as a batch keeps them"
+    )
+
+
 def test_an_animated_png_keeps_every_frame_single_cuts_out(worker, folders, tmp_path):
-    """Single opens an APNG as a still, so its kept per-frame cut-outs are the
-    reference: with a transparent background, each frame is its cut-out."""
+    """Single's kept per-frame cut-outs are the reference: with a transparent
+    background, each frame is its cut-out."""
     indir, outdir = folders
     source = add_image(indir, "walk.png", fixture="animated.png")
     run_request(worker, batch_request(indir, outdir))

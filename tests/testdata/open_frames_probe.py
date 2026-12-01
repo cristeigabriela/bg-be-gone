@@ -71,7 +71,7 @@ worker._write_animation(
     worker._Frames(paths, [40] * FRAMES, 0),
     os.path.join(FOLDER, "out." + KIND),
     FORMATS[KIND],
-    "transparent",
+    formats.Alpha.TRANSPARENT,
 )
 builtins.open = real_open
 print(json.dumps({"most_open": most_open}))

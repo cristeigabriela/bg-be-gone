@@ -38,10 +38,13 @@ Requests (one JSON object per line on stdin):
       #   format, every frame cut out as "gif" cuts them
   {"op":"gif","input":P,"output":P,"model":M,"alpha":bool,"bg":BG,"blur":S,
    "rot":0..3,"fh":bool,"fv":bool,"keep_dir":D?,"id":N}   # per-frame removal;
-                                             # GIF or WebP (animated) by output
+                                     # an animated GIF, WebP or PNG by output
   {"op":"convert","input":P,"output":P,"max_size":int,"id":N}
       # re-encode as output's format; max_size (optional) shrinks it to fit a
-      # square that size, upright, for a thumbnail
+      # square that size, upright, for a thumbnail. A color profile is kept.
+  {"op":"turn","input":P,"output":P,"rot":0..3,"fh":bool,"fv":bool,"id":N}
+      # an animation, every frame turned as "gif" turns them, in its own
+      # format; answers "converted"
   {"op":"frames","input":P,"id":N}           # count an image's frames
   {"op":"cancel","id":N}     # stop request N: running, or skipped once it's due
   {"op":"models"}
@@ -1073,7 +1076,10 @@ def _encode_still(im: Image.Image, dst: str, fmt: formats.ImageFormat) -> None:
     im = _plain(im)
     if fmt.transparency is not formats.Transparency.ALPHA:
         im = im.convert("RGB")
-    im.save(dst, **_SAVE_OPTIONS[fmt])
+    # The picture's color profile, read with it. Pillow's PNG writer keeps it
+    # on its own; its WebP and JPEG writers only when asked.
+    profile = im.info.get("icc_profile")
+    im.save(dst, **_SAVE_OPTIONS[fmt], **({"icc_profile": profile} if profile else {}))
 
 
 @functools.lru_cache(maxsize=1)
@@ -1106,9 +1112,8 @@ def handle_convert(req):
 
 
 def handle_frames(req):
-    """Count a source's frames, so the frontend can tell an animated WebP from
-    a still. GdkPixbuf can't be asked: a WebP loader that decodes only stills
-    reports an animation as one frame."""
+    """Count a source's frames, as Pillow decodes them. The window reads
+    whether a file animates from its header instead (formats.animated_format)."""
     im = open_image(req["input"])
     out({"type": "frames", "frames": getattr(im, "n_frames", 1), "id": req.get("id")})
 
@@ -1353,7 +1358,8 @@ def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
         rendered = _batch_animation(req, src, framedir, on_frame)
         if rendered is None:
             return None
-        published = _publish_result(lambda part: _write_animation(rendered, part, animated, bg),
+        published = _publish_result(lambda part: _write_animation(rendered, part, animated,
+                                                                  _batch_alpha(bg)),
                                     outdir, stem, suffix, taken)
     finally:
         shutil.rmtree(framedir, ignore_errors=True)
@@ -1717,8 +1723,9 @@ def _frames_to_apng(frames, dst):
     first.save(dst, append_images=_FrameFiles(rest), **options)
 
 
-def _write_animation(frames, dst, fmt, bg):
-    """Assemble composed `frames` into an animation in `fmt` at `dst`.
+def _write_animation(frames, dst, fmt, alpha: formats.Alpha):
+    """Assemble composed `frames` into an animation in `fmt` at `dst`;
+    `alpha` says whether their background is transparent.
 
     Single and a batch both write through here, so the same frames and
     settings give the same file.
@@ -1728,7 +1735,7 @@ def _write_animation(frames, dst, fmt, bg):
     elif fmt is formats.PNG:
         _frames_to_apng(frames, dst)
     else:
-        _frames_to_gif(frames, dst, bg == "transparent")
+        _frames_to_gif(frames, dst, alpha is formats.Alpha.TRANSPARENT)
 
 
 def _has_poster(im):
@@ -1870,9 +1877,10 @@ def _render_animation(req, cut_of, done_type, scope):
         if rendered is None:
             out({"type": "canceled", "scope": scope, "id": rid})
             return
-        # Single writes GIF or WebP, as its output's name says.
-        fmt = formats.WEBP if formats.format_of(dst) is formats.WEBP else formats.GIF
-        _write_animation(rendered, dst, fmt, req.get("bg", "transparent"))
+        # Single writes the source's own format (GIF, WebP or APNG), as its
+        # output's name says.
+        _write_animation(rendered, dst, formats.format_of(dst),
+                         _batch_alpha(req.get("bg", "transparent")))
         # For a frontend whose GdkPixbuf has no loader for the animation.
         preview = dst + ".preview.png"
         shutil.copyfile(rendered.paths[0], preview)
@@ -1880,6 +1888,37 @@ def _render_animation(req, cut_of, done_type, scope):
              "device": _last_device, "seconds": round(time.time() - t, 2), "id": rid})
     finally:
         shutil.rmtree(framedir, ignore_errors=True)
+
+
+def handle_turn(req):
+    """Write animation "input" at "output", every frame turned by "rot", "fh"
+    and "fv": Single's Save of an animated result turned in its Result view.
+
+    The frames are turned as "gif" turns them, and written by the writer
+    Generate used for the format, so each keeps its duration, the file its
+    loop count, an APNG its poster, and a GIF its transparency and disposal.
+    """
+    src, dst = req["input"], req["output"]
+    framedir = tempfile.mkdtemp(prefix="bgbg-turn-frames-")
+    try:
+        with open_image(src) as im:
+            # Generate gives a GIF a transparent index only when its
+            # background was removed.
+            alpha = (formats.Alpha.TRANSPARENT if "transparency" in im.info
+                     else formats.Alpha.FLATTENED)
+            # Each frame as it is: no cut-out, nothing composed under it.
+            turned = _render_frames(im, src, framedir, lambda _i, frame: frame,
+                                    {"rot": req.get("rot", 0), "fh": req.get("fh"),
+                                     "fv": req.get("fv")},
+                                    lambda _done, _total: None)
+        if turned is None:
+            # Only a worker on its way out stops a save: nothing was written.
+            out({"type": "error", "message": "The save was stopped.", "id": req.get("id")})
+            return
+        _write_animation(turned, dst, formats.format_of(dst), alpha)
+    finally:
+        shutil.rmtree(framedir, ignore_errors=True)
+    out({"type": "converted", "output": dst, "frames": len(turned.paths), "id": req.get("id")})
 
 
 # What recomposite says when an animation's source changed since its Generate.
@@ -2943,6 +2982,7 @@ _HANDLERS = {
     "gif": handle_gif,
     "recomposite": handle_recomposite,
     "convert": handle_convert,
+    "turn": handle_turn,
     "frames": handle_frames,
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,
