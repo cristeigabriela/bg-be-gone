@@ -1112,3 +1112,141 @@ def test_a_new_image_takes_down_the_last_ones_show_toast_and_it_never_moves_the_
     old.clicked()
     assert page.canvas.visible_region() == region, (
         "the last image's Show moved this one to where its change was")
+
+
+class Edited(Enum):
+    """Which object Edit shape paints, and how it's tied to what Result shows."""
+
+    # Person, kept on its own.
+    KEPT = "kept"
+    # Person, with Shirt cut out of it.
+    CUT_FROM = "cut from"
+    # Shirt, cut out of Person.
+    CUTTER = "cutter"
+    # Person, a part of a kept group of Person and Shirt.
+    GROUP_PART = "group part"
+
+
+MATTE_ALPHA = 200
+"""Every pixel of a test matte: softer than SAM's opaque edge, so a stroke on it shows."""
+
+
+def answer_mattes(page, host, tmp_path, answered):
+    """Answer each seg_matte not answered yet with a constant matte as large as its crop."""
+    for rid, request in host.requests("seg_matte"):
+        if rid in answered:
+            continue
+        answered.add(rid)
+        x, y, width, height = request["asset"]["hit"]["box"]
+        matte = tmp_path / f"matte-{rid}.alpha8"
+        matte.write_bytes(bytes([MATTE_ALPHA]) * (width * height))
+        page.on_reply(rid, {"type": "seg_matte", "source": request["asset"]["hit"]["path"],
+                            "version": MATTE_VERSION,
+                            "alpha": {"path": str(matte), "box": [x, y, width, height]},
+                            "id": rid})
+
+
+def answer_renders(page, host, answered):
+    """Answer each Result render not answered yet with a blank picture at its output."""
+    for rid, request in host.requests("seg_render"):
+        if rid in answered or "proposed" in request:
+            continue
+        answered.add(rid)
+        picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+        assert picture is not None, "GdkPixbuf returns None only when out of memory"
+        picture.fill(0x00000000)
+        picture.savev(request["output"], "png", [], [])
+        page.on_reply(rid, {"type": "seg_rendered", "output": request["output"], "id": rid})
+
+
+def answer_until_quiet(page, host, tmp_path, answered):
+    """Answer the worker until Result asks for nothing more: every edge solved and rendered."""
+    give_up = time.monotonic() + DEADLINE_S
+    while True:
+        asked = len(host.sent)
+        end = time.monotonic() + 3 * RENDER_DELAY_MS / 1000
+        while time.monotonic() < end:            # past the render's debounce
+            GLib.MainContext.default().iteration(False)
+            time.sleep(0.005)
+        answer_mattes(page, host, tmp_path, answered)
+        answer_renders(page, host, answered)
+        if len(host.sent) == asked:
+            return
+        if time.monotonic() > give_up:
+            raise AssertionError("the page kept asking the worker")
+
+
+def shows_the_stroke(host, tmp_path, target):
+    """Whether Result's newest render reads ``target``'s matte with the stroke replayed onto it.
+
+    Every matte here is a matte-*.alpha8 file; a stroke replayed onto one is a crop of its own.
+    """
+    *_, (_rid, newest) = (request for request in host.requests("seg_render")
+                          if "proposed" not in request[1])
+    shape = next(shape for shape in newest["recipe"]["shapes"] if shape["id"] == target)
+    mattes = {str(path) for path in tmp_path.glob("matte-*.alpha8")}
+    return shape["leaf"]["alpha"]["path"] not in mattes
+
+
+def painted(page, host, tmp_path, edited, answered, tool=None):
+    """Matting on, a stroke painted in Edit shape on the ``edited`` object, every edge solved.
+
+    The stroke runs over x 23 to 27, with ``tool``, or by default one that changes SAM's
+    edge there. Returns the object in Edit shape.
+    """
+    host.matting = Matting.ON
+    page.output_changed()
+    person, shirt = found_all(page, host, tmp_path)
+    binding = page.binding
+    binding.set_eye(person, Eye.ON)
+    if edited in (Edited.CUT_FROM, Edited.CUTTER):
+        binding.cut_from(person, shirt)
+    if edited is Edited.GROUP_PART:
+        binding.set_eye(shirt, Eye.ON)
+        binding.start_combine()
+        binding.toggle_operand(person)
+        binding.toggle_operand(shirt)
+        binding.finish_combine()
+    answer_until_quiet(page, host, tmp_path, answered)
+    target = shirt if edited is Edited.CUTTER else person
+
+    page.edit(target)
+    # Shirt grows into Person, cutting more of it; Person loses pixels of its own.
+    if tool is None:
+        tool = Tool.PAINT_IN if edited is Edited.CUTTER else Tool.PAINT_OUT
+    binding.set_tool(tool)
+    binding.editing.radius = 2.0
+    binding.press((0.0, 0.0), (25.5, 0.5))
+    binding.release((0.0, 0.0), (25.5, 0.5))
+    spin(lambda: host.requests("seg_snap"))
+    (snap, _request), = host.requests("seg_snap")
+    coverage = coverage_reply(Alpha(23, 0, 5, 1, bytes([255] * 5)))
+    page.on_reply(snap, {"type": "seg_snap", "version": SNAP_VERSION, "coverage": coverage,
+                         "id": snap})
+    answer_until_quiet(page, host, tmp_path, answered)
+    return target
+
+
+# Matting on, as in the report: Result replays an object's brush strokes onto its matte.
+@pytest.mark.parametrize("edited", list(Edited))
+def test_result_shows_an_applied_stroke(page, tmp_path, edited):
+    page, host = page
+    answered = set()
+    target = painted(page, host, tmp_path, edited, answered)
+    page.binding.apply_edit()
+    assert page.binding.editing is None, "the stroke's coverage is in: Apply goes through"
+    answer_until_quiet(page, host, tmp_path, answered)
+    assert shows_the_stroke(host, tmp_path, target), (
+        "Result shows the applied stroke, not a render from before it")
+    assert page.can_save(), "Save writes what Result shows"
+
+
+def test_result_shows_an_applied_stroke_that_changes_only_the_matte(page, tmp_path):
+    """Paint in where SAM's edge is already opaque: only the softer matte changes."""
+    page, host = page
+    answered = set()
+    target = painted(page, host, tmp_path, Edited.KEPT, answered, Tool.PAINT_IN)
+    page.binding.apply_edit()
+    answer_until_quiet(page, host, tmp_path, answered)
+    assert shows_the_stroke(host, tmp_path, target), (
+        "Result shows the stroke on the matte, though SAM's edge is the same")
