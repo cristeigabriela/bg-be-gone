@@ -220,19 +220,80 @@ def test_a_failing_step_still_lets_go_of_the_button_and_ctrl(lock_name, monkeypa
 # ---------- the worker's GPU ----------
 
 
-def test_a_gpu_kernel_error_in_the_worker_log_stops_the_session_once(tmp_path):
+class Clock:
+    """The watch's clock, moved by hand; its sleep moves it too."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def log_watch(tmp_path, clock, sleep=None):
     instance = uidrive.Instance(0, 0, "test", tmp_path, None, tmp_path / "app.out")
-    watch = uidrive.WorkerLogWatch(instance)
+    watch = uidrive.WorkerLogWatch(instance, clock=lambda: clock.now, sleep=sleep or clock.sleep)
     watch.log.parent.mkdir(parents=True)
+    return watch
+
+
+def test_a_gpu_kernel_error_the_worker_never_recovers_from_stops_the_session_once(tmp_path):
+    clock = Clock()
+    watch = log_watch(tmp_path, clock)
     watch.check()  # no log yet: nothing to say
 
     shutil.copy(TESTDATA / "uidrive" / "worker-gpu-error.txt", watch.log)
+    watch.check()  # the worker may still move to the CPU
+    clock.now = uidrive.GPU_RECOVERY_S
     with pytest.raises(uidrive.GpuError, match="kernel image is invalid"):
         watch.check()
     with open(watch.log, "a", encoding="utf-8") as log:
         log.write("worker INFO: a later, healthy line\n")
 
     watch.check()  # the error was reported once; only new lines count after it
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        # A fault, then the line that a fresh GPU session ran it: the fault passed.
+        pytest.param("worker-gpu-retried.txt", id="fresh-gpu-session"),
+        # A fault, its retry's fault, then the notice that Segment runs on the CPU.
+        pytest.param("worker-gpu-recovered.txt", id="moved-to-cpu"),
+    ],
+)
+def test_a_gpu_kernel_error_the_worker_recovers_from_lets_the_session_go_on(tmp_path, fixture):
+    clock = Clock()
+    watch = log_watch(tmp_path, clock)
+    shutil.copy(TESTDATA / "uidrive" / fixture, watch.log)
+    watch.check()
+    clock.now = 10 * uidrive.GPU_RECOVERY_S
+    watch.settle()  # recovered: nothing to wait for, nothing to raise
+
+
+def test_the_sessions_end_waits_for_a_recovery_and_stops_without_one(tmp_path):
+    """A fault just before the last step: settle waits out the time the worker has."""
+    clock = Clock()
+    watch = log_watch(tmp_path, clock)
+    shutil.copy(TESTDATA / "uidrive" / "worker-gpu-error.txt", watch.log)
+    with pytest.raises(uidrive.GpuError, match="kernel image is invalid"):
+        watch.settle()
+    assert clock.now >= uidrive.GPU_RECOVERY_S, "it waited for the recovery first"
+
+
+def test_the_sessions_end_goes_on_once_a_late_recovery_is_logged(tmp_path):
+    clock = Clock()
+    recovered = (TESTDATA / "uidrive" / "worker-gpu-recovered.txt").read_text(encoding="utf-8")
+
+    def sleep_then_recover(seconds):
+        clock.sleep(seconds)
+        with open(watch.log, "a", encoding="utf-8") as log:
+            log.write(recovered.splitlines()[-1] + "\n")
+
+    watch = log_watch(tmp_path, clock, sleep=sleep_then_recover)
+    shutil.copy(TESTDATA / "uidrive" / "worker-gpu-error.txt", watch.log)
+    watch.settle()  # no GpuError: the notice came while it waited
+    assert clock.now < uidrive.GPU_RECOVERY_S, "it stopped waiting at the notice"
 
 
 def times_only_session(root, name):

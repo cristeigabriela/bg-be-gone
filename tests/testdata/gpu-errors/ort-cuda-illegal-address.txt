@@ -1,0 +1,1 @@
+[ONNXRuntimeError] : 1 : FAIL : Non-zero status code returned while running Conv node. Name:'/decoder/conv_out/Conv' Status Message: CUDA failure 700: an illegal memory access was encountered ; GPU=0 ; hostname=host ; file=onnxruntime/core/providers/cuda/cuda_call.cc ; line=129 ; expr=cudaStreamSynchronize(stream);

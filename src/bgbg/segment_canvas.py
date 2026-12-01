@@ -47,7 +47,7 @@ from segment_document import WHOLE_PHOTO, PointSign, Shape
 from segment_geometry import HitMask
 from segment_history import Status
 from segment_words import COMPACT_REST_MS, DraftPlace, brush_badge
-from viewer import ImageView
+from viewer import ImageView, KeyRoute
 
 _log = logging.getLogger("bgbg")
 
@@ -355,7 +355,7 @@ class SegmentCanvas(ImageView):
     """Source, for the redesigned page. ``binding`` is set by the page before input arrives."""
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(keys=KeyRoute.PAGE)
         # Not one of ImageView's old modes: only its loading, zoom and drawing apply.
         self._seg_mode = "pick"
         self.binding: SegmentBinding | None = None
@@ -711,8 +711,8 @@ class SegmentCanvas(ImageView):
         self.rehover()
         return True
 
-    def _on_key_pressed(self, ctrl: Gtk.EventControllerKey, keyval: int, keycode: int,
-                        state: Gdk.ModifierType) -> bool:
+    def key_pressed(self, keyval: int, state: Gdk.ModifierType) -> bool:
+        """A key the page hands on (SegmentPage.key_pressed); True when it took it."""
         if keyval == Gdk.KEY_space:
             if not self._space_down:
                 self._space_down = True
@@ -735,8 +735,7 @@ class SegmentCanvas(ImageView):
             return True
         return self.on_key(keyval, state)
 
-    def _on_key_released(self, ctrl: Gtk.EventControllerKey, keyval: int, keycode: int,
-                         state: Gdk.ModifierType) -> bool:
+    def key_released(self, keyval: int, state: Gdk.ModifierType) -> bool:
         if keyval == Gdk.KEY_space:
             self._space_down = False
             self.set_cursor(None)

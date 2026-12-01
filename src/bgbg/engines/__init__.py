@@ -22,6 +22,13 @@ class TorchModel(enum.Enum):
     SAM = "sam"  # Segment
 
 
+class Device(enum.Enum):
+    """Where PyTorch runs a model, by torch.device's name for it."""
+
+    GPU = "cuda"  # ROCm's and CUDA's GPUs alike
+    CPU = "cpu"  # after a GPU fault (engines/gpufault.py), until the worker restarts
+
+
 class Precision(enum.Enum):
     """The float format BiRefNet runs in on PyTorch; what a request asks for, and what runs.
 

@@ -1,0 +1,7 @@
+GPU fault in Segment:
+Traceback (most recent call last):
+torch.AcceleratorError: CUDA error: device kernel image is invalid
+GPU fault in Segment:
+Traceback (most recent call last):
+torch.AcceleratorError: CUDA error: device kernel image is invalid
+The GPU failed (device kernel image is invalid), so Segment runs on the CPU until bg-be-gone restarts.

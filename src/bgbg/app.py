@@ -32,6 +32,7 @@ from viewer import (  # noqa: E402
     BoxChange,
     BoxDecode,
     ImageView,
+    KeyRoute,
     Loaded,
     Orientation,
     Transform,
@@ -50,6 +51,7 @@ from engines.describe import (  # noqa: E402  (standard library only)
     EngineReport,
     TorchStart,
     device_vendor,
+    engine_row_detail,
     engine_row_subtitle,
 )
 import automation  # noqa: E402
@@ -433,7 +435,8 @@ class Panel:
 
     def __init__(self, title, on_change=None, transforms=True,
                  empty_icon="image-x-generic-symbolic",
-                 empty_title="Drop an image here", empty_hint="or click Open"):
+                 empty_title="Drop an image here", empty_hint="or click Open",
+                 keys=KeyRoute.FOCUS):
         self._ext_change = on_change
         self._last_pct = -1
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -469,7 +472,7 @@ class Panel:
         self._tools = tools
         self.box.append(header)
 
-        self.view = ImageView(on_change=self._changed)
+        self.view = ImageView(on_change=self._changed, keys=keys)
         self.view.on_paint = self._update_zoom
 
         frame = Gtk.Frame()
@@ -630,6 +633,7 @@ class Window(Adw.ApplicationWindow):
         # What Automatic picked and why, from "ready", and how PyTorch's start-up went.
         self._engine_report = EngineReport(selection.Engine.AUTO, selection.Engine.ORT)
         self._engine_used = {}         # model -> the engine its session was made on
+        self._bg_gpu_failed = set()    # models a GPU fault moved to the CPU, this worker
         # Whether the worker's GPU holds up in fp16 (engine_started, or a
         # "precision" reply), and model -> what its PyTorch session runs in.
         self._half = HalfPrecision.USABLE
@@ -779,6 +783,14 @@ class Window(Adw.ApplicationWindow):
         esc = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         esc.connect("key-pressed", lambda _c, key, _code, mods: self._capture_escape(key, mods))
         self.add_controller(esc)
+        # Segment's keys go by the pointer, before the focused widget sees them:
+        # hovering Source or Result leaves the focus where it was (SegmentPage.key_pressed).
+        seg_keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        seg_keys.connect("key-pressed",
+                         lambda _c, key, _code, mods: self._capture_segment_key(key, mods))
+        seg_keys.connect("key-released",
+                         lambda _c, key, _code, mods: self._release_segment_key(key, mods))
+        self.add_controller(seg_keys)
         # Tabs, as browsers and file managers switch theirs. Before the focused
         # widget sees the key, as libadwaita's tab view does: a scrolled window
         # that can scroll sideways would take Ctrl+Page Up/Down.
@@ -975,7 +987,7 @@ class Window(Adw.ApplicationWindow):
         self.bg_row.connect("notify::selected", lambda *_: self._sync_color())
         self.output_list.append(self.bg_row)
 
-        self.color_row = Adw.ActionRow(title="Custom colour")
+        self.color_row = Adw.ActionRow(title="Custom color")
         self.color_btn = Gtk.ColorDialogButton.new(Gtk.ColorDialog())
         rgba = Gdk.RGBA()
         rgba.parse("#00b140")
@@ -1323,6 +1335,7 @@ class Window(Adw.ApplicationWindow):
         """A worker is ready: BiRefNet runs on `engine`, and no model has a session yet."""
         self._bg_engine = engine
         self._engine_used.clear()
+        self._bg_gpu_failed.clear()
         self._precision_used.clear()
         self._refresh_bg_costs()
 
@@ -1361,6 +1374,27 @@ class Window(Adw.ApplicationWindow):
         report = dataclasses.replace(self._engine_report,
                                      setting=ENGINES[self.engine_row.get_selected()][1])
         self.engine_row.set_subtitle(engine_row_subtitle(report))
+        # What the one-line subtitle leaves out: where each part runs, and why.
+        self.engine_row.set_tooltip_text(engine_row_detail(report))
+
+    def _on_gpu_failed(self, msg):
+        """A GPU fault moved a model to the CPU until the worker restarts: its
+        rows and the Engine row say so, and no longer name the GPU for it."""
+        model = msg.get("model")
+        if model in modelinfo.BG_MODELS:
+            part = TorchModel.BIREFNET
+            self._bg_gpu_failed.add(model)
+            self._refresh_bg_subtitles()
+        else:
+            part = TorchModel.SAM
+            if self._seg_in_use is not None:
+                self._seg_in_use = {**self._seg_in_use, "provider": msg["provider"],
+                                    "label": msg["label"], "gpu": False,
+                                    "gpu_failed": msg["gpu_failed"]}
+                self._refresh_seg_subtitles()
+        self._engine_report = dataclasses.replace(
+            self._engine_report, gpu_failed=self._engine_report.gpu_failed | {part})
+        self._sync_engine_subtitle()
 
     def _note_engine_used(self, model, engine, precision):
         """A session for `model` was made on `engine` in `precision`, which can
@@ -1381,16 +1415,19 @@ class Window(Adw.ApplicationWindow):
     def _refresh_bg_subtitles(self):
         """Name the model in use and what it costs, under the Model group's rows."""
         info = modelinfo.BG_MODELS[self._bg_model_key()]
+        # A model a GPU fault moved runs on the CPU until the worker restarts.
+        device = (Device.CPU_SINCE_GPU_FAILED if info.key in self._bg_gpu_failed
+                  else Device.GPU)
         if self.subject_row.get_selected() >= len(SUBJECTS):
             self.subject_row.set_subtitle("The model chosen below")
             self.model_row.set_subtitle(
                 modelinfo.row_subtitle(Pick.MANUAL, info, self._engine_of(info.key),
-                                       stack=self._torch_stack,
+                                       device=device, stack=self._torch_stack,
                                        precision=self._precision_of(info.key)))
         else:
             self.subject_row.set_subtitle(
                 modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(info.key),
-                                       stack=self._torch_stack,
+                                       device=device, stack=self._torch_stack,
                                        precision=self._precision_of(info.key)))
         if getattr(self, "precision_row", None) is not None:
             self._refresh_precision_subtitle()
@@ -1617,7 +1654,8 @@ class Window(Adw.ApplicationWindow):
         self.seg_engine_row = Adw.ComboRow(
             title="Engine", model=Gtk.StringList.new([e[0] for e in ENGINES]))
         for prop, flags in (("selected", GObject.BindingFlags.BIDIRECTIONAL),
-                            ("subtitle", GObject.BindingFlags.DEFAULT)):
+                            ("subtitle", GObject.BindingFlags.DEFAULT),
+                            ("tooltip-text", GObject.BindingFlags.DEFAULT)):
             self.engine_row.bind_property(prop, self.seg_engine_row, prop,
                                           flags | GObject.BindingFlags.SYNC_CREATE)
         # Offered only where Single offers it: when the worker can run PyTorch.
@@ -1685,11 +1723,15 @@ class Window(Adw.ApplicationWindow):
         choice = self._seg_model_choice()
         if loaded is not None:
             pick = SEG_PICKS.get(loaded.get("mode"), Pick.MANUAL)
+            if loaded.get("gpu_failed"):
+                device = Device.CPU_SINCE_GPU_FAILED
+            else:
+                device = Device.GPU if loaded.get("gpu") else Device.CPU
             text = modelinfo.row_subtitle(
                 pick, modelinfo.SEG_MODELS.get(loaded["rung"]),
                 selection.Engine(loaded.get("engine", "ort")),
                 why=_seg_reason(loaded), name=loaded.get("model"),
-                device=Device.GPU if loaded.get("gpu") else Device.CPU, stack=self._torch_stack)
+                device=device, stack=self._torch_stack)
         elif choice == SEG_AUTO:
             text = "Auto · picks by free VRAM when you segment"
         else:
@@ -1871,13 +1913,29 @@ class Window(Adw.ApplicationWindow):
         """
         if keyval != Gdk.KEY_Escape or mods & Gtk.accelerator_get_default_mod_mask():
             return False
+        if not self._segment_takes_keys():
+            return False
+        return self.segment.escape()
+
+    def _segment_takes_keys(self):
+        """Whether a key may go to Segment before the focused widget: Segment shows,
+        and no dialog is open and no text field has focus (those keep theirs)."""
         if self.stack.get_visible_child_name() != "segment" or self.get_visible_dialog():
             return False
         focus = self.get_focus()
-        if focus is not None and (isinstance(focus, Gtk.Editable)
-                                  or focus.get_ancestor(Gtk.Editable) is not None):
+        return focus is None or not (isinstance(focus, Gtk.Editable)
+                                     or focus.get_ancestor(Gtk.Editable) is not None)
+
+    def _capture_segment_key(self, keyval, mods):
+        """A key for Segment's views, by where the pointer is. False hands it on."""
+        if not self._segment_takes_keys():
             return False
-        return self.segment.escape()
+        return self.segment.key_pressed(keyval, mods)
+
+    def _release_segment_key(self, keyval, mods):
+        # Every release on Segment: a held Space or Ctrl ends even in a text field.
+        if self.stack.get_visible_child_name() == "segment":
+            self.segment.key_released(keyval, mods)
 
     def _accel_cancel(self):
         """Esc: cancel what the current page is running. False when nothing
@@ -1885,7 +1943,7 @@ class Window(Adw.ApplicationWindow):
         p = self.stack.get_visible_child_name()
         if p == "segment":
             # The page's own Esc, as its footer says. The old page's cancel
-            # failed every find waiting for the model with "Cancelled.".
+            # failed every find waiting for the model with "Canceled.".
             return self.segment.escape()
         if p == "single" and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()
@@ -2860,18 +2918,18 @@ class Window(Adw.ApplicationWindow):
         if self._preparing.pop(Prep.SEGMENT, None) is not None:
             # Still preparing the image: nothing has reached the worker yet.
             self.seg_pending = None
-            self._seg_load_failure("Cancelled.")
+            self._seg_load_failure("Canceled.")
             self._seg_set_busy(False)
-            self.seg_status.set_text("Cancelled.")
+            self.seg_status.set_text("Canceled.")
             return
         # A load past its download can't be stopped. It still finishes, and
         # keeps its model for the next run, but runs nothing.
         self.seg_pending = None
-        self._seg_load_failure("Cancelled.")
+        self._seg_load_failure("Canceled.")
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.SEG_LOAD, Job.SEG_RUN, Job.SEG_SAVE)   # Save: while it mattes
         self.seg_cancel_btn.set_sensitive(False)
-        self.seg_status.set_text("Cancelling…")
+        self.seg_status.set_text("Canceling…")
 
     def _on_seg_mode_changed(self, *_):
         mode = self._seg_mode()
@@ -2980,7 +3038,7 @@ class Window(Adw.ApplicationWindow):
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.BATCH)
         self.batch.offer_cancel(Cancel.NOT_OFFERED)
-        self.batch_status.set_text("Cancelling…")
+        self.batch_status.set_text("Canceling…")
 
     def send_batch_thumb(self, req):
         return self._send_job(Job.THUMB, req)
@@ -3081,7 +3139,8 @@ class Window(Adw.ApplicationWindow):
     def result_view(self):
         self.segment_result = Panel(
             "Result", empty_icon="emblem-photos-symbolic",
-            empty_title="Your result appears here", empty_hint="Keep objects, then Save")
+            empty_title="Your result appears here", empty_hint="Keep objects, then Save",
+            keys=KeyRoute.PAGE)
         return self.segment_result
 
     def save_segment(self, path, background):
@@ -3646,12 +3705,12 @@ class Window(Adw.ApplicationWindow):
         if self._preparing.pop(Prep.SINGLE, None) is not None:
             # Still preparing the image: nothing has reached the worker yet.
             self._set_busy(False)
-            self.status.set_text("Cancelled.")
+            self.status.set_text("Canceled.")
             return
         # Its reply (stopped, or skipped if still queued) ends the busy state.
         self._cancel_jobs(Job.SINGLE)
         self.gen_cancel_btn.set_sensitive(False)
-        self.status.set_text("Cancelling…")
+        self.status.set_text("Canceling…")
 
     # ---------- worker replies ----------
     def _on_worker_message(self, msg):
@@ -3684,6 +3743,10 @@ class Window(Adw.ApplicationWindow):
             GLib.idle_add(self._finish_quit)   # once this last reply is handled
         if msg.get("device"):           # a finished job: where it actually ran
             self._set_device(msg["device"]["provider"], msg["device"]["label"])
+        if t not in _JOB_REPLIES:
+            # Window-wide state (a notice, where a model runs) is the window's,
+            # whichever request it came during: a page's own handler drops it.
+            job = None
         if job is Job.OPEN:
             self._on_open_reply(req.source, msg)
             return False
@@ -3749,6 +3812,8 @@ class Window(Adw.ApplicationWindow):
             # Stays: it explains a slow run, or why files were left out.
             self.toasts.add_toast(Adw.Toast(title=msg["message"], timeout=0))
         elif t == "device":
+            if msg.get("gpu_failed"):
+                self._on_gpu_failed(msg)
             if msg.get("model") in modelinfo.BG_MODELS and msg.get("engine"):
                 # No precision on ONNX Runtime's: it runs fp32.
                 self._note_engine_used(msg["model"], selection.Engine(msg["engine"]),
@@ -3756,7 +3821,7 @@ class Window(Adw.ApplicationWindow):
             self._set_device(msg["provider"], msg["label"])
             if msg.get("gpu") and not self._gpu_notified:
                 self._gpu_notified = True
-                self._toast("%s ready — the first run optimises GPU kernels and "
+                self._toast("%s ready — the first run optimizes GPU kernels and "
                             "is slower; later runs are fast." % msg["label"])
         elif t == "done_single":
             self._replace_result(msg["output"])
@@ -3806,7 +3871,7 @@ class Window(Adw.ApplicationWindow):
             self._on_recomposited(req, msg)
         elif t == "canceled" and job is Job.RECOMPOSITE:
             self._recomposite_over()
-            self.status.set_text("Cancelled: the result keeps its last background.")
+            self.status.set_text("Canceled: the result keeps its last background.")
         elif t == "canceled":
             batch = msg.get("scope") == "batch"
             self._set_busy(False, spin=Spinner.STILL if batch else Spinner.SPINS)
@@ -3814,10 +3879,10 @@ class Window(Adw.ApplicationWindow):
                 self.batch.on_canceled(msg)
                 self.batch_status.set_text(
                     # No count when it stopped before the first file, say in a download.
-                    "Cancelled after %d / %d." % (msg["done"], msg["total"])
-                    if "total" in msg else "Cancelled.")
+                    "Canceled after %d / %d." % (msg["done"], msg["total"])
+                    if "total" in msg else "Canceled.")
             else:
-                self.status.set_text("Cancelled.")
+                self.status.set_text("Canceled.")
         elif t == "progress":
             total = max(msg["total"], 1)
             self._footer_progress(msg["done"], total)
@@ -3916,11 +3981,11 @@ class Window(Adw.ApplicationWindow):
                 BoxDecode.RUNNING if self._has_job(Job.SEG_REFINE) else BoxDecode.IDLE)
         elif t == "seg_canceled":
             if job is Job.SEG_LOAD:
-                self._seg_load_failure("Cancelled.")
+                self._seg_load_failure("Canceled.")
             # The model stays loaded, so the next run starts at once; leaving
             # the page is what frees it.
             self._seg_set_busy(False)
-            self.seg_status.set_text("Cancelled.")
+            self.seg_status.set_text("Canceled.")
         elif t == "error":
             self._on_job_error(job, msg["message"])
         return False
@@ -3990,7 +4055,7 @@ class Window(Adw.ApplicationWindow):
             ("applications-graphics-symbolic", "Pick a subject or model",
              "General, portrait, anime — or an exact model with Subject → Custom model…"),
             ("image-x-generic-symbolic", "Generate, then Save",
-             "Output transparent, blurred, or a solid colour."),
+             "Output transparent, blurred, or a solid color."),
             ("view-grid-symbolic", "Batch a whole folder",
              "Choose the folders, untick the images to leave out, and Run batch."),
         ])

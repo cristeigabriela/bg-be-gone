@@ -36,7 +36,21 @@ class Encoderless(torch.nn.Module):
 def test_the_grid_batch_fits_the_free_vram(monkeypatch, free_bytes, batch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (free_bytes, 12 * GIB))
     backend = torch_sam.TorchSam2(Encoderless(), device="cpu")
+    # The device whose VRAM it asks about; the model itself stays on the CPU.
+    backend.device = torch.device("cuda")
     assert backend.batch == batch, "fewer points at a time are slower, not out of memory"
+
+
+def test_on_the_cpu_the_grid_batch_is_full_and_reads_no_vram(monkeypatch):
+    """After a GPU fault moved SAM to the CPU, there is no VRAM to ask about."""
+
+    def no_gpu(device=None):
+        raise AssertionError("the CPU's batch never asks the GPU")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", no_gpu)
+    backend = torch_sam.TorchSam2(Encoderless(), device="cpu")
+    assert backend.batch == torch_sam.GRID_BATCH
+    assert backend.provider() == "CPUExecutionProvider", "the window labels it CPU"
 
 
 class Encoder(torch.nn.Module):

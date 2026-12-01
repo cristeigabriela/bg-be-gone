@@ -31,12 +31,13 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import urllib.request
 
 import plat
-from engines import EngineError, HalfPrecision, Precision, TorchModel
+from engines import Device, EngineError, HalfPrecision, Precision, TorchModel
 from engines.describe import TORCH_AMD, TORCH_NVIDIA
 
 _RELEASE = "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
@@ -435,8 +436,9 @@ class TorchEngine:
             "half_reason": self.half_reason,
         }
 
-    def new_session(self, model, precision, progress=None):
-        """A rembg-compatible session for `model` in `precision`; raises when it can't load.
+    def new_session(self, model, precision, progress=None, device=Device.GPU):
+        """A rembg-compatible session for `model` in `precision` on `device`; raises
+        when it can't load.
 
         Always built from the checkpoint: casting an fp16 net back keeps its
         rounded weights.
@@ -447,18 +449,31 @@ class TorchEngine:
 
         fname, backbone, _ = MODELS[model]
         return torch_session.TorchSession(
-            model, ensure_checkpoint(model, progress=progress), backbone, precision=precision
+            model,
+            ensure_checkpoint(model, progress=progress),
+            backbone,
+            device=device.value,
+            precision=precision,
         )
 
-    def new_sam(self, rung, progress=None):
-        """A SamSession backend for SAM's `rung` on the GPU; raises when it can't load."""
+    def new_sam(self, rung, progress=None, device=Device.GPU):
+        """A SamSession backend for SAM's `rung` on `device`; raises when it can't load."""
         if not self.runs(TorchModel.SAM):
             raise TorchEngineError(self.why_not(TorchModel.SAM))
         from engines import torch_sam
 
-        return torch_sam.load(rung, ensure_sam_checkpoint(rung, progress=progress))
+        return torch_sam.load(rung, ensure_sam_checkpoint(rung, progress=progress), device.value)
 
     def release_memory(self):
-        """Hand PyTorch's cached VRAM back, e.g. before a CPU retry."""
-        if self._torch is not None:
+        """Hand PyTorch's cached VRAM back, e.g. before a CPU retry.
+
+        After a GPU fault the GPU stack can refuse even this. Nothing waits
+        on the memory coming back, so the refusal goes to the log, and the
+        CPU retry it came before still runs.
+        """
+        if self._torch is None:
+            return
+        try:
             self._torch.cuda.empty_cache()
+        except RuntimeError as err:  # torch.AcceleratorError is one
+            sys.stderr.write(f"PyTorch kept its cached VRAM: {type(err).__name__}: {err}\n")

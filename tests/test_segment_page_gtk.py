@@ -496,6 +496,33 @@ def test_the_right_click_menu_lists_the_objects_here_then_the_targets_actions(pa
     assert labels(actions)[0] == "Un-keep", "the badge's target: a click here un-keeps Person"
 
 
+def run_pending(deadline=DEADLINE_S):
+    """Run the main loop until nothing is left to do: idles, layout and drawing."""
+    end = time.monotonic() + deadline
+    context = GLib.MainContext.default()
+    while context.pending():
+        assert time.monotonic() < end, "the main loop never went quiet"
+        context.iteration(False)
+
+
+def test_the_right_click_menu_opens_as_big_as_its_rows(page, tmp_path):
+    """GTK adds a menu's separators in an idle; the menu opens with room for them."""
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: page.binding.pointer.doc is page.binding.document)
+    page._on_menu(20.0, 20.0, (12.5, 0.5))
+    spin(page.menu.get_mapped)
+    run_pending()
+
+    _minimum, natural = page.menu.get_preferred_size()
+    shown = (page.menu.get_width(), page.menu.get_height())
+    assert shown == (natural.width, natural.height), (
+        "the menu fits beside the pointer, so it must show at its natural size: smaller, it "
+        "scrolls, and sideways too when a section title is wider than its first rows"
+    )
+
+
 def test_the_changed_toast_shows_once(page, tmp_path):
     page, host = page
     assert host.toasts.count("Segment changed: one workspace, drag draws a box, Space pans") == 1

@@ -51,6 +51,7 @@ class Window(Adw.Window):
     """Just what _capture_escape reads, around a real Segment page and a toast."""
 
     _capture_escape = app.Window._capture_escape
+    _segment_takes_keys = app.Window._segment_takes_keys
 
     def __init__(self, page: SegmentPage, where: Where) -> None:
         super().__init__()
