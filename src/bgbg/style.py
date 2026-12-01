@@ -69,6 +69,10 @@ button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.
 button.pill:disabled, button.suggested-action.pill:disabled { box-shadow: none; }
 
 .empty-title { font-size: 1.25em; font-weight: 700; }
+/* An empty canvas's words sit on the image well (.view-frame), which stays dark in
+   both color schemes so a photo and its checkerboard look the same in either. So
+   they're light in both too: the light scheme's dark text didn't read on it. */
+.empty-state, .empty-title { color: @light_1; }
 .empty-hint { opacity: 0.62; }
 .tip-banner { font-size: 0.94em; }
 

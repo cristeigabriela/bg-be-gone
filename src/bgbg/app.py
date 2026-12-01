@@ -492,6 +492,7 @@ class Panel:
         overlay.add_overlay(self.zoom_badge)
 
         self.placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.placeholder.add_css_class("empty-state")
         self.placeholder.set_halign(Gtk.Align.CENTER)
         self.placeholder.set_valign(Gtk.Align.CENTER)
         self.placeholder.set_can_target(False)
