@@ -118,6 +118,7 @@ Responses (one JSON object per line on stdout):
    "seg_models":[{"rung":R,"label":L}],"engines":["ort"]|["ort","torch"],
    "engine":"ort"|"torch",                   # what runs BiRefNet and SAM
    "engine_why":str,                         # why, in a few words: "it's installed"
+   "torch_stack":"rocm"|"cuda"|"unknown",    # what the installed torch was built for
    "settings":P}                             # the settings.json this worker reads
   {"type":"engine_status","engine":"ort"|"torch","state":"ready"|"failed"|...,
    "reason":str|null,"device":str|null,"failed":{"birefnet"|"sam":why},"id":N}
@@ -2969,11 +2970,24 @@ def _engines_on_offer():
     return on_offer
 
 
+def _installed_stack():
+    """The GPU stack the installed torch was built for, read without importing torch.
+
+    "ready" names it, so the model rows show that stack's VRAM from the start,
+    not the higher figures until PyTorch's start-up is over (engine_started).
+    """
+    build = torch_birefnet.installed_build()
+    stacks = {torch_birefnet.TorchBuild.ROCM: modelinfo.TorchStack.ROCM,
+              torch_birefnet.TorchBuild.CUDA: modelinfo.TorchStack.CUDA}
+    return stacks.get(build, modelinfo.TorchStack.UNKNOWN)
+
+
 def _ready():
     out({"type": "ready",
          "engines": _engines_on_offer(),
          "engine": _engine.value,          # what runs BiRefNet and SAM, settled at start-up
          "engine_why": _engine_why,        # why, in a few words, for Automatic
+         "torch_stack": _installed_stack().value,
          # Resolved here, after plat.prepare_process() may have moved it, so the
          # frontend's Engine row reads and writes the file this worker reads.
          "settings": selection.default_settings_path(),
