@@ -64,7 +64,9 @@ import settings  # noqa: E402
 from batchpage import BatchPage, Cancel, Matting  # noqa: E402
 from segment_page import SegmentPage, Visibility  # noqa: E402
 from segment_matte import Matting as SegmentMatting  # noqa: E402
-from options import BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS  # noqa: E402
+from options import (  # noqa: E402
+    BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, subject_model,
+)
 from style import CSS, VENDOR_CSS  # noqa: E402
 from widgets import (  # noqa: E402
     ProgressMotion, action_bar, model_picker, pill_button, primary_button, save_button,
@@ -1303,16 +1305,21 @@ class Window(Adw.ApplicationWindow):
         i = self.subject_row.get_selected()
         if i >= len(SUBJECTS):                      # "Custom model…"
             return self.model_row.get_selected_item().get_string()
-        return SUBJECTS[i][1]
+        return self._subject_model(SUBJECTS[i][1]).key
 
-    def _describe_subject(self, key):
-        if key == CUSTOM_SUBJECT:
+    def _subject_model(self, subject):
+        """The model Subject `subject` runs here (options.subject_model), and why."""
+        return subject_model(subject, self._bg_engine, self._engine_of(modelinfo.TOONOUT))
+
+    def _describe_subject(self, subject):
+        if subject == CUSTOM_SUBJECT:
             return "Custom model…", "Custom model…", "any model, by name"
-        label = next(s[0] for s in SUBJECTS if s[1] == key)
-        info = modelinfo.BG_MODELS[key]
-        return label, label, modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(key),
-                                                    stack=self._torch_stack,
-                                                    precision=self._precision_of(key))
+        label = next(s[0] for s in SUBJECTS if s[1] == subject)
+        runs = self._subject_model(subject)
+        info = modelinfo.BG_MODELS[runs.key]
+        return label, label, modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(runs.key),
+                                                    why=runs.why, stack=self._torch_stack,
+                                                    precision=self._precision_of(runs.key))
 
     def _describe_bg_model(self, key):
         info = modelinfo.BG_MODELS[key]
@@ -1448,6 +1455,7 @@ class Window(Adw.ApplicationWindow):
                   else Device.GPU)
         if self.subject_row.get_selected() >= len(SUBJECTS):
             self.subject_row.set_subtitle("The model chosen below")
+            self.subject_row.set_tooltip_text(None)
             self.model_row.set_subtitle(
                 modelinfo.row_subtitle(Pick.MANUAL, info, self._engine_of(info.key),
                                        device=device, stack=self._torch_stack,
@@ -1457,6 +1465,12 @@ class Window(Adw.ApplicationWindow):
                 modelinfo.row_subtitle(Pick.PRESET, info, self._engine_of(info.key),
                                        device=device, stack=self._torch_stack,
                                        precision=self._precision_of(info.key)))
+            # Why the anime Subject runs ISNet Anime goes in the tooltip, and in
+            # the open list: on the subtitle it wraps beside "Anime / illustration",
+            # and the row's value ellipsizes.
+            runs = self._subject_model(SUBJECTS[self.subject_row.get_selected()][1])
+            self.subject_row.set_tooltip_text(
+                "%s, so %s runs" % (runs.why, info.name) if runs.why else None)
         if getattr(self, "precision_row", None) is not None:
             self._refresh_precision_subtitle()
 
