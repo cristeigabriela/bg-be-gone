@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from gi.repository import Adw, Gdk, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
 import background
 import batchformat
@@ -42,6 +42,9 @@ _PATTERN_HINT = (
 )
 # Failed files a summary lists by name, so the dialog fits on screen.
 _MAX_LISTED = 15
+# The rename example's widest, in characters: a typical "photo.jpg → photo_nobg.png
+# (JPEG has no transparency)" shows whole, and the pattern keeps room to be typed.
+_EXAMPLE_WIDTH_CHARS = 60
 # The Output card's width: room for [Original | PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
 # The gallery's crossfade over the empty state: libadwaita's 200 ms, as a tab change's.
@@ -480,7 +483,11 @@ class BatchPage:
 
         self.pattern_row = Adw.EntryRow(title="Rename pattern")
         self.pattern_row.set_text(DEFAULT_PATTERN)
-        self.example = Gtk.Label()
+        # Cut short in the middle, keeping the source's start and the result's
+        # end: a long file name would otherwise widen the window past the screen.
+        self.example = Gtk.Label(
+            ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=_EXAMPLE_WIDTH_CHARS
+        )
         self.example.add_css_class("dim-label")
         self.example.add_css_class("monospace")
         self.example.set_valign(Gtk.Align.CENTER)
@@ -945,6 +952,7 @@ class BatchPage:
             if notes:
                 text += " (%s)" % "; ".join(notes)
             self.example.set_text(text)
+            # The label may be cut short to fit the row: the whole of it is here.
             self.example.set_tooltip_text("\n\n".join([text, *why]))
 
         offmain.run(resolve, resolved)
