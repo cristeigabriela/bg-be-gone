@@ -13,8 +13,9 @@ import enum
 import logging
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from gi.repository import Adw, Gdk, GLib, Gtk
 
@@ -87,7 +88,8 @@ class BatchHost(Protocol):
 
     def open_folder(self, path: str) -> None: ...
 
-    def toast(self, text: str) -> None: ...
+    def toast(self, text: str, button: str = "", clicked: Callable[[], None] | None = None) -> Any:
+        """Show a toast; with ``button``, clicked() runs on it. Returns the Adw.Toast."""
 
 
 class Background(enum.Enum):
@@ -1083,7 +1085,8 @@ class BatchPage:
             toast += ". " + changed
         self.status.set_text(status)
         if not failed:
-            self._host.toast(toast)
+            outdir = msg["outdir"]
+            self._host.toast(toast, "Open folder", lambda: self._host.open_folder(outdir))
             return
         lines = [changed, ""] if changed else []
         lines.append("Failed:")
