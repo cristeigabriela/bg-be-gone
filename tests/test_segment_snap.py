@@ -161,6 +161,7 @@ def test_a_stroke_snapped_while_dragged_applies_the_bytes_of_its_whole_snap(sign
     binding, work = bind(document, clock=clock)
     binding.begin_edit(1)
     binding.set_tool(Tool.PAINT_IN if sign is PaintSign.IN else Tool.PAINT_OUT)
+    assert binding.editing is not None, "begin_edit opened Edit shape on the object"
     binding.editing.radius = DRAG_RADIUS
     binding.press(DRAG[0], DRAG[0])
     answered: set = set()
