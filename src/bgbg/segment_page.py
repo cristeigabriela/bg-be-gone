@@ -523,7 +523,8 @@ class SegmentPage:
         self._shape: tuple[object, ...] = ()
         self._chips: list[Gtk.Widget] = []
         self._menu_source = (0.0, 0.0)
-        self._undo_toast: tuple[Any, int] | None = None
+        # The outcome toast up now ("Kept none · Undo"): a newer one replaces it.
+        self._outcome_toast: Any = None
         # The off-screen toast up now: a newer one replaces it, never stacks.
         self._off_screen_toast: Any = None
         # One that came mid-press or mid-pan: said once the hand is free.
@@ -1162,6 +1163,7 @@ class SegmentPage:
     # ---------- the window's calls ----------
     def show_source(self, pixbuf: GdkPixbuf.Pixbuf | None) -> None:
         """A new image: a fresh document and history; what was found for the last one goes."""
+        self._dismiss_image_toasts()
         if self.binding is not None:
             self.binding.close()
         if self._renders is not None:
@@ -1210,7 +1212,6 @@ class SegmentPage:
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
         self._notice = ""
-        self._held_notice = None
         self._show_list(Image.OPEN)
         self._changed()
 
@@ -2211,16 +2212,17 @@ class SegmentPage:
         seq = slots[-1].seq if slots else -1
 
         def undo_it() -> None:
-            current = self.binding
-            if current is not None and current.session.history.slots and \
-                    current.session.history.slots[-1].seq == seq:
-                current.undo()
+            # Only on the image it was made for: history numbers restart with each
+            # image, so the number alone matches a change on the next one too.
+            history = binding.session.history.slots
+            if self.binding is binding and history and history[-1].seq == seq:
+                binding.undo()
 
-        if self._undo_toast is not None:
-            self._undo_toast[0].dismiss()
+        if self._outcome_toast is not None:
+            self._outcome_toast.dismiss()
         offered = undo is Undo.OFFERED
-        toast = self.host.toast(text, "Undo" if offered else "", undo_it if offered else None)
-        self._undo_toast = (toast, seq) if offered and toast is not None else None
+        self._outcome_toast = self.host.toast(text, "Undo" if offered else "",
+                                              undo_it if offered else None)
 
     # ---------- changes off screen ----------
     def _shown_views(self) -> tuple[Any, ...]:
@@ -2260,8 +2262,22 @@ class SegmentPage:
         if self._off_screen_toast is not None:
             self._off_screen_toast.dismiss()
         box = notice.box
-        self._off_screen_toast = self.host.toast(notice.text, "Show",
-                                                 lambda: self._show_region(box))
+        binding = self.binding
+
+        def show() -> None:
+            # Only on the image it was made for: the box is that image's.
+            if self.binding is binding:
+                self._show_region(box)
+
+        self._off_screen_toast = self.host.toast(notice.text, "Show", show)
+
+    def _dismiss_image_toasts(self) -> None:
+        """Take down the toasts about the image that's going: their buttons act on it."""
+        for toast in (self._outcome_toast, self._off_screen_toast):
+            if toast is not None:
+                toast.dismiss()
+        self._outcome_toast = self._off_screen_toast = None
+        self._held_notice = None
 
     def _show_region(self, box: Bounds) -> None:
         """Show: bring a change into Source and Result, panning and zooming out only as needed."""

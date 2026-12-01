@@ -1053,3 +1053,62 @@ def test_an_off_screen_toast_waits_out_a_pan(page, tmp_path):
     assert shown_toasts(host, "Show") == [], "nothing pops up mid-drag"
     page.canvas._end_pan()
     assert len(shown_toasts(host, "Show")) == 1, "said once the pan rests"
+
+
+def a_new_image(page):
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+    assert pixbuf is not None, "GdkPixbuf returns None only when out of memory"
+    pixbuf.fill(0x404040FF)
+    page.show_source(pixbuf)
+
+
+def found_on_this_image(page, host, tmp_path):
+    """found_all(), for the second image: its Find all is the newest one sent."""
+    page.find_all()
+    rid, _request = host.requests("seg_everything")[-1]
+    objects = [strip_record(tmp_path, "person", 0, 40), strip_record(tmp_path, "shirt", 10, 10)]
+    page.on_reply(rid, {"type": "seg_objects", "objects": objects, "id": rid})
+    spin(lambda: page.binding.document.order
+         and page.binding.pointer.doc is page.binding.document)
+    return page.binding.document.order
+
+
+def kept_none(page, host, tmp_path, found):
+    """Keep Shirt, then Keep none: the toast that offers to undo it."""
+    _, shirt = found(page, host, tmp_path)
+    page.binding.set_eye(shirt, Eye.ON)
+    page.keep_none()
+    return shown_toasts(host, "Undo")[-1]
+
+
+def test_a_new_image_takes_down_the_last_ones_undo_toast_and_it_never_undoes_there(
+        page, tmp_path):
+    page, host = page
+    old = kept_none(page, host, tmp_path, found_all)
+    old_seq = page.binding.session.history.slots[-1].seq
+
+    a_new_image(page)
+    assert old.dismissed, "its Undo is the last image's"
+    kept_none(page, host, tmp_path, found_on_this_image)
+    history = page.binding.session.history.slots
+    assert history[-1].seq == old_seq, "the new image's history counts from where the last one did"
+    steps = len(history)
+    old.clicked()
+    assert len(page.binding.session.history.slots) == steps, (
+        "the last image's Undo undid the same-numbered change on this one")
+
+
+def test_a_new_image_takes_down_the_last_ones_show_toast_and_it_never_moves_the_view(
+        page, tmp_path):
+    page, host = page
+    _, shirt = found_all(page, host, tmp_path)
+    zoomed_to_the_middle(page)
+    page.binding.set_eye(shirt, Eye.ON)
+    (old,) = shown_toasts(host, "Show")
+
+    a_new_image(page)
+    assert old.dismissed, "its Show is the last image's"
+    region = zoomed_to_the_middle(page)
+    old.clicked()
+    assert page.canvas.visible_region() == region, (
+        "the last image's Show moved this one to where its change was")

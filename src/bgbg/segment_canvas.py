@@ -748,6 +748,21 @@ class SegmentCanvas(ImageView):
             self._brush_edge(state & ~Gdk.ModifierType.SHIFT_MASK)
         return False
 
+    def release_held(self) -> None:
+        """Let go of Space, a pan it began, Ctrl and Shift: their releases can't come here.
+
+        Released on another tab, Space would stay held, and every plain drag back
+        on Segment would pan instead of drawing a box.
+        """
+        if self._pan_from is not None:
+            self._end_pan()
+        self._space_down = False
+        self._keys = Keys.PLAIN
+        self._brush_edge(Gdk.ModifierType.NO_MODIFIER_MASK)
+        self.set_cursor(None)
+        if self.get_mapped():
+            self.rehover()                       # the badge says what a plain click does
+
     # ---------- motion, on the frame clock ----------
     def _now(self) -> int:
         clock = self.get_frame_clock()
