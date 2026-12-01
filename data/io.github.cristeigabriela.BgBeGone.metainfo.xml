@@ -40,6 +40,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.1" date="2026-12-01">
+      <description>
+        <p>Fixes 18 bugs: Segment finds that stayed paused after a tab
+           switch, an empty Result after keeping again, EXIF-rotated and
+           16-bit photos, animated PNGs and turned animations on save, lost
+           color profiles, long Batch file names, and stale keys and toasts.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-01">
       <description>
         <p>Rebuilds the Segment page as one workspace, with a layers panel,
