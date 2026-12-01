@@ -111,6 +111,31 @@ progressbar.footer-progress.unknown > trough > progress {
   to   { background-position: 110px 0; }
 }
 
+/* The main menu's color-scheme row (colorscheme.py), drawn as GNOME Text
+   Editor draws its own: each circle previews its scheme in libadwaita's palette,
+   and the chosen one gets an accent ring and a check mark, a shape as well as a color. */
+.scheme-switcher { margin: 6px 6px 9px; }
+.scheme-switcher checkbutton {
+  min-width: 44px; min-height: 44px; padding: 1px; border-radius: 999px;
+  background-clip: content-box;
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.2);
+}
+.scheme-switcher checkbutton:checked { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+.scheme-switcher checkbutton.follow {
+  background-image: linear-gradient(to bottom right, @light_1 49.99%, @dark_4 50.01%);
+}
+.scheme-switcher checkbutton.light { background-color: @light_1; }
+.scheme-switcher checkbutton.dark { background-color: @dark_4; }
+.scheme-switcher checkbutton radio {
+  -gtk-icon-source: none; border: none; box-shadow: none; background: none;
+  min-width: 12px; min-height: 12px; padding: 2px;
+  transform: translate(27px, 14px);
+}
+.scheme-switcher checkbutton radio:checked {
+  -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
+  background-color: @accent_bg_color; color: @accent_fg_color;
+}
+
 /* Source | Result: the handle is the gap between the two cards, with no line.
    It keeps a 12 px grab area and the resize cursor; hovering or dragging it
    shows a short grip, a shape rather than a colour change. */
