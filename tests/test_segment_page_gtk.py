@@ -28,7 +28,7 @@ if not Gtk.init_check() or Gdk.Display.get_default() is None:
 Adw.init()
 
 from app import SegSupport, seg_settings_visible  # noqa: E402
-from segment_binding import Tool  # noqa: E402
+from segment_binding import Mark, Tool  # noqa: E402
 from segment_brush import SNAP_VERSION, coverage_reply  # noqa: E402
 from segment_controller import Keys  # noqa: E402
 from segment_document import Alpha, Eye  # noqa: E402
@@ -681,6 +681,16 @@ def test_coming_back_to_segment_resumes_a_find_all_left_running(page, tmp_path):
     page.page_shown(Visibility.SHOWN)
     assert len(host.requests("seg_everything")) == 2, "it goes again with no Resume to find"
     assert not page.banner.get_revealed(), "nothing is left paused"
+
+
+def test_a_find_after_a_visit_that_held_nothing_goes_out_at_once(page):
+    page, host = page
+    page.page_shown(Visibility.HIDDEN)            # to Single, to run Generate, with nothing out
+    page.page_shown(Visibility.SHOWN)
+    page.binding.find_here((5, 0))
+    assert [marker.mark for marker in page.binding.markers()] == [Mark.PENDING], \
+        "the find runs, not \"1 · Paused\" until another visit"
+    assert len(host.requests("seg_refine")) == 1, "its request goes to the worker"
 
 
 def test_with_no_image_result_offers_no_edges_actions(tmp_path):
