@@ -66,6 +66,22 @@ def check_half():
         raise HalfCheckError()
 
 
+# What a training wrapper puts before each key of the net it wraps:
+# torch.compile's, and DataParallel's or DistributedDataParallel's.
+# BiRefNet's utils.check_state_dict strips the first; ToonOut's checkpoint
+# carries both, as "module._orig_mod.".
+_WRAPPER_PREFIXES = ("_orig_mod.", "module.")
+
+
+def unwrapped_key(key: str) -> str:
+    """A checkpoint's key as the bare net names it, with every wrapper's prefix stripped."""
+    while True:
+        prefix = next((p for p in _WRAPPER_PREFIXES if key.startswith(p)), None)
+        if prefix is None:
+            return key
+        key = key[len(prefix) :]
+
+
 class TorchSession:
     """A rembg-compatible session running one BiRefNet model in PyTorch."""
 
@@ -76,10 +92,7 @@ class TorchSession:
         self.dtype = _DTYPES[precision]
         net = BiRefNet(bb=backbone)
         sd = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        # Checkpoints saved from torch.compile carry this prefix (BiRefNet's
-        # utils.check_state_dict strips it the same way).
-        sd = {k[len("_orig_mod.") :] if k.startswith("_orig_mod.") else k: v for k, v in sd.items()}
-        net.load_state_dict(sd, strict=True)
+        net.load_state_dict({unwrapped_key(k): v for k, v in sd.items()}, strict=True)
         self.net = net.eval().to(self.device, self.dtype)
         self._mean = torch.tensor(_MEAN, device=self.device).view(1, 3, 1, 1)
         self._std = torch.tensor(_STD, device=self.device).view(1, 3, 1, 1)
