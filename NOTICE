@@ -67,6 +67,13 @@ from:
   - Weights: BiRefNet's v1 release checkpoints, downloaded on first use.
     https://github.com/ZhengPeng7/BiRefNet/releases/tag/v1
 
+The anime Subject, on the PyTorch engine, runs ToonOut: BiRefNet fine-tuned for
+anime by Matteo Muratori and Joel Seytre. It has no ONNX export, so without
+PyTorch the anime Subject runs IS-Net Anime instead.
+  - Weights: birefnet_finetuned_toonout.pth, downloaded on first use.
+    Licensed under the MIT License.
+    https://huggingface.co/joelseytre/toonout (revision cbf720e)
+
 ================================================================================
 HEIC / HEIF images (pi-heif, libheif, libde265)
 ================================================================================

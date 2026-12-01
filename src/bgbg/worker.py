@@ -257,6 +257,7 @@ import threading  # noqa: E402
 import uuid  # noqa: E402
 import traceback  # noqa: E402
 import warnings  # noqa: E402
+import http.client  # noqa: E402
 import urllib.error  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Optional  # noqa: E402
@@ -391,8 +392,10 @@ def _torch_session(model, precision, req_id):
         return None
     _torch.wait()
     if _torch.runs(TorchModel.BIREFNET):
+        out({"type": "loading", "model": model, "id": req_id})
+        if model in modelinfo.ONNX_STAND_INS:
+            _fetch_checkpoint(model, req_id)
         try:
-            out({"type": "loading", "model": model, "id": req_id})
             session = _torch.new_session(model, precision,
                                          progress=_download_reporter(model, req_id))
         except _Canceled:
@@ -412,6 +415,20 @@ def _torch_session(model, precision, req_id):
         _torch_notified = True
         _notice(f"The PyTorch engine can't run this: {reason}. Using ONNX Runtime.", req_id)
     return None
+
+
+def _fetch_checkpoint(model, req_id):
+    """Download the checkpoint of `model`, a model only PyTorch runs, unless it's here.
+
+    Before the load, apart from it: a download that fails fails the job and
+    says why, so trying again fetches it. Falling back instead would run the
+    model's stand-in (modelinfo.ONNX_STAND_INS) for the rest of this worker's
+    life, over a dropped connection.
+    """
+    try:
+        torch_birefnet.ensure_checkpoint(model, progress=_download_reporter(model, req_id))
+    except (torch_birefnet.ChecksumMismatchError, http.client.IncompleteRead) as err:
+        raise ModelDownloadError(_model_name(model), str(err)) from err
 
 
 # How often download progress goes out, at most: often enough for a smooth
@@ -514,9 +531,15 @@ def get_session(key, req_id):
             _sessions[key] = session
             _torch_models.add(key)
             return session
-        out({"type": "loading", "model": model, "id": req_id})
-        with _rembg_download(model, _download_reporter(model, req_id)):
-            sess = ort_engine.new_session(model, ort_engine.preferred_providers())
+        stand_in = modelinfo.ONNX_STAND_INS.get(model)
+        if stand_in is not None:
+            # No ONNX export: its stand-in's session, shared, so the window's
+            # next request, for the stand-in by name, loads nothing more.
+            sess = get_session((stand_in, Precision.FULL), req_id)
+        else:
+            out({"type": "loading", "model": model, "id": req_id})
+            with _rembg_download(model, _download_reporter(model, req_id)):
+                sess = ort_engine.new_session(model, ort_engine.preferred_providers())
         _sessions[key] = sess
         out({"type": "device", **_device(key, sess), "model": model, "engine": "ort",
              "id": req_id})
@@ -554,9 +577,11 @@ def get_cpu_session(model, req_id, gpu_failed=None):
     job when the GPU can't (e.g. not enough VRAM). `gpu_failed`: why a GPU
     fault moved it here for good, for its device reply."""
     if model not in _cpu_sessions:
-        out({"type": "loading", "model": model, "id": req_id})
-        with _rembg_download(model, _download_reporter(model, req_id)):
-            _cpu_sessions[model] = ort_engine.new_session(model, ["CPUExecutionProvider"])
+        # A PyTorch-only model gets here only where its stand-in ran on the GPU.
+        onnx_model = modelinfo.ONNX_STAND_INS.get(model, model)
+        out({"type": "loading", "model": onnx_model, "id": req_id})
+        with _rembg_download(onnx_model, _download_reporter(onnx_model, req_id)):
+            _cpu_sessions[model] = ort_engine.new_session(onnx_model, ["CPUExecutionProvider"])
     # Tell the UI the run moved to the CPU. Without this the status bar keeps
     # claiming the GPU through every fallback, so a wrong-but-fast result and a
     # correct-but-slow one look identical from the outside.
@@ -685,12 +710,22 @@ def _fault_cpu_session(model, req_id):
     PyTorch's checkpoint serves and no ONNX model has to download."""
     if not _on_torch(model):
         return get_cpu_session(model, req_id, gpu_failed=_bg_gpu_faults[model])
+    return _torch_cpu_session(model, req_id, gpu_failed=_bg_gpu_faults[model])
+
+
+def _torch_cpu_session(model, req_id, gpu_failed=None):
+    """`model`'s PyTorch session on the CPU, built once and cached. `gpu_failed`:
+    why a GPU fault moved it here for good, for its device reply."""
     if model not in _torch_cpu_sessions:
         out({"type": "loading", "model": model, "id": req_id})
         _torch_cpu_sessions[model] = _torch.new_session(
             model, Precision.FULL, progress=_download_reporter(model, req_id), device=Device.CPU)
-    out({"type": "device", **_CPU_DEVICE, "model": model, "engine": selection.Engine.TORCH.value,
-         "precision": Precision.FULL.value, "gpu_failed": _bg_gpu_faults[model], "id": req_id})
+    reply = {"type": "device", **_CPU_DEVICE, "model": model,
+             "engine": selection.Engine.TORCH.value, "precision": Precision.FULL.value,
+             "id": req_id}
+    if gpu_failed is not None:
+        reply["gpu_failed"] = gpu_failed
+    out(reply)
     return _torch_cpu_sessions[model]
 
 
@@ -747,6 +782,12 @@ def _cpu_mask(key, req_id, img, err):
                         "running on the CPU (slower). Close other GPU apps "
                         "to free memory, then try again.",
              "id": req_id})
+    if on_torch and model in modelinfo.ONNX_STAND_INS:
+        # No ONNX export to run: PyTorch's on the CPU, never the stand-in in its place.
+        session = _torch_cpu_session(model, req_id)
+        res = ort_engine.remove(img, session=session, only_mask=True)
+        _last_device = dict(_CPU_DEVICE)
+        return res
     session = get_cpu_session(model, req_id)
     res = ort_engine.remove(img, session=session, only_mask=True)
     _last_device = _device(key, session)

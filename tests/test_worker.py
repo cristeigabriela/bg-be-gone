@@ -16,6 +16,7 @@ import pytest
 from PIL import Image, ImageOps
 
 import modelinfo
+from engines import torch_birefnet
 from workerpipe import BACKGROUND_PIXEL, REPLY_TIMEOUT_S, SUBJECT_PIXEL, TESTDATA, WORKER
 
 
@@ -90,8 +91,19 @@ def test_every_model_the_worker_lists_is_described_or_left_out_on_purpose(worker
 
 
 def test_every_model_the_picker_offers_is_one_the_worker_runs(worker):
-    unknown = set(modelinfo.BG_MODELS) - set(worker.ready["models"])
+    unknown = set(modelinfo.PICKER_MODELS) - set(worker.ready["models"])
     assert not unknown, "a picker entry the worker can't load: %s" % sorted(unknown)
+
+
+@pytest.mark.parametrize(
+    "model, stand_in", list(modelinfo.ONNX_STAND_INS.items()), ids=list(modelinfo.ONNX_STAND_INS)
+)
+def test_a_pytorch_only_model_has_a_checkpoint_and_a_stand_in_the_worker_runs(
+    worker, model, stand_in
+):
+    """ToonOut, with no ONNX export: PyTorch loads its checkpoint, or ISNet Anime runs."""
+    assert model in torch_birefnet.MODELS, f"PyTorch has no checkpoint for {model}"
+    assert stand_in in worker.ready["models"], f"ONNX Runtime can't run {model}'s stand-in"
 
 
 def test_every_segment_model_the_worker_lists_is_described(worker):

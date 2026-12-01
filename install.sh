@@ -119,7 +119,7 @@ torch_checkpoint() {
 import os, sys
 sys.path.insert(0, sys.argv[1])
 from engines import torch_birefnet
-print(os.path.join(torch_birefnet.checkpoint_dir(), torch_birefnet.MODELS[sys.argv[2]][0]))
+print(os.path.join(torch_birefnet.checkpoint_dir(), torch_birefnet.MODELS[sys.argv[2]].fname))
 PY
 }
 

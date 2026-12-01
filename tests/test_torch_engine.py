@@ -27,12 +27,10 @@ def release(tmp_path, monkeypatch):
     served = tmp_path / "release"
     served.mkdir()
     (served / "model.pth").write_bytes(GOOD)
-    monkeypatch.setattr(torch_birefnet, "_RELEASE", served.as_uri() + "/")
-    monkeypatch.setattr(
-        torch_birefnet,
-        "MODELS",
-        {"birefnet-test": ("model.pth", "swin_v1_t", hashlib.sha256(GOOD).hexdigest())},
+    checkpoint = torch_birefnet.Checkpoint(
+        served.as_uri() + "/", "model.pth", "swin_v1_t", hashlib.sha256(GOOD).hexdigest()
     )
+    monkeypatch.setattr(torch_birefnet, "MODELS", {"birefnet-test": checkpoint})
     return served
 
 
@@ -580,3 +578,153 @@ def test_unloading_segment_hands_pytorchs_cache_back(checks_worker, torch_env):
     assert calls.read_text(encoding="utf-8").count("empty_cache") > before, (
         "PyTorch's cache is emptied once Segment's model is gone"
     )
+
+
+class Asked(Exception):
+    """What the stand-in urlopen raises once it has noted the URL: no network."""
+
+
+@pytest.mark.parametrize(
+    "model, url",
+    [
+        # rembg's BiRefNet models: BiRefNet's own v1 release.
+        pytest.param(
+            "birefnet-general",
+            "https://github.com/ZhengPeng7/BiRefNet/releases/download/v1/"
+            "BiRefNet-general-epoch_244.pth",
+            id="birefnet",
+        ),
+        # ToonOut: its Hugging Face repository, at the revision its digest was checked at.
+        pytest.param(
+            "toonout",
+            "https://huggingface.co/joelseytre/toonout/resolve/"
+            "cbf720eca394edcde66b861a8a8c20fbabe9c748/birefnet_finetuned_toonout.pth",
+            id="toonout",
+        ),
+    ],
+)
+def test_each_checkpoint_downloads_from_its_own_source(tmp_path, monkeypatch, model, url):
+    asked = []
+
+    def urlopen(requested):
+        asked.append(requested)
+        raise Asked()
+
+    monkeypatch.setattr(torch_birefnet.urllib.request, "urlopen", urlopen)
+    with pytest.raises(Asked):
+        torch_birefnet.ensure_checkpoint(model, str(tmp_path))
+    assert asked == [url], "the download asks the model's own source, once"
+
+
+# The checkpoint the stand-in server sends for ToonOut: any bytes, with their
+# digest. 1.5 MiB: the download reads 1 MiB at a time, so a slow one reports
+# progress (and sees a cancel) before its end.
+TOONOUT_BYTES = bytes(range(256)) * 6 * 1024
+
+
+@pytest.fixture
+def toonout_served(tmp_path):
+    """Stand-in servers of ToonOut's checkpoint; every one is closed after the test."""
+    from modelserver import ModelServer
+
+    served = tmp_path / "served"
+    served.mkdir()
+    checkpoint = served / torch_birefnet.MODELS["toonout"].fname
+    checkpoint.write_bytes(TOONOUT_BYTES)
+    servers = []
+
+    def serve(body):
+        server = ModelServer(checkpoint, body)
+        servers.append(server)
+        return server
+
+    yield serve
+    for server in servers:
+        server.close()
+
+
+@pytest.fixture
+def toonout_worker(start_worker, torch_env, tmp_path):
+    """The worker on the stand-in GPU, downloading ToonOut from `server` (toonout_worker.py)."""
+
+    def start(server):
+        env = dict(torch_env, BGBG_TEST_TORCH_GPU="1", XDG_CACHE_HOME=str(tmp_path / "cache"))
+        command = [
+            sys.executable,
+            str(TESTDATA / "toonout_worker.py"),
+            str(WORKER.parent),
+            server.url,
+            hashlib.sha256(TOONOUT_BYTES).hexdigest(),
+        ]
+        return start_worker(env, command=command)
+
+    return start
+
+
+def toonout_job(tmp_path):
+    return {
+        "op": "single",
+        "model": "toonout",
+        "input": str(TESTDATA / "subject.png"),
+        "output": str(tmp_path / "cutout.png"),
+    }
+
+
+def checkpoint_files(tmp_path):
+    """Every file in the worker's models folders, on Windows and on Linux."""
+    return [p for root in ("local", "cache") for p in (tmp_path / root).rglob("*.pth*")]
+
+
+def test_toonout_that_fails_to_load_runs_its_stand_in_and_says_so(
+    toonout_served, toonout_worker, tmp_path
+):
+    """No ONNX export to fall back to: ISNet Anime (u2netp here) runs in its place."""
+    from modelserver import Body
+
+    server = toonout_served(Body.WHOLE)
+    w = toonout_worker(server)
+    reply, seen = w.ask(toonout_job(tmp_path), until={"done_single", "error"})
+    assert reply["type"] == "done_single", reply.get("message")
+    assert server.requests == ["/birefnet_finetuned_toonout.pth"], "downloaded once, from its URL"
+    devices = [(r.get("model"), r.get("engine")) for r in seen if r.get("type") == "device"]
+    assert devices == [("u2netp", "ort"), ("toonout", "ort")], (
+        "the stand-in's session, which the window then asks for by name, and ToonOut's on it"
+    )
+    notices = [r["message"] for r in seen if r.get("type") == "notice"]
+    assert any("toonout didn't load" in m and "ONNX Runtime" in m for m in notices), notices
+
+
+def test_a_toonout_download_cut_short_fails_the_job_and_runs_no_stand_in(
+    toonout_served, toonout_worker, tmp_path
+):
+    """A dropped connection mustn't swap the model for the rest of the session."""
+    from modelserver import Body
+
+    w = toonout_worker(toonout_served(Body.CUT_SHORT_SIZED))
+    reply, seen = w.ask(toonout_job(tmp_path), until={"done_single", "error"})
+    assert reply["type"] == "error", reply
+    assert reply["message"] == (
+        "The ToonOut model's download was cut off or damaged, so none of it was kept. Try again."
+    ), "the window names the model and the damage, and says what to do"
+    assert not [r for r in seen if r.get("type") == "device"], "no model ran in its place"
+    assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
+
+
+def test_a_cancel_stops_a_toonout_download_and_leaves_nothing(
+    toonout_served, toonout_worker, tmp_path
+):
+    from modelserver import Body
+
+    w = toonout_worker(toonout_served(Body.SLOW))
+    rid = w.send(toonout_job(tmp_path))
+    downloads = []
+    while True:
+        reply = w.next_reply()
+        if reply.get("type") == "download":
+            downloads.append(reply)
+            w.write({"op": "cancel", "id": rid})
+        if reply.get("type") in ("done_single", "canceled", "error"):
+            break
+    assert downloads and downloads[0]["model"] == "toonout", "the download is reported, by model"
+    assert reply["type"] == "canceled", reply
+    assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"

@@ -5,8 +5,8 @@ and a row on Auto can say what Auto chose. The frontend reads this module,
 and segmentation.py sets Segment's Auto VRAM gates from the same SAM peaks.
 
 Download sizes are the files' real sizes: rembg's release assets, SAM 2.1's
-zips, MobileSAM's two ONNX files, and BiRefNet's, SAM 2.1's and MobileSAM's
-PyTorch checkpoints.
+zips, MobileSAM's two ONNX files, and BiRefNet's (ToonOut's among them),
+SAM 2.1's and MobileSAM's PyTorch checkpoints.
 
 VRAM is measured, never estimated, as the peak GPU memory of the worker's own
 process (Windows' "GPU Process Memory" counters, every 50 ms) through the real
@@ -197,7 +197,20 @@ _BIREFNET_ROCM_HALF_MIB = 2_239
 _BIREFNET_ROCM_FULL_MIB = 4_105
 _BIREFNET_ROCM = (_BIREFNET_ROCM_HALF_MIB, _BIREFNET_ROCM_FULL_MIB)
 
-# Background removal, in picker order: rembg session name -> what it is.
+TOONOUT = "toonout"
+ISNET_ANIME = "isnet-anime"
+# ToonOut: BiRefNet General's net (swin_v1_l) fine-tuned on anime, MIT. Its
+# checkpoint is on Hugging Face (joelseytre/toonout); it has no ONNX export.
+_TOONOUT_PTH = 885_046_394
+# Its peaks in MiB, measured as above: fp32 on PyTorch's default allocator
+# (the figure where the stack isn't known, as General's), then ROCm's with
+# expandable segments. The same runs gave General's figures within 25 MiB.
+_TOONOUT_TORCH_MIB = 5_329
+_TOONOUT_ROCM_HALF_MIB = 2_227
+_TOONOUT_ROCM_FULL_MIB = 4_105
+
+# Background removal, in picker order: model key (rembg's session name, but
+# for ToonOut) -> what it is.
 BG_MODELS = {
     m.key: m
     for m in [
@@ -268,6 +281,19 @@ BG_MODELS = {
             _BIREFNET_TORCH_MIB,
             *_BIREFNET_ROCM,
         ),
+        ModelInfo(
+            TOONOUT,
+            "ToonOut",
+            "ToonOut",
+            Family.BIREFNET,
+            "anime and illustrations, on PyTorch",
+            download={Engine.TORCH: _TOONOUT_PTH},
+            vram={Engine.TORCH: _TOONOUT_TORCH_MIB},
+            vram_rocm={
+                Precision.HALF: _TOONOUT_ROCM_HALF_MIB,
+                Precision.FULL: _TOONOUT_ROCM_FULL_MIB,
+            },
+        ),
         _ort(
             "isnet-general-use",
             "ISNet General",
@@ -307,6 +333,15 @@ BG_MODELS = {
         ),
     ]
 }
+
+# Models only PyTorch runs -> the model ONNX Runtime runs in their place:
+# where PyTorch can't run ToonOut, the anime Subject's ISNet Anime.
+ONNX_STAND_INS = {TOONOUT: ISNET_ANIME}
+
+# The Custom model picker's models, in its order: those ONNX Runtime runs too.
+# A PyTorch-only one is the Subject's to pick (options.subject_model), which
+# names its stand-in when that runs instead.
+PICKER_MODELS = {k: m for k, m in BG_MODELS.items() if k not in ONNX_STAND_INS}
 
 # rembg models the picker leaves out, each with why. The worker lists every
 # rembg model, so a new rembg release that adds one fails the tests until it
