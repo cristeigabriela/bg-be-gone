@@ -130,6 +130,13 @@ class _Button(Enum):
     DOWN = "down"
 
 
+class Hand(Enum):
+    """Whether a press or a pan is under way on the canvas: a toast waits for it to end."""
+
+    FREE = "free"
+    BUSY = "busy"
+
+
 class _Slot(Enum):
     """The layers rendered once and reused while nothing in them changes."""
 
@@ -438,6 +445,13 @@ class SegmentCanvas(ImageView):
         self._kick()
 
     @property
+    def hand(self) -> Hand:
+        """BUSY while a press or a pan is under way; on_released or on_view follows its end."""
+        if self._button is _Button.DOWN or self._pan_from is not None:
+            return Hand.BUSY
+        return Hand.FREE
+
+    @property
     def pointer_position(self) -> tuple[float, float] | None:
         """Where the pointer is over the canvas, in widget pixels; None outside it."""
         return self._pointer
@@ -597,6 +611,7 @@ class SegmentCanvas(ImageView):
     def _end_pan(self) -> None:
         self._pan_from = None
         self.set_cursor(self._grab_cursor if self._space_down else None)
+        self.on_view()                           # the view has come to rest
 
     def _on_motion(self, ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
         self._px, self._py = x, y

@@ -34,11 +34,14 @@ import offmain
 import segment_paint as paint
 import segment_words as words
 from segment_binding import (
+    ApplyAnswer,
+    AskApply,
     Escape,
     Held,
     Hover,
     Mark,
     Marker,
+    OffScreenNotice,
     Question,
     SegmentBinding,
     Switch,
@@ -47,7 +50,7 @@ from segment_binding import (
     strokes_on,
 )
 from segment_brush import SnapJob, Snaps
-from segment_canvas import BoxDecode, Scene, SegmentCanvas
+from segment_canvas import BoxDecode, Hand, Scene, SegmentCanvas
 from segment_controller import (
     CutTarget,
     Output,
@@ -62,6 +65,7 @@ from segment_document import (
     OPAQUE,
     WHOLE_PHOTO,
     Alpha,
+    Bounds,
     Document,
     Eye,
     Loss,
@@ -526,6 +530,10 @@ class SegmentPage:
         self._chips: list[Gtk.Widget] = []
         self._menu_source = (0.0, 0.0)
         self._undo_toast: tuple[Any, int] | None = None
+        # The off-screen toast up now: a newer one replaces it, never stacks.
+        self._off_screen_toast: Any = None
+        # One that came mid-press or mid-pan: said once the hand is free.
+        self._held_notice: OffScreenNotice | None = None
         self._thumbs: dict[tuple[int, int, int, int], Gdk.Texture] = {}
         self._shown = Visibility.HIDDEN
         # "Segment changed", while it's up: it's about Segment, so it goes when Segment does.
@@ -933,7 +941,7 @@ class SegmentPage:
         self.canvas = SegmentCanvas()
         self.canvas.on_hover = self._on_hover
         self.canvas.on_menu = self._on_menu
-        self.canvas.on_view = self._place_chips
+        self.canvas.on_view = self._view_moved
         self.canvas.on_key = self._on_canvas_key
         self.canvas.on_released = self._on_released
         frame = Gtk.Frame(vexpand=True)
@@ -1203,11 +1211,15 @@ class SegmentPage:
             lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
             start_png=self._asset_png, on_draft=self._draft_changed,
-            on_brush=self.canvas.queue_draw)
+            on_brush=self.canvas.queue_draw,
+            on_off_screen=self._off_screen,
+            on_ask_apply=self._ask_apply)
+        self.binding.on_screen = self._on_screen
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
         self._notice = ""
+        self._held_notice = None
         self._show_list(Image.OPEN)
         self._changed()
 
@@ -1393,6 +1405,11 @@ class SegmentPage:
         if result is not None:
             self.canvas.scene = self._scene()
         self.canvas.queue_draw()
+        self._say_held()
+
+    def _view_moved(self) -> None:
+        self._place_chips()
+        self._say_held()
 
     def _on_canvas_key(self, keyval: int, state: Gdk.ModifierType) -> bool:
         binding = self.binding
@@ -2229,6 +2246,73 @@ class SegmentPage:
         toast = self.host.toast(text, "Undo" if offered else "", undo_it if offered else None)
         self._undo_toast = (toast, seq) if offered and toast is not None else None
 
+    # ---------- changes off screen ----------
+    def _shown_views(self) -> tuple[Any, ...]:
+        """Source and Result, each while it's on screen with a picture in it."""
+        return tuple(view for view in (self.canvas, self.result.view)
+                     if view.get_mapped() and view.has_image())
+
+    def _on_screen(self) -> tuple[Bounds, ...]:
+        """The source rectangles Source and Result show now; each zooms on its own.
+
+        A pane the narrow switcher hides shows nothing. An empty Result on
+        screen shows the whole photo: its first render comes in fitted.
+        With no pane laid out there's no telling, and the whole photo counts
+        as seen.
+        """
+        binding = self.binding
+        if binding is None:
+            return ()
+        whole = (0, 0, binding.document.width, binding.document.height)
+        result = self.result.view
+        if result.get_mapped() and not result.has_image():
+            return (whole,)
+        shown = tuple(region for view in self._shown_views()
+                      if (region := view.visible_region()) is not None)
+        return shown or (whole,)
+
+    def _off_screen(self, notice: OffScreenNotice) -> None:
+        self._held_notice = notice
+        self._say_held()
+
+    def _say_held(self) -> None:
+        """Toast the newest off-screen change, once no press or pan is under way."""
+        notice = self._held_notice
+        if notice is None or self.canvas.hand is Hand.BUSY:
+            return
+        self._held_notice = None
+        if self._off_screen_toast is not None:
+            self._off_screen_toast.dismiss()
+        box = notice.box
+        self._off_screen_toast = self.host.toast(notice.text, "Show",
+                                                 lambda: self._show_region(box))
+
+    def _show_region(self, box: Bounds) -> None:
+        """Show: bring a change into Source and Result, panning and zooming out only as needed."""
+        for view in self._shown_views():
+            view.show_region(*box)
+        self._place_chips()
+        self.canvas.rehover()
+
+    def _ask_apply(self, question: AskApply) -> None:
+        """Apply's question; it reads as a notice: Enter applies, Esc keeps editing."""
+        dialog = Adw.AlertDialog(heading=question.heading, body=question.body)
+        dialog.add_response(ApplyAnswer.STAY.value, "Keep editing")
+        dialog.add_response(ApplyAnswer.SHOW.value, "Show")
+        dialog.add_response(ApplyAnswer.APPLY.value, "Apply")
+        dialog.set_response_appearance(ApplyAnswer.APPLY.value, Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response(ApplyAnswer.APPLY.value)
+        dialog.set_close_response(ApplyAnswer.STAY.value)
+
+        def answered(_dialog: Adw.AlertDialog, response: str) -> None:
+            answer = ApplyAnswer(response)
+            if answer is ApplyAnswer.SHOW:
+                self._show_region(question.off_screen.box)
+            self._bound(lambda binding: binding.answer_apply(answer))
+
+        dialog.connect("response", answered)
+        dialog.present(self.widget)
+
     def _sync_strip(self) -> None:
         """The first-use strip, hidden while a new object waits: the draft's bar says what to do."""
         binding = self.binding
@@ -2667,15 +2751,7 @@ class SegmentPage:
     def _render_document(self) -> Document | None:
         """The document Result shows: the one in history, with the edit's preview in place."""
         binding = self.binding
-        if binding is None:
-            return None
-        editing = binding.editing
-        if editing is None or editing.preview is None:
-            return binding.document
-        preview = binding.document.clone()
-        mask, alpha = editing.preview
-        preview.replace(editing.target, mask, alpha, editing.asset)
-        return preview
+        return binding.previewed() if binding is not None else None
 
     def _ensure_renders(self) -> Renders | None:
         """The image's Renders, once there is an input file for the worker to read."""

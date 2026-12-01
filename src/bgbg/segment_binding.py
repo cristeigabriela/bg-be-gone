@@ -54,6 +54,7 @@ from segment_controller import (
 from segment_document import (
     WHOLE_PHOTO,
     Alpha,
+    Bounds,
     Chosen,
     Document,
     Draft,
@@ -83,6 +84,7 @@ from segment_history import (
 from segment_jobs import Candidate, Link, SegmentJobs
 from segment_matte import EditingShape
 from segment_paint import Coverage, Edge, PaintSign, Stroke
+from segment_unseen import OffScreen, off_screen, result_changes
 from segment_work import Work
 
 Source = tuple[float, float]
@@ -183,6 +185,41 @@ class Switch(Enum):
     APPLY = "apply"
     DISCARD = "discard"
     STAY = "stay"
+
+
+class Notice(Enum):
+    """Whether a recorded step still says so when its change lands off screen."""
+
+    # A toast with Show, when no view shows any of an object's change.
+    OFF_SCREEN = "off screen"
+    # The step's own toast says it already: bulk and destructive steps, and an Apply asked first.
+    SAID = "said"
+
+
+class ApplyAnswer(Enum):
+    """The answer to Apply's question about changes off screen."""
+
+    APPLY = "apply"
+    SHOW = "show"
+    STAY = "stay"
+
+
+@dataclass(frozen=True)
+class AskApply:
+    """Apply asks first: the edit on ``target`` changes these objects where no view shows."""
+
+    target: int
+    off_screen: OffScreen
+    heading: str
+    body: str
+
+
+@dataclass(frozen=True)
+class OffScreenNotice:
+    """A step changed objects where no view shows: the toast's text, and where Show goes."""
+
+    text: str
+    box: Bounds
 
 
 class Mark(Enum):
@@ -307,6 +344,10 @@ class Editing:
     # The point under the pointer: Delete removes it.
     selected: int | None = None
     held: Held = Held.RUNNING
+    # The revision whose full decode Apply can record now; -1 before any.
+    full_revision: int = -1
+    # The revision Apply was told to record despite changes off screen; -1 for none.
+    confirmed_revision: int = -1
 
     @property
     def draft(self) -> Draft:
@@ -364,6 +405,10 @@ class SegmentBinding:
     redraws the draft and asks for its decode, and rebuilds nothing else.
     ``on_brush`` runs when only the stroke being dragged shows more of the
     photo's edges (stroke_shown): the canvas redraws, nothing else.
+
+    ``on_off_screen`` toasts a step whose change no view shows, and
+    ``on_ask_apply`` asks before an edit's Apply changes objects off screen;
+    ``on_screen`` says which source rectangles the views show now.
     """
 
     def __init__(self, session: SegmentSession, link: Link, work: Work, teaching: Teaching,
@@ -375,6 +420,8 @@ class SegmentBinding:
                  start_png: Callable[[HitMask, Alpha | None], str | None] = lambda m, a: None,
                  on_draft: Callable[[], None] = lambda: None,
                  on_brush: Callable[[], None] = lambda: None,
+                 on_off_screen: Callable[[OffScreenNotice], None] = lambda notice: None,
+                 on_ask_apply: Callable[[AskApply], None] = lambda question: None,
                  ) -> None:
         self.session = session
         # Finds and Find alls: one worker request per pending attempt, sent and stopped here.
@@ -388,6 +435,12 @@ class SegmentBinding:
         self._start_png = start_png
         self._on_draft = on_draft
         self._on_brush = on_brush
+        self._on_off_screen = on_off_screen
+        self._on_ask_apply = on_ask_apply
+        # The source rectangles, (left, top, right, bottom), that the views show now.
+        self.on_screen: Callable[[], tuple[Bounds, ...]] = self._whole_photo
+        # Apply's open question about changes off screen.
+        self.asking: AskApply | None = None
         self.labels = words.Labels.AUTO
         self.scale = 1.0                  # widget pixels per source pixel
         self._steps: dict[int, str] = {}  # slot seq -> its undo step's name
@@ -919,19 +972,61 @@ class SegmentBinding:
         elif isinstance(action, CutTarget):
             self.teaching.used(Hint.CTRL_CUTS)
 
-    def _recorded(self, slot: Slot, label: str) -> None:
+    def _recorded(self, slot: Slot, label: str, notice: Notice = Notice.OFF_SCREEN) -> None:
         self._steps[slot.seq] = label
         self._undone.clear()
         self._changed()
+        history = self.session.history
+        if notice is Notice.OFF_SCREEN and slot.status is Status.DONE and \
+                history.slots and history.slots[-1] is slot:
+            self._tell_off_screen(history.before(slot), self.document)
 
-    def _record(self, command: Command, label: str) -> Slot | None:
+    def _record(self, command: Command, label: str,
+                notice: Notice = Notice.OFF_SCREEN) -> Slot | None:
         try:
             slot = self.session.record(command)
         except SegmentDocumentError as error:
             self._on_notice(words.refusal(getattr(error, "refusal", Refusal.TARGET_CHANGED)))
             return None
-        self._recorded(slot, label)
+        self._recorded(slot, label, notice)
         return slot
+
+    # ---------- changes off screen ----------
+    def _whole_photo(self) -> tuple[Bounds, ...]:
+        """Until the page says otherwise, every pixel is on screen: nothing is said."""
+        return ((0, 0, self.document.width, self.document.height),)
+
+    def _tell_off_screen(self, before: Document, after: Document) -> None:
+        """Toast, with Show, when a step changed objects none of whose change is on screen."""
+        hidden = off_screen(result_changes(before, after), self.on_screen())
+        if hidden is None:
+            return
+        parts = [words.name(after if ident in after.rows else before, ident)
+                 for ident in hidden.rows]
+        self._on_off_screen(OffScreenNotice(words.off_screen(parts), hidden.box))
+
+    def previewed(self) -> Document:
+        """The document Result shows: the one in history, with the open edit's preview in place."""
+        editing = self.editing
+        if editing is None or editing.preview is None:
+            return self.document
+        preview = self.document.clone()
+        mask, alpha = editing.preview
+        preview.replace(editing.target, mask, alpha, editing.asset)
+        return preview
+
+    def _edit_off_screen(self, editing: Editing) -> OffScreen | None:
+        """The objects besides the edited one that Apply changes where no view shows.
+
+        The edited object, and a group it is part of, change where the edit
+        was made: only what it cuts can change elsewhere.
+        """
+        before = self.document
+        target = editing.target
+        own = {target, *(group for group in before.groups if target in before.parts(group))}
+        changes = {ident: pixels for ident, pixels in
+                   result_changes(before, self.previewed()).items() if ident not in own}
+        return off_screen(changes, self.on_screen())
 
     def _changed(self) -> None:
         self.jobs.changed()
@@ -976,14 +1071,15 @@ class SegmentBinding:
         history = self.session.history
         pairs = tuple((history.allocate_id(), base) for base in bases)
         label = f"Cut {words.name(self.document, cutter)} from all kept objects"
-        slot = self._record(Command(lambda d: d.cut_all(pairs, cutter), (cutter, *bases)), label)
+        slot = self._record(Command(lambda d: d.cut_all(pairs, cutter), (cutter, *bases)), label,
+                            Notice.SAID)
         if slot is not None:
             self._on_toast(label, Undo.OFFERED)
         return slot
 
     def delete(self, row: int) -> Slot | None:
         label = words.delete_step(self.document, row)
-        slot = self._record(Command(lambda d: d.delete(row), (row,)), label)
+        slot = self._record(Command(lambda d: d.delete(row), (row,)), label, Notice.SAID)
         if slot is not None:
             self._on_toast(label.replace("Delete", "Deleted", 1), Undo.OFFERED)
         return slot
@@ -998,7 +1094,7 @@ class SegmentBinding:
     def keep_all_wholes(self) -> Slot | None:
         """The list menu's Keep all wholes, through the document's own rule."""
         before = set(self.document.contributors())
-        slot = self._record(Command(Document.keep_wholes), "Keep all wholes")
+        slot = self._record(Command(Document.keep_wholes), "Keep all wholes", Notice.SAID)
         if slot is not None:
             count = len(set(self.document.contributors()) - before)
             self._on_toast(words.kept_wholes(count), Undo.OFFERED)
@@ -1010,7 +1106,7 @@ class SegmentBinding:
                     if self.document.eye(ident) is Eye.ON)
         if not count:
             return None
-        slot = self._record(Command(Document.keep_none), "Keep none")
+        slot = self._record(Command(Document.keep_none), "Keep none", Notice.SAID)
         if slot is not None:
             self._on_toast(words.kept_none(count), Undo.OFFERED)
         return slot
@@ -1095,11 +1191,15 @@ class SegmentBinding:
         ticket = self.jobs.owns(rid) if isinstance(rid, int) else None
         history = self.session.history
         slot = history.active(ticket) if ticket is not None else None
-        rows, kept = set(self.document.rows), set(self.document.contributors())
+        before = self.document
+        rows, kept = set(before.rows), set(before.contributors())
         outcome = self.jobs.reply(msg)
         if outcome is Outcome.APPLIED and slot is not None and isinstance(slot.intent, PendingFind):
             self._found(slot, rows, kept)
         self._on_change()
+        if outcome is Outcome.APPLIED:
+            # A find lands later than its click: the view may have moved on since.
+            self._tell_off_screen(before, self.document)
         return outcome
 
     def _found(self, slot: Slot, rows: set[int], kept: set[int]) -> None:
@@ -1166,8 +1266,10 @@ class SegmentBinding:
         choice = self.choice()
         if choice is None:
             return Outcome.IGNORED
+        before = self.document
         outcome = self.session.choose(choice[0], use)
         self._changed()
+        self._tell_off_screen(before, self.document)
         return outcome
 
     # ---------- Esc, undo, leaving ----------
@@ -1601,8 +1703,9 @@ class SegmentBinding:
             # A stroke still paints its disc until its coverage lands: Apply waits for it,
             # and snapped paints this revision again then.
             return
-        editing.edit.full(request, Command(lambda d: d.replace(target, shaped, soft, asset),
-                                           (target,)))
+        if editing.edit.full(request, Command(lambda d: d.replace(target, shaped, soft, asset),
+                                              (target,))) is Outcome.APPLIED:
+            editing.full_revision = request.revision
         if editing.after_decode is AfterDecode.APPLY:
             self.apply_edit()
 
@@ -1667,6 +1770,12 @@ class SegmentBinding:
         if not editing.edit.dirty:
             self.discard_edit()
             return Outcome.IGNORED
+        revision = editing.edit.revision
+        if editing.full_revision == revision and editing.confirmed_revision != revision:
+            # Enter applies at once, unless what it cuts changes where no view shows.
+            hidden = self._edit_off_screen(editing)
+            if hidden is not None:
+                return self._ask_apply(editing, hidden)
         label = f"Edit shape of {words.name(self.document, editing.target)}"
         outcome = editing.edit.apply()
         if outcome is Outcome.IGNORED:
@@ -1676,17 +1785,44 @@ class SegmentBinding:
             return outcome
         slots = self.session.history.slots
         self.editing = None
+        self.asking = None
         self.session.publish()
         if slots:
-            self._recorded(slots[-1], label)
+            # Seen, or asked about: nothing more to say.
+            self._recorded(slots[-1], label, Notice.SAID)
         self.teaching.used(Hint.EDIT_SHAPE)
         return outcome
+
+    def _ask_apply(self, editing: Editing, hidden: OffScreen) -> Outcome:
+        """Apply's question: it names the objects changing off screen, and Enter still applies."""
+        document = self.document
+        parts = [words.name(document, ident) for ident in hidden.rows]
+        heading, body = words.apply_off_screen(words.name(document, editing.target), parts)
+        # A waiting Enter is answered by the question now, not by the decode landing.
+        editing.after_decode = AfterDecode.WAIT
+        self.asking = AskApply(editing.target, hidden, heading, body)
+        self._on_change()
+        self._on_ask_apply(self.asking)
+        return Outcome.IGNORED
+
+    def answer_apply(self, answer: ApplyAnswer) -> Outcome:
+        """Apply records the edit as it is; Show and Stay go back to editing."""
+        asked, self.asking = self.asking, None
+        editing = self.editing
+        if asked is None or editing is None or editing.target != asked.target:
+            return Outcome.IGNORED
+        if answer is ApplyAnswer.APPLY:
+            editing.confirmed_revision = editing.edit.revision
+            return self.apply_edit()
+        self._on_change()
+        return Outcome.IGNORED
 
     def discard_edit(self) -> None:
         """Esc, or Discard: the object stays as it was."""
         editing, self.editing = self.editing, None
         self._edit_press = None
         self._end_drag(None)
+        self.asking = None
         if editing is None:
             return
         if editing.pending is not None:

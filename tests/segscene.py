@@ -112,3 +112,23 @@ def samples(document: Document) -> tuple[int, int, int]:
         document.result(SHIRT_ONLY, 0),
         document.result(ON_POCKET, 0),
     )
+
+
+# The Dog and Cat scene: a Collar that cuts two kept objects far apart.
+DOG, CAT, COLLAR = 1, 2, 3
+DOG_CUT, CAT_CUT = 10, 11
+
+# Views of the Dog and Cat scene, as (left, top, right, bottom): Dog's half, and all of it.
+DOGS_HALF = (0, 0, 12, 1)
+EVERYTHING = (0, 0, 32, 1)
+
+
+def dog_and_cat() -> Document:
+    """A 32 x 1 photo: Dog over 0-11 and Cat over 20-31, kept; Collar over 8-23 cuts both."""
+    document = Document(32, 1)
+    document.add(piece(DOG, 0, 12, Eye.ON, name="Dog"))
+    document.add(piece(CAT, 20, 12, Eye.ON, name="Cat"))
+    document.add(piece(COLLAR, 8, 16, name="Collar"))
+    document.add_cut(DOG_CUT, DOG, COLLAR)
+    document.add_cut(CAT_CUT, CAT, COLLAR)
+    return document
