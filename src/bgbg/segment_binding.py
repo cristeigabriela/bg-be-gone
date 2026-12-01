@@ -33,7 +33,7 @@ from typing import Any, Union
 
 import segment_paint as paint
 import segment_words as words
-from segment_brush import Answer, Canceled, Failed, SnapJob, Snaps, SnapWorkerError
+from segment_brush import Answer, Canceled, DragShown, Failed, SnapJob, Snaps, SnapWorkerError
 from segment_controller import (
     BOX_LATCH_PX,
     Action,
@@ -362,6 +362,8 @@ class SegmentBinding:
     ``on_notice`` for a short refusal or note in the footer. ``on_draft``
     runs when only the find draft changed: the document didn't, so the page
     redraws the draft and asks for its decode, and rebuilds nothing else.
+    ``on_brush`` runs when only the stroke being dragged shows more of the
+    photo's edges (stroke_shown): the canvas redraws, nothing else.
     """
 
     def __init__(self, session: SegmentSession, link: Link, work: Work, teaching: Teaching,
@@ -372,6 +374,7 @@ class SegmentBinding:
                  on_notice: Callable[[str], None] = lambda text: None,
                  start_png: Callable[[HitMask, Alpha | None], str | None] = lambda m, a: None,
                  on_draft: Callable[[], None] = lambda: None,
+                 on_brush: Callable[[], None] = lambda: None,
                  ) -> None:
         self.session = session
         # Finds and Find alls: one worker request per pending attempt, sent and stopped here.
@@ -384,6 +387,7 @@ class SegmentBinding:
         self._on_notice = on_notice
         self._start_png = start_png
         self._on_draft = on_draft
+        self._on_brush = on_brush
         self.labels = words.Labels.AUTO
         self.scale = 1.0                  # widget pixels per source pixel
         self._steps: dict[int, str] = {}  # slot seq -> its undo step's name
@@ -1145,7 +1149,9 @@ class SegmentBinding:
             editing.pending = None
             editing.after_decode = AfterDecode.WAIT
         # Strokes waiting for their coverage ask the next worker: the page sends once it's up.
+        # So does a stroke being dragged.
         self._ask_snaps(self.snaps.lost())
+        self._drag_snaps()
         self._on_change()
 
     def close(self) -> None:
@@ -1371,6 +1377,7 @@ class SegmentBinding:
 
     def _edit_begin(self, widget: Widget, source: Source, keys: Keys, count: int) -> None:
         self._edit_press = None
+        self._end_drag(None)
         editing = self.editing
         if editing is None or count != 1:
             return
@@ -1399,6 +1406,7 @@ class SegmentBinding:
             return
         if press.gesture is _Gesture.STROKE:
             press.stroke.append(source)
+            self._drag_snaps()
             return
         moved = max(abs(now - then) for now, then in zip(widget, press.widget))
         if moved >= BOX_LATCH_PX:
@@ -1449,15 +1457,44 @@ class SegmentBinding:
             return None
         return Stroke(press.sign, editing.radius, tuple(press.stroke), press.edge)
 
+    def stroke_shown(self) -> tuple[PaintSign, DragShown] | None:
+        """The stroke being painted as the canvas shows it: its sign, and masks drawn together.
+
+        A stroke that follows edges shows what the worker worked out of it so
+        far, and its disc where nothing has landed yet (Snaps.drag_shown).
+        """
+        stroke = self.stroke_preview()
+        if stroke is None:
+            return None
+        document = self.document
+        return stroke.sign, self.snaps.drag_shown(stroke, document.width, document.height)
+
+    def _drag_snaps(self) -> None:
+        """Ask the worker for the dragged stroke's new stretches, and cancel what's moot."""
+        stroke = self.stroke_preview()
+        if stroke is None:
+            return
+        asks = self.snaps.drag(stroke, self._clock())
+        for job in asks.cancel:
+            self.work.cancel(job)
+        for job in asks.send:
+            self.work.request_snap(job)
+
+    def _end_drag(self, released: Stroke | None) -> None:
+        for job in self.snaps.end_drag(released):
+            self.work.cancel(job)
+
     def _edit_release(self, widget: Widget, source: Source) -> None:
         press, self._edit_press = self._edit_press, None
         editing = self.editing
         if press is None or editing is None:
+            self._end_drag(None)
             return
         draft = editing.draft
         if press.gesture is _Gesture.STROKE:
             press.stroke.append(source)
             stroke = Stroke(press.sign, editing.radius, tuple(press.stroke), press.edge)
+            self._end_drag(stroke)
             self._edit_change(replace(draft, strokes=(*draft.strokes, stroke)))
             return
         if press.drag is Drag.BOX:
@@ -1550,8 +1587,12 @@ class SegmentBinding:
         # The strokes go into the shape, for picking and for SAM's own edge. The asset
         # stays the decode's: matting solves that, and strokes_on replays them onto it.
         strokes = _strokes(request.draft)
+        # While a stroke waits, it paints what has landed and its disc elsewhere, as it showed
+        # while it was dragged; Apply waits for the rest below.
         shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(strokes),
-                                   document.width, document.height, self.snaps.coverage)
+                                   document.width, document.height,
+                                   lambda stroke: self.snaps.coverage_so_far(
+                                       stroke, document.width, document.height))
         target, asset = editing.target, decoded.asset
         editing.preview = (shaped, soft)
         editing.asset = asset
@@ -1571,28 +1612,43 @@ class SegmentBinding:
             self.work.request_snap(job)
 
     def snapped(self, job: SnapJob, answer: Answer) -> Outcome:
-        """The worker's answer to a stroke's seg_snap: the edit paints with it."""
+        """The worker's answer to a stretch's seg_snap: the edit, or the drag, paints with it."""
+        owners = self.snaps.owners(job)
         outcome = self.snaps.answer(job, answer)
         if outcome is Outcome.IGNORED:
+            return outcome
+        if not owners:
+            # The dragged stroke's: only the canvas shows it. What grew meanwhile goes out.
+            self._drag_snaps()
+            self._on_brush()
             return outcome
         if isinstance(answer, Failed):
             self._on_notice(words.snap_failed(str(answer.cause)))
         elif isinstance(answer, Canceled):
-            self._ask_snaps((job.stroke,))
-        self._repaint(job.stroke)
+            self._ask_snaps(owners)
+        # A stroke still waiting for another stretch keeps what it shows: painting a big shape
+        # again for each stretch would hold the window up once for each.
+        settled = [stroke for stroke in owners if not self.snaps.waiting((stroke,))]
+        if settled:
+            self._repaint(settled)
         return outcome
 
     def snap_failed(self, job: SnapJob, cause: str) -> None:
-        """A stroke's seg_snap couldn't be sent or answered: the stroke paints its disc."""
+        """A stretch's seg_snap couldn't be sent or answered: its strokes paint their discs."""
+        owners = self.snaps.owners(job)
         if self.snaps.give_up(job, SnapWorkerError(cause)) is Outcome.IGNORED:
             return
+        if not owners:
+            self._on_brush()
+            return
         self._on_notice(words.snap_failed(cause))
-        self._repaint(job.stroke)
+        self._repaint(owners)
 
-    def _repaint(self, stroke: Stroke) -> None:
-        """Paint the edit's revision again when it holds ``stroke``, whose coverage changed."""
+    def _repaint(self, strokes: Iterable[Stroke]) -> None:
+        """Paint the edit's revision again when it holds one of ``strokes``, whose coverage
+        changed."""
         editing = self.editing
-        if editing is not None and stroke in editing.draft.strokes:
+        if editing is not None and any(stroke in editing.draft.strokes for stroke in strokes):
             request = editing.edit.request()
             draft = request.draft
             known = editing.decoded.get((draft.prompts, draft.box))
@@ -1630,6 +1686,7 @@ class SegmentBinding:
         """Esc, or Discard: the object stays as it was."""
         editing, self.editing = self.editing, None
         self._edit_press = None
+        self._end_drag(None)
         if editing is None:
             return
         if editing.pending is not None:

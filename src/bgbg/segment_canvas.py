@@ -41,6 +41,7 @@ from gi.repository import Gdk, GdkPixbuf, GLib, Graphene, Gsk, Gtk
 import segment_motion as motion
 import segment_paint as paint
 from segment_binding import Hover, Mark, Marker, Outline, Peek, SegmentBinding, Tool
+from segment_brush import DragShown
 from segment_controller import Keys
 from segment_document import WHOLE_PHOTO, PointSign, Shape
 from segment_geometry import HitMask
@@ -1350,18 +1351,37 @@ class SegmentCanvas(ImageView):
             if layer is not None:
                 motion.append_tint(snapshot, layer, _EDIT_TINT, 1.0)
         self._snapshot_targets(snapshot, view, targets)
-        stroke = binding.stroke_preview()
-        if stroke is not None:
-            document = binding.document
-            painted = paint.stroke_mask(stroke, document.width, document.height)
-            colour = _EDIT_TINT if stroke.sign is paint.PaintSign.IN else _DIM
-            if painted.width and painted.height:
-                # A new mask every frame of a stroke: drawn, never kept.
-                texture = Gdk.MemoryTexture.new(
-                    painted.width, painted.height, Gdk.MemoryFormat.A8,
-                    GLib.Bytes.new(paint.expand(painted)), painted.width)
-                motion.append_tint(snapshot, motion.MaskLayer(texture, self._bounds(painted)),
-                                   colour, 1.0)
+        shown = binding.stroke_shown()
+        if shown is not None:
+            sign, masks = shown
+            self._stroke_tint(snapshot, view, masks,
+                              _EDIT_TINT if sign is paint.PaintSign.IN else _DIM)
+
+    def _stroke_tint(self, snapshot: Gtk.Snapshot, view: _View, shown: DragShown,
+                     colour: Gdk.RGBA) -> None:
+        """The stroke being dragged, tinted once over all its masks together.
+
+        Its masks are hard (fully in or out), so drawn into one mask they
+        make their union: the hard mask the release paints. The kept ones
+        change only when the worker answers, so their textures are kept, as
+        the scene's are; the moving ones are new every frame: drawn, never kept.
+        """
+        layers = [layer for layer in (self._mask_layer(mask, view.level) for mask in shown.kept)
+                  if layer is not None]
+        for mask in shown.moving:
+            texture = Gdk.MemoryTexture.new(mask.width, mask.height, Gdk.MemoryFormat.A8,
+                                            GLib.Bytes.new(paint.expand(mask)), mask.width)
+            layers.append(motion.MaskLayer(texture, self._bounds(mask)))
+        if not layers:
+            return
+        bounds = layers[0].rect
+        snapshot.push_mask(Gsk.MaskMode.ALPHA)
+        for layer in layers:
+            snapshot.append_texture(layer.texture, layer.rect)
+            bounds = bounds.union(layer.rect)
+        snapshot.pop()
+        snapshot.append_color(colour, bounds)
+        snapshot.pop()
 
     def _bounds(self, mask: HitMask, grow: float = 0.0) -> Graphene.Rect:
         return Graphene.Rect().init(mask.x - grow, mask.y - grow, mask.width + 2 * grow,

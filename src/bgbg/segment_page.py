@@ -1167,7 +1167,8 @@ class SegmentPage:
             self.session, self._link, self, self.teaching,
             lambda: GLib.get_monotonic_time() / 1000.0, settings=self.host.seg_cleanup,
             on_change=self._changed, on_toast=self._toast, on_notice=self._set_notice,
-            start_png=self._asset_png, on_draft=self._draft_changed)
+            start_png=self._asset_png, on_draft=self._draft_changed,
+            on_brush=self.canvas.queue_draw)
         self.binding.labels = self._labels
         self.canvas.binding = self.binding
         self.canvas.show_still(pixbuf)
@@ -2221,10 +2222,12 @@ class SegmentPage:
             mask, alpha, *self._size()), send)
 
     def request_snap(self, job: SnapJob) -> None:
-        """segment_work.Work: one stroke's coverage, on the worker's brush lane.
+        """segment_work.Work: one stretch's coverage, on the worker's brush lane.
 
         Sent from the main loop's next turn: after a worker restart, the
-        binding asks again before the new worker is up.
+        binding asks again before the new worker is up. That turn comes at
+        the worker replies' priority, not when the loop is idle: a drag keeps
+        it busy drawing, and its stretches must go out while it's drawn.
         """
         binding = self.binding
 
@@ -2237,7 +2240,7 @@ class SegmentPage:
             else:
                 self._send(job.request(source), _Job(_Kind.SNAP, job))
             return GLib.SOURCE_REMOVE
-        GLib.idle_add(send)
+        GLib.idle_add(send, priority=GLib.PRIORITY_DEFAULT)
 
     def cancel(self, job: object) -> None:
         """segment_work.Work: stop an edit's decode."""
