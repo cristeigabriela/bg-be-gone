@@ -304,7 +304,7 @@ def presses_land_on(seg, pixel) -> list[str]:
 @pytest.mark.parametrize(
     "size, when",
     [
-        ((1460, 845), When.AT_ONCE),  # her window: the list overlays below 1200 px of page
+        ((1460, 845), When.AT_ONCE),  # her window: the panel docks after Result
         ((1460, 845), When.SETTLED),
         ((1300, 820), When.AT_ONCE),  # the driver's default size, narrower still
         ((1920, 1032), When.AT_ONCE),  # wide enough to dock: the list shows, beside Source
@@ -341,6 +341,13 @@ class Listed(enum.Enum):
     ONE_FOUND = "one found"  # a found object below it: no hint
 
 
+def overlay_of(seg, rect) -> list[int]:
+    """The view (Source's or Result's overlay) that ``rect`` is drawn in."""
+    middle = rect[0] + rect[2] // 2
+    overlays = [found["client"] for found in seg.session.find({"type": "GtkOverlay"})]
+    return next(r for r in overlays if r[0] <= middle < r[0] + r[2] and r[1] <= rect[1])
+
+
 @pytest.mark.parametrize(
     "listed",
     [Listed.WHOLE_PHOTO, Listed.ONE_FOUND],
@@ -371,33 +378,38 @@ def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
         assert not hint, "once an object is listed, the hint goes"
 
 
-def test_the_docked_objects_pane_meets_the_settings_sidebar(app):
-    """No strip of page between the two sidebars: they read as one edge, not two tones."""
-    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+@pytest.mark.parametrize(
+    "size",
+    [(1460, 845), (1920, 1032)],
+    ids=["1460", "1920"],  # her two window sizes: both dock it
+)
+def test_the_docked_objects_panel_sits_after_result_at_the_page_edge(app, size):
+    """As a layers panel: right of Result, out to the page's right edge."""
+    seg = app(size=size)
     seg.open_on(Page.SEGMENT)
-    settings, objects = sorted(
-        (pane["client"] for pane in seg.session.find({"class": "sidebar-pane"})),
-        key=lambda rect: rect[0],
-    )
-    settings_end = settings[0] + settings[2]
-    assert objects[0] == settings_end, f"the panes touch: {settings} then {objects}"
+    view = seg.widget(type="AdwOverlaySplitView")
+    assert not view.get("collapsed"), "her window docks the panel, not over Result's tools"
+    split = view["client"]
+    # The settings sidebar is a sidebar pane too: the Objects panel is the rightmost.
+    panes = [pane["client"] for pane in seg.session.find({"class": "sidebar-pane"})]
+    panel = max(panes, key=lambda rect: rect[0])
+    result = overlay_of(seg, seg.widget(type="GtkLabel", text="Your result appears here")["client"])
+    assert panel[0] >= result[0] + result[2], f"the panel comes after Result: {result}, {panel}"
+    assert panel[0] + panel[2] == split[0] + split[2], f"it reaches the edge: {panel}, {split}"
 
 
-def test_the_hint_pill_sits_in_the_part_of_source_the_overlaid_list_leaves(app):
-    """Over Source, the list covers its left part: the pill moves right of it, whole."""
-    seg = app(size=(1460, 845))  # her window: the list overlays Source
+def test_the_hint_pill_stays_clear_of_the_overlaid_panel(app):
+    """The panel slides in over Result from the right: the pill stays whole in Source."""
+    seg = app(size=(1300, 820))  # narrower than her window: the panel overlays Result
     seg.open_on(Page.SEGMENT)
     seg.session.activate({"text": "Objects list"})
     seg.wait_for(
-        lambda: seg.session.find({"class": "overlay-pane"}), KEY_TIMEOUT_S, "the list opening"
+        lambda: seg.session.find({"class": "overlay-pane"}), KEY_TIMEOUT_S, "the panel opening"
     )
     seg.quiet()
-    pane = seg.widget(**{"class": "overlay-pane"})["client"]
+    panel = seg.widget(**{"class": "overlay-pane"})["client"]
     pill = seg.widget(**{"class": "seg-strip"})["client"]
-    # Source's view: the overlay the pill is drawn in.
-    middle = pill[0] + pill[2] // 2
-    overlays = [found["client"] for found in seg.session.find({"type": "GtkOverlay"})]
-    source = next(r for r in overlays if r[0] <= middle < r[0] + r[2] and r[1] <= pill[1])
-    pane_end, source_end = pane[0] + pane[2], source[0] + source[2]
-    assert pill[0] >= pane_end, f"the pill starts right of the list: {pill}, list ends {pane_end}"
-    assert pill[0] + pill[2] <= source_end, f"the pill ends inside Source: {pill}, {source}"
+    source = overlay_of(seg, pill)
+    pill_end, source_end = pill[0] + pill[2], source[0] + source[2]
+    assert pill_end <= panel[0], f"the pill ends left of the panel: {pill}, panel {panel}"
+    assert pill[0] >= source[0] and pill_end <= source_end, f"the pill is in Source: {pill}"

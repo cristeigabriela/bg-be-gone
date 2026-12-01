@@ -103,21 +103,26 @@ from segment_work import (
 
 _log = logging.getLogger("bgbg")
 
-LIST_WIDTH = 220
-"""The Objects list's width, in px."""
+LIST_PX = 280
+"""The Objects panel's width, docked or over the canvas: fixed, as a layers panel's is."""
 
 SUBTITLE_LINES = 2
 """A list row's subtitle wraps to this many lines before it ellipsizes."""
 
-MIN_PANE_PX = 440
-"""The least width Source and Result each keep while the list docks beside them."""
+MIN_PANE_PX = 350
+"""The least width Source and Result each keep while the panel docks beside them.
+
+Result's title-and-tools row fits in it whole, so her 1460 px window docks the panel
+rather than floating it over Result's tools.
+"""
 
 # The spec's ~1000 px and ~700 px are window widths. These are the page's own:
 # the window's settings sidebar sits beside it.
-OVERLAY_BELOW_PX = LIST_WIDTH + 60 + 2 * MIN_PANE_PX + 40
-"""Narrower than this, the list slides over Source instead of docking.
+OVERLAY_BELOW_PX = LIST_PX + 2 * MIN_PANE_PX + 40
+"""Narrower than this, the panel slides in over Result from the right instead of docking.
 
-The list at its widest, both panes at their least, and the gaps between.
+The panel, both panes at their least, and the gaps between. It starts closed there
+(_show_list), so it covers Result's tools only when asked for.
 """
 SWITCHER_BELOW_PX = 580
 """Narrower than this, Source and Result become a switcher."""
@@ -168,7 +173,8 @@ LIST_HINT = "Click an object, or drag a box around it, to add it here"
 """Under Whole photo while it's the only row."""
 
 PAGE_MARGIN_PX = 10
-"""Around the page's bars and Source and Result; the Objects pane goes to the page's edge."""
+"""Around the page's bars and Source and Result; the Objects panel reaches the page's right
+and bottom edges."""
 
 STRIP_SIDE_PX = 12
 """The least gap between the hint pill and the edges of the part of Source in view."""
@@ -521,16 +527,16 @@ class SegmentPage:
     # ---------- building ----------
     def _build(self) -> Gtk.Widget:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        # No start margin: the docked Objects pane meets the settings sidebar, with no strip
-        # of page between. The bars and Source keep theirs (PAGE_MARGIN_PX below).
-        for side in ("top", "bottom", "end"):
-            getattr(page, "set_margin_" + side)(PAGE_MARGIN_PX)
+        # Only a top margin: the docked Objects panel reaches the page's right and bottom
+        # edges, as a layers panel does. The bars and the views keep theirs (below).
+        page.set_margin_top(PAGE_MARGIN_PX)
         self._actions = self._build_actions()
         page.insert_action_group("seg", self._actions)
 
         self.banner = Adw.Banner(title="Model work paused", button_label="Resume")
         self.banner.connect("button-clicked", lambda *_: self._resume())
         self.banner.set_margin_start(PAGE_MARGIN_PX)
+        self.banner.set_margin_end(PAGE_MARGIN_PX)
         page.append(self.banner)
 
         self.bars = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE,
@@ -540,14 +546,18 @@ class SegmentPage:
         self.bars.add_named(self._build_combine_bar(), "combine")
         self.bars.add_named(self._build_draft_bar(), "draft")
         self.bars.set_margin_start(PAGE_MARGIN_PX)
+        self.bars.set_margin_end(PAGE_MARGIN_PX)
         page.append(self.bars)
 
+        # The Objects panel after Result, as a layers panel: at the end, one fixed width.
         self.split = Adw.OverlaySplitView(sidebar_width_unit=Adw.LengthUnit.PX,
-                                          min_sidebar_width=LIST_WIDTH,
-                                          max_sidebar_width=LIST_WIDTH + 60)
+                                          min_sidebar_width=LIST_PX,
+                                          max_sidebar_width=LIST_PX,
+                                          sidebar_position=Gtk.PackType.END)
         self.split.set_sidebar(self._build_list())
         views = self._build_views()
-        views.set_margin_start(PAGE_MARGIN_PX)
+        for side in ("start", "end", "bottom"):
+            getattr(views, "set_margin_" + side)(PAGE_MARGIN_PX)
         self.split.set_content(views)
         # Closed until an image opens where it docks (_show_list), or it's asked for: one
         # shown before the first layout collapsed the view slid out over Source.
@@ -618,10 +628,9 @@ class SegmentPage:
     def _build_pick_bar(self) -> Gtk.Widget:
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         bar.add_css_class("action-bar")
-        self.list_btn = Gtk.ToggleButton(icon_name="sidebar-show-symbolic")
+        self.list_btn = Gtk.ToggleButton(icon_name="sidebar-show-right-symbolic")
         self.list_btn.set_tooltip_text("Objects list")
         self.list_btn.add_css_class("flat")
-        bar.append(self.list_btn)
         self.find_all_btn = Gtk.Button()
         self.find_all_content = Adw.ButtonContent(icon_name="edit-select-all-symbolic",
                                                   label="Find all objects")
@@ -658,6 +667,8 @@ class SegmentPage:
         self.save_btn.set_tooltip_text("Save what Result shows · Ctrl+S")
         self.save_btn.connect("clicked", lambda *_: self.save())
         bar.append(self.save_btn)
+        # At the right end, over the panel it opens.
+        bar.append(self.list_btn)
         return bar
 
     def _build_edit_bar(self) -> Gtk.Widget:
@@ -925,7 +936,7 @@ class SegmentPage:
         self.strip.set_margin_top(10)
         self.source_overlay.add_overlay(self.strip)
         # The pill centres in the part of Source the overlaid list leaves in view.
-        self._strip_left = 0
+        self._strip_span = (0, 0)
         self._list_follow: tuple[Gdk.FrameClock, int] | None = None
         self.source_overlay.connect("get-child-position", self._place_strip)
         self.source_overlay.connect("realize", self._strip_follows_list)
@@ -1662,28 +1673,35 @@ class SegmentPage:
         """
         if widget is not self.strip:
             return False
-        left = self._strip_left = self._list_covers(overlay)
-        room = max(0, overlay.get_width() - left - 2 * STRIP_SIDE_PX)
+        start, end = self._strip_span = self._in_view(overlay)
+        room = max(0, end - start - 2 * STRIP_SIDE_PX)
         least, most, _, _ = widget.measure(Gtk.Orientation.HORIZONTAL, -1)
         width = max(least, min(most, room))
         height, _, _, _ = widget.measure(Gtk.Orientation.VERTICAL, width)
-        rect.x = left + max(0, (overlay.get_width() - left - width) // 2)
+        rect.x = start + max(0, (end - start - width) // 2)
         rect.y, rect.width, rect.height = 0, width, height
         return True
 
-    def _list_covers(self, overlay: Gtk.Overlay) -> int:
-        """How far the overlaid Objects list reaches into ``overlay``, as last laid out;
-        0 while it docks or is closed."""
+    def _in_view(self, overlay: Gtk.Overlay) -> tuple[int, int]:
+        """The span of ``overlay`` the overlaid Objects list leaves in view, as last laid
+        out: all of it while the list docks, is closed, or lies beside it."""
+        width = overlay.get_width()
         pane = self.split.get_sidebar()
         if pane is None or not (self.split.get_collapsed() and pane.get_mapped()):
-            return 0
+            return 0, width
         found, bounds = pane.compute_bounds(overlay)
-        return max(0, round(bounds.get_x() + bounds.get_width())) if found else 0
+        if not found:
+            return 0, width
+        left, right = round(bounds.get_x()), round(bounds.get_x() + bounds.get_width())
+        if right <= 0 or left >= width:
+            return 0, width
+        # From the right it covers the overlay's end; from the left, its start.
+        return (0, left) if left > 0 else (min(right, width), width)
 
     def _follow_list(self, _clock: Gdk.FrameClock) -> None:
         """Place the pill again when the list's edge moved since: it slides in and out, and
         it can be laid out after Source in a frame. Only a move costs a layout."""
-        if self._list_covers(self.source_overlay) != self._strip_left:
+        if self._in_view(self.source_overlay) != self._strip_span:
             self.source_overlay.queue_allocate()
 
     def _strip_follows_list(self, _overlay: Gtk.Overlay) -> None:
