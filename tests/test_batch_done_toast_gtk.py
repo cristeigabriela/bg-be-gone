@@ -6,6 +6,7 @@ never opens a file manager on the desktop.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -18,13 +19,15 @@ try:
     gi.require_version("Adw", "1")
 except ValueError:
     pytest.skip("GTK 4 or libadwaita is missing", allow_module_level=True)
-from gi.repository import Adw, Gdk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 if not Gtk.init_check() or Gdk.Display.get_default() is None:
     pytest.skip("no display to build GTK widgets on", allow_module_level=True)
 Adw.init()
 
 from batchpage import BatchPage, Matting  # noqa: E402
+
+DEADLINE_S = 10.0
 
 
 class Host:
@@ -86,7 +89,9 @@ def test_the_batch_finished_toast_opens_the_output_folder(tmp_path):
     host = Host(str(tmp_path))
     page = BatchPage(host)
     outdir = str(tmp_path / "out")
-    page.on_done({"count": 3, "failed": [], "renamed": 0, "seconds": 1.5, "outdir": outdir})
+    page.on_done(
+        {"count": 3, "failed": [], "renamed": 0, "shortened": 0, "seconds": 1.5, "outdir": outdir}
+    )
     (toast,) = host.toasts
     title = toast.get_title()
     label = toast.get_button_label()
@@ -94,3 +99,41 @@ def test_the_batch_finished_toast_opens_the_output_folder(tmp_path):
     assert label == "Open folder", "the toast offers the folder the batch wrote to"
     toast.emit("button-clicked")
     assert host.opened == [outdir], "the button opens exactly the batch's output folder"
+
+
+def test_the_batch_finished_toast_says_which_names_were_changed(tmp_path):
+    """A name cut to fit the file system is a renamed file too: the user hears of it."""
+    host = Host(str(tmp_path))
+    page = BatchPage(host)
+    page.on_done(
+        {"count": 2, "failed": [], "renamed": 1, "shortened": 1, "seconds": 1.5, "outdir": "out"}
+    )
+    (toast,) = host.toasts
+    assert toast.get_title() == (
+        "Batch finished: 2 done (1 numbered, so nothing was overwritten; "
+        "1 shortened to fit the file system's name limit)"
+    ), "the summary counts both kinds of changed name"
+
+
+def settle(until: Callable[[], bool]) -> None:
+    """Run the main loop until ``until()`` holds."""
+    end = time.monotonic() + DEADLINE_S
+    context = GLib.MainContext.default()
+    while not until():
+        assert time.monotonic() < end, "the page never got there"
+        context.iteration(False)
+        time.sleep(0.005)  # the example's name is looked up on a thread
+
+
+def test_a_long_file_name_never_widens_the_batch_page(tmp_path):
+    """A 240-character name in the rename example asked for a 3,777 px window."""
+    page = BatchPage(Host(str(tmp_path)))
+    window = Gtk.Window(child=page.widget)
+    narrowest, _, _, _ = page.widget.measure(Gtk.Orientation.HORIZONTAL, -1)
+    page.pattern_row.set_text("a" * 240 + "_{name}")
+    settle(lambda: "a" * 240 in page.example.get_text())
+    long_name, _, _, _ = page.widget.measure(Gtk.Orientation.HORIZONTAL, -1)
+    window.destroy()
+    assert long_name == narrowest, (
+        "the example is cut short to fit, so the page asks for no more room than before"
+    )
