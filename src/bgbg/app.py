@@ -624,6 +624,9 @@ class Window(Adw.ApplicationWindow):
         # segmentation state
         self._seg_support = SegSupport.UNKNOWN
         self._seg_models = []          # [{"rung","label"}] from the worker
+        # The name of the model picked before a new worker that doesn't offer it:
+        # the row went back to Auto, and says so until another pick.
+        self._seg_model_gone = None
         self.seg_loaded_for = None     # (source path, model asked for) the worker holds
         self.seg_pending = None        # callback to run once seg_ready arrives
         self._seg_in_use = None        # the seg_ready that loaded Segment's model, or None
@@ -1676,10 +1679,18 @@ class Window(Adw.ApplicationWindow):
         return grp
 
     def _apply_seg_models(self):
-        rungs = [m["rung"] for m in self._seg_models]
+        """A worker is ready: its models fill the Model row, keeping the one picked.
+
+        A new worker comes with each change of Engine, so the pick is kept by
+        name. It falls back to Auto only when the new worker doesn't offer it.
+        """
+        keys = [SEG_AUTO] + [m["rung"] for m in self._seg_models]
+        wanted = self._seg_model_choice()
+        kept = wanted if wanted in keys else SEG_AUTO
+        self._seg_model_gone = None if kept == wanted else self._seg_label(wanted)
         self._syncing_seg = True
-        self.seg_model_row.set_model(Gtk.StringList.new([SEG_AUTO] + rungs))
-        self.seg_model_row.set_selected(0)
+        self.seg_model_row.set_model(Gtk.StringList.new(keys))
+        self.seg_model_row.set_selected(keys.index(kept))
         self._syncing_seg = False
         self._refresh_seg_subtitles()
 
@@ -1746,6 +1757,8 @@ class Window(Adw.ApplicationWindow):
         else:
             text = modelinfo.row_subtitle(Pick.MANUAL, modelinfo.SEG_MODELS.get(choice),
                                           self._seg_engine, stack=self._torch_stack)
+        if self._seg_model_gone is not None and choice == SEG_AUTO:
+            text = f"{self._seg_model_gone} isn't available · {text}"
         self.seg_model_row.set_subtitle(text)
 
     def _seg_detail(self):
@@ -2970,6 +2983,7 @@ class Window(Adw.ApplicationWindow):
     def _on_seg_model_changed(self, *_):
         if getattr(self, "_syncing_seg", False):
             return
+        self._seg_model_gone = None  # a pick of its own: the row stops saying what went
         self.seg_loaded_for = None  # force re-encode with the new model
         self._seg_in_use = None
         self._refresh_seg_subtitles()
