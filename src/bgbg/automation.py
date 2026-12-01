@@ -12,7 +12,9 @@ What a client can ask (``{"op": NAME, ...}``; tools/uidrive.md has examples):
 - ``tree`` and ``find``: widgets, their text, state and rectangles, in
   logical, client and screen pixels.
 - ``state``: the page, the busy flags, the worker, and Segment's rows,
-  finds, mode and markers.
+  finds, mode and markers. Its ``frame_us`` is when the last frame of any
+  kind painted, on ``clock``'s clock: a frame after a change has laid the
+  change out.
 - ``idle``: wait until no request or job is out and nothing has painted for
   a while. Paints of a steady loop (Segment's marching ants, a breathing
   glow) don't count, here or in ``state``'s ``quiet_ms``: the canvas keeps
@@ -20,7 +22,7 @@ What a client can ask (``{"op": NAME, ...}``; tools/uidrive.md has examples):
 - ``screenshot``: the window rendered from its own snapshot by its own
   renderer, so it works where a desktop capture sees black (the GPU path).
 - ``activate``, ``action``, ``open``, ``goto``, ``close``: act without input
-  events.
+  events. ``goto`` answers with the ``clock_us`` it switched by.
 - ``map``: image pixels on a canvas -> client and screen pixels.
 - ``input``: Win32 mouse and keyboard messages posted to this window, paced
   on the main loop. Only this window gets them: the real cursor and the
@@ -1235,6 +1237,7 @@ class Server:
         self.port = self._sock.getsockname()[1]
         self._recorder: _Recorder | None = None
         self._last_paint_us = GLib.get_monotonic_time()
+        self._frame_us = 0  # the last frame painted, a steady loop's included; none yet
         self._paint_handler: tuple[Gdk.FrameClock, int] | None = None
         self._handlers: dict[str, Callable[[dict[str, Any], Reply], None]] = {
             "hello": self._hello,
@@ -1332,8 +1335,10 @@ class Server:
         steady = getattr(self.target, "steady", None)
 
         def painted(_clock: Gdk.FrameClock) -> None:
+            now = GLib.get_monotonic_time()
+            self._frame_us = now
             if steady is None or not steady():
-                self._last_paint_us = GLib.get_monotonic_time()
+                self._last_paint_us = now
 
         self._paint_handler = (clock, clock.connect("after-paint", painted))
 
@@ -1384,6 +1389,7 @@ class Server:
                 "state": self.target.state(),
                 "busy": self.target.busy(),
                 "quiet_ms": (GLib.get_monotonic_time() - self._last_paint_us) // 1000,
+                "frame_us": self._frame_us,
             }
         )
 
@@ -1510,7 +1516,7 @@ class Server:
 
     def _goto(self, params: dict[str, Any], reply: Reply) -> None:
         self.target.goto(params["page"])
-        reply({"page": params["page"]})
+        reply({"page": params["page"], "clock_us": GLib.get_monotonic_time()})
 
     def _close(self, params: dict[str, Any], reply: Reply) -> None:
         reply({"closing": True})

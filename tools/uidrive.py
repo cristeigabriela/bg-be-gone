@@ -997,9 +997,11 @@ class Session:
         reply = self.client.request("open", path=str(Path(path).resolve()))
         self._log({"open": str(path)}, reply, started)
 
-    def goto(self, page: str) -> None:
+    def goto(self, page: str) -> dict[str, Any]:
         started = time.perf_counter()
-        self._log({"goto": page}, self.client.request("goto", page=page), started)
+        reply = self.client.request("goto", page=page)
+        self._log({"goto": page}, reply, started)
+        return reply
 
     def activate(self, selector: dict[str, Any], **params: Any) -> dict[str, Any]:
         started = time.perf_counter()
@@ -1042,6 +1044,12 @@ class Session:
             if len(widgets) <= index:
                 raise UidriveError(f"no widget matches {where['widget']}")
             x, y, w, h = widgets[index]["client"]
+            if w <= 0 or h <= 0:
+                # Its centre is a guess: input there lands on whatever is drawn there.
+                raise UidriveError(
+                    f"{where['widget']} has no size yet ({w}x{h} at {x}, {y}): "
+                    "its page isn't laid out; wait for a frame after showing it"
+                )
             return x + w / 2, y + h / 2
         raise UidriveError(f"not a place: {where}")
 

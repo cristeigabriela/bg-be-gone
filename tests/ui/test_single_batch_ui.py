@@ -31,7 +31,7 @@ def test_generate_puts_a_cutout_in_result(app):
 
 def flat_background(batch):
     """Pick Blur, and wait until the Format row offers JPEG for it."""
-    batch.session.goto(Page.BATCH.value)
+    batch.goto(Page.BATCH)
     batch.on_page(Page.BATCH)
     batch.session.click({"widget": {"text": "Blur"}})
     batch.wait_for(
