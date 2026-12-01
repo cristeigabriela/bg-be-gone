@@ -2494,7 +2494,8 @@ class SegmentPage:
 
     def _ask_hatch(self, hover: Hover) -> None:
         """The hatch of the cut the badge names: rendered by the worker, exact and soft."""
-        binding, renders = self.binding, self._renders
+        # Made here too: a Ctrl hover before Result's first render would get no hatch.
+        binding, renders = self.binding, self._ensure_renders()
         after, action = hover.proposed, hover.action
         if binding is None or renders is None or after is None \
                 or not isinstance(action, CutTarget):
