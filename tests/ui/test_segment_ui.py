@@ -329,7 +329,7 @@ def test_the_objects_list_never_opens_over_source_unasked(app, size, when):
 
 
 # Every row's thumbnail tile, in logical pixels: segment_page.THUMB_PX.
-THUMB_PX = 32
+THUMB_PX = 28
 # The Objects list's hint while Whole photo is its only row: segment_page.LIST_HINT.
 LIST_HINT = "Click an object, or drag a box around it, to add it here"
 
@@ -353,10 +353,10 @@ def overlay_of(seg, rect) -> list[int]:
     [Listed.WHOLE_PHOTO, Listed.ONE_FOUND],
     ids=["whole-photo-only", "one-found"],
 )
-def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
-    """The pane reads as one sidebar: its title over the names, one tile size, a hint
-    only while there's nothing to list."""
-    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+def test_the_objects_panel_keeps_its_rows_on_one_grid(app, listed):
+    """One row height, one tile size, the title over the eyes, the hint under the names,
+    and a found object's row on one line."""
+    seg = app(size=(1920, 1032))  # wide enough that the panel docks after Result
     seg.open_on(Page.SEGMENT)
     names = ["Whole photo"]
     if listed is Listed.ONE_FOUND:
@@ -364,18 +364,22 @@ def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
         names += seg.wait_rows(1)
         seg.quiet()
     title = seg.widget(type="GtkLabel", text="Objects")["client"]
-    for name in names:
-        row = seg.widget(type="GtkLabel", text=name)["client"]
-        assert row[0] == title[0], f"the title heads the names' column: {name!r} at {row}"
+    eyes = [eye["client"] for eye in seg.session.find({"class": "seg-eye"})]
+    assert all(eye[0] == title[0] for eye in eyes), f"the title heads the eyes: {title}, {eyes}"
     tiles = [tile["client"][2:] for tile in seg.session.find({"class": "seg-thumb"})]
     assert len(tiles) == len(names), f"one thumbnail per row: {tiles}"
     square = [THUMB_PX, THUMB_PX]
-    assert all(tile == square for tile in tiles), f"a taller row doesn't grow its tile: {tiles}"
+    assert all(tile == square for tile in tiles), f"every tile is one size: {tiles}"
+    starts = {seg.widget(type="GtkLabel", text=name)["client"][0] for name in names}
+    assert len(starts) == 1, f"top-level names start at one x: {starts}"
     hint = seg.session.find({"type": "GtkLabel", "text": LIST_HINT})
     if listed is Listed.WHOLE_PHOTO:
-        assert hint, "with only Whole photo listed, the pane says how objects get there"
+        assert hint, "with only Whole photo listed, the panel says how objects get there"
+        assert hint[0]["client"][0] in starts, "the hint lines up with the names"
     else:
         assert not hint, "once an object is listed, the hint goes"
+        found = seg.session.find({"type": "GtkLabel", "text": "Found"})
+        assert not found, "where an object came from isn't a second line"
 
 
 @pytest.mark.parametrize(
@@ -413,3 +417,33 @@ def test_the_hint_pill_stays_clear_of_the_overlaid_panel(app):
     pill_end, source_end = pill[0] + pill[2], source[0] + source[2]
     assert pill_end <= panel[0], f"the pill ends left of the panel: {pill}, panel {panel}"
     assert pill[0] >= source[0] and pill_end <= source_end, f"the pill is in Source: {pill}"
+
+
+class Opens(enum.Enum):
+    """How a row's menu is asked for."""
+
+    RIGHT_CLICK = "right-click"
+    SHIFT_F10 = "shift+F10"  # the keyboard's way, on the focused row
+
+
+@pytest.mark.parametrize("opens", [Opens.RIGHT_CLICK, Opens.SHIFT_F10], ids=["click", "keys"])
+def test_a_rows_actions_open_from_the_row_itself(app, opens):
+    """No ⋮ on each row: right-click or Shift+F10 on it opens the object's menu."""
+    seg = app(size=(1920, 1032))
+    seg.open_on(Page.SEGMENT)
+    seg.find_at(RED)
+    name = seg.wait_rows(1)[0]
+    seg.quiet()
+    header = seg.widget(type="GtkLabel", text="Objects")["client"]
+    below = header[1] + header[3]
+    buttons = [b["client"] for b in seg.session.find({"type": "GtkMenuButton"})]
+    in_rows = [b for b in buttons if b[0] >= header[0] and b[1] >= below]
+    assert not in_rows, f"rows carry no ⋮, only the header does: {in_rows}"
+    label = {"widget": {"type": "GtkLabel", "text": name}}
+    if opens is Opens.RIGHT_CLICK:
+        seg.session.click(label, button="right")
+    else:
+        seg.session.click(label)
+        seg.session.key("F10", mods=["shift"])
+    seg.wait_for(lambda: seg.session.find({"text": "Edit shape"}), KEY_TIMEOUT_S, "the row's menu")
+    seg.session.key("Escape")
