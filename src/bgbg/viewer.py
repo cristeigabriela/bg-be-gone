@@ -361,19 +361,27 @@ class ImageView(Gtk.Widget):
 
     # ---------- public API ----------
     def load_file(self, path, transform=Transform.RESET):
-        self._load_gen += 1
-        self._stop_animation()
+        """Show the image at `path`; False when it won't decode.
+
+        It decodes before anything shown is let go: a file that fails leaves
+        the view as it was, an animation playing on.
+        """
         anim = self._open_animation(path)
-        if anim is not None:               # animated GIF or WebP: play it back
+        if anim is None:
+            try:
+                still = _decode_upright(path)
+            except GLib.Error:
+                return False
+            self._load_gen += 1
+            self._stop_animation()
+            self.pixbuf, self.orientation = still
+        else:                              # animated GIF or WebP: play it back
+            self._load_gen += 1
+            self._stop_animation()
             self._anim = anim
             self._anim_iter = anim.get_iter(None)
             self.pixbuf = self._anim_iter.get_pixbuf()
             self.orientation = Orientation.AS_STORED
-        else:
-            try:
-                self.pixbuf, self.orientation = _decode_upright(path)
-            except GLib.Error:
-                return False
         self._show_loaded(transform)
         return True
 

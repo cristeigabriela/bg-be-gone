@@ -138,6 +138,18 @@ class Single(Adw.Window):
 # ----- the views -----
 
 
+def test_a_file_that_fails_to_open_leaves_the_animation_playing():
+    """A failed open stopped the GIF on Single before the decode, which then failed."""
+    view = ImageView()
+    assert view.load_file(str(TESTDATA / "animated.gif"))
+    shown = view.pixbuf
+
+    assert not view.load_file(str(TESTDATA / "not_an_image.webp")), "the file doesn't decode"
+
+    assert view.is_animated(), "the animation shown still plays"
+    assert view.pixbuf is shown, "the frame shown stays"
+
+
 class Shown(enum.Enum):
     """How the view shows a file."""
 
