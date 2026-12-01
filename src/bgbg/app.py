@@ -29,12 +29,12 @@ gi.require_version("Adw", "1")
 from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Adw  # noqa: E402
 
 from viewer import (  # noqa: E402
+    ICC_PROFILE,
     BoxChange,
     BoxDecode,
     ImageView,
     KeyRoute,
     Loaded,
-    Orientation,
     Transform,
     transform_pixbuf,
 )
@@ -203,7 +203,7 @@ class Prep(enum.Enum):
     """Whose input file is being encoded, before its request can be sent."""
 
     SINGLE = "single"            # Generate's input
-    SEGMENT = "segment"          # Segment's model load
+    SEGMENT = "segment"          # Segment's model load, waiting for the image's input
 
 
 class Quit(enum.Enum):
@@ -664,7 +664,10 @@ class Window(Adw.ApplicationWindow):
         self._seg_maps = None          # (label, general, depth) map paths of seg_objects
         self._seg_shown_mode = "everything"
         self._seg_stash = {}           # mode -> what it found, while the other mode shows
-        self._seg_input = None         # the file Segment's masks were made from
+        self._seg_input = None         # Segment's input for the open image, once written
+        self._seg_input_pixbuf = None  # the pixels it holds: those of Segment's document
+        self._seg_input_token = None   # its encode while one runs; a new image replaces it
+        self._seg_input_waiting = []   # (ready, failed) of each caller waiting for it
         self._seg_layers_loading = None  # token of the objects being decoded, if any
         self.seg_result_output = None
         self._seg_rows = {}            # object id -> layer-list row widgets
@@ -2189,12 +2192,13 @@ class Window(Adw.ApplicationWindow):
         self._seg_set_busy(True, cancel=True)
         self.seg_status.set_text("Preparing segmentation model…")
 
+        token = object()
+        self._preparing[Prep.SEGMENT] = token
+
         def send(inp):
-            # Segment's extracts read this input again later, so it stays until
-            # the next one replaces it.
-            if self._seg_input != inp:
-                self._remove_temp_input(self._seg_input)
-            self._seg_input = inp
+            if self._preparing.get(Prep.SEGMENT) is not token:   # replaced or canceled
+                return
+            del self._preparing[Prep.SEGMENT]
             self._footer_loading()
             # Tracked as a job, so a reply that lands after we've left or
             # unloaded is dropped instead of re-marking the model as resident.
@@ -2204,39 +2208,105 @@ class Window(Adw.ApplicationWindow):
                 "maskdir": os.path.join(self.tmpdir, "segmasks")}, loads=wanted)
 
         def failed(e):
+            if self._preparing.get(Prep.SEGMENT) is not token:   # replaced or canceled
+                return
+            del self._preparing[Prep.SEGMENT]
             self._seg_set_busy(False)
             self._report_failure("preparing the Segment input", e,
                                  "Could not prepare the image: %s." % plain_reason(e))
             self._seg_load_failure("Could not prepare the image: %s." % plain_reason(e))
 
-        self._prepare_input(Prep.SEGMENT, self.seg_panel.view, send, failed)
+        # The model encodes the same file Result renders from: one picture for both.
+        self._when_seg_input(send, failed)
+
+    def _start_seg_input(self, pixbuf):
+        """Make Segment's input for a newly opened image: `pixbuf`, its document's pixels.
+
+        Everything Segment hands the worker reads this one file: the model
+        load, Result's renders, edges and brush strokes. So it holds exactly
+        the pixels the document's coordinates are in, whatever the source
+        was: upright as the view shows a photo with an EXIF Orientation, 8
+        bits a channel (Pillow clips a 16-bit gray source to white), and the
+        frame the page shows of an animation.
+
+        It is a PNG encoded once, on a background thread, as the image
+        opens, and it lives as long as the image: model loads and reloads
+        only read it. The source's color profile goes into it, so a Save
+        keeps it as Generate's does.
+        """
+        self._remove_temp_input(self._seg_input)
+        self._seg_input = None
+        self._seg_input_pixbuf = pixbuf
+        self._seg_input_token = None       # an encode for the last image is dropped
+        self._seg_input_waiting = []       # its callers went with it (_drop_old_source_jobs)
+        if pixbuf is not None:
+            self._encode_seg_input()
+
+    def _encode_seg_input(self):
+        pixbuf = self._seg_input_pixbuf
+        self._inputs_made += 1
+        dst = os.path.join(self.tmpdir, "input-%d.png" % self._inputs_made)
+        self._encoded_inputs.add(dst)
+        token = self._seg_input_token = object()
+        keys, values = _PNG_HANDOFF
+        profile = pixbuf.get_option(ICC_PROFILE)
+        if profile:
+            keys, values = [*keys, ICC_PROFILE], [*values, profile]
+
+        def encode():
+            pixbuf.savev(dst, "png", keys, values)
+            return dst
+
+        def encoded(result):
+            if self._seg_input_token is not token:   # another image opened meanwhile
+                self._remove_temp_input(dst)
+                return
+            self._seg_input_token = None
+            waiting, self._seg_input_waiting = self._seg_input_waiting, []
+            if isinstance(result, Exception):
+                self._remove_temp_input(dst)
+                if not waiting:
+                    # Nobody waits to say so: Result can't render without it.
+                    self._report_failure("preparing the Segment input", result,
+                                         "Could not prepare the image for Segment: %s."
+                                         % plain_reason(result))
+                for _ready, failed in waiting:
+                    failed(result)
+                return
+            self._seg_input = result
+            for ready, _failed in waiting:
+                ready(result)
+            self.segment.input_ready()
+        offmain.run(encode, encoded)
+
+    def _when_seg_input(self, ready, failed):
+        """ready(path) once Segment's input is written; failed(error) if it can't be.
+
+        At once when it is already. One that failed is encoded again.
+        """
+        if self._seg_input is not None:
+            ready(self._seg_input)
+            return
+        self._seg_input_waiting.append((ready, failed))
+        if self._seg_input_token is None:
+            self._encode_seg_input()
 
     def _prepare_input(self, prep, view, send, failed):
         """Hand the worker a file of what `view` shows, then call send(path).
 
         The source file itself when the worker can read it, it is a still, and
-        Generate's isn't rotated or flipped; otherwise a PNG encoded on a background
+        it isn't rotated or flipped; otherwise a PNG encoded on a background
         thread. Encoding a 4K photo on the UI thread froze the window for ~3 s
         before each run.
-
-        A photo the view turned upright by its EXIF Orientation goes as a PNG
-        to Segment too: Generate's worker path turns it the same way, but
-        Segment's reads the stored pixels, and its masks must match the view.
 
         An encode is tracked under `prep` from its start: a new image or a
         cancel drops it, and its file, and send never runs. Each encode writes
         a file of its own, so a late one can't overwrite a newer job's input.
         """
         src = self.source_path
-        # Segment's model always sees the source unrotated: its clicks, boxes
-        # and masks are in unrotated pixels. An image rotated for it would send
-        # clicks to the wrong pixels, or into the padding.
-        transformed = prep is Prep.SINGLE and view.is_transformed()
-        # The Source view decodes the file itself, so it knows; another view may show its decode.
-        turned = self.src_panel.view.orientation is Orientation.TURNED
-        read_alike = prep is Prep.SINGLE or not turned
+        transformed = view.is_transformed()
         if (src and not transformed and formats.is_readable(src)
-                and self._source_animation is formats.Animation.STILL and read_alike):
+                and self._source_animation is formats.Animation.STILL):
             send(src)
             return
         pixbuf = view.export_pixbuf() if transformed else view.pixbuf
@@ -3127,14 +3197,8 @@ class Window(Adw.ApplicationWindow):
             failed(text)
 
     def segment_input(self):
-        """The file Segment's masks are made from: the one the model loaded, else the source."""
-        if self._seg_input:
-            return self._seg_input
-        src = self.source_path
-        if (src and formats.is_readable(src)
-                and self._source_animation is formats.Animation.STILL):
-            return src
-        return None
+        """Segment's input for the open image (_start_seg_input); None until it's written."""
+        return self._seg_input
 
     def output_settings(self):
         bg, blur = self._extract_bg()
@@ -3368,12 +3432,11 @@ class Window(Adw.ApplicationWindow):
                 self.seg_panel.view.load_file(preview)    # its own still frame
             else:
                 self.seg_panel.view.show_still(source.pixbuf)   # the same decode of `preview`
+            self._start_seg_input(self.seg_panel.view.pixbuf)
             self.segment.show_source(self.seg_panel.view.pixbuf)
             self.seg_res_panel.view.clear()
             self._seg_forget_overlays()
             self._seg_stash = {}            # the other mode's finds were for the old image
-            self._remove_temp_input(self._seg_input)
-            self._seg_input = None
             self.seg_loaded_for = None
             self.seg_result_output = None
             self.seg_save_btn.set_sensitive(False)
