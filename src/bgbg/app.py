@@ -628,7 +628,8 @@ class Window(Adw.ApplicationWindow):
         # rows show its download size and VRAM.
         self._bg_engine = selection.Engine.ORT
         self._seg_engine = selection.Engine.ORT   # what runs SAM, as _bg_engine BiRefNet
-        # The GPU stack under PyTorch, from engine_started: which of its figures the rows show.
+        # The GPU stack under PyTorch, from "ready" (the build installed), then
+        # engine_started (the one that started): which of its figures the rows show.
         self._torch_stack = TorchStack.UNKNOWN
         # What Automatic picked and why, from "ready", and how PyTorch's start-up went.
         self._engine_report = EngineReport(selection.Engine.AUTO, selection.Engine.ORT)
@@ -3772,6 +3773,8 @@ class Window(Adw.ApplicationWindow):
             self._offer_engines(msg.get("engines") or ["ort"], msg.get("settings"))
             engine = selection.Engine(msg.get("engine", "ort"))
             self._half = HalfPrecision.USABLE          # a new worker tries fp16 again
+            # Its torch's build, before the rows below show their VRAM.
+            self._torch_stack = TorchStack(msg.get("torch_stack", TorchStack.UNKNOWN.value))
             self._set_bg_engine(engine)
             self._set_seg_engine(engine)
             self._engine_report = EngineReport(selection.Engine.AUTO, engine,
