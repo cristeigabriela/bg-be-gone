@@ -40,6 +40,14 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.0" date="2026-12-01">
+      <description>
+        <p>Rebuilds the Segment page as one workspace, with a layers panel,
+           drafts kept with Keep, cuts, and an edge-following brush. Models need
+           about half the VRAM, removing a background is twice as fast, and a
+           GPU fault falls back to the CPU instead of failing.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-07-10">
       <description>
         <p>Adds object segmentation with Segment Anything (SAM 2.1), a new
