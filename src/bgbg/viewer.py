@@ -17,6 +17,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gtk, Gdk, Gsk, Graphene, GdkPixbuf, Gio, GLib  # noqa: E402
 
 import formats  # noqa: E402
+import menus  # noqa: E402
 import offmain  # noqa: E402
 from gesture import Press  # noqa: E402
 import segment_motion as motion  # noqa: E402
@@ -1022,22 +1023,15 @@ class ImageView(Gtk.Widget):
         view.append("Reset view", "view.reset")
         menu.append_section(None, view)
 
-        self.popover = Gtk.PopoverMenu.new_from_model(menu)
-        self.popover.set_parent(self)
-        self.popover.set_has_arrow(False)
-        # Opens from the pointer's corner, down and to the right, as GTK's own
-        # text menus and Nautilus's do, not centred under the pointer.
-        self.popover.set_halign(Gtk.Align.START)
+        self._menu_model = menu
+        self.popover = menus.context_menu(self)
 
     def _on_right_click(self, gesture, n_press, x, y):
         # Selecting by clicks, a right-click removes, and is no view menu.
         if self._box_mode():
             self._emit_seg_click(x, y, 0, "point")
             return
-        rect = Gdk.Rectangle()
-        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
-        self.popover.set_pointing_to(rect)
-        self.popover.popup()
+        menus.popup_at(self.popover, self._menu_model, x, y)
 
     def _on_primary_pressed(self, gesture, n_press, x, y):
         self._press_xy = (x, y)

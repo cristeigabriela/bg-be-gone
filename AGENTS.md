@@ -36,6 +36,8 @@ A change to what the window shows or how it reacts isn't done until it has been 
 4. **Compare with `main`:** `uidrive.py run SCRIPT --baseline main` runs the same script on both and writes before | after pictures of each screenshot, and an MP4 and a GIF of each recording.
 5. **Put them in the PR's Testing section:** the before | after pictures that show the change, the GIF for anything that moves (GitHub shows a GIF inline, not an MP4), and the frame numbers that matter.
 
+- **Menus come from `menus.py`.** Its menus open at their content's full size; GTK's own clipped. `tests/test_menus_scan.py` fails on a menu made anywhere else, and `tests/ui/test_menus_ui.py` opens every menu button it finds, so a new menu is covered.
+
 While driving:
 - **Hidden desktop and posted input are the defaults; keep them.** They leave the mouse, the keyboard focus and the screen alone, and several runs can go at once. Use `--input real` only for a last check of how it feels, on a machine nobody is using.
 - **Never touch the clipboard.** A hidden desktop shares it with the user's.
