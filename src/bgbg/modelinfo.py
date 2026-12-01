@@ -65,6 +65,8 @@ class TorchStack(enum.Enum):
 
 def torch_stack(label: str | None) -> TorchStack:
     """The stack under PyTorch's device, from the label the worker names it by."""
+    if label is None:
+        return TorchStack.UNKNOWN
     return {TORCH_AMD: TorchStack.ROCM, TORCH_NVIDIA: TorchStack.CUDA}.get(
         label, TorchStack.UNKNOWN
     )

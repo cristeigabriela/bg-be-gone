@@ -52,6 +52,7 @@ class Link(Protocol):
 
     def send(self, req: Message) -> int:
         """Send `req` with an id of its own; the id, or NO_WORKER."""
+        ...
 
     def cancel(self, rid: int) -> None:
         """Ask the worker to stop request `rid`; its last reply still comes."""

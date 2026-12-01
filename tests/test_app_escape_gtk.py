@@ -90,6 +90,7 @@ def test_one_esc_on_segment_stops_the_find_even_with_a_toast_up(tmp_path, where,
     pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
     page.show_source(pixbuf)
     page.page_shown(Visibility.SHOWN)
+    assert page.binding is not None, "show_source gave the page its image"
     page.binding.find_here((1.5, 0.5))  # out, waiting for the model
     assert page.binding.escape_meaning() is Escape.FINDS
     handled = window._capture_escape(Gdk.KEY_Escape, 0)

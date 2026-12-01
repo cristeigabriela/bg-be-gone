@@ -49,7 +49,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 from collections.abc import Callable
 
 import gi
@@ -65,7 +65,7 @@ if sys.platform == "win32":
     from gi.repository import GdkWin32  # noqa: E402
 
 import rawpng  # noqa: E402
-from viewer import MAX_ZOOM, MIN_ZOOM  # noqa: E402
+from viewer import MAX_ZOOM, MIN_ZOOM, ImageView  # noqa: E402
 
 _log = logging.getLogger("bgbg.automation")
 
@@ -136,8 +136,8 @@ class Target(Protocol):
 
     def goto(self, page: str) -> None: ...
 
-    def view(self, name: str) -> Gtk.Widget:
-        """A canvas with ``image_to_widget`` (viewer.ImageView), by its name."""
+    def view(self, name: str) -> ImageView:
+        """A canvas, by its name."""
         ...
 
 
@@ -237,6 +237,18 @@ class _Win32:
         import ctypes.wintypes as wt
 
         self.ctypes, self.wt = ctypes, wt
+        # hwnd -> (our procedure, GDK's): kept alive while the window lives.
+        self._hooked: dict[int, tuple[Any, int]] = {}
+        self._leaves_allowed: set[int] = set()
+        # The posted pointer, in screen pixels, and the window it's over; None
+        # until posted input moves it, and after a posted leave.
+        self.pointer: tuple[int, int] | None = None
+        self._pointer_hwnd = 0
+        self._patched: tuple[Any, ...] | None = None
+        # After the attributes above, so type checkers off Windows still see them.
+        # Each method that calls Win32 asserts Windows too: type checkers read
+        # that, and skip the rest off Windows, where ctypes has no WinDLL.
+        assert sys.platform == "win32"
         self.user32 = ctypes.WinDLL("user32", use_last_error=True)
         self.user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
         self.user32.PostMessageW.restype = wt.BOOL
@@ -257,14 +269,6 @@ class _Win32:
             wt.LPARAM,
         ]
         self.user32.CallWindowProcW.restype = wt.LPARAM
-        # hwnd -> (our procedure, GDK's): kept alive while the window lives.
-        self._hooked: dict[int, tuple[Any, int]] = {}
-        self._leaves_allowed: set[int] = set()
-        # The posted pointer, in screen pixels, and the window it's over; None
-        # until posted input moves it, and after a posted leave.
-        self.pointer: tuple[int, int] | None = None
-        self._pointer_hwnd = 0
-        self._patched: tuple[Any, ...] | None = None
 
     def keep_pointer_inside(self, hwnd: int) -> None:
         """HACK: drop the WM_MOUSELEAVE Windows sends ``hwnd`` because the real cursor
@@ -277,6 +281,7 @@ class _Win32:
         2 ms, so a press reached no widget and buttons never clicked. Only a
         leave posted on purpose (the ``leave`` event) gets through.
         """
+        assert sys.platform == "win32"
         if hwnd in self._hooked:
             return
 
@@ -313,6 +318,7 @@ class _Win32:
         rewrites those three entries in GTK's import table, in this process
         only, to answer with ``pointer`` while posted input has set it.
         """
+        assert sys.platform == "win32"
         if self._patched is not None:
             return
         ctypes, wt = self.ctypes, self.wt
@@ -381,28 +387,34 @@ class _Win32:
     def fine_timers(self) -> None:
         """timeBeginPeriod while input runs, so its timers fire on time; one call
         each, as Windows counts them, matched by coarse_timers."""
+        assert sys.platform == "win32"
         self.ctypes.WinDLL("winmm").timeBeginPeriod(self.TIMER_PERIOD_MS)
 
     def coarse_timers(self) -> None:
+        assert sys.platform == "win32"
         self.ctypes.WinDLL("winmm").timeEndPeriod(self.TIMER_PERIOD_MS)
 
     def post(self, hwnd: int, message: int, wparam: int, lparam: int) -> None:
+        assert sys.platform == "win32"
         if not self.user32.PostMessageW(hwnd, message, wparam, lparam):
             raise AutomationError(
                 f"PostMessageW failed: Win32 error {self.ctypes.get_last_error()}"
             )
 
     def to_screen(self, hwnd: int, x: float, y: float) -> tuple[int, int]:
+        assert sys.platform == "win32"
         point = self.wt.POINT(int(round(x)), int(round(y)))
         self.user32.ClientToScreen(hwnd, self.ctypes.byref(point))
         return point.x, point.y
 
     def client_size(self, hwnd: int) -> tuple[int, int]:
+        assert sys.platform == "win32"
         rect = self.wt.RECT()
         self.user32.GetClientRect(hwnd, self.ctypes.byref(rect))
         return rect.right - rect.left, rect.bottom - rect.top
 
     def scan_code(self, vk: int) -> int:
+        assert sys.platform == "win32"
         return self.user32.MapVirtualKeyW(vk, self.MAPVK_VK_TO_VSC)
 
     def set_keys_down(self, keys: set[int]) -> None:
@@ -415,6 +427,7 @@ class _Win32:
         button there, GTK took a made-up motion during a press for the button
         coming up, and cancelled the click.
         """
+        assert sys.platform == "win32"
         state = self.ctypes.create_string_buffer(256)
         self.user32.GetKeyboardState(state)
         raw = bytearray(state.raw)
@@ -488,7 +501,9 @@ def _hwnd_of(native: Gtk.Native) -> int | None:
     surface = native.get_surface()
     if surface is None:
         return None
-    return int(GdkWin32.Win32Surface.get_handle(surface))
+    # A cast, not isinstance: every surface here is GDK's Win32 one, but one
+    # wrapped before GdkWin32 loaded has a plain Gdk.Surface class (see above).
+    return int(GdkWin32.Win32Surface.get_handle(cast(GdkWin32.Win32Surface, surface)))
 
 
 # Key names the protocol takes -> virtual keys. Letters and digits are their own codes.
@@ -587,7 +602,8 @@ def frame_of(native: Gtk.Native) -> Frame:
 def _rects(widget: Gtk.Widget) -> dict[str, Any] | None:
     """``widget``'s bounds: logical (in its native), client and screen pixels."""
     native = widget.get_native()
-    if native is None:
+    # A native is always a widget too (GtkNative requires GtkWidget); the stubs don't say so.
+    if native is None or not isinstance(native, Gtk.Widget):
         return None
     ok, bounds = widget.compute_bounds(native)
     if not ok:
@@ -629,10 +645,19 @@ _STATE_PROPS = (
 )
 
 
+def _has_property(obj: GObject.Object, name: str) -> bool:
+    """Whether ``obj`` has a property called ``name``.
+
+    PyGObject offers GObjectClass's find_property on every object, as a class
+    method; pygobject-stubs types it only on GObject.ObjectClass, hence the cast.
+    """
+    return cast(Any, obj).find_property(name) is not None
+
+
 def _props(widget: Gtk.Widget, names: tuple[str, ...]) -> dict[str, Any]:
     out = {}
     for name in names:
-        if widget.find_property(name) is None:
+        if not _has_property(widget, name):
             continue
         value = widget.get_property(name)
         if value is None or value == "":
@@ -733,7 +758,7 @@ def _matches(widget: Gtk.Widget, path: str, selector: dict[str, Any]) -> bool:
                 return False
         else:
             prop = key.replace("_", "-")
-            if widget.find_property(prop) is None or widget.get_property(prop) != wanted:
+            if not _has_property(widget, prop) or widget.get_property(prop) != wanted:
                 return False
     return True
 
@@ -767,7 +792,7 @@ def one(root: Gtk.Widget, selector: dict[str, Any]) -> tuple[Gtk.Widget, str]:
 
 def activate(widget: Gtk.Widget, params: dict[str, Any]) -> str:
     """Do what a click or a choice on ``widget`` does, without input events; say what."""
-    if "select" in params and widget.find_property("selected") is not None:
+    if "select" in params and _has_property(widget, "selected"):
         choice = params["select"]
         if isinstance(choice, str):
             model = widget.get_property("model")
@@ -777,7 +802,9 @@ def activate(widget: Gtk.Widget, params: dict[str, Any]) -> str:
             choice = names.index(choice)
         widget.set_property("selected", int(choice))
         return f"selected {choice}"
-    if "text" in params and isinstance(widget, Gtk.Editable):
+    # pygobject-stubs types GTK's interfaces as Protocols, which isinstance can't
+    # take; PyGObject's interface classes can. Here and in _popup_offset.
+    if "text" in params and isinstance(widget, Gtk.Editable):  # pyright: ignore[reportArgumentType]
         widget.set_text(params["text"])
         return "text set"
     if isinstance(widget, Gtk.MenuButton):
@@ -786,7 +813,7 @@ def activate(widget: Gtk.Widget, params: dict[str, Any]) -> str:
     # Switches, switch rows and check or toggle buttons flip; a plain button has
     # no "active" and is clicked below.
     toggles = isinstance(widget, (Gtk.ToggleButton, Gtk.CheckButton)) or (
-        widget.find_property("active") is not None and not isinstance(widget, Gtk.Button)
+        _has_property(widget, "active") and not isinstance(widget, Gtk.Button)
     )
     if toggles:
         wanted = params.get("active", not widget.get_property("active"))
@@ -799,7 +826,7 @@ def activate(widget: Gtk.Widget, params: dict[str, Any]) -> str:
 
 def _item_text(item: GObject.Object) -> str:
     for prop in ("string", "title", "label", "name"):
-        if item.find_property(prop) is not None:
+        if _has_property(item, prop):
             return str(item.get_property(prop))
     return str(item)
 
@@ -819,12 +846,12 @@ def region_at(window: Gtk.Window, frame: Frame, at: tuple[float, float]) -> list
 # ---------- capture ----------
 
 
-def _popup_offset(surface: Gdk.Surface, top: Gdk.Surface) -> tuple[float, float] | None:
+def _popup_offset(surface: Gdk.Surface | None, top: Gdk.Surface) -> tuple[float, float] | None:
     """Where a popup surface sits in ``top``'s logical pixels, through any popups
     between them (a submenu's), or None when it isn't one of ``top``'s."""
     x = y = 0.0
     while surface is not None and surface != top:
-        if not isinstance(surface, Gdk.Popup):
+        if not isinstance(surface, Gdk.Popup):  # pyright: ignore[reportArgumentType]
             return None
         x += surface.get_position_x()
         y += surface.get_position_y()
@@ -839,6 +866,8 @@ def _draw_popovers(window: Gtk.Window, snapshot: Gtk.Snapshot) -> None:
     it, and captures showed menus as if they were closed.
     """
     top = window.get_surface()
+    if top is None:  # not realized: no popover can be open
+        return
     window_origin = window.get_surface_transform()
     for widget, _path in _walk(window, "", Visible.MAPPED):
         if not isinstance(widget, Gtk.Popover):
@@ -875,7 +904,10 @@ def render(window: Gtk.Window, shrink: float = 1.0) -> tuple[rawpng.Image, Frame
         raise AutomationError("the window drew nothing")
     out_w, out_h = round(width * scale), round(height * scale)
     bounds = Graphene.Rect().init(0, 0, out_w, out_h)
-    texture = window.get_renderer().render_texture(node, bounds)
+    renderer = window.get_renderer()
+    if renderer is None:
+        raise AutomationError("the window has no renderer: it isn't realized")
+    texture = renderer.render_texture(node, bounds)
     downloader = Gdk.TextureDownloader.new(texture)
     downloader.set_format(Gdk.MemoryFormat.R8G8B8)
     data, stride = downloader.download_bytes()
@@ -1265,7 +1297,7 @@ class Server:
 
         def run() -> bool:
             op = request.get("op")
-            handler = self._handlers.get(op)
+            handler = self._handlers.get(op) if isinstance(op, str) else None
             if handler is None:
                 reply(
                     {
@@ -1313,14 +1345,13 @@ class Server:
         window = self.target.window
         self._watch_paints()
         frame = frame_of(window) if window.get_native() is not None else None
+        app = window.get_application()
         reply(
             {
                 "app": "bg-be-gone",
                 "protocol": PROTOCOL,
                 "pid": os.getpid(),
-                "instance": window.get_application().get_application_id()
-                if window.get_application()
-                else None,
+                "instance": app.get_application_id() if app else None,
                 "renderer": type(window.get_renderer()).__name__ if window.get_renderer() else None,
                 "hwnd": frame.hwnd if frame else None,
                 "scale": frame.scale if frame else None,
@@ -1420,6 +1451,8 @@ class Server:
         # GtkWidgetPaintable draws nothing while the window waits for a new layout
         # (seen right after Segment swapped its bars): the next frame lays it out.
         clock = window.get_frame_clock()
+        if clock is None:
+            raise AutomationError("the window drew nothing, and has no frame clock to wait on")
         pending = {"handler": 0, "timer": 0}
 
         def painted(_clock: Gdk.FrameClock) -> None:
@@ -1517,7 +1550,8 @@ class Server:
         """Image pixels on a canvas -> client and screen pixels of its window."""
         view = self.target.view(params.get("view", "segment"))
         native = view.get_native()
-        if native is None or not view.get_mapped():
+        # A native is always a widget too, as in _rects.
+        if native is None or not isinstance(native, Gtk.Widget) or not view.get_mapped():
             raise AutomationError("that canvas isn't on screen")
         frame = frame_of(native)
         out = []
@@ -1576,7 +1610,9 @@ class WindowTarget:
     """bg-be-gone's Window (app.py), as the server reads and drives it."""
 
     def __init__(self, window: Gtk.Window) -> None:
-        self._win = window
+        # app.Window, which imports this module. Read by name, as the module's
+        # HACK note says, so untyped.
+        self._win: Any = window
 
     @property
     def window(self) -> Gtk.Window:
@@ -1655,7 +1691,7 @@ class WindowTarget:
             raise AutomationError(f"no page {page!r}; pages: {names}")
         self._win.stack.set_visible_child_name(page)
 
-    def view(self, name: str) -> Gtk.Widget:
+    def view(self, name: str) -> ImageView:
         if name == "segment":
             return self._win.segment.canvas
         if name == "source":
@@ -1684,7 +1720,7 @@ def _plain(value: Any, depth: int = 3) -> Any:
     return str(value)
 
 
-def view_state(view: Gtk.Widget) -> dict[str, Any]:
+def view_state(view: ImageView) -> dict[str, Any]:
     """A canvas's zoom (1.0 fits the image to it) and pan, in widget pixels."""
     return {"zoom": round(view.zoom, 4), "pan": [round(view.ox, 1), round(view.oy, 1)]}
 

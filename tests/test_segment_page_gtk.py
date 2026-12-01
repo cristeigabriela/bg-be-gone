@@ -210,6 +210,7 @@ def page(tmp_path):
     window.set_default_size(1200, 700)
     window.present()
     pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+    assert pixbuf is not None, "GdkPixbuf returns None only when out of memory"
     pixbuf.fill(0x808080FF)
     page.show_source(pixbuf)
     page.page_shown(Visibility.SHOWN)
@@ -232,6 +233,7 @@ def found_all(page, host, tmp_path):
 def rendered(page, rid, render):
     """The worker's seg_rendered for a render request: a PNG at its output."""
     picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+    assert picture is not None, "GdkPixbuf returns None only when out of memory"
     picture.fill(0x00000000)
     picture.savev(render["output"], "png", [], [])
     page.on_reply(rid, {"type": "seg_rendered", "output": render["output"], "id": rid})

@@ -34,5 +34,7 @@ def test_a_drafts_points_and_box_go_with_its_find_and_its_preview_alike():
 
 def test_a_draft_reply_is_no_record():
     reply = {"type": "seg_mask", "mask": "m.png", "hit": {"path": "h"}, "alpha": {"path": None}}
-    assert record_of(reply)["mask"] == "m.png"
+    record = record_of(reply)
+    assert record is not None, "a mask reply that isn't a draft is a record"
+    assert record["mask"] == "m.png"
     assert record_of({**reply, "draft": True}) is None

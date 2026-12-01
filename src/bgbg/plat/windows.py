@@ -20,6 +20,11 @@ import subprocess
 import sys
 import sysconfig
 
+# The module imports anywhere, so worker_env() is tested on every system.
+# Each function that calls Windows-only APIs asserts Windows first: type
+# checkers read that, and skip the rest off Windows, where os, subprocess and
+# wincompose lack them.
+
 # Variables that point an interpreter at another Python's stdlib or packages.
 # The bundle's launcher sets PYTHONHOME to the mingw tree, which a CPython
 # worker reads as its own and then fails to find `encodings`.
@@ -78,6 +83,7 @@ def _add_nvidia_dll_dirs():
     instead. site-packages is asked of the interpreter, so this holds for a
     venv and for the release's standalone CPython alike.
     """
+    assert sys.platform == "win32"
     site = sysconfig.get_paths()["purelib"]
     for d in glob.glob(os.path.join(site, "nvidia", "*", "bin")):
         try:
@@ -199,6 +205,7 @@ def worker_log_path():
 
 def subprocess_flags():
     """Popen creation flags: no console window, since the frontend runs windowless."""
+    assert sys.platform == "win32"
     return subprocess.CREATE_NO_WINDOW
 
 
@@ -243,6 +250,7 @@ _render_choice = None  # wincompose.Choice, from frontend_starting()
 
 
 def _start_marker():
+    assert sys.platform == "win32"
     from . import wincompose
 
     return os.path.join(data_dir(), wincompose.START_MARKER)
@@ -252,6 +260,7 @@ def frontend_starting():
     """Called before GTK initialises: render on the GPU through Direct
     Composition, unless the last such start never showed its window."""
     global _render_choice
+    assert sys.platform == "win32"
     from . import wincompose
 
     _render_choice = wincompose.choose_renderer(_start_marker())
@@ -265,11 +274,13 @@ def frontend_started(app_id):
     It is added through GTK's API rather than XDG_DATA_DIRS, which GLib
     would read with %VAR% expanded.
     """
+    assert sys.platform == "win32"
     from gi.repository import Gdk, Gtk
 
     icons = os.environ.get("BGBG_ICON_DIR")
-    if icons and os.path.isdir(icons):
-        Gtk.IconTheme.get_for_display(Gdk.Display.get_default()).add_search_path(icons)
+    display = Gdk.Display.get_default()
+    if icons and os.path.isdir(icons) and display is not None:
+        Gtk.IconTheme.get_for_display(display).add_search_path(icons)
     Gtk.Window.set_default_icon_name(app_id)
     if _render_choice is None:
         return
@@ -284,6 +295,7 @@ def frontend_started(app_id):
 def frontend_handed_off():
     """Called when this start passed its files to a running bg-be-gone: it
     ends without a window, and that's a start that went fine."""
+    assert sys.platform == "win32"
     from . import wincompose
 
     if _render_choice is not None and _render_choice.renderer is wincompose.Renderer.DCOMP:
@@ -293,6 +305,7 @@ def frontend_handed_off():
 def frontend_window(window):
     """Called with the main window once presented: its first frame shows the
     Direct Composition start went fine."""
+    assert sys.platform == "win32"
     from . import wincompose
 
     if _render_choice is not None and _render_choice.renderer is wincompose.Renderer.DCOMP:
