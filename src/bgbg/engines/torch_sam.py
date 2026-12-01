@@ -15,7 +15,8 @@ import torch.nn.functional as F
 
 import mobilesam
 import sam2_image
-from engines.describe import TORCH_PROVIDER
+from engines import Device
+from engines.describe import CPU_PROVIDER, TORCH_PROVIDER
 from sam2_image.position_encoding import PositionEmbeddingSine
 from segmentation import LABEL_BOX_BOTTOM_RIGHT, LABEL_BOX_TOP_LEFT, ComputeError, Prompt
 
@@ -82,8 +83,13 @@ class _TorchSam:
         self.model = model.to(self.device)
         self._encoder_at = EncoderAt.DEVICE
 
+    @property
+    def _on_cpu(self):
+        return self.device.type == Device.CPU.value
+
     def provider(self):
-        return TORCH_PROVIDER
+        """PyTorch's, on the GPU; the CPU's after a GPU fault moved the model there."""
+        return CPU_PROVIDER if self._on_cpu else TORCH_PROVIDER
 
     @property
     def batch(self):
@@ -91,8 +97,10 @@ class _TorchSam:
 
         A model picked by hand, or MobileSAM as the last fallback, can be
         on a GPU with too little room for a full batch; fewer at a time are slower,
-        not out of memory.
+        not out of memory. The CPU has no VRAM to share.
         """
+        if self._on_cpu:
+            return GRID_BATCH
         free, _ = torch.cuda.mem_get_info(self.device)
         fits = int(free * GRID_FREE_SHARE / MIB) // GRID_POINT_MIB
         return max(1, min(GRID_BATCH, fits))
@@ -198,8 +206,8 @@ class TorchMobileSam(_TorchSam):
         return logits.float().cpu().numpy(), scores.float().cpu().numpy()
 
 
-def load(rung, checkpoint, device="cuda"):
-    """The backend for SAM's `rung`, its weights from `checkpoint`, on `device`."""
+def load(rung, checkpoint, device=Device.GPU.value):
+    """The backend for SAM's `rung`, its weights from `checkpoint`, on `device` (torch's name)."""
     if rung == "mobile":
         return TorchMobileSam(mobilesam.load(checkpoint), device)
     return TorchSam2(sam2_image.load(rung, checkpoint), device)

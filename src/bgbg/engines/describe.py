@@ -14,6 +14,9 @@ from engines.selection import Engine
 
 # The provider name a PyTorch session reports, BiRefNet's and SAM's alike.
 TORCH_PROVIDER = "PyTorch"
+# ONNX Runtime's provider for the CPU. A PyTorch model moved to the CPU
+# after a GPU fault reports it too, so the window labels both "CPU".
+CPU_PROVIDER = "CPUExecutionProvider"
 # PyTorch's device, by the build that runs it, as the window shows it.
 TORCH_AMD = "AMD (ROCm)"
 TORCH_NVIDIA = "NVIDIA (CUDA)"
