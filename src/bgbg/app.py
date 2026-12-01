@@ -315,6 +315,16 @@ _PNG_FINAL = ([], [])
 _PNG_HANDOFF = (["compression"], ["1"])
 
 
+def _with_profile(png_options, profile):
+    """`png_options` for GdkPixbuf's PNG saver, plus color profile `profile`
+    (base64, as GdkPixbuf reads it) when there is one. A hand-off PNG carries
+    it too: the worker's WebP and JPEG keep the profile they read."""
+    keys, values = png_options
+    if profile is None:
+        return keys, values
+    return keys + [ICC_PROFILE], values + [profile]
+
+
 @dataclass
 class _InFlight:
     """A request sent to the worker, kept by its id until its last reply."""
@@ -3477,9 +3487,13 @@ class Window(Adw.ApplicationWindow):
         shown, transform = view.pixbuf, view.transform()
         if shown is None:
             return
+        # The result has the source's pixels, so it keeps the source's color profile.
+        source = self.src_panel.view.pixbuf
+        profile = source.get_option(ICC_PROFILE) if source is not None else None
 
         def render(path, png_options):
-            transform_pixbuf(shown, transform).savev(path, "png", *png_options)
+            keys, values = _with_profile(png_options, profile)
+            transform_pixbuf(shown, transform).savev(path, "png", keys, values)
         self._ask_save_path("_nobg", formats.save_formats(self._result_alpha),
                             lambda target, choices: self._save_result(
                                 target, choices, render, formats.PNG))

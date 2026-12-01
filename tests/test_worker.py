@@ -387,6 +387,35 @@ def test_a_result_with_an_alpha_channel_still_saves_as_jpeg(worker, tmp_path, cu
     assert Image.open(saved).format == "JPEG", "the suffix picks the format"
 
 
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        # Pillow's WebP writer keeps a profile only when asked.
+        ".webp",
+        # So does its JPEG writer.
+        ".jpg",
+        # The control: Pillow's PNG writer keeps it on its own.
+        ".png",
+    ],
+    ids=["webp", "jpeg", "png"],
+)
+def test_a_save_through_the_worker_keeps_the_color_profile(worker, tmp_path, suffix):
+    """Single's Save hands the worker a picture tagged with the source's
+    profile for WebP and JPEG. Without it a wide-gamut photo's colors shift
+    in a color-managed viewer."""
+    source = TESTDATA / "tagged.jpg"
+    saved = tmp_path / ("saved" + suffix)
+    reply, _ = worker.ask(
+        {"op": "convert", "id": 2, "input": str(source), "output": str(saved)},
+        until={"converted", "error"},
+    )
+    assert reply["type"] == "converted", reply.get("message")
+    with Image.open(source) as original, Image.open(saved) as written:
+        assert written.info.get("icc_profile") == original.info["icc_profile"], (
+            "the saved file carries the source's profile, byte for byte"
+        )
+
+
 def test_an_unreadable_image_is_named_in_the_error_and_the_log(worker, tmp_path):
     bad = TESTDATA / "not_an_image.webp"
     reply, _ = worker.ask(

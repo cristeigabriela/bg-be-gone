@@ -41,7 +41,7 @@ Requests (one JSON object per line on stdin):
                                              # GIF or WebP (animated) by output
   {"op":"convert","input":P,"output":P,"max_size":int,"id":N}
       # re-encode as output's format; max_size (optional) shrinks it to fit a
-      # square that size, upright, for a thumbnail
+      # square that size, upright, for a thumbnail. A color profile is kept.
   {"op":"frames","input":P,"id":N}           # count an image's frames
   {"op":"cancel","id":N}     # stop request N: running, or skipped once it's due
   {"op":"models"}
@@ -1073,7 +1073,10 @@ def _encode_still(im: Image.Image, dst: str, fmt: formats.ImageFormat) -> None:
     im = _plain(im)
     if fmt.transparency is not formats.Transparency.ALPHA:
         im = im.convert("RGB")
-    im.save(dst, **_SAVE_OPTIONS[fmt])
+    # The picture's color profile, read with it. Pillow's PNG writer keeps it
+    # on its own; its WebP and JPEG writers only when asked.
+    profile = im.info.get("icc_profile")
+    im.save(dst, **_SAVE_OPTIONS[fmt], **({"icc_profile": profile} if profile else {}))
 
 
 @functools.lru_cache(maxsize=1)
