@@ -1,6 +1,6 @@
 [project]
 name = "bg-be-gone"
-version = "1.2.1"
+version = "1.2.2"
 description = "Local image background remover and object segmentation (GTK4)"
 requires-python = ">=3.11"
 license = { text = "MIT" }

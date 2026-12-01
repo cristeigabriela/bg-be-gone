@@ -40,6 +40,13 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.2" date="2026-12-01">
+      <description>
+        <p>Setup's Install PyTorch option now installs PyTorch, and the first
+           model downloads during Setup again. A failure is shown and can be
+           retried from the Start menu.</p>
+      </description>
+    </release>
     <release version="1.2.1" date="2026-12-01">
       <description>
         <p>Fixes 18 bugs: Segment finds that stayed paused after a tab
