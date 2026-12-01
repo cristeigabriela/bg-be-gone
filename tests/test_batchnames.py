@@ -33,7 +33,7 @@ def test_publishing_never_replaces_a_file_that_took_the_name(tmp_path, disk):
     """A file that appeared under the name while the result rendered is kept."""
     existing = tmp_path / "cat_nobg.png"
     existing.write_bytes(b"a file that appeared meanwhile")
-    part = batchnames.new_part(str(tmp_path), "cat_nobg", ".png")
+    part = batchnames.new_part(str(tmp_path), ".png")
     with open(part, "wb") as f:
         f.write(b"the finished result")
     published = batchnames.publish(part, str(tmp_path), "cat_nobg", ".png", set())
@@ -71,7 +71,7 @@ def test_without_hard_links_a_file_written_just_before_the_move_is_kept(tmp_path
 
     monkeypatch.setattr(batchnames.os, "replace", client_writes_first(os.replace))
     monkeypatch.setattr(batchnames.os, "rename", client_writes_first(os.rename))
-    part = batchnames.new_part(str(tmp_path), "cat_nobg", ".png")
+    part = batchnames.new_part(str(tmp_path), ".png")
     with open(part, "wb") as f:
         f.write(b"the finished result")
     published = batchnames.publish(part, str(tmp_path), "cat_nobg", ".png", set())
@@ -99,7 +99,7 @@ def test_the_name_shown_before_a_run_is_the_one_the_result_gets(tmp_path, existi
         (tmp_path / name).write_bytes(b"")
     taken = batchnames.taken_by([str(tmp_path / s) for s in sources])
     shown = batchnames.first_free(str(tmp_path), "cat_nobg", ".webp", set(taken))
-    part = batchnames.new_part(str(tmp_path), "cat_nobg", ".webp")
+    part = batchnames.new_part(str(tmp_path), ".webp")
     assert batchnames.publish(part, str(tmp_path), "cat_nobg", ".webp", taken) == shown, (
         "the example and the run follow the same rule"
     )

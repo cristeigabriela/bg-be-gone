@@ -106,17 +106,24 @@ def _path_key(path):
     return os.path.normcase(os.path.abspath(path)).casefold()
 
 
-def new_part(outdir, stem, suffix):
-    """A new, empty, hidden file in `outdir` for one result to be written into.
+# What every part file's name starts with: hidden, and plainly bg-be-gone's.
+PART_PREFIX = ".bg-be-gone-"
 
-    It is the batch's own: nothing else has its name, so writing it, or
-    deleting it after a failure, can't touch anyone's file. publish() then
-    gives it its real name. It ends in `suffix` (".png", ".webp", ".jpg"),
-    since the worker picks the format to write from the name. Created like
-    any file (mode 0666 less the umask), since it becomes the result.
+
+def new_part(folder: str, suffix: str) -> str:
+    """A new, empty, hidden file in `folder` for one result to be written into.
+
+    It is the caller's own: nothing else has its name, so writing it, or
+    deleting it after a failure, can't touch anyone's file. The caller then
+    gives it its real name. Its own name is short and never holds the
+    result's, so a result named up to the file system's limit still fits.
+
+    It ends in `suffix` (".png", ".webp", ".jpg"), since the worker picks the
+    format to write from the name. Created like any file (mode 0666 less the
+    umask), since it becomes the result.
     """
     while True:
-        part = os.path.join(outdir, ".%s.%s.part%s" % (stem, secrets.token_hex(4), suffix))
+        part = os.path.join(folder, "%s%s.part%s" % (PART_PREFIX, secrets.token_hex(8), suffix))
         try:
             os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
             return part

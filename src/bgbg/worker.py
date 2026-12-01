@@ -1432,7 +1432,7 @@ def _publish_result(write, outdir, stem, suffix, taken):
     """
     global _part_in_progress
     with _writing:
-        part = _part_in_progress = batchnames.new_part(outdir, stem, suffix)
+        part = _part_in_progress = batchnames.new_part(outdir, suffix)
         published = None
         try:
             write(part)

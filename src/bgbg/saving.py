@@ -6,8 +6,8 @@ no window, so they can be tested on their own.
 """
 
 import os
-import secrets
 
+import batchnames
 import formats
 
 
@@ -16,19 +16,11 @@ def part_beside(target):
 
     Beside it, so os.replace() swaps it in whole; in its format's suffix, so
     the worker, which picks the format from the name, writes the right one.
-    Not mkstemp: its files are private (0600), and this one becomes the
-    saved image, which gets the usual permissions the umask allows.
+    A batch's part file, so a target named up to the file system's limit
+    still has one. Not mkstemp: its files are private (0600), and this one
+    becomes the saved image, which gets the usual permissions the umask allows.
     """
-    folder, name = os.path.split(target.path)
-    while True:
-        part = os.path.join(
-            folder, ".%s.%s.part%s" % (name, secrets.token_hex(4), target.format.suffix)
-        )
-        try:
-            os.close(os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666))
-            return part
-        except FileExistsError:
-            continue
+    return batchnames.new_part(os.path.dirname(target.path), target.format.suffix)
 
 
 def saved_notice(target, choices):

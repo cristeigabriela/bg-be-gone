@@ -176,6 +176,18 @@ def test_names_that_differ_only_in_case_get_their_own_outputs(worker, folders):
     )
 
 
+def test_a_result_named_at_the_file_systems_limit_is_written(worker, folders):
+    """The part file was named after the result, so a legal 249-character name
+    made a 264-character part, and the file failed with errno 22."""
+    indir, outdir = folders
+    # 246 + "_nobg.png" is 255, NTFS's and ext4's longest name.
+    add_image(indir, "a" * 246 + ".png")
+    reply = run_batch(worker, indir, outdir, "{name}_nobg")
+    assert reply["failed"] == [], "the file is written, not failed"
+    assert names(outdir) == ["a" * 246 + "_nobg.png"], "under its whole name, nothing left over"
+
+
+
 def test_one_unreadable_file_does_not_stop_the_rest(worker, folders):
     """The whole batch used to stop at the first file it couldn't read."""
     indir, outdir = folders
