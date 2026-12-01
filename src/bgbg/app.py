@@ -39,6 +39,7 @@ from viewer import (  # noqa: E402
     transform_pixbuf,
 )
 import background  # noqa: E402
+import colorscheme  # noqa: E402
 import formats  # noqa: E402
 from gi.repository import GObject  # noqa: E402
 import modelinfo  # noqa: E402
@@ -492,6 +493,7 @@ class Panel:
         overlay.add_overlay(self.zoom_badge)
 
         self.placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.placeholder.add_css_class("empty-state")
         self.placeholder.set_halign(Gtk.Align.CENTER)
         self.placeholder.set_valign(Gtk.Align.CENTER)
         self.placeholder.set_can_target(False)
@@ -691,6 +693,7 @@ class Window(Adw.ApplicationWindow):
         help_btn.connect("clicked", lambda *_: self._on_help())
         header.pack_end(help_btn)
         menu = Gio.Menu()
+        menu.append_section(None, colorscheme.menu_section())
         menu.append("How to use…", "app.help")
         menu.append("Open log", "win.open-log")
         menu.append("About bg-be-gone", "app.about")
@@ -698,7 +701,8 @@ class Window(Adw.ApplicationWindow):
         open_log.connect("activate", self._on_open_log)
         self.add_action(open_log)
         menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic",
-                                  menu_model=menu)
+                                  menu_model=menu, tooltip_text="Main menu")
+        menu_btn.get_popover().add_child(colorscheme.switcher(), colorscheme.MENU_ITEM)
         header.pack_end(menu_btn)
         tv.add_top_bar(header)
         # Stays up while there is no worker, since nothing would answer a request.
@@ -861,6 +865,9 @@ class Window(Adw.ApplicationWindow):
         if isinstance(blur, (int, float)) and not isinstance(blur, bool) and math.isfinite(blur):
             self.blur_row.set_value(blur)          # the row clamps it to its range
         self.precision_row.set_active(s.get("precision") == Precision.FULL.value)
+        self.add_action(colorscheme.action(
+            colorscheme.remembered(s.get(colorscheme.SETTING)),
+            lambda scheme: self._remember(**{colorscheme.SETTING: scheme.value})))
         self._refresh_bg_costs()                   # in the precision restored
         self.batch.restore()
         self.segment.restore()
