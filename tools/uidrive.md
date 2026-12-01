@@ -82,7 +82,7 @@ A selector names widgets by any of: `text` (an exact label, title, subtitle or t
 | File | Holds |
 | --- | --- |
 | `NNN-name.png` | Screenshots, rendered by the window's own renderer, open popovers (menus, dropdown lists) included. |
-| `NNN-name.json` | State dumps: page, worker, busy reasons, and Segment's rows, finds (`slots`), markers, mode, undo, and its canvas's zoom and pan (`view`). |
+| `NNN-name.json` | State dumps: page, worker, busy reasons, and Segment's rows, finds (`slots`), markers, mode, undo, and its canvas's zoom, pan and held Space (`view`; Result's in `result_view`). |
 | `NNN-name/` | A recording: `frames/`, `frames.json`, `contact.png`, `video.mp4` (when `ffmpeg` is on PATH). |
 | `steps.jsonl`, `protocol.jsonl` | Each step with its time; every request and reply. |
 | `app.out` | The app's output. |

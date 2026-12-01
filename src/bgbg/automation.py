@@ -1727,8 +1727,13 @@ def _plain(value: Any, depth: int = 3) -> Any:
 
 
 def view_state(view: ImageView) -> dict[str, Any]:
-    """A canvas's zoom (1.0 fits the image to it) and pan, in widget pixels."""
-    return {"zoom": round(view.zoom, 4), "pan": [round(view.ox, 1), round(view.oy, 1)]}
+    """A canvas's zoom (1.0 fits the image to it), pan in widget pixels, and whether
+    Space is held down for it (a drag pans)."""
+    return {
+        "zoom": round(view.zoom, 4),
+        "pan": [round(view.ox, 1), round(view.oy, 1)],
+        "space_held": view._space_down,
+    }
 
 
 def _segment_state(page: Any) -> dict[str, Any]:
@@ -1738,6 +1743,7 @@ def _segment_state(page: Any) -> dict[str, Any]:
         "jobs": len(getattr(page, "_jobs", {})),
         "image": binding is not None,
         "view": view_state(page.canvas),
+        "result_view": view_state(page.result.view),
     }
     if binding is None:
         return out
