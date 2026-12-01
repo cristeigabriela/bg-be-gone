@@ -429,6 +429,10 @@ def _fetch_checkpoint(model, req_id):
         torch_birefnet.ensure_checkpoint(model, progress=_download_reporter(model, req_id))
     except (torch_birefnet.ChecksumMismatchError, http.client.IncompleteRead) as err:
         raise ModelDownloadError(_model_name(model), str(err)) from err
+    except torch_birefnet.DownloadStalledError as err:
+        if not err.done:
+            raise  # no byte ever came: a TimeoutError, which says "no internet"
+        raise ModelDownloadError(_model_name(model), str(err)) from err
 
 
 # How often download progress goes out, at most: often enough for a smooth

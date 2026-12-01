@@ -733,6 +733,23 @@ def test_a_cancel_stops_a_toonout_download_and_leaves_nothing(
     assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
 
 
+def test_a_toonout_download_that_stalls_on_every_connection_fails_the_job(toonout_worker, tmp_path):
+    """A stalled connection hung the job forever; after its reconnects, it fails and says so."""
+    name = torch_birefnet.MODELS["toonout"].fname
+    server = ResumeServer(name, TOONOUT_BYTES, [Connection(Pace.STALL, fast=64 << 10)])
+    try:
+        w = toonout_worker(server)
+        reply, seen = w.ask(toonout_job(tmp_path), until={"done_single", "error"})
+    finally:
+        server.close()
+    assert reply["type"] == "error", reply
+    assert reply["message"] == (
+        "The ToonOut model's download was cut off or damaged, so none of it was kept. Try again."
+    ), "bytes came, then stopped: the download was cut off, not the internet"
+    assert not [r for r in seen if r.get("type") == "device"], "no model ran in its place"
+    assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
+
+
 # A checkpoint whose connections go bad: 1 MiB, so a crawl after its first
 # quarter takes over 30 s, far past any test's patience.
 RESUMED_BYTES = bytes(range(256)) * 4 * 1024
