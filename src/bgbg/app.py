@@ -300,7 +300,7 @@ class _PendingOpen:
 
 @dataclass
 class _PendingSave:
-    """A result the worker is writing as WebP or JPEG."""
+    """A result the worker is writing as WebP or JPEG, or an animation it is turning."""
 
     target: formats.SaveTarget
     choices: tuple
@@ -3471,18 +3471,22 @@ class Window(Adw.ApplicationWindow):
         # its own format; a still result is the current pixbuf. Read from the
         # file, as the source was: an animated PNG's view shows one frame.
         result = self.result_output
+        view = self.res_panel.view
         animated = formats.animated_format(result) if result else None
         if result and animated is not None:
+            # Result's rotate/flip, taken at the press. Without one the
+            # worker's file is the result, copied byte for byte.
+            turn = view.transform() if view.is_transformed() else None
             release = self._hold_animation(result)
             self._ask_save_path(
                 "_nobg", (animated,), lambda target, choices: self._save_result(
                     target, choices, lambda path, _: shutil.copyfile(result, path), animated,
+                    turn=turn,
                     finished=release),
                 dismissed=release)
             return
         # The shown result and its rotate/flip, taken at the press: the encode
         # runs later, off the UI thread, where a 4K PNG can't freeze the window.
-        view = self.res_panel.view
         shown, transform = view.pixbuf, view.transform()
         if shown is None:
             return
@@ -3527,7 +3531,7 @@ class Window(Adw.ApplicationWindow):
             _remove_quietly(path)
             _remove_quietly(path + ".preview.png")
 
-    def _save_result(self, target, choices, render, rendered, finished=None):
+    def _save_result(self, target, choices, render, rendered, finished=None, turn=None):
         """Write a result to `target` off the UI thread, whole or not at all.
 
         render(path, png_options) writes the result, in format `rendered`, to
@@ -3539,8 +3543,10 @@ class Window(Adw.ApplicationWindow):
         - in another format: render stages a copy, and the worker re-encodes it
           into a temp file beside the target (see _save_via_worker). Pillow
           encodes WebP and JPEG on every platform; GdkPixbuf needs a loader for WebP.
+        - an animation turned by `turn`, a view's (rot, fh, fv): render stages
+          a copy, and the worker turns every frame of it into the temp file.
         """
-        direct = rendered is target.format
+        direct = rendered is target.format and turn is None
 
         def work():
             if direct:
@@ -3572,7 +3578,7 @@ class Window(Adw.ApplicationWindow):
             elif direct:
                 self._report_saved(target, choices)
             else:
-                self._save_via_worker(result, target, choices, staging=result)
+                self._save_via_worker(result, target, choices, staging=result, turn=turn)
         self._saves_writing += 1
         offmain.run(work, written)
 
@@ -3667,8 +3673,11 @@ class Window(Adw.ApplicationWindow):
             self._quit = Quit.NOT_ASKED
             self.close()
 
-    def _save_via_worker(self, src, target, choices, staging):
+    def _save_via_worker(self, src, target, choices, staging, turn=None):
         """Have the worker re-encode `src` as `target`; `staging` is ours to delete.
+
+        With `turn`, a view's (rot, fh, fv), `src` is an animation the worker
+        turns, every frame, in its own format.
 
         The worker writes a temp file beside the target, which replaces the
         target once the worker says it's done, so a failed encode leaves the
@@ -3680,8 +3689,11 @@ class Window(Adw.ApplicationWindow):
             _remove_quietly(staging)
             self._report_save_failure(target, e)
             return
-        rid = self._send_job(Job.SAVE, {"op": "convert", "input": src, "output": part},
-                             save=_PendingSave(target, choices, staging, part))
+        req = {"op": "convert", "input": src, "output": part}
+        if turn is not None:
+            rot, fh, fv = turn
+            req = {"op": "turn", "input": src, "output": part, "rot": rot, "fh": fh, "fv": fv}
+        rid = self._send_job(Job.SAVE, req, save=_PendingSave(target, choices, staging, part))
         if rid == -1:
             _remove_quietly(staging)
             _remove_quietly(part)

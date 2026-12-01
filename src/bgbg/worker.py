@@ -42,6 +42,9 @@ Requests (one JSON object per line on stdin):
   {"op":"convert","input":P,"output":P,"max_size":int,"id":N}
       # re-encode as output's format; max_size (optional) shrinks it to fit a
       # square that size, upright, for a thumbnail. A color profile is kept.
+  {"op":"turn","input":P,"output":P,"rot":0..3,"fh":bool,"fv":bool,"id":N}
+      # an animation, every frame turned as "gif" turns them, in its own
+      # format; answers "converted"
   {"op":"frames","input":P,"id":N}           # count an image's frames
   {"op":"cancel","id":N}     # stop request N: running, or skipped once it's due
   {"op":"models"}
@@ -1887,6 +1890,37 @@ def _render_animation(req, cut_of, done_type, scope):
         shutil.rmtree(framedir, ignore_errors=True)
 
 
+def handle_turn(req):
+    """Write animation "input" at "output", every frame turned by "rot", "fh"
+    and "fv": Single's Save of an animated result turned in its Result view.
+
+    The frames are turned as "gif" turns them, and written by the writer
+    Generate used for the format, so each keeps its duration, the file its
+    loop count, an APNG its poster, and a GIF its transparency and disposal.
+    """
+    src, dst = req["input"], req["output"]
+    framedir = tempfile.mkdtemp(prefix="bgbg-turn-frames-")
+    try:
+        with open_image(src) as im:
+            # Generate gives a GIF a transparent index only when its
+            # background was removed.
+            alpha = (formats.Alpha.TRANSPARENT if "transparency" in im.info
+                     else formats.Alpha.FLATTENED)
+            # Each frame as it is: no cut-out, nothing composed under it.
+            turned = _render_frames(im, src, framedir, lambda _i, frame: frame,
+                                    {"rot": req.get("rot", 0), "fh": req.get("fh"),
+                                     "fv": req.get("fv")},
+                                    lambda _done, _total: None)
+        if turned is None:
+            # Only a worker on its way out stops a save: nothing was written.
+            out({"type": "error", "message": "The save was stopped.", "id": req.get("id")})
+            return
+        _write_animation(turned, dst, formats.format_of(dst), alpha)
+    finally:
+        shutil.rmtree(framedir, ignore_errors=True)
+    out({"type": "converted", "output": dst, "frames": len(turned.paths), "id": req.get("id")})
+
+
 # What recomposite says when an animation's source changed since its Generate.
 SOURCE_CHANGED = "The original file changed; press Generate again."
 
@@ -2948,6 +2982,7 @@ _HANDLERS = {
     "gif": handle_gif,
     "recomposite": handle_recomposite,
     "convert": handle_convert,
+    "turn": handle_turn,
     "frames": handle_frames,
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,

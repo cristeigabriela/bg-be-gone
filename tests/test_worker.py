@@ -416,6 +416,88 @@ def test_a_save_through_the_worker_keeps_the_color_profile(worker, tmp_path, suf
         )
 
 
+def single_animation(worker, fixture, out):
+    """Single's transparent Generate of animation `fixture`, written at `out`."""
+    reply, _ = worker.ask(
+        {
+            "op": "gif",
+            "model": "u2netp",
+            "id": 1,
+            "input": str(TESTDATA / fixture),
+            "output": str(out),
+        },
+        until={"gif_done", "error"},
+    )
+    assert reply["type"] == "gif_done", "the animation must succeed: %s" % reply.get("message")
+    return out
+
+
+def frames_with_timing(path):
+    """Each frame of animation `path` as RGBA, with its duration; and its loop count."""
+    frames = []
+    with Image.open(path) as im:
+        loop = im.info.get("loop")
+        for i in range(im.n_frames):
+            im.seek(i)
+            frames.append((im.convert("RGBA"), im.info.get("duration")))
+    return frames, loop
+
+
+@pytest.mark.parametrize(
+    "fixture, suffix",
+    [
+        # Three frames with their own durations, looping twice; 1-bit transparency.
+        ("animated.gif", ".gif"),
+        # Three frames with soft edges.
+        ("animated.webp", ".webp"),
+        # A poster, then two frames, looping three times.
+        ("poster.apng", ".apng"),
+    ],
+    ids=["gif", "webp", "apng"],
+)
+def test_a_turned_animation_keeps_every_frame_its_timing_and_its_loop(
+    worker, tmp_path, fixture, suffix
+):
+    """Single's Save of an animation turned in Result: it copied the file unturned."""
+    result = single_animation(worker, fixture, tmp_path / ("result" + suffix))
+    turned = tmp_path / ("turned" + suffix)
+
+    reply, _ = worker.ask(
+        # Rotate right and Flip horizontal, as Result's buttons set them.
+        {
+            "op": "turn",
+            "id": 2,
+            "input": str(result),
+            "output": str(turned),
+            "rot": 1,
+            "fh": True,
+            "fv": False,
+        },
+        until={"converted", "error"},
+    )
+
+    assert reply["type"] == "converted", reply.get("message")
+    before, loop = frames_with_timing(result)
+    after, turned_loop = frames_with_timing(turned)
+    assert turned_loop == loop, "the loop count is kept"
+    assert [d for _, d in after] == [d for _, d in before], "each frame keeps its duration"
+    for i, ((was, _), (now, _)) in enumerate(zip(before, after, strict=True)):
+        # As the view turns a still: flip horizontally, then a quarter turn clockwise.
+        want = ImageOps.mirror(was).transpose(Image.Transpose.ROTATE_270)
+        assert now.size == want.size, f"frame {i} is turned"
+        assert now.getchannel("A").tobytes() == want.getchannel("A").tobytes(), (
+            f"frame {i}'s cut-out is where Result shows it"
+        )
+    with Image.open(result) as im, Image.open(turned) as out:
+        assert out.format == im.format, "the result keeps its format"
+        assert out.info.get("default_image") == im.info.get("default_image"), (
+            "an APNG keeps its poster"
+        )
+        assert ("transparency" in out.info) == ("transparency" in im.info), (
+            "a GIF keeps its transparent background"
+        )
+
+
 def test_an_unreadable_image_is_named_in_the_error_and_the_log(worker, tmp_path):
     bad = TESTDATA / "not_an_image.webp"
     reply, _ = worker.ask(

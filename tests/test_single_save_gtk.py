@@ -221,3 +221,27 @@ def test_an_animation_saved_as_shown_is_the_workers_file(tmp_path, fixture, resu
     (saved,) = wait_for(lambda: single.saved, "the animation saved")
     assert Path(saved).read_bytes() == path.read_bytes(), "every frame, byte for byte"
     assert single.sent == [], "no re-encode"
+
+
+@ANIMATED_RESULTS
+def test_an_animation_turned_in_result_is_saved_turned(tmp_path, fixture, result):
+    """Save copied the worker's file, whatever Result's Rotate and Flip showed."""
+    single = Single(tmp_path, "cut" + Path(result).suffix)
+    path = Path(single.tmpdir) / result
+    shutil.copyfile(TESTDATA / fixture, path)
+    single.show_result(path)
+    view = single.res_panel.view
+    view.rot, view.fh = 1, True  # Rotate right, Flip horizontal
+
+    single._on_save()
+
+    (req,) = wait_for(lambda: single.sent, "the worker asked to turn the animation")
+    assert {k: req[k] for k in ("op", "rot", "fh", "fv")} == {
+        "op": "turn",
+        "rot": 1,
+        "fh": True,
+        "fv": False,
+    }, "every frame turned as Result shows it"
+    assert Path(req["input"]).read_bytes() == path.read_bytes(), "from a copy of the result"
+    assert Path(req["output"]).suffix == path.suffix, "in its own format"
+    assert single.saved == [], "written once the worker is done"
