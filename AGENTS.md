@@ -6,7 +6,7 @@ Notes for AI coding tools and people alike. The README covers what the app does 
 
 - `src/bgbg/app.py`: the GTK 4 / libadwaita window. It runs on the system Python with PyGObject (MSYS2's on Windows).
 - `src/bgbg/worker.py`: the model process, in its own virtual environment. The window talks to it in line-delimited JSON.
-- `src/bgbg/segment_*.py`: the Segment page. Its behaviour (`segment_binding`, `segment_controller`, `segment_document`) is plain Python, tested without GTK.
+- `src/bgbg/segment_*.py`: the Segment page. Its behavior (`segment_binding`, `segment_controller`, `segment_document`) is plain Python, tested without GTK.
 - `tools/uidrive.py`: drives the real window from a script (`tools/uidrive.md`).
 
 ## Checks
