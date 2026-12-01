@@ -94,3 +94,23 @@ def test_a_cancel_stops_a_first_download_and_leaves_no_model(start_worker, serve
     # pooch makes before it downloads, and that folder is no model.
     left = [p for p in models.rglob("*") if p.is_file()]
     assert left == [], "neither the model nor a partial download is left"
+
+
+@pytest.mark.parametrize("body", [
+    # The connection drops before the length it announced: requests notices.
+    pytest.param(Body.CUT_SHORT_SIZED, id="cut-short-sized"),
+    # No length to check against, as in CI's failures: only the MD5 notices.
+    pytest.param(Body.CUT_SHORT_UNSIZED, id="cut-short-unsized"),
+])
+def test_a_download_cut_short_says_so_and_leaves_no_model(start_worker, serve_u2netp,
+                                                          tmp_path, body):
+    """A cut-off download said "Something went wrong: MD5 hash of downloaded file…"."""
+    models = tmp_path / "models"
+    worker = start_downloading(start_worker, serve_u2netp(body), models)
+    reply, _seen = worker.ask(single_cutout(tmp_path), until={"done_single", "error"})
+    assert reply["type"] == "error", "a damaged model never runs: %s" % reply
+    assert reply["message"] == ("The u2netp model's download was cut off or damaged, "
+                                "so none of it was kept. Try again."), \
+        "the window names the model and the damage, and says what to do"
+    left = [p for p in models.rglob("*") if p.is_file()]
+    assert left == [], "neither the model nor a partial download is left"
