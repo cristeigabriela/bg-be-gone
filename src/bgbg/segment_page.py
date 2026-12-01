@@ -30,6 +30,7 @@ from typing import Any, Protocol
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gtk, Pango
 
+import menus
 import offmain
 import segment_paint as paint
 import segment_words as words
@@ -717,7 +718,7 @@ class SegmentPage:
         more = Gio.Menu()
         item = Gio.MenuItem.new("Remove box", "seg.remove-box")
         more.append_item(item)
-        self.edit_more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=more)
+        self.edit_more = menus.menu_button(more, icon_name="view-more-symbolic")
         self.edit_more.add_css_class("flat")
         self.edit_tools.append(self.edit_more)
         bar.append(self.edit_tools)
@@ -732,8 +733,8 @@ class SegmentPage:
         sizes.append("Bigger brush", "seg.brush-bigger")
         sizes.append("Remove box", "seg.remove-box")
         tools.append_section(None, sizes)
-        self.edit_tools_menu = Gtk.MenuButton(icon_name="applications-graphics-symbolic",
-                                              menu_model=tools, visible=False)
+        self.edit_tools_menu = menus.menu_button(tools, icon_name="applications-graphics-symbolic",
+                                                 visible=False)
         self.edit_tools_menu.set_tooltip_text("Tools")
         bar.append(self.edit_tools_menu)
         bar.append(Gtk.Box(hexpand=True))
@@ -815,8 +816,8 @@ class SegmentPage:
         view.append("Collapse all", "seg.collapse-all")
         menu.append_section(None, view)
         # Flat, anchored in the header's corner; round only while hovered or pressed.
-        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu,
-                              valign=Gtk.Align.CENTER, margin_end=HEADER_INSET_PX)
+        more = menus.menu_button(menu, icon_name="view-more-symbolic", valign=Gtk.Align.CENTER,
+                                 margin_end=HEADER_INSET_PX)
         more.add_css_class("flat")
         more.add_css_class("circular")
         more.set_tooltip_text("Objects list menu")
@@ -842,8 +843,7 @@ class SegmentPage:
         keys.connect("key-pressed", self._on_list_key)
         self.listview.add_controller(keys)
         # A row's actions: right-click, the Menu key or Shift+F10 on it.
-        self._row_menu = Gtk.PopoverMenu(has_arrow=False, halign=Gtk.Align.START)
-        self._row_menu.set_parent(self.listview)
+        self._row_menu = menus.context_menu(self.listview)
         self._list_scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
                                                  vexpand=True, propagate_natural_height=True)
         self._list_scroller.set_child(self.listview)
@@ -975,10 +975,7 @@ class SegmentPage:
         self.source_overlay.add_overlay(self.badge)
         # Where the pointer was when the badge last changed: _place_strip centers it there.
         self._badge_at = (0.0, 0.0)
-        self.menu = Gtk.PopoverMenu(has_arrow=False)
-        # It opens from the pointer's corner, as a context menu does, not centred on it.
-        self.menu.set_halign(Gtk.Align.START)
-        self.menu.set_parent(self.canvas)
+        self.menu = menus.context_menu(self.canvas)
         self.menu.connect("show", lambda *_: self.badge.set_visible(False))
         box.append(self.source_overlay)
         self.source_box = box
@@ -1482,26 +1479,7 @@ class SegmentPage:
         view.append("100%", "view.actual")
         view.append("Reset view", "view.reset")
         menu.append_section(None, view)
-        self.menu.set_menu_model(menu)
-        rect = Gdk.Rectangle()
-        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
-        self.menu.set_pointing_to(rect)
-        # HACK: GTK adds a new model's separators and section titles in an idle at default
-        # priority (GtkMenuSectionBox; https://gitlab.gnome.org/GNOME/gtk/-/issues/5436).
-        # On Windows the popup takes its size when it opens and doesn't grow after, so
-        # opened right here it scrolled both ways.
-        #
-        # From a lower-priority idle it opens with them all. The real fix is upstream: GTK
-        # building them when the model is set.
-        GLib.idle_add(self._popup_menu, priority=GLib.PRIORITY_DEFAULT_IDLE)
-
-    def _popup_menu(self) -> bool:
-        """Open the canvas menu, once GTK has built all its rows."""
-        # Gone from the screen since the right-click (its window closed): popping up from
-        # a canvas with no window crashed GTK.
-        if self.canvas.get_mapped():
-            self.menu.popup()
-        return GLib.SOURCE_REMOVE
+        menus.popup_at(self.menu, menu, x, y)
 
     def _object_menu(self, ident: int) -> Gio.Menu:
         """One object's actions, for the canvas menu and its row's ⋮."""
@@ -1762,11 +1740,7 @@ class SegmentPage:
         found, at = widget.compute_point(self.listview, Graphene.Point().init(x, y))
         if not found:
             return
-        self._row_menu.set_menu_model(self._object_menu(row.ident))
-        rect = Gdk.Rectangle()
-        rect.x, rect.y, rect.width, rect.height = int(at.x), int(at.y), 1, 1
-        self._row_menu.set_pointing_to(rect)
-        self._row_menu.popup()
+        menus.popup_at(self._row_menu, self._object_menu(row.ident), at.x, at.y)
 
     def _place_strip(self, overlay: Gtk.Overlay, widget: Gtk.Widget,
                      rect: Gdk.Rectangle) -> bool:
@@ -2916,7 +2890,7 @@ class SegmentPage:
             menu.append({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
                 edges, "Cancel"), "seg.edges")
             menu.append("Turn off matting", "seg.matting-off")
-            self.edges_menu.set_menu_model(menu)
+            menus.set_menu(self.edges_menu, menu)
         # As the old page did: Result shimmers while its edges are matted.
         self.result.view.set_scanning(edges is Edges.FINISHING)
         self.result_toggle.set_label("Result • Preview edit" if binding is not None

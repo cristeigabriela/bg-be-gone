@@ -56,6 +56,7 @@ from engines.describe import (  # noqa: E402  (standard library only)
     engine_row_subtitle,
 )
 import automation  # noqa: E402
+import menus  # noqa: E402
 import offmain  # noqa: E402
 import saving  # noqa: E402
 import selftest  # noqa: E402
@@ -701,8 +702,8 @@ class Window(Adw.ApplicationWindow):
         open_log = Gio.SimpleAction.new("open-log", None)
         open_log.connect("activate", self._on_open_log)
         self.add_action(open_log)
-        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic",
-                                  menu_model=menu, tooltip_text="Main menu")
+        menu_btn = menus.menu_button(menu, icon_name="open-menu-symbolic",
+                                     tooltip_text="Main menu")
         menu_btn.get_popover().add_child(colorscheme.switcher(), colorscheme.MENU_ITEM)
         header.pack_end(menu_btn)
         tv.add_top_bar(header)

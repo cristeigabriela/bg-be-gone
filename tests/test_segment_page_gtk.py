@@ -37,6 +37,7 @@ from segment_matte import MATTE_VERSION, Matting  # noqa: E402
 from segment_page import EDGE_PX, SegmentPage, Visibility, badge_start  # noqa: E402
 from segment_paint import Edge  # noqa: E402
 from segment_rows import Kind  # noqa: E402
+from test_menus_gtk import assert_shows_all, settle  # noqa: E402
 from viewer import ImageView  # noqa: E402
 
 WIDTH, HEIGHT = 64, 32
@@ -496,31 +497,49 @@ def test_the_right_click_menu_lists_the_objects_here_then_the_targets_actions(pa
     assert labels(actions)[0] == "Un-keep", "the badge's target: a click here un-keeps Person"
 
 
-def run_pending(deadline=DEADLINE_S):
-    """Run the main loop until nothing is left to do: idles, layout and drawing."""
-    end = time.monotonic() + deadline
-    context = GLib.MainContext.default()
-    while context.pending():
-        assert time.monotonic() < end, "the main loop never went quiet"
-        context.iteration(False)
-
-
-def test_the_right_click_menu_opens_as_big_as_its_rows(page, tmp_path):
-    """GTK adds a menu's separators in an idle; the menu opens with room for them."""
+def test_the_canvas_menu_shows_all_of_itself(page, tmp_path):
+    """GTK adds a menu's separators after it's built; the menu opens with room for them."""
     page, host = page
     person, _shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
     spin(lambda: page.binding.pointer.doc is page.binding.document)
     page._on_menu(20.0, 20.0, (12.5, 0.5))
-    spin(page.menu.get_mapped)
-    run_pending()
+    settle(page.menu.get_mapped)
 
-    _minimum, natural = page.menu.get_preferred_size()
-    shown = (page.menu.get_width(), page.menu.get_height())
-    assert shown == (natural.width, natural.height), (
-        "the menu fits beside the pointer, so it must show at its natural size: smaller, it "
-        "scrolls, and sideways too when a section title is wider than its first rows"
-    )
+    assert_shows_all(page.menu, "the canvas menu")
+
+
+def found_with_other_shapes(page, host, tmp_path):
+    """A find at an empty pixel, answered with three shapes: the row gets two others."""
+    page.binding.find_here((50.5, 0.5))
+    spin(lambda: host.requests("seg_refine"))
+    (rid, _), = host.requests("seg_refine")
+    shapes = [strip_record(tmp_path, f"shape-{n}", 44, width)
+              for n, width in enumerate((12, 9, 6), 1)]
+    page.on_reply(rid, {"type": "seg_found", "id": rid, "best_index": 0, "candidates": [
+        {**shape, "output": n, "score": score}
+        for n, (shape, score) in enumerate(zip(shapes, (0.95, 0.71, 0.4), strict=True))]})
+    spin(lambda: page.binding.document.order
+         and page.binding.pointer.doc is page.binding.document)
+    ident, = page.binding.document.order
+    spin(lambda: ("object", ident) in page._row_widgets)
+    return ident
+
+
+def test_a_rows_menu_with_other_shapes_shows_all_of_itself(page, tmp_path):
+    """Its "Other shapes SAM found" title is wider than its rows: it was cut off."""
+    page, host = page
+    ident = found_with_other_shapes(page, host, tmp_path)
+    assert page._alternates_menu(ident).get_n_items() == 2, "the row offers its other shapes"
+    row = page._items[("object", ident)].row
+    widget = page._row_widgets[("object", ident)]
+    # Laid out, as a row someone right-clicks is: a menu on a row not laid out yet waits
+    # for it, and by then GTK has built its rows.
+    settle(lambda: widget.get_mapped() and widget.get_width() > 0)
+    page._open_row_menu(row, widget, widget.get_width() / 2, widget.get_height() / 2)
+    settle(page._row_menu.get_mapped)
+
+    assert_shows_all(page._row_menu, "a row's menu")
 
 
 def test_the_changed_toast_shows_once(page, tmp_path):
