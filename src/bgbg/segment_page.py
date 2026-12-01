@@ -238,25 +238,15 @@ CHIP_GAP_PX = 14
 """A marker's label sits this far beside its numbered disc."""
 
 
-class Side(Enum):
-    """Which side of the pointer the badge sits on."""
-
-    RIGHT = "right"
-    LEFT = "left"
-
-
-def badge_side(side: Side, x: float, width: float, room: float) -> Side:
-    """The badge's side for a pointer at ``x``: it flips only when it no longer fits.
+def badge_start(x: float, width: float, room: float) -> int:
+    """The badge's left edge for a pointer at ``x``: centered under the pointer.
 
     ``width`` is the badge's own, without the margins that place it, and
-    ``room`` the canvas's. Staying put while it still fits keeps the badge
-    from jumping between sides as the pointer moves near the middle.
+    ``room`` the canvas's. Near an edge it stops at the edge instead of
+    spilling out, and slides back under the pointer as it moves away.
     """
-    if side is Side.RIGHT and x + BADGE_GAP_PX + width > room - EDGE_PX:
-        return Side.LEFT
-    if side is Side.LEFT and x - BADGE_GAP_PX - width < EDGE_PX:
-        return Side.RIGHT
-    return side
+    start = x - width / 2
+    return int(max(EDGE_PX, min(start, room - EDGE_PX - width)))
 
 # Show overlapping objects after: label, setting value, milliseconds (-1 never).
 PEEK_DELAYS = (("Quick", "quick", 800), ("Normal", "normal", 1600),
@@ -973,7 +963,6 @@ class SegmentPage:
         self.source_overlay.connect("get-child-position", self._place_strip)
         self.source_overlay.connect("realize", self._strip_follows_list)
         self.source_overlay.connect("unrealize", self._strip_stops_following)
-        self._badge_side = Side.RIGHT
         self.badge = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1,
                              halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
         self.badge.add_css_class("seg-badge")
@@ -984,6 +973,8 @@ class SegmentPage:
         self.badge.append(self.badge_lbl)
         self.badge.append(self.hint_lbl)
         self.source_overlay.add_overlay(self.badge)
+        # Where the pointer was when the badge last changed: _place_strip centers it there.
+        self._badge_at = (0.0, 0.0)
         self.menu = Gtk.PopoverMenu(has_arrow=False)
         # It opens from the pointer's corner, as a context menu does, not centred on it.
         self.menu.set_halign(Gtk.Align.START)
@@ -1387,15 +1378,12 @@ class SegmentPage:
         hint = hover.hint.value if hover.hint is not None else ""
         self.hint_lbl.set_text(hint)
         self.hint_lbl.set_visible(bool(hint))
-        # Beside the pointer, never over the pixel it aims at. measure() counts the
-        # margins that place the badge, so they come off to get its own width.
-        _minimum, natural, _b, _c = self.badge.measure(Gtk.Orientation.HORIZONTAL, -1)
-        width = natural - self.badge.get_margin_start() - self.badge.get_margin_end()
-        self._badge_side = badge_side(self._badge_side, x, width, self.canvas.get_width())
-        start = x - BADGE_GAP_PX - width if self._badge_side is Side.LEFT else x + BADGE_GAP_PX
-        self.badge.set_margin_start(max(EDGE_PX, int(start)))
-        self.badge.set_margin_top(max(EDGE_PX, int(y + BADGE_GAP_PX)))
+        # Centered under the pointer, never over the pixel it aims at. _place_strip
+        # places it at layout time, once its new text has its real width: measured
+        # here, the width was still the last text's, and the badge jumped sideways.
+        self._badge_at = (x, y)
         self.badge.set_visible(True)
+        self.source_overlay.queue_allocate()
         self._save_teaching()
         target = hover.target[0] if hover.target else None
         self._highlight_row(target)
@@ -1782,10 +1770,19 @@ class SegmentPage:
 
     def _place_strip(self, overlay: Gtk.Overlay, widget: Gtk.Widget,
                      rect: Gdk.Rectangle) -> bool:
-        """Centre the hint pill in the part of Source the overlaid list leaves in view.
+        """Centre the hint pill in the part of Source the overlaid list leaves in view,
+        and the pointer's badge under the pointer.
 
         Returns False for every other overlay child, which keeps its own placement.
         """
+        if widget is self.badge:
+            x, y = self._badge_at
+            _least, width, _, _ = widget.measure(Gtk.Orientation.HORIZONTAL, -1)
+            _least, height, _, _ = widget.measure(Gtk.Orientation.VERTICAL, width)
+            rect.x = badge_start(x, width, overlay.get_width())
+            rect.y = max(EDGE_PX, int(y + BADGE_GAP_PX))
+            rect.width, rect.height = width, height
+            return True
         if widget is not self.strip:
             return False
         start, end = self._strip_span = self._in_view(overlay)

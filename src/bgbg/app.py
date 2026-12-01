@@ -3542,7 +3542,8 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _report_saved(self, target, choices):
-        self._toast(saving.saved_notice(target, choices))
+        self.toast(saving.saved_notice(target, choices), "Show in folder",
+                   lambda: self._show_in_folder(target.path))
         self._remember(save_folder=os.path.dirname(target.path))
         self._after_save(SaveOutcome.WRITTEN)
 
@@ -4003,6 +4004,26 @@ class Window(Adw.ApplicationWindow):
                 self._report_failure("opening " + path, e, "Could not open %s: %s."
                                      % (path, e.message))
         launcher.launch(self, None, done)
+
+    def _show_in_folder(self, path: str) -> None:
+        """Open the folder holding `path`, with the file selected.
+
+        GTK selects it through the shell on Windows, and through the portal or
+        the file manager's D-Bus service on Linux. Without either, the folder
+        opens on its own.
+        """
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(path))
+
+        def done(launcher: Gtk.FileLauncher, res: Gio.AsyncResult) -> None:
+            try:
+                launcher.open_containing_folder_finish(res)
+            except GLib.Error as e:
+                if e.matches(Gtk.dialog_error_quark(), Gtk.DialogError.CANCELLED):
+                    return
+                _log.info("selecting %s in its folder failed (%s); opening the folder",
+                          path, e.message)
+                self._open_folder(os.path.dirname(path))
+        launcher.open_containing_folder(self, None, done)
 
     def _on_job_error(self, job, text):
         """Show a failed job's message on its own page, and keep it on screen."""
