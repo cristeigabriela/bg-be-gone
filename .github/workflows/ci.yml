@@ -239,7 +239,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   # Setup's PyTorch task on a stand-in release: Setup builds with it, the GPU
-  # check runs before the wizard, and a runner (no GPU) isn't offered it.
+  # check runs before the wizard, a runner (no GPU) isn't offered it, and the
+  # step runs once the runtime is in place.
   windows-setup:
     runs-on: windows-latest
     env:
@@ -263,6 +264,13 @@ jobs:
       - name: Setup's PyTorch task
         shell: powershell
         run: ./packaging/test-setup-pytorch-task.ps1 -Iscc $env:ISCC -Expect NotOffered
+
+      # The step itself, with a stand-in GPU check and Enable-PyTorch.ps1: it
+      # runs after the runtime swap, can keep its console open, and its
+      # failure reaches Setup's log.
+      - name: Setup's PyTorch step
+        shell: powershell
+        run: ./packaging/test-setup-pytorch-step.ps1 -Iscc $env:ISCC
 
   # A source install end to end, for a user named José whose install folder
   # holds a literal %TEMP%: bg-be-gone's own pinned MSYS2, the worker, the

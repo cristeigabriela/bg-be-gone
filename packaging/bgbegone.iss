@@ -39,6 +39,9 @@
 #define PowerShell "{sys}\WindowsPowerShell\v1.0\powershell.exe"
 ; Bypass is scoped to the one process: Windows' default policy refuses every .ps1.
 #define PsArgs "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File"
+; For a console the user reads: Enable-PyTorch.ps1 -WaitOnExit waits for Enter,
+; which -NonInteractive refuses, and the console would close on a failure.
+#define PsConsoleArgs "-NoProfile -ExecutionPolicy Bypass -File"
 
 [Setup]
 AppId={#AppIdValue}
@@ -61,6 +64,8 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 ArchitecturesAllowed=x64compatible
+; Every install leaves a log in %TEMP% (Setup Log <date> #<n>.txt), for a bug report.
+SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
@@ -94,6 +99,12 @@ Source: "{#Bundle}\*"; DestDir: "{code:StagingDir}"; Flags: recursesubdirs creat
 Name: "{group}\{#AppKey}"; Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; IconFilename: "{#AppIcon}"
 Name: "{group}\Uninstall {#AppKey}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppKey}"; Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; IconFilename: "{#AppIcon}"; Tasks: desktopicon
+#if Variant == "directml"
+; Adds PyTorch later, or retries it: in a console that stays open to read.
+; The app's notice of a failed PyTorch install names this entry
+; (worker.py, _RETRY_SHORTCUT).
+Name: "{group}\Add PyTorch to {#AppKey}"; Filename: "{#PowerShell}"; Parameters: "{#PsConsoleArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1"" -WaitOnExit"; IconFilename: "{#AppIcon}"; Check: PyTorchOffered
+#endif
 
 [Registry]
 ; A ProgID and OpenWithProgids entries, so bg-be-gone appears under Open with
@@ -114,17 +125,8 @@ Root: HKCU; Subkey: "Software\Classes\.tif\OpenWithProgids";  ValueType: string;
 Root: HKCU; Subkey: "Software\Classes\.tiff\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue
 
 [Run]
-#if Variant == "directml"
-; In a visible console, so the download shows its progress. On any failure
-; the directml worker stays as it was, and DirectML runs BiRefNet.
-Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1""{code:WaitOnExitArg}"; WorkingDir: "{app}"; StatusMsg: "Installing PyTorch for {code:GpuName} (downloading {code:PyTorchSize})..."; Tasks: pytorch; Check: RuntimeInstalled; Flags: waituntilterminated
-; The model, decided once PyTorch's result is known: the PyTorch engine
-; loads BiRefNet's original checkpoint; if PyTorch didn't go in, DirectML
-; runs rembg's ONNX file. (With PyTorch unticked, the ONNX file downloads
-; before the install, in NextButtonClick.)
-Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" torch birefnet-general ""{localappdata}\bg-be-gone\models\birefnet"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: pytorch and model; Check: RuntimeInstalled and WorkerHasPyTorch; Flags: waituntilterminated runhidden
-Filename: "{app}\runtime\worker\python.exe"; Parameters: "-I ""{app}\runtime\app\src\bgbg\plat\windows.py"" ""{app}\runtime\app\src\bgbg\prefetch.py"" onnx birefnet-general ""{localappdata}\bg-be-gone\u2net"""; WorkingDir: "{app}"; StatusMsg: "Downloading BiRefNet General (about 1 GB)..."; Tasks: pytorch and model; Check: RuntimeInstalled and WorkerLacksPyTorch; Flags: waituntilterminated runhidden
-#endif
+; PyTorch and the model it decides go in from CurStepChanged, not here:
+; Setup runs these entries before ssPostInstall, so before the runtime swap.
 Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; Description: "Launch bg-be-gone"; Check: RuntimeInstalled; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
@@ -147,6 +149,8 @@ const
 type
   // Where the runtime swap got to: not yet run, in place, or refused.
   TRuntimeState = (rsPending, rsInstalled, rsFailed);
+  // What became of the PyTorch task: not run, PyTorch in, or failed (PyTorchWhy).
+  TPyTorchState = (ptNotRun, ptInstalled, ptFailed);
 
 var
   DownloadPage: TDownloadWizardPage;
@@ -156,6 +160,8 @@ var
   // What tools\Find-PyTorchGpu.ps1 found (CheckGpu).
   GpuSupported: Boolean;
   GpuNameText, GpuBytes, GpuReason: String;
+  PyTorchState: TPyTorchState;
+  PyTorchWhy: String;
 
 function IsEmptyDir(const Dir: String): Boolean;
 var
@@ -250,11 +256,6 @@ begin
   Result := GpuSupported;
 end;
 
-function GpuName(Param: String): String;
-begin
-  Result := GpuNameText;
-end;
-
 function PyTorchSize(Param: String): String;
 var
   Bytes: Int64;
@@ -281,18 +282,95 @@ begin
             (Pos('"torch"', Profile) > 0);
 end;
 
-function WorkerLacksPyTorch: Boolean;
-begin
-  Result := not WorkerHasPyTorch;
-end;
-
 // Enable-PyTorch.ps1's -WaitOnExit keeps its console open for the user to
 // read; a silent install has no one to press Enter, so it would never end.
-function WaitOnExitArg(Param: String): String;
+function WaitOnExitArg: String;
 begin
   Result := ' -WaitOnExit';
   if WizardSilent then
     Result := '';
+end;
+
+// tools\Enable-PyTorch.ps1 on the worker just swapped in, in a console the
+// user can read: the download shows its progress, and a failure stays on
+// screen. Its output goes to Setup's log, and its "!! <why>" line to the
+// finished page. On any failure the directml worker stays as it was, and
+// DirectML runs BiRefNet.
+procedure AddPyTorch;
+var
+  Params, LogFile: String;
+  Lines: TArrayOfString;
+  I, Code: Integer;
+begin
+  PyTorchWhy := 'Enable-PyTorch.ps1 failed';
+  LogFile := ExpandConstant('{tmp}\enable-pytorch.log');
+  WizardForm.StatusLabel.Caption := 'Installing PyTorch for ' + GpuNameText + ' (downloading ' + PyTorchSize('') + ')...';
+  Params := '{#PsConsoleArgs} "' + ExpandConstant('{app}\runtime\tools\Enable-PyTorch.ps1') + '"' +
+            WaitOnExitArg + ' -LogFile "' + LogFile + '"';
+  if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{app}'), SW_SHOWNORMAL,
+              ewWaitUntilTerminated, Code) then begin
+    PyTorchWhy := 'PowerShell didn''t start: ' + SysErrorMessage(Code);
+    Code := -1;
+  end;
+  if LoadStringsFromFile(LogFile, Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do begin
+      Log('enable-pytorch: ' + Lines[I]);
+      if Copy(Lines[I], 1, 3) = '!! ' then
+        PyTorchWhy := Copy(Lines[I], 4, Length(Lines[I]));
+    end;
+  if (Code = 0) and WorkerHasPyTorch then begin
+    PyTorchState := ptInstalled;
+    Log('PyTorch installed');
+    Exit;
+  end;
+  PyTorchState := ptFailed;
+  Log('PyTorch not installed (exit ' + IntToStr(Code) + '): ' + PyTorchWhy);
+end;
+
+// The default model, once PyTorch's result is known: the PyTorch engine
+// loads BiRefNet's original checkpoint; without PyTorch, DirectML runs
+// rembg's ONNX file. (With PyTorch unticked, the ONNX file downloads before
+// the install, in NextButtonClick.)
+procedure PrefetchModel;
+var
+  Engine, Dest, Params: String;
+  Code: Integer;
+begin
+  Engine := 'onnx';
+  Dest := '{localappdata}\bg-be-gone\u2net';
+  if WorkerHasPyTorch then begin
+    Engine := 'torch';
+    Dest := '{localappdata}\bg-be-gone\models\birefnet';
+  end;
+  WizardForm.StatusLabel.Caption := 'Downloading BiRefNet General (about 1 GB)...';
+  Params := '-I "' + ExpandConstant('{app}\runtime\app\src\bgbg\plat\windows.py') + '" "' +
+            ExpandConstant('{app}\runtime\app\src\bgbg\prefetch.py') + '" ' + Engine +
+            ' birefnet-general "' + ExpandConstant(Dest) + '"';
+  if Exec(ExpandConstant('{app}\runtime\worker\python.exe'), Params, ExpandConstant('{app}'), SW_HIDE,
+          ewWaitUntilTerminated, Code) then
+    Log('Model download (' + Engine + ') exited ' + IntToStr(Code))
+  else
+    Log('Model download (' + Engine + ') didn''t start: ' + SysErrorMessage(Code));
+end;
+
+// The finished page says PyTorch didn't go in, why, and how to retry.
+procedure ShowPyTorchFailure;
+var
+  Why: String;
+  Grown: Integer;
+begin
+  Why := PyTorchWhy;
+  if Copy(Why, Length(Why), 1) = '.' then
+    Why := Copy(Why, 1, Length(Why) - 1);
+  WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+    'PyTorch wasn''t installed, so DirectML runs BiRefNet. Why: ' + Why + '.' + #13#10#13#10 +
+    'To retry, close {#AppKey} and run "Add PyTorch to {#AppKey}" from the Start menu.';
+  // AdjustLabelHeight returns how much taller the label got.
+  Grown := WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+  // What sits below the label moves down with it.
+  WizardForm.RunList.Top := WizardForm.RunList.Top + Grown;
+  WizardForm.YesRadio.Top := WizardForm.YesRadio.Top + Grown;
+  WizardForm.NoRadio.Top := WizardForm.NoRadio.Top + Grown;
 end;
 #endif
 
@@ -336,6 +414,10 @@ begin
     for I := 0 to WizardForm.TasksList.Items.Count - 1 do
       Log('Task shown: ' + WizardForm.TasksList.ItemCaption[I] + ' [ticked: ' +
           IntToStr(Ord(WizardForm.TasksList.Checked[I])) + ']');
+#if Variant == "directml"
+  if (CurPageID = wpFinished) and (PyTorchState = ptFailed) then
+    ShowPyTorchFailure;
+#endif
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -432,6 +514,15 @@ begin
     if not FileCopy(ExpandConstant('{tmp}\') + ModelFile, ModelTarget, False) then
       Log('Could not copy the model to ' + ModelTarget);
   end;
+#if Variant == "directml"
+  // Here, on the runtime just swapped in. [Run] entries can't do it: Setup
+  // runs them before ssPostInstall, so before SwitchRuntime.
+  if (RuntimeState = rsInstalled) and WizardIsTaskSelected('pytorch') then begin
+    AddPyTorch;
+    if WizardIsTaskSelected('model') then
+      PrefetchModel;
+  end;
+#endif
 end;
 
 // Nonzero when the runtime didn't go in, so a silent install can tell.
