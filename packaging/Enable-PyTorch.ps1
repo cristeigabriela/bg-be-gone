@@ -20,10 +20,12 @@
   profile lists PyTorch.
 
   On any failure the directml worker stays as it was, and DirectML keeps
-  running BiRefNet. Close bg-be-gone first.
+  running BiRefNet. Its profile records why ("torch_failed"), so the window
+  can say so and how to retry. Close bg-be-gone first.
 
-  Ships in the directml release (tools\), and runs from Setup and from
-  install.ps1. Undo it by reinstalling without PyTorch.
+  Ships in the directml release (tools\), and runs from Setup, from its
+  Start menu entry "Add PyTorch to bg-be-gone", and from install.ps1. Undo
+  it by reinstalling without PyTorch.
 
 .PARAMETER WorkerDir
   The directml worker to extend. Default: the bundle's worker folder.
@@ -33,6 +35,11 @@
 
 .PARAMETER WaitOnExit
   Keep the console open at the end, success or not (Setup runs it this way).
+  It waits for Enter, so the console must not be -NonInteractive.
+
+.PARAMETER LogFile
+  Where to keep what this run prints, for Setup's log. A failure's last
+  line is "!! <why>".
 
 .EXAMPLE
   .\Enable-PyTorch.ps1 -WhatIf
@@ -43,7 +50,8 @@ param(
     [string]$WorkerDir,
     [ValidatePattern('^gfx[0-9a-f]+$')]
     [string]$GfxArch,
-    [switch]$WaitOnExit
+    [switch]$WaitOnExit,
+    [string]$LogFile
 )
 
 # Any failure stops it, and the directml worker stays. pip runs through
@@ -63,14 +71,8 @@ $AppDir = @((Join-Path $appRoot 'app\src\bgbg'), (Join-Path $appRoot 'src\bgbg')
 if (-not $WorkerDir) { $WorkerDir = Join-Path $appRoot 'worker' }
 $WorkerDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkerDir).TrimEnd('\')
 
-function Enable-PyTorch {
-    $build = Find-PyTorchBuild -LockDir $LockDir -GfxArch $GfxArch
-    if ($build.Status -ne 'Supported') {
-        throw "No PyTorch for $(if ($build.Name) { $build.Name } else { 'this PC' }): $($build.Reason). DirectML keeps running BiRefNet."
-    }
-    $what = if ($build.Vendor -eq 'amd') { "AMD's ROCm build for $($build.Gfx)" } else { "the CUDA $($build.Cuda) build" }
-    Write-Host "==> $($build.Name): PyTorch, $what"
-
+function Assert-DirectmlWorker {
+    <# Throw unless $WorkerDir is a bg-be-gone directml worker PyTorch can go on. #>
     if (-not (Test-Path -LiteralPath (Get-WorkerPython $WorkerDir))) { throw "No worker at $WorkerDir" }
     if (-not (Test-Inventory $WorkerDir)) { throw "$WorkerDir has no inventory, so it may not be bg-be-gone's" }
     $current = Get-Content -LiteralPath (Join-Path $WorkerDir 'profile.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
@@ -78,6 +80,15 @@ function Enable-PyTorch {
     if ($current -and $current.variant -notin @('directml', 'rocm')) {
         throw "PyTorch goes on top of the directml build; this worker is '$($current.variant)'."
     }
+}
+
+function Enable-PyTorch {
+    $build = Find-PyTorchBuild -LockDir $LockDir -GfxArch $GfxArch
+    if ($build.Status -ne 'Supported') {
+        throw "No PyTorch for $(if ($build.Name) { $build.Name } else { 'this PC' }): $($build.Reason). DirectML keeps running BiRefNet."
+    }
+    $what = if ($build.Vendor -eq 'amd') { "AMD's ROCm build for $($build.Gfx)" } else { "the CUDA $($build.Cuda) build" }
+    Write-Host "==> $($build.Name): PyTorch, $what"
 
     $size = Format-DownloadSize $build.DownloadBytes
     $source = ([Uri]$build.IndexUrl).Host
@@ -122,18 +133,36 @@ function Enable-PyTorch {
     Write-Host "==> PyTorch installed (torch $torch). BiRefNet runs on it, with DirectML as the fallback."
 }
 
-if (-not $WaitOnExit) {
-    Enable-PyTorch   # errors propagate to the caller (install.ps1)
-    return
+function Invoke-EnablePyTorch {
+    # Checked first: a folder that may not be bg-be-gone's gets nothing written into it.
+    Assert-DirectmlWorker
+    try {
+        Enable-PyTorch
+    } catch {
+        if (-not $WhatIfPreference) {
+            # Tolerated, but said: the failure itself must still reach the user.
+            try { Write-PyTorchFailure -WorkerDir $WorkerDir -Reason "$_" } catch { Write-Warning "Could not record the failure in $($WorkerDir): $_" }
+        }
+        throw
+    }
+}
+
+# Run on its own (Setup, its Start menu entry), it says why it failed and
+# exits 1; called from install.ps1, the error propagates instead.
+$ownProcess = $WaitOnExit -or $LogFile
+$failure = $null
+if ($LogFile) { $null = Start-Transcript -LiteralPath $LogFile -Force }
+try {
+    Invoke-EnablePyTorch
+} catch {
+    $failure = $_
+    if ($ownProcess) { Write-Host "!! $_" -ForegroundColor Red }
+} finally {
+    if ($LogFile) { $null = Stop-Transcript }
 }
 # Setup runs this in its own console window, which would close on the error.
-$failed = $false
-try {
-    Enable-PyTorch
-} catch {
-    Write-Host "!! $_" -ForegroundColor Red
-    $failed = $true
-} finally {
-    Read-Host 'Press Enter to close this window'
+if ($WaitOnExit) { Read-Host 'Press Enter to close this window' }
+if ($failure) {
+    if ($ownProcess) { exit 1 }
+    throw $failure
 }
-if ($failed) { exit 1 }
