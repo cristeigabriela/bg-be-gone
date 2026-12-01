@@ -22,6 +22,11 @@ import offmain  # noqa: E402
 from gesture import Press  # noqa: E402
 import segment_motion as motion  # noqa: E402
 
+# The GdkPixbuf option a loader puts a file's color profile in (base64), and
+# the PNG saver writes back as an iCCP chunk.
+ICC_PROFILE = "icc-profile"
+
+
 class Transform(enum.Enum):
     """What a new image does to the view's rotate/flip and zoom."""
 
@@ -54,7 +59,13 @@ def _decode_upright(path):
     # GdkPixbuf reads the tag into this option; "1" is the identity.
     if pixbuf.get_option("orientation") in (None, "1"):
         return pixbuf, Orientation.AS_STORED
-    return pixbuf.apply_embedded_orientation(), Orientation.TURNED
+    upright = pixbuf.apply_embedded_orientation()
+    # The turned copy has none of the file's options; its color profile still
+    # describes its pixels, and Segment's input carries it on to a Save.
+    profile = pixbuf.get_option(ICC_PROFILE)
+    if profile:
+        upright.set_option(ICC_PROFILE, profile)
+    return upright, Orientation.TURNED
 
 
 class BoxChange(enum.Enum):

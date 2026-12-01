@@ -148,7 +148,9 @@ Responses (one JSON object per line on stdout):
       # frame, with the frame it's on), "done" (with output, and thumb when
       # asked for) or "failed" (with message)
   {"type":"done_batch","count":n,"total":n,"failed":[{"name","message"}],
-   "renamed":n,"seconds":f,"outdir":P,"id":N}
+   "renamed":n,"shortened":n,"seconds":f,"outdir":P,"id":N}
+      # renamed: results that got a number; shortened: ones cut to fit the
+      # file system's longest name
   {"type":"gif_progress","done":i,"total":n,"id":N}
   {"type":"gif_done","output":P,"preview":P,"frames":n,"seconds":f,"device":D,"id":N}
   {"type":"converted","output":P,"frames":n,"id":N}
@@ -1047,6 +1049,16 @@ def _plain(im):
     return im if im.mode == mode else im.convert(mode)
 
 
+def _seg_rgb(path):
+    """A Segment input as the 8-bit RGB picture SAM, renders, edges and strokes all use.
+
+    The window hands over an 8-bit PNG of the page's own pixels; through
+    _plain any other file reads right too, a 16-bit gray one included. The
+    color profile stays in `info`, for the PNGs written from it.
+    """
+    return _plain(open_image(path)).convert("RGB")
+
+
 def save_image(im, dst):
     """Save the current frame of `im` as PNG, WebP or JPEG, as `dst`'s suffix
     names: what Single's Save and the convert request write."""
@@ -1331,7 +1343,7 @@ def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
     `on_frame(done, total)` before its first frame and after each. A still
     goes through _batch_still and _StillWrites instead.
 
-    Returns (the published path, its suffix, a function giving the picture
+    Returns (the published batchnames.Name, a function giving the picture
     its thumbnail shows), or None when a cancel came between frames.
     """
     bg = req.get("bg", "transparent")
@@ -1341,11 +1353,11 @@ def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
         rendered = _batch_animation(req, src, framedir, on_frame)
         if rendered is None:
             return None
-        dst = _publish_result(lambda part: _write_animation(rendered, part, animated, bg),
-                              outdir, stem, suffix, taken)
+        published = _publish_result(lambda part: _write_animation(rendered, part, animated, bg),
+                                    outdir, stem, suffix, taken)
     finally:
         shutil.rmtree(framedir, ignore_errors=True)
-    return dst, suffix, lambda: _first_frame(dst)
+    return published, lambda: _first_frame(published.path)
 
 
 def _batch_still(req, src):
@@ -1357,7 +1369,7 @@ def _batch_still(req, src):
 
 
 def _publish_still(result, outdir, stem, target, taken):
-    """Write a still batch result as batchformat.Target `target` says; its published path."""
+    """Write a still batch result as batchformat.Target `target` says; its published Name."""
     return _publish_result(lambda part: _encode_still(result, part, target.format), outdir,
                            stem, target.suffix, taken)
 
@@ -1377,6 +1389,7 @@ class _StillWrites:
     def __init__(self):
         self._thread = None
         self.renamed = 0               # results written under a numbered name
+        self.shortened = 0             # ... under one cut to fit the file system
         self.failed = []               # [(file number, {"name", "message"})]
 
     def start(self, write):
@@ -1425,14 +1438,14 @@ def _remove_part(part):
 def _publish_result(write, outdir, stem, suffix, taken):
     """Write a finished result into a part file of the batch's own, with
     `write(part)`, then give it its name, ending in `suffix`; returns the
-    published path.
+    published batchnames.Name.
 
     It gets its name from a call that never replaces a file, so one that
     appears under that name meanwhile is kept. On any failure, the part goes.
     """
     global _part_in_progress
     with _writing:
-        part = _part_in_progress = batchnames.new_part(outdir, stem, suffix)
+        part = _part_in_progress = batchnames.new_part(outdir, suffix)
         published = None
         try:
             write(part)
@@ -1512,25 +1525,27 @@ def handle_batch(req):
         out({"type": "batch_file", "input": f, "name": name, "state": "failed",
              "message": message, "id": rid})
 
-    def finish(i, f, name, stem, written, reason):
+    def finish(i, f, name, written, reason):
         """File `i` is published: its thumbnail and its "done" reply, which
         says why it's in its format (a batchformat.Reason)."""
-        dst, suffix, shown = written
-        if os.path.basename(dst) != stem + suffix:
+        published, shown = written
+        if batchnames.Change.NUMBERED in published.change:
             writes.renamed += 1
+        if batchnames.Change.SHORTENED in published.change:
+            writes.shortened += 1
         done = {"type": "batch_file", "input": f, "name": name, "state": "done",
-                "output": dst, "reason": reason.value, "id": rid}
+                "output": published.path, "reason": reason.value, "id": rid}
         if thumbs:
             done["thumb"] = _write_batch_thumb(shown(), thumbs, i, bg)
         out(done)
 
     def write_still(i, f, name, stem, result, target):
         try:
-            dst = _publish_still(result, outdir, stem, target, taken)
+            published = _publish_still(result, outdir, stem, target, taken)
         except Exception as e:  # noqa: BLE001 - reported per file, run goes on
             fail(i, f, name, e)
             return
-        finish(i, f, name, stem, (dst, target.suffix, lambda: result), target.reason)
+        finish(i, f, name, (published, lambda: result), target.reason)
 
     def canceled(i):
         writes.wait()                      # file i - 1's write ends first
@@ -1571,13 +1586,13 @@ def handle_batch(req):
         if written is None:                # a cancel between an animation's frames
             canceled(i)
             return
-        finish(i, f, name, stem, written, batchformat.Reason.OWN)
+        finish(i, f, name, written, batchformat.Reason.OWN)
     writes.wait()
     failed = [entry for _, entry in sorted(writes.failed, key=lambda item: item[0])]
     out({"type": "progress", "done": total, "total": total, "name": "",
          "id": rid})
     out({"type": "done_batch", "count": total - len(failed), "total": total,
-         "failed": failed, "renamed": writes.renamed,
+         "failed": failed, "renamed": writes.renamed, "shortened": writes.shortened,
          "device": _last_device,
          "seconds": round(time.time() - t, 1), "outdir": outdir, "id": rid})
 
@@ -2124,7 +2139,7 @@ def handle_seg_load(req):
     rid = req.get("id")
     path = req["input"]
     want = req.get("model", "auto")
-    pil = open_image(path).convert("RGB")
+    pil = _seg_rgb(path)
     # The input can be the user's own photo, so the masks never go next to it.
     maskdir = req.get("maskdir") or tempfile.mkdtemp(prefix="bg-be-gone-masks-")
     os.makedirs(maskdir, exist_ok=True)
@@ -2611,7 +2626,7 @@ def _seg_picture(src, paths, rid):
     if _seg is not None and (src is None or src == _seg["input"]):
         return _SegPicture(_seg["image"], _seg["input"], _seg["maskdir"])
     if src:
-        return _SegPicture(open_image(src).convert("RGB"), src, os.path.dirname(paths[0]))
+        return _SegPicture(_seg_rgb(src), src, os.path.dirname(paths[0]))
     _require_seg(rid)
     return None
 
@@ -2732,7 +2747,7 @@ def _render_source(path):
     picture = _render_sources.get(key)
     if picture is None:
         _render_sources.clear()
-        picture = _render_sources[key] = open_image(path).convert("RGB")
+        picture = _render_sources[key] = _seg_rgb(path)
     return picture
 
 

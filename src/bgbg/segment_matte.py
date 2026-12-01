@@ -25,7 +25,10 @@ need is. Save takes only the final revision on screen.
 The page binds LiveMatting: after any change it asks ``plan``, sends
 ``next_job`` and renders what ``want`` returns, reading each row's matte
 from ``MattePlan.mattes``. Answers go to ``answer``, renders to ``rendered``,
-and Save asks ``save``.
+and Save asks ``save``. What Result loses goes here too, so the same revision
+renders again:
+  - ``clear``: Result shows nothing, as with nothing kept.
+  - ``failed``: a render failed, or went with the worker.
 """
 
 from __future__ import annotations
@@ -471,6 +474,16 @@ class LiveMatting:
             return None
         self._wanted = revision
         return revision
+
+    def clear(self) -> None:
+        """Result shows nothing, as with nothing kept: the next revision is wanted, whichever."""
+        self._wanted = None
+        self.shown = None
+
+    def failed(self, revision: ResultRevision) -> None:
+        """A revision's render failed or went with the worker: asking for it again renders it."""
+        if revision == self._wanted:
+            self._wanted = self.shown.revision if self.shown is not None else None
 
     def rendered(self, revision: ResultRevision, artifact: str) -> Outcome:
         """Show a finished render if it's the newest wanted: an older one never reaches Result."""

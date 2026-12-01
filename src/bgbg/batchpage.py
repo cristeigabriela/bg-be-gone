@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from gi.repository import Adw, Gdk, GLib, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
 import background
 import batchformat
@@ -42,6 +42,9 @@ _PATTERN_HINT = (
 )
 # Failed files a summary lists by name, so the dialog fits on screen.
 _MAX_LISTED = 15
+# The rename example's widest, in characters: a typical "photo.jpg → photo_nobg.png
+# (JPEG has no transparency)" shows whole, and the pattern keeps room to be typed.
+_EXAMPLE_WIDTH_CHARS = 60
 # The Output card's width: room for [Original | PNG | WebP | JPEG] beside its row title.
 _OUTPUT_CARD_WIDTH = 330
 # The gallery's crossfade over the empty state: libadwaita's 200 ms, as a tab change's.
@@ -480,7 +483,11 @@ class BatchPage:
 
         self.pattern_row = Adw.EntryRow(title="Rename pattern")
         self.pattern_row.set_text(DEFAULT_PATTERN)
-        self.example = Gtk.Label()
+        # Cut short in the middle, keeping the source's start and the result's
+        # end: a long file name would otherwise widen the window past the screen.
+        self.example = Gtk.Label(
+            ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=_EXAMPLE_WIDTH_CHARS
+        )
         self.example.add_css_class("dim-label")
         self.example.add_css_class("monospace")
         self.example.set_valign(Gtk.Align.CENTER)
@@ -917,13 +924,10 @@ class BatchPage:
             target = batchformat.batch_target(ask.source, ask.choice, ask.alpha)
             plain = ask.stem + target.suffix
             if not ask.outdir:
-                return target, plain, plain
+                return target, plain, batchnames.Change.NONE
             taken = batchnames.taken_by(ask.sources)
-            return (
-                target,
-                plain,
-                os.path.basename(batchnames.first_free(ask.outdir, ask.stem, target.suffix, taken)),
-            )
+            name = batchnames.first_free(ask.outdir, ask.stem, target.suffix, taken)
+            return target, os.path.basename(name.path), name.change
 
         def resolved(result):
             if self._example_wanted is not ask:
@@ -933,16 +937,23 @@ class BatchPage:
             if isinstance(result, Exception):
                 _log.warning("can't name the example's result", exc_info=result)
                 target = batchformat.still_target(ask.source, ask.choice, ask.alpha)
-                plain = name = ask.stem + target.suffix
+                name, change = ask.stem + target.suffix, batchnames.Change.NONE
             else:
-                target, plain, name = result
+                target, name, change = result
+            plain = ask.stem + target.suffix
+            notes = [target.note] if target.note else []
+            why = []
+            if batchnames.Change.NUMBERED in change:
+                why.append("%s is taken, so the result gets a number." % plain)
+            if batchnames.Change.SHORTENED in change:
+                notes.append("shortened to fit the file system's name limit")
+                why.append("%s is longer than the file system allows, so it's shortened." % plain)
             text = "%s → %s" % (os.path.basename(ask.source), name)
-            if target.note:
-                text += " (%s)" % target.note
+            if notes:
+                text += " (%s)" % "; ".join(notes)
             self.example.set_text(text)
-            self.example.set_tooltip_text(
-                None if name == plain else "%s is taken, so the result gets a number." % plain
-            )
+            # The label may be cut short to fit the row: the whole of it is here.
+            self.example.set_tooltip_text("\n\n".join([text, *why]))
 
         offmain.run(resolve, resolved)
 
@@ -1074,8 +1085,13 @@ class BatchPage:
         if failed:
             parts.append("%d failed" % len(failed))
         summary = ", ".join(parts)
+        renamed = []
         if msg["renamed"]:
-            summary += " (%d numbered, so nothing was overwritten)" % msg["renamed"]
+            renamed.append("%d numbered, so nothing was overwritten" % msg["renamed"])
+        if msg["shortened"]:
+            renamed.append("%d shortened to fit the file system's name limit" % msg["shortened"])
+        if renamed:
+            summary += " (%s)" % "; ".join(renamed)
         status = "%s in %.1fs → %s" % (summary, msg["seconds"], msg["outdir"])
         toast = "Batch finished: " + summary
         changed = batchformat.changes_note(self._run_reasons)

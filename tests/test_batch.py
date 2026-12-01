@@ -176,6 +176,44 @@ def test_names_that_differ_only_in_case_get_their_own_outputs(worker, folders):
     )
 
 
+def test_a_result_named_at_the_file_systems_limit_is_written(worker, folders):
+    """The part file was named after the result, so a legal 249-character name
+    made a 264-character part, and the file failed with errno 22."""
+    indir, outdir = folders
+    # 246 + "_nobg.png" is 255, NTFS's and ext4's longest name.
+    add_image(indir, "a" * 246 + ".png")
+    reply = run_batch(worker, indir, outdir, "{name}_nobg")
+    assert reply["failed"] == [], "the file is written, not failed"
+    assert names(outdir) == ["a" * 246 + "_nobg.png"], "under its whole name, nothing left over"
+
+
+@pytest.mark.parametrize(
+    "stem, existing, want, renamed",
+    [
+        # 250 + "_nobg.png" is 259, past the limit: cut to fit.
+        ("a" * 250, [], "a" * 250 + "_.png", 0),
+        # 255, at the limit, but taken: numbered, and cut to make room for the number.
+        ("a" * 246, ["a" * 246 + "_nobg.png"], "a" * 246 + "_ (2).png", 1),
+    ],
+    ids=["past-the-limit", "numbered-at-the-limit"],
+)
+def test_a_name_past_the_limit_is_cut_to_fit_and_the_summary_says_so(
+    worker, folders, stem, existing, want, renamed
+):
+    """A name the file system can't hold failed with errno 22."""
+    indir, outdir = folders
+    outdir.mkdir()
+    add_image(indir, stem + ".png")
+    for name in existing:
+        (outdir / name).write_bytes(b"an earlier run's result")
+    reply = run_batch(worker, indir, outdir, "{name}_nobg")
+    assert reply["failed"] == [], "the file is written, not failed"
+    assert names(outdir) == sorted([*existing, want]), "under a name that fits, nothing left over"
+    assert (reply["renamed"], reply["shortened"]) == (renamed, 1), (
+        "the summary counts the numbered names and the cut ones"
+    )
+
+
 def test_one_unreadable_file_does_not_stop_the_rest(worker, folders):
     """The whole batch used to stop at the first file it couldn't read."""
     indir, outdir = folders

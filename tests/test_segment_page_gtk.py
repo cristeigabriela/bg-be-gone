@@ -31,10 +31,16 @@ from app import SegSupport, seg_settings_visible  # noqa: E402
 from segment_binding import Mark, Tool  # noqa: E402
 from segment_brush import SNAP_VERSION, coverage_reply  # noqa: E402
 from segment_controller import Keys  # noqa: E402
-from segment_document import Alpha, Eye  # noqa: E402
+from segment_document import WHOLE_PHOTO, Alpha, Eye  # noqa: E402
 from segment_hints import CHANGED_TOAST  # noqa: E402
 from segment_matte import MATTE_VERSION, Matting  # noqa: E402
-from segment_page import EDGE_PX, SegmentPage, Visibility, badge_start  # noqa: E402
+from segment_page import (  # noqa: E402
+    EDGE_PX,
+    RENDER_DELAY_MS,
+    SegmentPage,
+    Visibility,
+    badge_start,
+)
 from segment_paint import Edge  # noqa: E402
 from segment_rows import Kind  # noqa: E402
 from test_menus_gtk import assert_shows_all, settle  # noqa: E402
@@ -138,8 +144,11 @@ class Host:
         for ready in loads:
             ready()
 
+    # The window's input file for the open image; None while it's still being written.
+    input: str | None = "input.png"
+
     def segment_input(self):
-        return "input.png"
+        return self.input
 
     matting: Matting = Matting.OFF
 
@@ -247,6 +256,16 @@ def rendered(page, rid, render):
     spin(lambda: page.can_save())
 
 
+def rendered_into_result(page, rid, render):
+    """``rendered``'s reply, waiting for Result's view to show it: a provisional one
+    shows while edges finish, though Save waits."""
+    picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+    assert picture is not None, "GdkPixbuf returns None only when out of memory"
+    picture.savev(render["output"], "png", [], [])
+    page.on_reply(rid, {"type": "seg_rendered", "output": render["output"], "id": rid})
+    spin(lambda: page.result.view.has_image())
+
+
 def rows(page):
     return [page.tree.get_row(i).get_item().row for i in range(page.tree.get_n_items())]
 
@@ -284,6 +303,30 @@ def test_a_rows_eye_and_a_click_run_the_same_action_and_result_follows(page, tmp
     assert page.binding.document.eye(person) is Eye.OFF
     assert page.binding.undo_label() == f"Un-keep {name}"
     assert page.undo_btn.get_tooltip_text() == f"Undo Un-keep {name} · Ctrl+Z"
+
+
+def test_result_waiting_for_the_input_renders_once_the_window_writes_it(tmp_path):
+    """Whole photo on an animation never rendered: only a model load released the wait."""
+    host = Host(str(tmp_path), input=None)       # the window is still writing it
+    page = SegmentPage(host)
+    page.restore()
+    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, WIDTH, HEIGHT)
+    assert pixbuf is not None, "GdkPixbuf returns None only when out of memory"
+    pixbuf.fill(0x808080FF)
+    page.show_source(pixbuf)
+    assert page.binding is not None, "an image is open"
+    page.binding.set_eye(WHOLE_PHOTO, Eye.ON)
+    end = time.monotonic() + 3 * RENDER_DELAY_MS / 1000
+    while time.monotonic() < end:                # past the render's debounce
+        GLib.MainContext.default().iteration(False)
+        time.sleep(0.005)
+    assert host.requests("seg_render") == [], "nothing to render from yet"
+    host.input = "input.png"
+    page.input_ready()
+    spin(lambda: host.requests("seg_render"))
+    (_rid, render), = host.requests("seg_render")
+    assert render["input"] == "input.png" and render["recipe"]["result"] == [WHOLE_PHOTO]
+    assert host.loads == [], "no model load was needed"
 
 
 def test_a_cut_renders_as_a_cut_in_the_recipe(page, tmp_path):
@@ -691,6 +734,69 @@ def test_a_find_after_a_visit_that_held_nothing_goes_out_at_once(page):
     assert [marker.mark for marker in page.binding.markers()] == [Mark.PENDING], \
         "the find runs, not \"1 · Paused\" until another visit"
     assert len(host.requests("seg_refine")) == 1, "its request goes to the worker"
+
+
+# Matting on, as in the report: live matting remembers Result's revision too.
+@pytest.mark.parametrize("matting", list(Matting))
+def test_keeping_the_same_object_again_after_nothing_was_kept_renders_result(
+        page, tmp_path, matting):
+    page, host = page
+    host.matting = matting
+    page.output_changed()
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    (rid, render), = host.requests("seg_render")
+    rendered_into_result(page, rid, render)
+    page.binding.set_eye(person, Eye.OFF)            # nothing kept: Result's view empties
+    spin(lambda: not page.result.view.has_image())
+    page.binding.set_eye(person, Eye.ON)             # the very Result shown before
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    again, render_again = host.requests("seg_render")[1]
+    assert render_again["recipe"]["result"] == [person], (
+        "Result renders again, not \"Your result appears here\" until another change")
+    rendered_into_result(page, again, render_again)
+
+
+def test_a_render_out_when_nothing_is_kept_any_more_is_stopped(page, tmp_path):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    (rid, _render), = host.requests("seg_render")
+    page.binding.set_eye(person, Eye.OFF)
+    spin(lambda: not page.result.view.has_image() and not page._render_timer)
+    assert rid in host.abandoned, "its reply would fill the empty Result with an un-kept object"
+
+
+class RenderLoss(Enum):
+    """How Result's render out ends without a picture."""
+
+    # The worker exited with it out.
+    WORKER_LOST = "worker_lost"
+    # The worker answered it with an error.
+    ERROR = "error"
+
+
+@pytest.mark.parametrize("matting", list(Matting))
+@pytest.mark.parametrize("loss", list(RenderLoss))
+def test_a_render_lost_on_the_way_is_asked_again(page, tmp_path, loss, matting):
+    page, host = page
+    host.matting = matting
+    page.output_changed()
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    (rid, _render), = host.requests("seg_render")
+    if loss is RenderLoss.WORKER_LOST:
+        page.requests_lost()
+    else:
+        page.on_reply(rid, {"type": "error", "message": "out of memory", "id": rid})
+        page.output_changed()            # any later ask for Result: the same one
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    (_, first), (_, again) = host.requests("seg_render")
+    assert again["recipe"] == first["recipe"], (
+        "the lost render goes out again, not remembered as asked for until another change")
 
 
 def test_with_no_image_result_offers_no_edges_actions(tmp_path):

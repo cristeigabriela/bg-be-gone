@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageCms
 
 from segment_controller import CutTarget, proposed
 from segment_document import WHOLE_PHOTO, Alpha, Chosen, Document, Eye, Loss, Row
@@ -93,6 +93,34 @@ def test_a_render_keeps_the_photos_own_transparency(worker, tmp_path):
     assert reply["type"] == "seg_rendered", reply.get("message")
     alpha = np.asarray(Image.open(out).getchannel("A"))
     assert np.array_equal(alpha, ramp), "Result is never more opaque than the photo itself"
+
+
+def test_a_render_of_a_16_bit_gray_photo_shows_its_grays(worker, tmp_path):
+    """Pillow's own conversion clips 16-bit gray: the whole Result came out white."""
+    document = Document(256, 256)
+    document.set_eye(WHOLE_PHOTO, Eye.ON)
+    out = tmp_path / "result.png"
+    request = {**render_request(document, tmp_path, out),
+               "input": str(TESTDATA / "subject16.tif")}
+    reply, _ = worker.ask(request, until={"seg_rendered", "error"})
+    assert reply["type"] == "seg_rendered", reply.get("message")
+    shown = np.asarray(Image.open(out).convert("RGB")).astype(int)
+    # subject16.tif is subject.png's gray, scaled to 16 bits (make_format_fixtures.py).
+    gray = np.asarray(Image.open(SUBJECT).convert("L")).astype(int)
+    assert np.abs(shown - gray[..., None]).max() <= 1, "each pixel is the photo's own gray"
+
+
+def test_a_render_keeps_the_inputs_color_profile(worker, tmp_path):
+    """The window's input carries the source's profile, and Save keeps it from here."""
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    source = tmp_path / "tagged.png"
+    Image.open(SUBJECT).convert("RGB").save(source, icc_profile=profile)
+    document = subject_disc(Document(256, 256))
+    out = tmp_path / "result.png"
+    request = {**render_request(document, tmp_path, out), "input": str(source)}
+    reply, _ = worker.ask(request, until={"seg_rendered", "error"})
+    assert reply["type"] == "seg_rendered", reply.get("message")
+    assert Image.open(out).info.get("icc_profile") == profile
 
 
 def test_a_render_never_writes_over_an_earlier_attempts_file(worker, tmp_path):

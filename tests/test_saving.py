@@ -46,7 +46,7 @@ def test_a_save_writes_into_an_empty_file_beside_its_target_in_its_format(tmp_pa
     target = formats.save_target(str(tmp_path / "cut.webp"), TRANSPARENT, formats.PNG)
     part = saving.part_beside(target)
     assert os.path.dirname(part) == str(tmp_path), "in the target's own folder"
-    assert os.path.basename(part).startswith(".cut.webp."), "named after its target, hidden"
+    assert os.path.basename(part).startswith("."), "hidden"
     assert part.endswith(".part.webp"), "in the target's format"
     assert os.path.getsize(part) == 0, "made, and empty, so the name is ours"
 
@@ -54,3 +54,12 @@ def test_a_save_writes_into_an_empty_file_beside_its_target_in_its_format(tmp_pa
 def test_two_saves_to_one_target_never_share_a_file(tmp_path):
     target = formats.save_target(str(tmp_path / "cut.png"), TRANSPARENT, formats.PNG)
     assert saving.part_beside(target) != saving.part_beside(target), "each gets its own"
+
+
+def test_a_save_named_at_the_file_systems_limit_has_a_file_to_write_into(tmp_path):
+    """The part was named after the target, so a 249-character name made a
+    264-character part, past NTFS's and ext4's 255, and the save failed."""
+    target = formats.save_target(str(tmp_path / ("a" * 251 + ".png")), TRANSPARENT, formats.PNG)
+    part = saving.part_beside(target)
+    os.replace(part, target.path)
+    assert os.listdir(tmp_path) == ["a" * 251 + ".png"], "the save swaps in under its full name"
