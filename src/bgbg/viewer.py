@@ -48,6 +48,11 @@ class Orientation(enum.Enum):
     TURNED = "turned"        # turned and flipped upright, as its EXIF Orientation says
 
 
+# The animated formats GdkPixbuf can play: it has no APNG loader, so an animated
+# PNG shows its default image, still.
+_PIXBUF_ANIMATES = (formats.GIF, formats.WEBP)
+
+
 def _decode_upright(path):
     """A still at `path`, upright as its EXIF Orientation says, and whether it was turned.
 
@@ -421,8 +426,10 @@ class ImageView(Gtk.Widget):
     def _open_animation(self, path):
         """Return a PixbufAnimation if `path` is an animated GIF or WebP we
         should play (not on the Segment view, which needs a stable frame), else
-        None. WebP plays only where GdkPixbuf has its loader."""
-        if self._seg_mode is not None or not formats.can_animate(path):
+        None. Read by content, as formats.animated_format reads it, so a name
+        can't make a still play or an animation sit still. WebP plays only
+        where GdkPixbuf has its loader."""
+        if self._seg_mode is not None or formats.animated_format(path) not in _PIXBUF_ANIMATES:
             return None
         try:
             anim = GdkPixbuf.PixbufAnimation.new_from_file(path)

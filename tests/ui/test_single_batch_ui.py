@@ -8,7 +8,7 @@ step waits for the state it leads to, not for a fixed time.
 from __future__ import annotations
 
 import pytest
-from drive import SUBJECT, Page
+from drive import SUBJECT, TESTDATA, Page
 
 SMALL_MODEL = {"subject": "custom", "model": "u2netp"}
 GENERATE_TIMEOUT_MS = 300_000  # downloads u2netp on a first run
@@ -27,6 +27,25 @@ def test_generate_puts_a_cutout_in_result(app):
     single.settle()
     save = single.widget(type="AdwButtonContent", contains="Save result")
     assert save["sensitive"], "the cutout can be saved"
+
+
+def test_an_animated_png_is_cut_out_frame_by_frame(app):
+    """Single read an animated PNG's name, not its content: it cut out one
+    frame, as for a still. GdkPixbuf can't play it, so the footer says why
+    it sits still."""
+    single = app(settings=SMALL_MODEL)
+    single.open_on(Page.SINGLE, TESTDATA / "poster.apng")
+    assert single.session.find({"contains": "animated PNG, shown still"}), (
+        "the footer says the still picture is an animation"
+    )
+
+    single.session.click({"widget": {"type": "AdwButtonContent", "text": "Generate"}})
+
+    single.wait_for(
+        lambda: single.session.find({"contains": "Done: 2 frames"}),
+        GENERATE_TIMEOUT_MS / 1000,
+        "Generate cutting out both frames (the poster isn't one)",
+    )
 
 
 def flat_background(batch, toggle="Blur"):

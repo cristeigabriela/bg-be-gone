@@ -10,6 +10,7 @@ pipe, in test_worker.py.
 from __future__ import annotations
 
 import enum
+import shutil
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -134,6 +135,32 @@ class Single(Adw.Window):
         self.result_output = str(path)
 
 
+# ----- the views -----
+
+
+class Shown(enum.Enum):
+    """How the view shows a file."""
+
+    PLAYING = "playing"
+    STILL = "still"
+
+
+@pytest.mark.parametrize(
+    "fixture, name, shown",
+    [
+        ("animated.gif", "moving.png", Shown.PLAYING),  # a GIF, whatever its name says
+        ("poster.apng", "poster.apng", Shown.STILL),  # GdkPixbuf has no APNG player
+    ],
+    ids=["gif-named-png", "apng"],
+)
+def test_the_view_plays_what_the_file_holds_not_what_its_name_says(tmp_path, fixture, name, shown):
+    path = tmp_path / name
+    shutil.copyfile(TESTDATA / fixture, path)
+    view = ImageView()
+    assert view.load_file(str(path)), "it shows, playing or still"
+    assert view.is_animated() is (shown is Shown.PLAYING)
+
+
 # ----- Save -----
 
 
@@ -167,3 +194,30 @@ def test_a_still_saved_as_webp_hands_the_worker_its_color_profile(tmp_path):
     assert req["op"] == "convert" and req["output"].endswith(".webp")
     handed = GdkPixbuf.Pixbuf.new_from_file(req["input"])
     assert profile_in(handed) == profile_of(source), "the hand-off is tagged"
+
+
+# Animated results, as Generate names them in its temp folder.
+ANIMATED_RESULTS = pytest.mark.parametrize(
+    "fixture, result",
+    [
+        # A GIF, which the Result view plays.
+        ("animated.gif", "result-1.gif"),
+        # An APNG with a poster, named as a still PNG is: the view shows one frame.
+        ("poster.apng", "result-1.png"),
+    ],
+    ids=["gif", "apng"],
+)
+
+
+@ANIMATED_RESULTS
+def test_an_animation_saved_as_shown_is_the_workers_file(tmp_path, fixture, result):
+    single = Single(tmp_path, "cut" + Path(result).suffix)
+    path = Path(single.tmpdir) / result
+    shutil.copyfile(TESTDATA / fixture, path)
+    single.show_result(path)
+
+    single._on_save()
+
+    (saved,) = wait_for(lambda: single.saved, "the animation saved")
+    assert Path(saved).read_bytes() == path.read_bytes(), "every frame, byte for byte"
+    assert single.sent == [], "no re-encode"

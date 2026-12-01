@@ -38,7 +38,7 @@ Requests (one JSON object per line on stdin):
       #   format, every frame cut out as "gif" cuts them
   {"op":"gif","input":P,"output":P,"model":M,"alpha":bool,"bg":BG,"blur":S,
    "rot":0..3,"fh":bool,"fv":bool,"keep_dir":D?,"id":N}   # per-frame removal;
-                                             # GIF or WebP (animated) by output
+                                     # an animated GIF, WebP or PNG by output
   {"op":"convert","input":P,"output":P,"max_size":int,"id":N}
       # re-encode as output's format; max_size (optional) shrinks it to fit a
       # square that size, upright, for a thumbnail. A color profile is kept.
@@ -1109,9 +1109,8 @@ def handle_convert(req):
 
 
 def handle_frames(req):
-    """Count a source's frames, so the frontend can tell an animated WebP from
-    a still. GdkPixbuf can't be asked: a WebP loader that decodes only stills
-    reports an animation as one frame."""
+    """Count a source's frames, as Pillow decodes them. The window reads
+    whether a file animates from its header instead (formats.animated_format)."""
     im = open_image(req["input"])
     out({"type": "frames", "frames": getattr(im, "n_frames", 1), "id": req.get("id")})
 
@@ -1356,7 +1355,8 @@ def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
         rendered = _batch_animation(req, src, framedir, on_frame)
         if rendered is None:
             return None
-        published = _publish_result(lambda part: _write_animation(rendered, part, animated, bg),
+        published = _publish_result(lambda part: _write_animation(rendered, part, animated,
+                                                                  _batch_alpha(bg)),
                                     outdir, stem, suffix, taken)
     finally:
         shutil.rmtree(framedir, ignore_errors=True)
@@ -1720,8 +1720,9 @@ def _frames_to_apng(frames, dst):
     first.save(dst, append_images=_FrameFiles(rest), **options)
 
 
-def _write_animation(frames, dst, fmt, bg):
-    """Assemble composed `frames` into an animation in `fmt` at `dst`.
+def _write_animation(frames, dst, fmt, alpha: formats.Alpha):
+    """Assemble composed `frames` into an animation in `fmt` at `dst`;
+    `alpha` says whether their background is transparent.
 
     Single and a batch both write through here, so the same frames and
     settings give the same file.
@@ -1731,7 +1732,7 @@ def _write_animation(frames, dst, fmt, bg):
     elif fmt is formats.PNG:
         _frames_to_apng(frames, dst)
     else:
-        _frames_to_gif(frames, dst, bg == "transparent")
+        _frames_to_gif(frames, dst, alpha is formats.Alpha.TRANSPARENT)
 
 
 def _has_poster(im):
@@ -1873,9 +1874,10 @@ def _render_animation(req, cut_of, done_type, scope):
         if rendered is None:
             out({"type": "canceled", "scope": scope, "id": rid})
             return
-        # Single writes GIF or WebP, as its output's name says.
-        fmt = formats.WEBP if formats.format_of(dst) is formats.WEBP else formats.GIF
-        _write_animation(rendered, dst, fmt, req.get("bg", "transparent"))
+        # Single writes the source's own format (GIF, WebP or APNG), as its
+        # output's name says.
+        _write_animation(rendered, dst, formats.format_of(dst),
+                         _batch_alpha(req.get("bg", "transparent")))
         # For a frontend whose GdkPixbuf has no loader for the animation.
         preview = dst + ".preview.png"
         shutil.copyfile(rendered.paths[0], preview)

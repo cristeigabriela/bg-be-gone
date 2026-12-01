@@ -293,10 +293,9 @@ class Spinner(enum.Enum):
 
 @dataclass
 class _PendingOpen:
-    """A source the worker is decoding or probing before the app adopts it."""
+    """A source the worker is decoding into a PNG before the app adopts it."""
 
     path: str
-    preview: Optional[str]   # what GdkPixbuf already shows, or None until the worker's PNG
 
 
 @dataclass
@@ -603,6 +602,9 @@ class Window(Adw.ApplicationWindow):
         os.makedirs(self.tmpdir, exist_ok=True)
         self.source_path = None
         self._source_animation = formats.Animation.STILL
+        # The source's format when it animates, by its content (_show_source
+        # sets both): what Generate writes every frame in.
+        self._source_animated: Optional[formats.ImageFormat] = None
         self._pasted = 0               # images pasted so far, to name their files
         self._open_gen = 0             # bumped by every open, drop or paste (_new_open)
         self.result_output = None
@@ -3331,8 +3333,9 @@ class Window(Adw.ApplicationWindow):
         """Open a source image.
 
         GdkPixbuf previews it when it has a loader for the format; otherwise
-        the worker decodes it into a PNG to show. A WebP is adopted only once
-        the worker has counted its frames: a WebP loader may decode stills only.
+        the worker decodes it into a PNG to show. Whether it animates is read
+        from the file (formats.animated_format), as Batch reads it: GdkPixbuf
+        can't tell, as it plays no APNG, and a WebP loader may decode stills only.
         """
         if not path:
             return
@@ -3342,13 +3345,7 @@ class Window(Adw.ApplicationWindow):
             self._release_source_actions()
         name = os.path.basename(path)
         if self.src_panel.view.load_file(path):
-            if formats.format_of(path) is formats.WEBP:
-                self._request_open(path, {"op": "frames", "input": path}, preview=path)
-                return
-            # The view decoded it already, as an animation if it is one.
-            animated = self.src_panel.view.is_animated()
-            self._show_source(path, path, formats.Animation.ANIMATED if animated
-                              else formats.Animation.STILL)
+            self._show_source(path, path, formats.animated_format(path))
             return
         if not formats.is_readable(path):
             _log.warning("can't open %s: not a format bg-be-gone reads", path)
@@ -3357,17 +3354,13 @@ class Window(Adw.ApplicationWindow):
         # Typically HEIC or AVIF, which few systems have GdkPixbuf loaders for.
         _log.info("no GdkPixbuf loader decoded %s; asking the worker", path)
         self._request_open(path, {"op": "convert", "input": path,
-                                  "output": os.path.join(self.tmpdir, "source.png")},
-                           preview=None)
+                                  "output": os.path.join(self.tmpdir, "source.png")})
 
-    def _request_open(self, path, req, preview):
-        """Send the worker the convert or frames request that opening `path` waits on."""
-        rid = self._send_job(Job.OPEN, req, source=_PendingOpen(path, preview))
+    def _request_open(self, path, req):
+        """Send the worker the convert request that opening `path` waits on."""
+        rid = self._send_job(Job.OPEN, req, source=_PendingOpen(path))
         if rid == -1:
             _log.warning("can't open %s: the worker isn't running", path)
-            if preview is not None:        # shown already; it just can't animate
-                self._show_source(path, preview, formats.Animation.STILL)
-                return
             self._toast("Can't open %s: the worker isn't running." % os.path.basename(path))
             return
         self._drop_old_source_jobs()
@@ -3408,34 +3401,34 @@ class Window(Adw.ApplicationWindow):
             self._seg_set_busy(False)
 
     def _on_open_reply(self, pending, msg):
-        """The worker's answer to the open in flight: frames, converted or error."""
+        """The worker's answer to the open in flight: converted or error."""
         self._release_source_actions()
         name = os.path.basename(pending.path)
         if msg["type"] == "error":
             _log.warning("can't open %s: %s", pending.path, msg["message"])
-            if pending.preview is not None:   # GdkPixbuf shows it, so it works as a still
-                self._show_source(pending.path, pending.preview, formats.Animation.STILL)
-                return
             self.status.set_text(msg["message"])
             self._toast_error(msg["message"])
             return
-        preview = pending.preview or msg["output"]
-        if pending.preview is None and not self.src_panel.view.load_file(preview):
+        preview = msg["output"]
+        if not self.src_panel.view.load_file(preview):
             _log.warning("can't show %s, decoded by the worker to %s", pending.path, preview)
             self._toast("Can't open %s." % name)
             return
-        # A multi-page TIFF or multi-image HEIC has frames too, but isn't an animation.
-        if formats.can_animate(pending.path) and msg.get("frames", 1) > 1:
-            animation = formats.Animation.ANIMATED
-        else:
-            animation = formats.Animation.STILL
-        self._show_source(pending.path, preview, animation)
+        # A multi-page TIFF or multi-image HEIC has frames too, but isn't an
+        # animation: animated_format reads only GIF, PNG and WebP.
+        self._show_source(pending.path, preview, formats.animated_format(pending.path))
 
-    def _show_source(self, path, preview, animation):
-        """Adopt `path` as the source; `preview` is the file the views show."""
+    def _show_source(self, path, preview, animated):
+        """Adopt `path` as the source; `preview` is the file the views show.
+
+        `animated` is the source's format when it animates, by its content
+        (formats.animated_format), else None.
+        """
         self._drop_old_source_jobs()
         self.source_path = path
-        self._source_animation = animation
+        self._source_animated = animated
+        self._source_animation = (formats.Animation.STILL if animated is None
+                                  else formats.Animation.ANIMATED)
         self.res_panel.view.clear()
         self._stop_recomposite()
         self._replace_result(None)
@@ -3444,10 +3437,15 @@ class Window(Adw.ApplicationWindow):
         self.gen_btn.set_sensitive(not self.busy)   # a batch may still be running
         if self._worker_state is not WorkerState.UP:
             self.gen_btn.set_sensitive(False)       # no worker to run it
-        if animation is formats.Animation.ANIMATED:
-            tail = " — animated %s, press Generate." % formats.format_of(path).name
-        else:
+        if animated is None:
             tail = " — press Generate."
+        elif self.src_panel.view.is_animated():
+            tail = " — animated %s, press Generate." % animated.name
+        else:
+            # GdkPixbuf plays no APNG, nor a WebP without its animation
+            # loader: say why the picture sits still.
+            tail = (" — animated %s, shown still. Generate cuts out every frame."
+                    % animated.name)
         self.status.set_text(os.path.basename(path) + tail)
         # Mirror into the Segment page and reset its state for the new image.
         if getattr(self, "seg_panel", None) is not None:
@@ -3470,14 +3468,15 @@ class Window(Adw.ApplicationWindow):
         if self._has_job(Job.OPEN):
             return
         # An animated result is the worker's file itself (all frames), saved in
-        # its own format; a still result is the current pixbuf.
+        # its own format; a still result is the current pixbuf. Read from the
+        # file, as the source was: an animated PNG's view shows one frame.
         result = self.result_output
-        if result and formats.can_animate(result):
-            fmt = formats.format_of(result)
+        animated = formats.animated_format(result) if result else None
+        if result and animated is not None:
             release = self._hold_animation(result)
             self._ask_save_path(
-                "_nobg", (fmt,), lambda target, choices: self._save_result(
-                    target, choices, lambda path, _: shutil.copyfile(result, path), fmt,
+                "_nobg", (animated,), lambda target, choices: self._save_result(
+                    target, choices, lambda path, _: shutil.copyfile(result, path), animated,
                     finished=release),
                 dismissed=release)
             return
@@ -3741,8 +3740,8 @@ class Window(Adw.ApplicationWindow):
             return
         self._stop_recomposite()             # Generate makes a new result anyway
         model, bg, alpha, blur = self.get_settings()
-        if self._source_animation is formats.Animation.ANIMATED:
-            self._generate_animation(model, bg, alpha, blur)
+        if self._source_animated is not None:
+            self._generate_animation(self._source_animated, model, bg, alpha, blur)
             return
         out = os.path.join(self.tmpdir, "result.png")
         self._set_busy(True, cancel=Cancel.OFFERED)
@@ -3772,12 +3771,12 @@ class Window(Adw.ApplicationWindow):
 
         self._prepare_input(Prep.SINGLE, self.src_panel.view, send, failed)
 
-    def _generate_animation(self, model, bg, alpha, blur):
+    def _generate_animation(self, fmt, model, bg, alpha, blur):
         # Same options as a still; the worker processes each frame and reports
         # per-frame progress. Pass the current rotate/flip so it bakes in like a
         # still would; process the original file (all frames) not the preview.
-        # The result keeps the source's format: a WebP keeps soft alpha edges.
-        fmt = formats.format_of(self.source_path)
+        # The result keeps the source's format `fmt`, read from its content: a
+        # WebP or APNG keeps soft alpha edges, an APNG its poster.
         # A file of its own: a save of the previous animation may still read
         # that one (see _hold_animation).
         self._animations_made += 1

@@ -83,11 +83,6 @@ def is_readable(path):
     return format_of(path) is not None
 
 
-def can_animate(path):
-    fmt = format_of(path)
-    return fmt is not None and fmt.animation is Animation.ANIMATED
-
-
 def save_formats(alpha):
     """What a still result can be saved as. JPEG has no alpha channel, so it is
     offered only once the background is flattened."""
