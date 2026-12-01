@@ -1013,6 +1013,8 @@ class SegmentBinding:
         preview = self.document.clone()
         mask, alpha = editing.preview
         preview.replace(editing.target, mask, alpha, editing.asset)
+        # As Apply records it: Result replays the draft's strokes onto a matte (strokes_on).
+        preview.remember_draft(editing.target, editing.draft)
         return preview
 
     def _edit_off_screen(self, editing: Editing) -> OffScreen | None:

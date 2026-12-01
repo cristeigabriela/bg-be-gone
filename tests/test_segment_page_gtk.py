@@ -1250,3 +1250,13 @@ def test_result_shows_an_applied_stroke_that_changes_only_the_matte(page, tmp_pa
     answer_until_quiet(page, host, tmp_path, answered)
     assert shows_the_stroke(host, tmp_path, target), (
         "Result shows the stroke on the matte, though SAM's edge is the same")
+
+
+@pytest.mark.parametrize("edited", list(Edited))
+def test_result_previews_a_stroke_on_a_matted_object(page, tmp_path, edited):
+    """What Result previews in Edit shape is what Apply records: the stroke on the matte."""
+    page, host = page
+    target = painted(page, host, tmp_path, edited, set())
+    assert page.binding.editing is not None, "still in Edit shape"
+    assert shows_the_stroke(host, tmp_path, target), (
+        "Result's preview shows the stroke, not the matte as it was before it")
