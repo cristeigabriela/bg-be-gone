@@ -39,6 +39,7 @@ from viewer import (  # noqa: E402
     transform_pixbuf,
 )
 import background  # noqa: E402
+import colorscheme  # noqa: E402
 import formats  # noqa: E402
 from gi.repository import GObject  # noqa: E402
 import modelinfo  # noqa: E402
@@ -55,6 +56,7 @@ from engines.describe import (  # noqa: E402  (standard library only)
     engine_row_subtitle,
 )
 import automation  # noqa: E402
+import menus  # noqa: E402
 import offmain  # noqa: E402
 import saving  # noqa: E402
 import selftest  # noqa: E402
@@ -492,6 +494,7 @@ class Panel:
         overlay.add_overlay(self.zoom_badge)
 
         self.placeholder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.placeholder.add_css_class("empty-state")
         self.placeholder.set_halign(Gtk.Align.CENTER)
         self.placeholder.set_valign(Gtk.Align.CENTER)
         self.placeholder.set_can_target(False)
@@ -628,7 +631,8 @@ class Window(Adw.ApplicationWindow):
         # rows show its download size and VRAM.
         self._bg_engine = selection.Engine.ORT
         self._seg_engine = selection.Engine.ORT   # what runs SAM, as _bg_engine BiRefNet
-        # The GPU stack under PyTorch, from engine_started: which of its figures the rows show.
+        # The GPU stack under PyTorch, from "ready" (the build installed), then
+        # engine_started (the one that started): which of its figures the rows show.
         self._torch_stack = TorchStack.UNKNOWN
         # What Automatic picked and why, from "ready", and how PyTorch's start-up went.
         self._engine_report = EngineReport(selection.Engine.AUTO, selection.Engine.ORT)
@@ -691,14 +695,16 @@ class Window(Adw.ApplicationWindow):
         help_btn.connect("clicked", lambda *_: self._on_help())
         header.pack_end(help_btn)
         menu = Gio.Menu()
+        menu.append_section(None, colorscheme.menu_section())
         menu.append("How to use…", "app.help")
         menu.append("Open log", "win.open-log")
         menu.append("About bg-be-gone", "app.about")
         open_log = Gio.SimpleAction.new("open-log", None)
         open_log.connect("activate", self._on_open_log)
         self.add_action(open_log)
-        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic",
-                                  menu_model=menu)
+        menu_btn = menus.menu_button(menu, icon_name="open-menu-symbolic",
+                                     tooltip_text="Main menu")
+        menu_btn.get_popover().add_child(colorscheme.switcher(), colorscheme.MENU_ITEM)
         header.pack_end(menu_btn)
         tv.add_top_bar(header)
         # Stays up while there is no worker, since nothing would answer a request.
@@ -861,6 +867,9 @@ class Window(Adw.ApplicationWindow):
         if isinstance(blur, (int, float)) and not isinstance(blur, bool) and math.isfinite(blur):
             self.blur_row.set_value(blur)          # the row clamps it to its range
         self.precision_row.set_active(s.get("precision") == Precision.FULL.value)
+        self.add_action(colorscheme.action(
+            colorscheme.remembered(s.get(colorscheme.SETTING)),
+            lambda scheme: self._remember(**{colorscheme.SETTING: scheme.value})))
         self._refresh_bg_costs()                   # in the precision restored
         self.batch.restore()
         self.segment.restore()
@@ -3541,7 +3550,8 @@ class Window(Adw.ApplicationWindow):
         dlg.present(self)
 
     def _report_saved(self, target, choices):
-        self._toast(saving.saved_notice(target, choices))
+        self.toast(saving.saved_notice(target, choices), "Show in folder",
+                   lambda: self._show_in_folder(target.path))
         self._remember(save_folder=os.path.dirname(target.path))
         self._after_save(SaveOutcome.WRITTEN)
 
@@ -3772,6 +3782,8 @@ class Window(Adw.ApplicationWindow):
             self._offer_engines(msg.get("engines") or ["ort"], msg.get("settings"))
             engine = selection.Engine(msg.get("engine", "ort"))
             self._half = HalfPrecision.USABLE          # a new worker tries fp16 again
+            # Its torch's build, before the rows below show their VRAM.
+            self._torch_stack = TorchStack(msg.get("torch_stack", TorchStack.UNKNOWN.value))
             self._set_bg_engine(engine)
             self._set_seg_engine(engine)
             self._engine_report = EngineReport(selection.Engine.AUTO, engine,
@@ -4000,6 +4012,26 @@ class Window(Adw.ApplicationWindow):
                 self._report_failure("opening " + path, e, "Could not open %s: %s."
                                      % (path, e.message))
         launcher.launch(self, None, done)
+
+    def _show_in_folder(self, path: str) -> None:
+        """Open the folder holding `path`, with the file selected.
+
+        GTK selects it through the shell on Windows, and through the portal or
+        the file manager's D-Bus service on Linux. Without either, the folder
+        opens on its own.
+        """
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(path))
+
+        def done(launcher: Gtk.FileLauncher, res: Gio.AsyncResult) -> None:
+            try:
+                launcher.open_containing_folder_finish(res)
+            except GLib.Error as e:
+                if e.matches(Gtk.dialog_error_quark(), Gtk.DialogError.CANCELLED):
+                    return
+                _log.info("selecting %s in its folder failed (%s); opening the folder",
+                          path, e.message)
+                self._open_folder(os.path.dirname(path))
+        launcher.open_containing_folder(self, None, done)
 
     def _on_job_error(self, job, text):
         """Show a failed job's message on its own page, and keep it on screen."""

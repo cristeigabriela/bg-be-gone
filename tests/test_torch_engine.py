@@ -168,6 +168,32 @@ def test_the_amd_switch_leaves_a_pytorch_that_isnt_rocms_running(start_worker, t
 
 
 @pytest.mark.parametrize(
+    "build, stack",
+    [
+        # AMD's build: the rows show ROCm's measured figures before any model loads.
+        pytest.param(Build.ROCM, "rocm", id="rocm"),
+        # NVIDIA's build.
+        pytest.param(Build.CUDA, "cuda", id="cuda"),
+        # A version that doesn't say: the higher figures, to be safe.
+        pytest.param(Build.UNSAID, "unknown", id="unsaid"),
+    ],
+)
+def test_ready_names_the_installed_pytorchs_stack_before_it_starts(
+    start_worker, torch_env, build, stack
+):
+    """PyTorch's start-up takes seconds; the model rows' VRAM can't wait for it."""
+    env = as_build(torch_env, build)
+    w = start_worker(env)
+    assert w.ready["torch_stack"] == stack, "the window shows this stack's VRAM from the start"
+
+
+def test_ready_names_no_stack_without_pytorch(start_worker, torch_env):
+    env = {k: v for k, v in torch_env.items() if k != "PYTHONPATH"}
+    w = start_worker(env)
+    assert w.ready["torch_stack"] == "unknown", "no torch installed, no build to read"
+
+
+@pytest.mark.parametrize(
     "users, seen",
     [
         # Nothing of the user's: expandable segments, under the name every build reads first.

@@ -64,11 +64,17 @@ button.pill {
 }
 button.pill:hover { box-shadow: 0 3px 10px alpha(black, 0.22); }
 button.pill:active { transform: scale(0.96); }
-button.suggested-action.pill { box-shadow: 0 4px 14px alpha(@accent_bg_color, 0.45); }
+/* The glow fits in its action bar's 8px padding: offset + blur <= 8px. A wider
+   one spilled past the bar, and the bar's edge cut it off in a hard line. */
+button.suggested-action.pill { box-shadow: 0 1px 7px alpha(@accent_bg_color, 0.75); }
 /* A button that can't be pressed doesn't glow as if it could. */
 button.pill:disabled, button.suggested-action.pill:disabled { box-shadow: none; }
 
 .empty-title { font-size: 1.25em; font-weight: 700; }
+/* An empty canvas's words sit on the image well (.view-frame), which stays dark in
+   both color schemes so a photo and its checkerboard look the same in either. So
+   they're light in both too: the light scheme's dark text didn't read on it. */
+.empty-state, .empty-title { color: @light_1; }
 .empty-hint { opacity: 0.62; }
 .tip-banner { font-size: 0.94em; }
 
@@ -105,6 +111,31 @@ progressbar.footer-progress.unknown > trough > progress {
 @keyframes footer-pulse {
   from { background-position: -24px 0; }
   to   { background-position: 110px 0; }
+}
+
+/* The main menu's color-scheme row (colorscheme.py), drawn as GNOME Text
+   Editor draws its own: each circle previews its scheme in libadwaita's palette,
+   and the chosen one gets an accent ring and a check mark, a shape as well as a color. */
+.scheme-switcher { margin: 6px 6px 9px; }
+.scheme-switcher checkbutton {
+  min-width: 44px; min-height: 44px; padding: 1px; border-radius: 999px;
+  background-clip: content-box;
+  box-shadow: inset 0 0 0 1px alpha(currentColor, 0.2);
+}
+.scheme-switcher checkbutton:checked { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+.scheme-switcher checkbutton.follow {
+  background-image: linear-gradient(to bottom right, @light_1 49.99%, @dark_4 50.01%);
+}
+.scheme-switcher checkbutton.light { background-color: @light_1; }
+.scheme-switcher checkbutton.dark { background-color: @dark_4; }
+.scheme-switcher checkbutton radio {
+  -gtk-icon-source: none; border: none; box-shadow: none; background: none;
+  min-width: 12px; min-height: 12px; padding: 2px;
+  transform: translate(27px, 14px);
+}
+.scheme-switcher checkbutton radio:checked {
+  -gtk-icon-source: -gtk-icontheme("object-select-symbolic");
+  background-color: @accent_bg_color; color: @accent_fg_color;
 }
 
 /* Source | Result: the handle is the gap between the two cards, with no line.

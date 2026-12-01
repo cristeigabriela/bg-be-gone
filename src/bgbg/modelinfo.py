@@ -60,7 +60,7 @@ class TorchStack(enum.Enum):
 
     ROCM = "rocm"  # AMD's, measured with expandable segments and grid batch 16
     CUDA = "cuda"  # NVIDIA's, never measured: the higher figures from before both
-    UNKNOWN = "unknown"  # PyTorch hasn't started yet: the higher figures, to be safe
+    UNKNOWN = "unknown"  # no PyTorch, or its build doesn't say: the higher figures, to be safe
 
 
 def torch_stack(label: str | None) -> TorchStack:
@@ -190,7 +190,7 @@ _BIREFNET_PTH = 885_082_437
 # 10 GB) and spilled 6.2 GB more into shared system memory, so its figure is
 # the two together: what it asks for, more than a 12 GB card has.
 _BIREFNET_ORT_MIB = 10_275 + 6_354
-# PyTorch's: on CUDA (and before its start-up), and on ROCm in fp16 and in
+# PyTorch's: on CUDA (and where the stack isn't known), and on ROCm in fp16 and in
 # fp32 (see TorchStack).
 _BIREFNET_TORCH_MIB = 5_326
 _BIREFNET_ROCM_HALF_MIB = 2_239

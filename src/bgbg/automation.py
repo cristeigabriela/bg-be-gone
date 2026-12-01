@@ -58,7 +58,8 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, GLib, GObject, Graphene, Gtk  # noqa: E402
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, GObject, Graphene, Gtk  # noqa: E402
 
 if sys.platform == "win32":
     # Loaded before any surface exists: a surface wrapped first gets a class
@@ -1612,6 +1613,12 @@ def _missing(name: str) -> str:
     return f"<{name} is gone: automation.py reads it and needs updating>"
 
 
+def _style_state() -> dict[str, Any]:
+    """The color scheme libadwaita's style manager is set to, and whether it shows dark."""
+    manager = Adw.StyleManager.get_default()
+    return {"scheme": manager.get_color_scheme().value_nick, "dark": manager.get_dark()}
+
+
 class WindowTarget:
     """bg-be-gone's Window (app.py), as the server reads and drives it."""
 
@@ -1645,6 +1652,7 @@ class WindowTarget:
             "requests": len(getattr(win, "_jobs", {})),
             "renderer": type(win.get_renderer()).__name__ if win.get_renderer() else None,
             "size": [win.get_width(), win.get_height()],
+            "style": _style_state(),
         }
         page = self._segment()
         if page is not None:

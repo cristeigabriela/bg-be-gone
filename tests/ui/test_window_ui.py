@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
+import uidrive
 from drive import Page
 
 
@@ -31,3 +34,21 @@ def test_the_settings_sidebar_keeps_one_width_on_every_tab(app, size):
         window.on_page(page)
         widths[page.value] = sidebar_width(window)
     assert len(set(widths.values())) == 1, f"the sidebar moves between tabs: {widths}"
+
+
+def test_a_chosen_color_scheme_shows_and_comes_back_next_launch(app):
+    window = app()
+    assert window.state()["style"]["scheme"] == "default", "a first launch follows the system"
+    # What the Light circle at the top of the main menu does: posted clicks can't
+    # reach a popover, which is a surface of its own.
+    window.session.action("win.color-scheme", args="light", type="s")
+    assert window.state()["style"] == {"scheme": "force-light", "dark": False}
+    uidrive.stop(window.instance)  # quits as the close button does: the choice is saved
+    saved = window.instance.scratch / "localappdata" / "bg-be-gone" / "config" / "settings.json"
+    remembered = json.loads(saved.read_text(encoding="utf-8"))
+    assert remembered["color_scheme"] == "light", "the choice is in settings.json"
+
+    again = app(settings=remembered)
+    assert again.state()["style"] == {"scheme": "force-light", "dark": False}, (
+        "the next launch opens light again"
+    )
