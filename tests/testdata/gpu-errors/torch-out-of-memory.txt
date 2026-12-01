@@ -1,0 +1,1 @@
+HIP out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total capacity of 11.98 GiB of which 1.12 GiB is free. Of the allocated memory 9.41 GiB is allocated by PyTorch, and 211.55 MiB is reserved by PyTorch but unallocated.
