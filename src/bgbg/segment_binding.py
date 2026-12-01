@@ -1345,7 +1345,8 @@ class SegmentBinding:
         return self.held
 
     def resume(self) -> None:
-        """Resume: send the held work again, as fresh attempts."""
+        """Resume, and coming back to Segment: send the held work again, as fresh
+        attempts, and send new finds at once. Nothing held is fine."""
         self.jobs.resume()
         self.held = Held.RUNNING
         editing = self.editing

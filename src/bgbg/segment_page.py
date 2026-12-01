@@ -1223,7 +1223,9 @@ class SegmentPage:
                 self._save_teaching()
             # Back on Segment, what leaving held goes on by itself: a find left
             # paused looked stuck, with only the banner's Resume to free it.
-            if self.binding is not None and self.binding.held is Held.PAUSED:
+            # Every return resumes, held or not: leaving also holds the finds
+            # made after it, and only resume() lets them go.
+            if self.binding is not None:
                 self.binding.resume()
             self._sync()
             self._draft_changed()         # a find draft's decode, stopped on leaving, goes again
