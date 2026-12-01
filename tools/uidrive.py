@@ -134,8 +134,9 @@ class W:
     # windef.h: DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, so screen pixels are physical
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 
-    # Loaded on Windows only, so the module imports elsewhere: CI collects
-    # tests/ui on Linux, which then skips.
+    # Loaded on Windows only, so the module imports elsewhere and CI's Linux
+    # pyright checks its pure parts. Each function that calls Win32 asserts
+    # Windows first: type checkers read that, and skip the rest off Windows.
     if sys.platform == "win32":
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -236,6 +237,7 @@ class INPUT(ctypes.Structure):
 
 def _children_of(pid: int) -> list[int]:
     """Process ids whose parent is ``pid``, recursively."""
+    assert sys.platform == "win32"
     snap = W.kernel32.CreateToolhelp32Snapshot(W.TH32CS_SNAPPROCESS, 0)
     parents: dict[int, list[int]] = {}
     entry = PROCESSENTRY32W()
@@ -255,6 +257,7 @@ def _children_of(pid: int) -> list[int]:
 
 
 def _alive(pid: int) -> bool:
+    assert sys.platform == "win32"
     handle = W.kernel32.OpenProcess(W.SYNCHRONIZE, False, pid)
     if not handle:
         return False
@@ -265,6 +268,7 @@ def _alive(pid: int) -> bool:
 
 
 def _terminate(pid: int) -> None:
+    assert sys.platform == "win32"
     handle = W.kernel32.OpenProcess(W.PROCESS_TERMINATE, False, pid)
     if handle:
         W.kernel32.TerminateProcess(handle, 1)
@@ -394,8 +398,9 @@ def _spawn(
 ) -> tuple[_Started, int | None]:
     """Start ``command`` with its output in ``log``, on desktop ``desktop_name`` (made
     here) or the user's. Returns its handles, and the desktop's handle to close."""
+    assert sys.platform == "win32"
     desktop = None
-    import msvcrt  # Windows only
+    import msvcrt
 
     with open(log, "wb") as out:
         handle = msvcrt.get_osfhandle(out.fileno())
@@ -457,6 +462,7 @@ def _spawn(
 def run_hidden(command: list[str], log: Path, cwd: Path, timeout_s: float) -> int:
     """Run ``command`` on a hidden desktop of its own (GTK tests, say), output to ``log``;
     return its exit code. The app folders point into a scratch folder, as for an instance."""
+    assert sys.platform == "win32"
     env = dict(os.environ)
     scratch = log.parent / f"{log.stem}-folders"
     env["LOCALAPPDATA"] = str(scratch / "localappdata")
@@ -481,6 +487,7 @@ def run_hidden(command: list[str], log: Path, cwd: Path, timeout_s: float) -> in
 
 def launch(cfg: LaunchConfig) -> Instance:
     """Start a test instance and wait for its automation server."""
+    assert sys.platform == "win32"
     port = _free_port()
     app_id = f"{REAL_APP_ID}.Uidrive{os.getpid()}p{port}"
     scratch = cfg.scratch or ROOT / "instances" / f"p{port}"
@@ -663,6 +670,8 @@ class RealInput:
         self.buttons: set[str] = set()
         self.keys: list[int] = []
         self._placed: tuple[int, int] | None = None
+        # After the attributes, so type checkers off Windows still see them.
+        assert sys.platform == "win32"
         W.user32.SetThreadDpiAwarenessContext(
             ctypes.c_void_p(W.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
         )
@@ -681,6 +690,7 @@ class RealInput:
         client.request("present", failure=Failure.REPORT)
 
     def close(self) -> None:
+        assert sys.platform == "win32"
         try:
             self.release()
         finally:
@@ -689,6 +699,7 @@ class RealInput:
 
     def _check(self) -> None:
         """Stop when the user took the mouse back; bring the instance to the front."""
+        assert sys.platform == "win32"
         pos = wt.POINT()
         W.user32.GetCursorPos(ctypes.byref(pos))
         left = W.user32.GetSystemMetrics(W.SM_XVIRTUALSCREEN)
@@ -715,11 +726,13 @@ class RealInput:
         )
 
     def _foreground_pid(self) -> int:
+        assert sys.platform == "win32"
         pid = wt.DWORD()
         W.user32.GetWindowThreadProcessId(W.user32.GetForegroundWindow(), ctypes.byref(pid))
         return pid.value
 
     def _send(self, *inputs: INPUT) -> None:
+        assert sys.platform == "win32"
         array = (INPUT * len(inputs))(*inputs)
         if W.user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT)) != len(inputs):
             raise UidriveError(f"SendInput: Win32 error {ctypes.get_last_error()}")
@@ -727,6 +740,7 @@ class RealInput:
     def _mouse(
         self, flags: int, x: int | None = None, y: int | None = None, data: int = 0
     ) -> INPUT:
+        assert sys.platform == "win32"
         dx = dy = 0
         if x is not None and y is not None:
             left = W.user32.GetSystemMetrics(W.SM_XVIRTUALSCREEN)
@@ -775,17 +789,19 @@ class RealInput:
                 x, y = to_screen(*event["at"])
             if kind == "move":
                 self._send(self._mouse(0, x, y))
-                self._placed = (x, y)
+                # A move without "at" stays put; _check would choke on (None, None).
+                if x is not None and y is not None:
+                    self._placed = (x, y)
             elif kind in ("down", "up"):
                 button = event.get("button", "left")
-                if x is not None:
+                if x is not None and y is not None:
                     self._send(self._mouse(0, x, y))
                     self._placed = (x, y)
                 flag = (self._DOWN if kind == "down" else self._UP)[button]
                 self._send(self._mouse(flag))
                 (self.buttons.add if kind == "down" else self.buttons.discard)(button)
             elif kind == "wheel":
-                if x is not None:
+                if x is not None and y is not None:
                     self._send(self._mouse(0, x, y))
                     self._placed = (x, y)
                 delta = round(float(event.get("notches", 1)) * W.WHEEL_DELTA)
@@ -1043,6 +1059,7 @@ class Session:
             hwnd = self.hello["hwnd"]
 
             def to_screen(x: float, y: float) -> tuple[int, int]:
+                assert sys.platform == "win32"
                 point = wt.POINT(round(x), round(y))
                 W.user32.ClientToScreen(hwnd, ctypes.byref(point))
                 return point.x, point.y
@@ -1628,7 +1645,10 @@ def _compare_video(
     shrink = float(
         json.loads((before / "recording.json").read_text(encoding="utf-8")).get("shrink", 1.0)
     )
-    box = None if crop is None else tuple(round(v * shrink) for v in crop)
+    box = None
+    if crop is not None:
+        x, y, w, h = (round(v * shrink) for v in crop)
+        box = (x, y, w, h)
     chain = "" if box is None else f"crop={box[2]}:{box[3]}:{box[0]}:{box[1]},"
     first = _crop(rawpng.read(next((before / "frames").glob("*.png"))), box)
     blank = rawpng.Image(first.width, 1, rawpng.Layout.RGB, bytes(first.width * 3))
@@ -1985,7 +2005,8 @@ def _config(args: argparse.Namespace) -> LaunchConfig:
 
 
 def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    # python -OO strips docstrings.
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("launch")
     _launch_args(p)
@@ -2054,7 +2075,10 @@ def main(argv: list[str]) -> int:
         stop(instance)
         return 0
     if args.command == "compare":
-        crop = tuple(int(v) for v in args.crop.split(",")) if args.crop else None
+        crop = None
+        if args.crop:
+            x, y, w, h = (int(v) for v in args.crop.split(","))
+            crop = (x, y, w, h)
         for entry in compare(args.before, args.after, args.out, crop):
             print(json.dumps(entry))
         return 0
@@ -2103,7 +2127,9 @@ def _run(args: argparse.Namespace, out: Path | None) -> int:
     instance = None
     if args.attach is None:
         instance = launch(_config(args))
-    port = args.attach or instance.port
+        port = instance.port
+    else:
+        port = args.attach
     stamp = time.strftime("%Y%m%d-%H%M%S")
     folder = out or ROOT / "sessions" / f"{stamp}-{args.script.stem}-{port}"
     try:

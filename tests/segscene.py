@@ -107,4 +107,8 @@ def eyes(document: Document) -> tuple[int, ...]:
 
 def samples(document: Document) -> tuple[int, int, int]:
     """Result's alpha at the person scene's three sample pixels."""
-    return tuple(document.result(x, 0) for x in (PERSON_ONLY, SHIRT_ONLY, ON_POCKET))
+    return (
+        document.result(PERSON_ONLY, 0),
+        document.result(SHIRT_ONLY, 0),
+        document.result(ON_POCKET, 0),
+    )

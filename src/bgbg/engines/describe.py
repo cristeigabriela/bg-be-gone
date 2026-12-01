@@ -45,7 +45,7 @@ def device_vendor(provider: str, label: str | None) -> Vendor:
     PyTorch reports one provider for every GPU, so its label says which.
     """
     if provider == TORCH_PROVIDER:
-        return _TORCH_VENDORS.get(label, Vendor.CPU)
+        return Vendor.CPU if label is None else _TORCH_VENDORS.get(label, Vendor.CPU)
     return _PROVIDER_VENDORS.get(provider, Vendor.CPU)
 
 

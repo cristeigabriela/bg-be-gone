@@ -345,6 +345,7 @@ def test_a_loader_thread_that_cannot_start_leaves_onnx_runtime_in_charge(monkeyp
     engine = torch_birefnet.TorchEngine()
     engine.start()
     assert engine.wait(timeout=5) is torch_birefnet.EngineState.FAILED, "nothing waits forever"
+    assert engine.reason is not None, "a failed engine says why"
     assert "can't start new thread" in engine.reason, "the reason reaches the user's notice"
 
 

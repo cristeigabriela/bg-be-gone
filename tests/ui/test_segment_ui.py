@@ -326,3 +326,78 @@ def test_the_objects_list_never_opens_over_source_unasked(app, size, when):
     landed = presses_land_on(seg, RED)
     on_canvas = bool(landed) and all("SegmentCanvas" in widget for widget in landed)
     assert on_canvas, f"a click on Source reaches the canvas, not an overlay: {landed}"
+
+
+# Every row's thumbnail tile, in logical pixels: segment_page.THUMB_PX.
+THUMB_PX = 32
+# The Objects list's hint while Whole photo is its only row: segment_page.LIST_HINT.
+LIST_HINT = "Click an object, or drag a box around it, to add it here"
+
+
+class Listed(enum.Enum):
+    """What the Objects list holds when it's measured."""
+
+    WHOLE_PHOTO = "whole photo"  # nothing found yet: the hint shows under the row
+    ONE_FOUND = "one found"  # a found object below it: no hint
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [Listed.WHOLE_PHOTO, Listed.ONE_FOUND],
+    ids=["whole-photo-only", "one-found"],
+)
+def test_the_objects_pane_lines_its_title_up_with_the_row_names(app, listed):
+    """The pane reads as one sidebar: its title over the names, one tile size, a hint
+    only while there's nothing to list."""
+    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+    seg.open_on(Page.SEGMENT)
+    names = ["Whole photo"]
+    if listed is Listed.ONE_FOUND:
+        seg.find_at(RED)
+        names += seg.wait_rows(1)
+        seg.quiet()
+    title = seg.widget(type="GtkLabel", text="Objects")["client"]
+    for name in names:
+        row = seg.widget(type="GtkLabel", text=name)["client"]
+        assert row[0] == title[0], f"the title heads the names' column: {name!r} at {row}"
+    tiles = [tile["client"][2:] for tile in seg.session.find({"class": "seg-thumb"})]
+    assert len(tiles) == len(names), f"one thumbnail per row: {tiles}"
+    square = [THUMB_PX, THUMB_PX]
+    assert all(tile == square for tile in tiles), f"a taller row doesn't grow its tile: {tiles}"
+    hint = seg.session.find({"type": "GtkLabel", "text": LIST_HINT})
+    if listed is Listed.WHOLE_PHOTO:
+        assert hint, "with only Whole photo listed, the pane says how objects get there"
+    else:
+        assert not hint, "once an object is listed, the hint goes"
+
+
+def test_the_docked_objects_pane_meets_the_settings_sidebar(app):
+    """No strip of page between the two sidebars: they read as one edge, not two tones."""
+    seg = app(size=(1920, 1032))  # wide enough that the list docks beside Source
+    seg.open_on(Page.SEGMENT)
+    settings, objects = sorted(
+        (pane["client"] for pane in seg.session.find({"class": "sidebar-pane"})),
+        key=lambda rect: rect[0],
+    )
+    settings_end = settings[0] + settings[2]
+    assert objects[0] == settings_end, f"the panes touch: {settings} then {objects}"
+
+
+def test_the_hint_pill_sits_in_the_part_of_source_the_overlaid_list_leaves(app):
+    """Over Source, the list covers its left part: the pill moves right of it, whole."""
+    seg = app(size=(1460, 845))  # her window: the list overlays Source
+    seg.open_on(Page.SEGMENT)
+    seg.session.activate({"text": "Objects list"})
+    seg.wait_for(
+        lambda: seg.session.find({"class": "overlay-pane"}), KEY_TIMEOUT_S, "the list opening"
+    )
+    seg.quiet()
+    pane = seg.widget(**{"class": "overlay-pane"})["client"]
+    pill = seg.widget(**{"class": "seg-strip"})["client"]
+    # Source's view: the overlay the pill is drawn in.
+    middle = pill[0] + pill[2] // 2
+    overlays = [found["client"] for found in seg.session.find({"type": "GtkOverlay"})]
+    source = next(r for r in overlays if r[0] <= middle < r[0] + r[2] and r[1] <= pill[1])
+    pane_end, source_end = pane[0] + pane[2], source[0] + source[2]
+    assert pill[0] >= pane_end, f"the pill starts right of the list: {pill}, list ends {pane_end}"
+    assert pill[0] + pill[2] <= source_end, f"the pill ends inside Source: {pill}, {source}"

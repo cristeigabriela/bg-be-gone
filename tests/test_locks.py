@@ -69,16 +69,16 @@ def test_every_lock_names_its_index_and_size(lock):
 @pytest.mark.parametrize("lock", TORCH_LOCKS, ids=lambda p: p.name)
 def test_the_build_matches_the_index(lock):
     torch = torch_pin(lock)
+    index = header(lock, "Index-Url")
+    assert torch is not None and index is not None, "a PyTorch lock pins torch and names its index"
     if "-torch-rocm-" in lock.name:
         gfx = lock.stem.rsplit("-", 1)[1]
-        assert "+rocm" in torch and "repo.amd.com" in header(lock, "Index-Url"), (
-            "AMD's PyTorch comes from AMD's index"
-        )
+        assert "+rocm" in torch and "repo.amd.com" in index, "AMD's PyTorch comes from AMD's index"
         assert f"amd-torch-device-{gfx}" in entries(lock), (
             "the lock carries device code for its own gfx target, and no other's"
         )
     else:
-        assert "+cu" in torch and "download.pytorch.org" in header(lock, "Index-Url"), (
+        assert "+cu" in torch and "download.pytorch.org" in index, (
             "the CUDA build comes from PyTorch's index"
         )
 
@@ -105,5 +105,7 @@ def test_linux_and_windows_lock_the_same_targets():
 def test_both_systems_pin_the_same_torch():
     versions = {}
     for lock in TORCH_LOCKS:
-        versions.setdefault(torch_pin(lock).split("+")[0], []).append(lock.name)
+        torch = torch_pin(lock)
+        assert torch is not None, f"{lock.name} pins no torch"
+        versions.setdefault(torch.split("+")[0], []).append(lock.name)
     assert len(versions) == 1, f"every lock pins one torch release: {versions}"
