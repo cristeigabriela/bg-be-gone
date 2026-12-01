@@ -297,7 +297,10 @@ class SegmentHost(Protocol):
         """Load SAM for the open image, then ready(); failed(why) if it can't."""
 
     def segment_input(self) -> str | None:
-        """The file the masks are made from, which seg_render reads; None until there is one."""
+        """The open image's one input file: SAM, seg_render, edges and strokes all read it.
+
+        None until the window has written it; then it calls input_ready().
+        """
 
     def output_settings(self) -> tuple[str, int, Matting]:
         """(background, blur strength, alpha matting) for Result and Save."""
@@ -380,7 +383,7 @@ class _Footer(Enum):
 
 
 class _Input(Enum):
-    """Whether Result waits for an input file, which loading the model makes."""
+    """Whether Result waits for the input file, which the window writes as an image opens."""
 
     READY = "ready"
     WAITING = "waiting"
@@ -2423,7 +2426,7 @@ class SegmentPage:
                 return GLib.SOURCE_REMOVE        # another image opened meanwhile
             source = self.host.segment_input()
             if source is None:
-                binding.snap_failed(job, "the photo isn't readable")
+                binding.snap_failed(job, "the photo isn't prepared yet")
             else:
                 self._send(job.request(source), _Job(_Kind.SNAP, job))
             return GLib.SOURCE_REMOVE
@@ -2454,7 +2457,6 @@ class SegmentPage:
         queue, self._queue = self._queue, []
         for _key, run in queue:
             run()
-        self.model_ready()
         self._sync_draft_note()
         self._sync_status()
 
@@ -2749,7 +2751,7 @@ class SegmentPage:
             return GLib.SOURCE_REMOVE
         renders = self._ensure_renders()
         if renders is None:
-            self._input = _Input.WAITING      # loading the model makes the input file
+            self._input = _Input.WAITING      # until the window says it's written
             return GLib.SOURCE_REMOVE
         self._plan = plan = live.plan(document, binding.editing_shape())
         self._next_matte(plan)
@@ -2949,8 +2951,8 @@ class SegmentPage:
         self.host.save_segment(copy, bg)
         return True
 
-    def model_ready(self) -> None:
-        """The model loaded, so there's an input file: a Result waiting for one renders now."""
+    def input_ready(self) -> None:
+        """The window wrote the image's input file: a Result waiting for it renders now."""
         if self._input is _Input.WAITING:
             self._input = _Input.READY
             self._schedule_render()

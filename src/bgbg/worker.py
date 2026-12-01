@@ -1049,6 +1049,16 @@ def _plain(im):
     return im if im.mode == mode else im.convert(mode)
 
 
+def _seg_rgb(path):
+    """A Segment input as the 8-bit RGB picture SAM, renders, edges and strokes all use.
+
+    The window hands over an 8-bit PNG of the page's own pixels; through
+    _plain any other file reads right too, a 16-bit gray one included. The
+    color profile stays in `info`, for the PNGs written from it.
+    """
+    return _plain(open_image(path)).convert("RGB")
+
+
 def save_image(im, dst):
     """Save the current frame of `im` as PNG, WebP or JPEG, as `dst`'s suffix
     names: what Single's Save and the convert request write."""
@@ -2129,7 +2139,7 @@ def handle_seg_load(req):
     rid = req.get("id")
     path = req["input"]
     want = req.get("model", "auto")
-    pil = open_image(path).convert("RGB")
+    pil = _seg_rgb(path)
     # The input can be the user's own photo, so the masks never go next to it.
     maskdir = req.get("maskdir") or tempfile.mkdtemp(prefix="bg-be-gone-masks-")
     os.makedirs(maskdir, exist_ok=True)
@@ -2616,7 +2626,7 @@ def _seg_picture(src, paths, rid):
     if _seg is not None and (src is None or src == _seg["input"]):
         return _SegPicture(_seg["image"], _seg["input"], _seg["maskdir"])
     if src:
-        return _SegPicture(open_image(src).convert("RGB"), src, os.path.dirname(paths[0]))
+        return _SegPicture(_seg_rgb(src), src, os.path.dirname(paths[0]))
     _require_seg(rid)
     return None
 
@@ -2737,7 +2747,7 @@ def _render_source(path):
     picture = _render_sources.get(key)
     if picture is None:
         _render_sources.clear()
-        picture = _render_sources[key] = open_image(path).convert("RGB")
+        picture = _render_sources[key] = _seg_rgb(path)
     return picture
 
 
