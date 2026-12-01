@@ -98,6 +98,7 @@ If the GPU runs out of memory, that image falls back to the CPU instead of faili
 ## Credits
 
 - Background removal by [rembg](https://github.com/danielgatis/rembg) and [BiRefNet](https://github.com/ZhengPeng7/BiRefNet).
+- Anime and illustrations, on PyTorch, by [ToonOut](https://huggingface.co/joelseytre/toonout) (MIT), BiRefNet fine-tuned on anime.
 - Object segmentation by Meta's [Segment Anything / SAM 2.1](https://github.com/facebookresearch/sam2) and [MobileSAM](https://github.com/ChaoningZhang/MobileSAM) (Apache-2.0), through ONNX exports, or on PyTorch from their own code and checkpoints. See [NOTICE](NOTICE) for model and library attribution.
 - The app icon uses the rabbit from [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) (MIT).
 
