@@ -82,7 +82,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.environ.get("BGBG_VENV_PYTHON") or plat.default_worker_python()
 WORKER = os.environ.get("BGBG_WORKER", os.path.join(APP_DIR, "worker.py"))
 LOG = plat.worker_log_path()
-APP_VERSION = os.environ.get("BGBG_VERSION", "1.2.2")
+APP_VERSION = os.environ.get("BGBG_VERSION", "1.3.0")
 _log = logging.getLogger("bgbg")
 
 
