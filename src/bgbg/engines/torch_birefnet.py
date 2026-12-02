@@ -30,12 +30,18 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import threading
+import time
+import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
+from http import HTTPStatus
+from typing import BinaryIO
 
 import plat
 from engines import Device, EngineError, HalfPrecision, Precision, TorchModel
@@ -339,17 +345,8 @@ def _ensure_verified(url, fname, digest, models_dir, progress):
     os.makedirs(models_dir, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=models_dir, suffix=".part")
     try:
-        with os.fdopen(fd, "wb") as f, urllib.request.urlopen(url) as r:
-            total = int(r.headers.get("Content-Length") or 0)
-            done = 0
-            while True:
-                block = r.read(1 << 20)
-                if not block:
-                    break
-                f.write(block)
-                done += len(block)
-                if progress:
-                    progress(done, total)
+        with os.fdopen(fd, "wb") as f:
+            _Download(url, f, progress).run()
         actual = _sha256(tmp)
         if actual != digest:
             raise ChecksumMismatchError(fname, digest, actual)
@@ -359,6 +356,194 @@ def _ensure_verified(url, fname, digest, models_dir, progress):
         if os.path.exists(tmp):
             os.remove(tmp)
     return path
+
+
+@dataclass(frozen=True)
+class DownloadPace:
+    """When a checkpoint's download drops its connection and reconnects (_Download).
+
+    One connection can go bad while the line is fine: a ToonOut download
+    crawled at 0.4 MB/s while a fresh connection from the same Python got
+    10.4 MB/s. A new connection asks for the rest with a Range request.
+    """
+
+    # No byte for this long: the connection is dead. Also urlopen's timeout, so
+    # a dead one can't hang, and the longest a cancel waits during a stall.
+    stall_s: float
+    # The rate is judged over windows this long, which smooths out bursts.
+    window_s: float
+    # Crawling: `crawl_windows` windows in a row under 1/`crawl_factor` of the
+    # best window this download reached.
+    crawl_factor: float
+    crawl_windows: int
+    # Reconnects one download may make; a stall after the last one fails it.
+    reconnects: int
+
+
+# NOTE: a healthy connection's pauses are a few TCP retransmits, well under
+# 15 s. A line that is slow from the start sets its own best, so it is only
+# dropped if it then falls to a tenth of that for 15 s.
+PACE = DownloadPace(stall_s=15.0, window_s=5.0, crawl_factor=10.0, crawl_windows=3, reconnects=5)
+
+# The most one read takes. read1 returns what has arrived, so the rate is
+# judged, and a cancel seen, while a slow connection trickles.
+_BLOCK = 1 << 20
+
+# "bytes <first>-<last>/<size>", the size "*" when the server doesn't know it.
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-\d+/(\d+|\*)")
+
+
+class DownloadStalledError(TorchEngineError, TimeoutError):
+    """A checkpoint's download went silent on every connection it was allowed."""
+
+    def __init__(self, url: str, done: int, connections: int):
+        super().__init__(f"download of {url} stalled at byte {done}, on {connections} connections")
+        self.url, self.done, self.connections = url, done, connections
+
+
+class _Rate(enum.Enum):
+    """A connection's rate, as _Speedometer judges it."""
+
+    MOVING = "moving"
+    CRAWLING = "crawling"  # far below this download's best, on a connection that was fast
+
+
+class _Ending(enum.Enum):
+    """Why one connection's reading ended."""
+
+    BODY_END = "body-end"  # all of the body, or as much as the server sent
+    CRAWLED = "crawled"  # dropped for crawling; the next connection resumes
+
+
+class _Speedometer:
+    """A download's rate over windows of `pace.window_s`, against the best it reached."""
+
+    def __init__(self, pace: DownloadPace):
+        self._pace = pace
+        self._best = 0.0  # bytes per second, over the whole download
+        self._connection_best = 0.0
+        self._slow_windows = 0
+        self._window_start = 0.0
+        self._window_done = 0
+
+    def connected(self, done: int) -> None:
+        """A new connection starts at byte `done`."""
+        self._connection_best = 0.0
+        self._slow_windows = 0
+        self._window_start, self._window_done = time.monotonic(), done
+
+    def judge(self, done: int) -> _Rate:
+        """The rate now that `done` bytes are in."""
+        now = time.monotonic()
+        elapsed = now - self._window_start
+        if elapsed < self._pace.window_s:
+            return _Rate.MOVING
+        rate = (done - self._window_done) / elapsed
+        self._window_start, self._window_done = now, done
+        crawl_line = self._best / self._pace.crawl_factor
+        self._slow_windows = self._slow_windows + 1 if rate < crawl_line else 0
+        self._best = max(self._best, rate)
+        self._connection_best = max(self._connection_best, rate)
+        if self._slow_windows < self._pace.crawl_windows:
+            return _Rate.MOVING
+        if self._connection_best < crawl_line:
+            # A fresh connection that was never faster: the line itself is
+            # slow now, and another connection wouldn't help.
+            self.settle()
+            return _Rate.MOVING
+        return _Rate.CRAWLING
+
+    def settle(self) -> None:
+        """Take this connection's best as the download's: slow, but what there is."""
+        self._best = self._connection_best
+        self._slow_windows = 0
+
+
+class _Download:
+    """One checkpoint's body written to `f`, over as many connections as PACE allows.
+
+    A connection that stalls or crawls is dropped, and the next asks for the
+    rest with "Range: bytes=<done>-". Each asks `url` itself, never where it
+    redirected to: a CDN's signed link expires.
+    """
+
+    def __init__(self, url: str, f: BinaryIO, progress: Callable[[int, int], None] | None):
+        self._url, self._f, self._progress = url, f, progress
+        self._pace = PACE
+        self._meter = _Speedometer(self._pace)
+        self._reconnects_left = self._pace.reconnects
+        self._done = 0
+        self._total = 0  # 0 while the server hasn't said
+
+    def run(self) -> None:
+        while True:
+            try:
+                if self._connection() is _Ending.BODY_END:
+                    return
+            except (TimeoutError, urllib.error.URLError) as err:
+                if not _timed_out(err):
+                    raise
+                if not self._reconnects_left:
+                    connections = self._pace.reconnects + 1
+                    raise DownloadStalledError(self._url, self._done, connections) from err
+            self._reconnects_left -= 1
+
+    def _connection(self) -> _Ending:
+        """Read one connection's body, until its end or until it crawls."""
+        with self._open() as response:
+            self._meter.connected(self._done)
+            while True:
+                block = response.read1(_BLOCK)
+                if not block:
+                    # A body cut short ends here too, and the hash check fails it.
+                    return _Ending.BODY_END
+                self._f.write(block)
+                self._done += len(block)
+                if self._progress:
+                    self._progress(self._done, self._total)
+                if self._meter.judge(self._done) is _Rate.CRAWLING:
+                    if self._reconnects_left:
+                        return _Ending.CRAWLED
+                    self._meter.settle()  # slow beats failed: keep reading
+
+    def _open(self):
+        """A response for the bytes from self._done on: the rest, or the whole body again."""
+        if self._done:
+            ask = urllib.request.Request(self._url, headers={"Range": f"bytes={self._done}-"})
+            response = urllib.request.urlopen(ask, timeout=self._pace.stall_s)
+            if response.status == HTTPStatus.PARTIAL_CONTENT and self._continues(response):
+                return response
+            if response.status == HTTPStatus.OK:
+                self._start_over(response)  # Range ignored: here is the whole body
+                return response
+            # Other bytes, or another file's (its size changed): start over.
+            response.close()
+        response = urllib.request.urlopen(self._url, timeout=self._pace.stall_s)
+        self._start_over(response)
+        return response
+
+    def _continues(self, response) -> bool:
+        """True when a 206 `response` carries on this download's file from self._done.
+
+        Its size must be the first response's, so a file changed upstream
+        is never spliced onto the old one's start.
+        """
+        match = _CONTENT_RANGE.fullmatch(response.headers.get("Content-Range") or "")
+        if not match or int(match[1]) != self._done:
+            return False
+        # A first response with no length leaves nothing to compare.
+        return not self._total or match[2] == str(self._total)
+
+    def _start_over(self, response) -> None:
+        self._f.seek(0)
+        self._f.truncate()
+        self._done = 0
+        self._total = int(response.headers.get("Content-Length") or 0)
+
+
+def _timed_out(err: OSError) -> bool:
+    """True for a silent connection: a read's timeout, or urlopen's (inside a URLError)."""
+    return isinstance(err, TimeoutError) or isinstance(getattr(err, "reason", None), TimeoutError)
 
 
 class TorchEngine:

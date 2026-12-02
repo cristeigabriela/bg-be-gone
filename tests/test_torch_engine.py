@@ -10,11 +10,14 @@ import hashlib
 import json
 import os
 import sys
+import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from engines import torch_birefnet
+from resumeserver import Connection, Pace, Ranges, Request, ResumeServer, Route
 from workerpipe import TESTDATA, WORKER, Worker
 
 FAKE_TORCH = TESTDATA / "fake_torch"
@@ -606,7 +609,7 @@ class Asked(Exception):
 def test_each_checkpoint_downloads_from_its_own_source(tmp_path, monkeypatch, model, url):
     asked = []
 
-    def urlopen(requested):
+    def urlopen(requested, timeout=None):
         asked.append(requested)
         raise Asked()
 
@@ -728,3 +731,195 @@ def test_a_cancel_stops_a_toonout_download_and_leaves_nothing(
     assert downloads and downloads[0]["model"] == "toonout", "the download is reported, by model"
     assert reply["type"] == "canceled", reply
     assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
+
+
+def test_a_toonout_download_that_stalls_on_every_connection_fails_the_job(toonout_worker, tmp_path):
+    """A stalled connection hung the job forever; after its reconnects, it fails and says so."""
+    name = torch_birefnet.MODELS["toonout"].fname
+    server = ResumeServer(name, TOONOUT_BYTES, [Connection(Pace.STALL, fast=64 << 10)])
+    try:
+        w = toonout_worker(server)
+        reply, seen = w.ask(toonout_job(tmp_path), until={"done_single", "error"})
+    finally:
+        server.close()
+    assert reply["type"] == "error", reply
+    assert reply["message"] == (
+        "The ToonOut model's download was cut off or damaged, so none of it was kept. Try again."
+    ), "bytes came, then stopped: the download was cut off, not the internet"
+    assert not [r for r in seen if r.get("type") == "device"], "no model ran in its place"
+    assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
+
+
+# A checkpoint whose connections go bad: 1 MiB, so a crawl after its first
+# quarter takes over 30 s, far past any test's patience.
+RESUMED_BYTES = bytes(range(256)) * 4 * 1024
+# The first connection's bytes before it stalls or crawls.
+FAST_PART = 256 << 10
+# How long a download in these tests may take, with reconnects. Without them,
+# a stalled one never ends and a crawling one takes over 30 s.
+DOWNLOAD_DEADLINE_S = 10.0
+
+
+@pytest.fixture
+def fast_pace(monkeypatch):
+    """PACE in fractions of a second, so a stall or a crawl shows in about one."""
+    pace = torch_birefnet.DownloadPace(
+        stall_s=1.0, window_s=0.25, crawl_factor=10.0, crawl_windows=3, reconnects=2
+    )
+    monkeypatch.setattr(torch_birefnet, "PACE", pace)
+    return pace
+
+
+@pytest.fixture
+def resume_served(monkeypatch, fast_pace):
+    """Stand-in servers of "birefnet-test" (resumeserver.py); every one is closed after the test."""
+    servers = []
+
+    def serve(connections, **how):
+        server = ResumeServer("model.pth", RESUMED_BYTES, connections, **how)
+        servers.append(server)
+        checkpoint = torch_birefnet.Checkpoint(
+            server.url + "/", "model.pth", "swin_v1_t", hashlib.sha256(RESUMED_BYTES).hexdigest()
+        )
+        monkeypatch.setattr(torch_birefnet, "MODELS", {"birefnet-test": checkpoint})
+        return server
+
+    yield serve
+    for server in servers:
+        server.close()
+
+
+def download_within_deadline(models: Path, progress=None) -> Path:
+    """Download "birefnet-test" into `models`; fails the test if it hasn't ended by the deadline.
+
+    On a thread, so a download that hangs fails the test instead of hanging it.
+    """
+    ended: list[Path | BaseException] = []
+
+    def download():
+        try:
+            path = torch_birefnet.ensure_checkpoint("birefnet-test", str(models), progress)
+            ended.append(Path(path))
+        except BaseException as err:  # noqa: BLE001  (re-raised on the test's thread)
+            ended.append(err)
+
+    thread = threading.Thread(target=download, name="test-download", daemon=True)
+    thread.start()
+    thread.join(DOWNLOAD_DEADLINE_S)
+    assert ended, f"the download must end within {DOWNLOAD_DEADLINE_S} s"
+    if isinstance(ended[0], BaseException):
+        raise ended[0]
+    return ended[0]
+
+
+def test_a_stalled_download_resumes_from_its_last_byte(resume_served, tmp_path):
+    """One silent connection hung the download forever."""
+    server = resume_served([Connection(Pace.STALL, fast=FAST_PART), Connection(Pace.WHOLE)])
+    seen = []
+    path = download_within_deadline(tmp_path / "models", lambda done, total: seen.append(done))
+    assert path.read_bytes() == RESUMED_BYTES, "the resumed file is the checkpoint, and verifies"
+    assert server.requests == [
+        Request("/model.pth", None),
+        Request("/model.pth", f"bytes={FAST_PART}-"),
+    ], "the second connection asks for the rest, from the first byte it lacks"
+    assert seen == sorted(seen), "progress carries on from where it was, never back to 0"
+    assert seen[-1] == len(RESUMED_BYTES), "the last report is the finished download"
+
+
+def test_a_crawling_download_reconnects_and_resumes(resume_served, tmp_path):
+    """A connection that fell to 0.4 MB/s, on a line that does 10 MB/s, stayed at 0.4 MB/s."""
+    server = resume_served([Connection(Pace.CRAWL, fast=FAST_PART), Connection(Pace.WHOLE)])
+    path = download_within_deadline(tmp_path / "models")
+    assert path.read_bytes() == RESUMED_BYTES, "the resumed file is the checkpoint, and verifies"
+    ranges = [r.range for r in server.requests]
+    assert len(ranges) == 2 and ranges[0] is None, ranges
+    resumed_at = int(ranges[1].removeprefix("bytes=").removesuffix("-"))
+    assert resumed_at > FAST_PART, "the bytes the crawl brought are kept"
+
+
+def test_a_steady_slow_download_keeps_its_connection(
+    resume_served, fast_pace, monkeypatch, tmp_path
+):
+    """A line that is slow from the start isn't a connection gone bad."""
+    # Only the crawl is judged: a busy CI runner can pause the server for a second.
+    monkeypatch.setattr(torch_birefnet, "PACE", replace(fast_pace, stall_s=DOWNLOAD_DEADLINE_S))
+    server = resume_served([Connection(Pace.STEADY)])
+    path = download_within_deadline(tmp_path / "models")
+    assert path.read_bytes() == RESUMED_BYTES
+    assert len(server.requests) == 1, "one connection, never dropped"
+
+
+def test_a_line_that_turned_slow_keeps_the_fresh_connection(resume_served, tmp_path):
+    """When a fresh connection crawls too, the line is slow: more reconnects won't help."""
+    # Most of the file fast, so the rest takes seconds at a crawl, not half a minute.
+    almost_all = len(RESUMED_BYTES) - (64 << 10)
+    connections = [Connection(Pace.CRAWL, fast=almost_all), Connection(Pace.CRAWL)]
+    server = resume_served(connections)
+    path = download_within_deadline(tmp_path / "models")
+    assert path.read_bytes() == RESUMED_BYTES, "slow, but finished"
+    assert len(server.requests) == 2, "one reconnect, then the slow line is what there is"
+
+
+@pytest.mark.parametrize(
+    "ranges, asked",
+    [
+        # A 200 with the whole file: it's written from byte 0 again.
+        pytest.param(Ranges.IGNORED, [None, f"bytes={FAST_PART}-"], id="range-ignored"),
+        # A 206 whose size isn't the file's: it changed upstream, so a plain
+        # request starts over rather than splice two files together.
+        pytest.param(Ranges.OTHER_SIZE, [None, f"bytes={FAST_PART}-", None], id="file-changed"),
+    ],
+)
+def test_a_resume_the_server_cant_continue_starts_over(resume_served, tmp_path, ranges, asked):
+    connections = [Connection(Pace.STALL, fast=FAST_PART), Connection(Pace.WHOLE)]
+    server = resume_served(connections, ranges=ranges)
+    path = download_within_deadline(tmp_path / "models")
+    assert path.read_bytes() == RESUMED_BYTES, "the file is whole, not two files spliced"
+    assert [r.range for r in server.requests] == asked, "one resume, then the whole file"
+
+
+def test_a_resume_asks_the_original_url_not_the_expired_redirect(resume_served, tmp_path):
+    """Hugging Face redirects to a signed CDN link that expires; a resume must not reuse it."""
+    connections = [Connection(Pace.STALL, fast=FAST_PART), Connection(Pace.WHOLE)]
+    server = resume_served(connections, route=Route.SIGNED_REDIRECT)
+    path = download_within_deadline(tmp_path / "models")
+    assert path.read_bytes() == RESUMED_BYTES
+    assert [r.path for r in server.requests] == [
+        "/model.pth",
+        "/cdn/model.pth?token=1",
+        "/model.pth",
+        "/cdn/model.pth?token=2",
+    ], "the resume goes through the redirect again, to a fresh link"
+    assert server.requests[-1].range == f"bytes={FAST_PART}-", "the Range survives the redirect"
+
+
+def test_a_download_that_always_stalls_fails_after_its_reconnects(
+    resume_served, fast_pace, tmp_path
+):
+    server = resume_served([Connection(Pace.STALL, fast=FAST_PART)])
+    models = tmp_path / "models"
+    with pytest.raises(torch_birefnet.DownloadStalledError) as stalled:
+        download_within_deadline(models)
+    connections = fast_pace.reconnects + 1
+    assert len(server.requests) == connections, "the first connection and each reconnect"
+    assert stalled.value.done == connections * FAST_PART, (
+        "each connection's bytes were kept, and the error says how far it got"
+    )
+    assert os.listdir(models) == [], "nothing half-downloaded is left behind"
+
+
+class Stop(Exception):
+    """What the test's progress raises, as the worker's does on a cancel."""
+
+
+def test_a_cancel_on_a_resumed_connection_stops_it_and_leaves_nothing(resume_served, tmp_path):
+    resume_served([Connection(Pace.STALL, fast=FAST_PART), Connection(Pace.STEADY)])
+
+    def cancel_once_resumed(done, total):
+        if done > FAST_PART:
+            raise Stop()
+
+    models = tmp_path / "models"
+    with pytest.raises(Stop):
+        download_within_deadline(models, cancel_once_resumed)
+    assert os.listdir(models) == [], "nothing half-downloaded is left behind"
