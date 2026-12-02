@@ -9,6 +9,7 @@ rembg fetches its models through pooch, which rembg_downloads() hands this
 module's transfer.
 
 Standard library only: the PyTorch engine downloads before torch is imported.
+tests/test_download_scan.py fails on a download anywhere else in src/.
 """
 
 from __future__ import annotations
