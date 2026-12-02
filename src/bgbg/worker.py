@@ -920,8 +920,12 @@ def _causes(exc):
 
 def _is_network_error(exc):
     """True when `exc` comes from a download that couldn't reach the server."""
+    causes = _causes(exc)
+    # An HTTP error is an answer: the server was reached. HTTPError is also a URLError.
+    if any(isinstance(e, urllib.error.HTTPError) for e in causes):
+        return False
     network = (urllib.error.URLError, ConnectionError, TimeoutError)
-    return any(isinstance(e, network) for e in _causes(exc))
+    return any(isinstance(e, network) for e in causes)
 
 
 def describe_error(exc, req):

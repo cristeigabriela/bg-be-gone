@@ -18,6 +18,10 @@ from resumeserver import Connection, Pace, ResumeServer
 from workerpipe import TESTDATA, WORKER
 
 LAUNCHER = TESTDATA / "local_download_worker.py"
+# What the window says when a model's server can't be reached (worker.describe_error).
+NO_INTERNET = (
+    "No internet connection. The model is downloaded once, on its first use: connect and try again."
+)
 
 
 @pytest.fixture(scope="session")
@@ -155,3 +159,18 @@ def test_a_first_download_that_stalls_resumes_and_the_cutout_runs(start_worker, 
     )
     last = [r for r in seen if r.get("type") == "download"][-1]
     assert last["done"] == last["total"] == len(server.data), "the last report is the whole model"
+
+
+def test_a_server_that_answers_404_is_not_called_offline(start_worker, u2netp, tmp_path):
+    """The server answered, so the network is fine: the error names what it said."""
+    # It serves another name, so u2netp's path answers 404.
+    server = ResumeServer("other.onnx", b"", [Connection(Pace.WHOLE)])
+    try:
+        worker = start_downloading(start_worker, server, tmp_path / "models")
+        reply, _seen = worker.ask(single_cutout(tmp_path), until={"done_single", "error"})
+    finally:
+        server.close()
+    assert reply["type"] == "error", reply
+    assert reply["message"] != NO_INTERNET, "a 404 isn't offline"
+    assert reply["message"].startswith("Something went wrong: "), reply["message"]
+    assert "404" in reply["message"], "the error says what the server answered"

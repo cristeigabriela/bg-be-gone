@@ -751,6 +751,21 @@ def test_a_toonout_download_that_stalls_on_every_connection_fails_the_job(toonou
     assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
 
 
+def test_a_toonout_server_that_answers_404_is_not_called_offline(toonout_worker, tmp_path):
+    """It said "No internet connection", which sent the user to check a network that was fine."""
+    # It serves another name, so ToonOut's path answers 404.
+    server = ResumeServer("other.pth", b"", [Connection(Pace.WHOLE)])
+    try:
+        w = toonout_worker(server)
+        reply, _seen = w.ask(toonout_job(tmp_path), until={"done_single", "error"})
+    finally:
+        server.close()
+    assert reply["type"] == "error", reply
+    assert reply["message"] == "Something went wrong: HTTP Error 404: Not Found", (
+        "the server answered, so the error says what it answered"
+    )
+
+
 # A checkpoint whose connections go bad: 1 MiB, so a crawl after its first
 # quarter takes over 30 s, far past any test's patience.
 RESUMED_BYTES = bytes(range(256)) * 4 * 1024
