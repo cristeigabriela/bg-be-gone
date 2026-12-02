@@ -77,7 +77,8 @@ class BandShape(enum.Enum):
     """The object's band everywhere: Segment's, around Result."""
     NARROW_SOFT = "narrow+soft"
     """A narrow band (the object's over NARROW_DIVISOR) around the hard edge, and the
-    object's band around the model's unsure pixels that lie past it: Single's and Batch's."""
+    object's band around the model's unsure pixels that lie past it, where it left
+    something out within that band: Single's and Batch's."""
 
 
 UNSURE_LOW, UNSURE_HIGH = 5, 250
@@ -300,7 +301,10 @@ def _narrow_soft_band(hard: np.ndarray, unsure: np.ndarray, own: int) -> np.ndar
     """BandShape.NARROW_SOFT over a region: within the narrow band of the hard edge and of the
     unsure pixels beside it, and within ``own`` of the unsure pixels past that.
 
-    The band trial's rule (its bands.py, Variant.NARROW_SOFT), exactly.
+    The band trial's rule (its bands.py, Variant.NARROW_SOFT), with one exception:
+    an unsure pixel past the narrow band counts only where a pixel the model
+    didn't keep lies within ``own`` of it. A speck the model was nearly sure of,
+    deep inside a solid part, gets no band island of its own.
     """
     from scipy import ndimage
 
@@ -314,6 +318,11 @@ def _narrow_soft_band(hard: np.ndarray, unsure: np.ndarray, own: int) -> np.ndar
     beside = (ndimage.distance_transform_edt(~contour) <= (narrow + 1) // 2) | contour
     band = window_count((contour | unsure) & beside, narrow) > 0
     far = unsure & ~beside
+    if far.any():
+        # Only where the model left something out within the band. Otherwise a speck it
+        # held at 227-249, deep in a drawing's white hair, gets a band island of its own,
+        # and ViTMatte takes the white fill for paper: it cuts a hole there.
+        far &= window_count(~hard, own) > 0
     if far.any():
         band |= window_count(far, own) > 0
     return band

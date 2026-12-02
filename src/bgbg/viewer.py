@@ -35,7 +35,7 @@ class Transform(enum.Enum):
 
 
 class Compare(enum.Enum):
-    """What a result view shows while Compare is held: the picture before the refine."""
+    """What a result view shows while Compare is held: Result with the model's own edges."""
 
     BEFORE = "before"
     NOW = "now"
@@ -311,9 +311,11 @@ class ImageView(Gtk.Widget):
         # None for all of the image. Edge quality's refine shimmers only along its band.
         self._scan_band = None
         self._band_gen = 0               # each band asked for, and each stop of the shimmer
-        # Edge quality's before and after: the picture shown before the refine, kept
-        # until the next level change or edit, shown while compare is held; and the
-        # one a reveal fades out from. Segment's Compare shows _before instead.
+        # Edge quality's before and after: the picture shown before a refine, which
+        # its reveal fades out from (_previous), and the one Compare shows while
+        # held (_before): Result at Off, on Result's own background. The page
+        # sets _before for the Result shown. A kept _previous never shows in its
+        # place: the background may have changed after it was kept.
         self._previous = None
         self._before = None
         self._comparing = False
@@ -1006,7 +1008,7 @@ class ImageView(Gtk.Widget):
 
     # ---------- Edge quality: compare and reveal ----------
     def keep_previous(self):
-        """Keep the picture shown now, for compare: the edges before a refine."""
+        """Keep the picture shown now, for a refine's reveal to fade out from."""
         self._previous = self._get_texture()
 
     def forget_previous(self):
@@ -1014,14 +1016,11 @@ class ImageView(Gtk.Widget):
         self._previous = None
         self.compare(Compare.NOW)
 
-    def has_previous(self):
-        return self._previous is not None
-
     def set_before(self, texture):
-        """What Compare shows instead of the kept picture: Segment's Result at Off
-        (a Gdk.Texture), or None to go back to the kept one."""
+        """What Compare shows: Result at Off (a Gdk.Texture), or None while there's
+        none for the Result shown, which lets a held Compare go."""
         self._before = texture
-        if texture is None and self._previous is None:
+        if texture is None:
             self.compare(Compare.NOW)
         elif self._comparing:
             self.queue_draw()
@@ -1033,13 +1032,10 @@ class ImageView(Gtk.Widget):
         """The picture shown now, as a Gdk.Texture (None with nothing shown)."""
         return self._get_texture()
 
-    def _compared(self):
-        return self._before if self._before is not None else self._previous
-
     def compare(self, shown):
         """Show the picture to compare with (Compare.BEFORE, while Compare is held), or
-        the current one (Compare.NOW)."""
-        before = shown is Compare.BEFORE and self._compared() is not None
+        the current one (Compare.NOW). Without one, Result stays as it is."""
+        before = shown is Compare.BEFORE and self._before is not None
         if before != self._comparing:
             self._comparing = before
             self.queue_draw()
@@ -1623,7 +1619,7 @@ class ImageView(Gtk.Widget):
         if self._clip_active:
             self._snapshot_composite(snapshot, tex, rect)
         else:
-            compared = self._compared() if self._comparing else None
+            compared = self._before if self._comparing else None
             shown = compared if compared is not None else tex
             snapshot.append_scaled_texture(shown, Gsk.ScalingFilter.TRILINEAR, rect)
             if self._fade_from is not None and self._fade_t0 is not None and not self._comparing:

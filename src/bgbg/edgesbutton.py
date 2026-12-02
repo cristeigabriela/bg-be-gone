@@ -45,7 +45,7 @@ class Width(Enum):
 ARMED_NOTE = "Applies at the next Generate"
 CANCEL = "Cancel"
 COMPARE = "Compare"
-COMPARE_TIP = "Hold to see the edges before the last refine (\\ key)"
+COMPARE_TIP = "Hold to see the model's own edges (\\ key)"
 COMPARE_KEY = Gdk.KEY_backslash
 """Held, Compare's key: Lightroom's before and after. Space already pans."""
 PREFIX = "Edges: "
@@ -233,7 +233,6 @@ class SlotText(Enum):
     HIDDEN = "hidden"  # a narrow header: the name stays in the tooltip
 
 
-SEGMENT_COMPARE_TIP = "Hold to see the model's own edges (\\ key)"
 STOP = "Stop"
 REFINE_AGAIN = "Refine again"
 RESUME = "Resume"
@@ -241,7 +240,7 @@ RETRY = "Retry"
 
 # Each action: its name, icon, and tooltip.
 _SLOTS = {
-    Slot.COMPARE: (COMPARE, "view-dual-symbolic", SEGMENT_COMPARE_TIP),
+    Slot.COMPARE: (COMPARE, "view-dual-symbolic", COMPARE_TIP),
     Slot.STOP: (STOP, "media-playback-stop-symbolic", "Stop; the level stays (Esc)"),
     Slot.REFINE_AGAIN: (REFINE_AGAIN, "view-refresh-symbolic", "Refine Result as it is now"),
     Slot.RESUME: (RESUME, "media-playback-start-symbolic", "Finish the edges"),
