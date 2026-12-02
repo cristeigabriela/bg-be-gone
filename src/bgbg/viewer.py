@@ -34,6 +34,13 @@ class Transform(enum.Enum):
     KEEP = "keep"        # a re-render of the same image keeps the user's view
 
 
+class Compare(enum.Enum):
+    """What a result view shows while Compare is held: the picture before the refine."""
+
+    BEFORE = "before"
+    NOW = "now"
+
+
 class Loaded(enum.Enum):
     """How an asynchronous load ended, for its done callback."""
 
@@ -71,6 +78,49 @@ def _decode_upright(path):
     if profile:
         upright.set_option(ICC_PROFILE, profile)
     return upright, Orientation.TURNED
+
+
+def load_texture_async(path, done):
+    """Read the image at `path` into a Gdk.Texture off the GTK thread, then done(texture),
+    or done(exception) when it can't be read."""
+    offmain.run(lambda: Gdk.Texture.new_from_filename(path), done)
+
+
+class _ScanBand:
+    """A refine's band, as the shimmer's mask: where it plays, at `rect` in image
+    pixels, and copies scaled down to each zoom level the view has drawn it at."""
+
+    def __init__(self, pixbuf, rect, full):
+        self.pixbuf = pixbuf
+        self.rect = rect
+        self.levels = {1.0: full}    # level (a power of two, at most 1) -> Gdk.Texture
+        self.making = set()          # levels being scaled off the GTK thread
+
+    @classmethod
+    def read(cls, path, rect):
+        """Read the band's PNG; off the GTK thread."""
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+        return cls(pixbuf, rect, Gdk.Texture.new_for_pixbuf(pixbuf))
+
+    @staticmethod
+    def level_of(scale):
+        """The level for a view at `scale`: the power of two at or above it, at most 1,
+        so the mask is never coarser than the screen and at most twice as fine."""
+        if scale >= 1.0 or scale <= 0.0:
+            return 1.0
+        return 2.0 ** math.ceil(math.log2(scale))
+
+    def scaled(self, level):
+        """The band scaled to `level`, as a texture; off the GTK thread."""
+        width = max(1, round(self.pixbuf.get_width() * level))
+        height = max(1, round(self.pixbuf.get_height() * level))
+        small = self.pixbuf.scale_simple(width, height, GdkPixbuf.InterpType.BILINEAR)
+        return Gdk.Texture.new_for_pixbuf(small)
+
+    def nearest(self, level):
+        """The finest level made so far at or under `level`'s detail, else the full band."""
+        made = sorted(made for made in self.levels if made >= level)
+        return self.levels[made[0]] if made else self.levels[1.0]
 
 
 class BoxChange(enum.Enum):
@@ -257,6 +307,18 @@ class ImageView(Gtk.Widget):
         # scan shimmer shown while segmentation is running
         self._scanning = False
         self._scan_phase = 0.0
+        # Where the shimmer plays: a _ScanBand (its mask, and its box in image pixels), or
+        # None for all of the image. Edge quality's refine shimmers only along its band.
+        self._scan_band = None
+        self._band_gen = 0               # each band asked for, and each stop of the shimmer
+        # Edge quality's before and after: the picture shown before the refine, kept
+        # until the next level change or edit, shown while compare is held; and the
+        # one a reveal fades out from. Segment's Compare shows _before instead.
+        self._previous = None
+        self._before = None
+        self._comparing = False
+        self._fade_from = None
+        self._fade_t0 = None
 
         # ---- interaction: space-to-pan, click-vs-drag ----
         self._space_down = False
@@ -893,12 +955,102 @@ class ImageView(Gtk.Widget):
         """Show/hide the animated scan shimmer over the source (while an
         everything-pass is running). Cheaper and calmer than a numeric label."""
         on = bool(on)
+        if not on:
+            self._scan_band = None
+            self._band_gen += 1          # a band still loading never starts it again
         if on == self._scanning:
             return
         self._scanning = on
         if on:
             self._start_anim()
         self.queue_draw()
+
+    def set_scan_band(self, path, box):
+        """Shimmer only where the PNG at `path` (255 where it plays) lies, at `box`
+        (x, y, w, h) in image pixels: Edge quality's band, while it's refined. The
+        shimmer starts once it's read, off the GTK thread: a refine never sweeps the
+        whole picture first."""
+        self._band_gen += 1
+        gen = self._band_gen
+        x, y, w, h = box
+
+        def shown(band):
+            if gen != self._band_gen or isinstance(band, Exception):
+                return
+            self._scan_band = band
+            self.set_scanning(True)
+            self.queue_draw()
+        offmain.run(lambda: _ScanBand.read(path, Graphene.Rect().init(x, y, w, h)), shown)
+
+    def _band_texture(self, band, scale):
+        """The band's mask for a view at `scale` (screen px per image px): a copy scaled
+        to the zoom's level, made once per level off the GTK thread. Until it's made,
+        the nearest level already made."""
+        level = _ScanBand.level_of(scale)
+        texture = band.levels.get(level)
+        if texture is not None:
+            return texture
+        if level not in band.making:
+            band.making.add(level)
+            gen = self._band_gen
+
+            def made(texture):
+                band.making.discard(level)
+                if isinstance(texture, Exception):
+                    return
+                band.levels[level] = texture
+                if gen == self._band_gen:
+                    self.queue_draw()
+            offmain.run(lambda: band.scaled(level), made)
+        return band.nearest(level)
+
+    # ---------- Edge quality: compare and reveal ----------
+    def keep_previous(self):
+        """Keep the picture shown now, for compare: the edges before a refine."""
+        self._previous = self._get_texture()
+
+    def forget_previous(self):
+        """Let the kept picture go: the level changed again, or the result was edited."""
+        self._previous = None
+        self.compare(Compare.NOW)
+
+    def has_previous(self):
+        return self._previous is not None
+
+    def set_before(self, texture):
+        """What Compare shows instead of the kept picture: Segment's Result at Off
+        (a Gdk.Texture), or None to go back to the kept one."""
+        self._before = texture
+        if texture is None and self._previous is None:
+            self.compare(Compare.NOW)
+        elif self._comparing:
+            self.queue_draw()
+
+    def has_before(self):
+        return self._before is not None
+
+    def shown_texture(self):
+        """The picture shown now, as a Gdk.Texture (None with nothing shown)."""
+        return self._get_texture()
+
+    def _compared(self):
+        return self._before if self._before is not None else self._previous
+
+    def compare(self, shown):
+        """Show the picture to compare with (Compare.BEFORE, while Compare is held), or
+        the current one (Compare.NOW)."""
+        before = shown is Compare.BEFORE and self._compared() is not None
+        if before != self._comparing:
+            self._comparing = before
+            self.queue_draw()
+
+    def reveal_from_previous(self):
+        """Fade the kept picture out over the one just shown: a refine's one reveal."""
+        if self._previous is None:
+            return
+        self._fade_from = self._previous
+        self._fade_t0 = self._now()
+        self._start_anim()
 
     # ---------- animation ----------
     def _now(self):
@@ -940,6 +1092,9 @@ class ImageView(Gtk.Widget):
             self._reveal = motion.reveal_level((t - self._reveal_t0) / 1000.0)
             if self._reveal >= 1.0:
                 self._reveal_t0 = None
+        if self._fade_t0 is not None and motion.reveal_level((t - self._fade_t0) / 1000.0) >= 1.0:
+            self._fade_t0 = None
+            self._fade_from = None
         for oid in [k for k, t0 in self._pop.items()
                     if (t - t0) / 1000.0 > motion.POP_MS]:
             del self._pop[oid]
@@ -968,7 +1123,8 @@ class ImageView(Gtk.Widget):
         animating = (self._seg_hover_id or self._seg_selected or self._press_obj
                      or self._seg_point_tex is not None or self._scanning
                      or self._morph_t0 is not None or self._box_marching()
-                     or self._reveal_t0 is not None or self._pop)
+                     or self._reveal_t0 is not None or self._pop
+                     or self._fade_t0 is not None)
         if animating:
             self.queue_draw()
             return GLib.SOURCE_CONTINUE
@@ -1467,8 +1623,26 @@ class ImageView(Gtk.Widget):
         if self._clip_active:
             self._snapshot_composite(snapshot, tex, rect)
         else:
-            snapshot.append_scaled_texture(tex, Gsk.ScalingFilter.TRILINEAR, rect)
-            if self._scanning:
+            compared = self._compared() if self._comparing else None
+            shown = compared if compared is not None else tex
+            snapshot.append_scaled_texture(shown, Gsk.ScalingFilter.TRILINEAR, rect)
+            if self._fade_from is not None and self._fade_t0 is not None and not self._comparing:
+                # The reveal: the picture before fades out over the new one.
+                level = motion.reveal_level((self._now() - self._fade_t0) / 1000.0)
+                snapshot.push_opacity(max(0.0, 1.0 - level))
+                snapshot.append_scaled_texture(self._fade_from, Gsk.ScalingFilter.TRILINEAR,
+                                               rect)
+                snapshot.pop()
+            if self._scanning and self._scan_band is not None:
+                # Only the band's box is drawn, from a mask at the view's own scale: a
+                # full-size band scaled down every frame costs Result its frame rate.
+                band = self._scan_band
+                snapshot.push_mask(Gsk.MaskMode.LUMINANCE)
+                snapshot.append_texture(self._band_texture(band, scale), band.rect)
+                snapshot.pop()
+                motion.append_shimmer(snapshot, rect, self._scan_phase, bounds=band.rect)
+                snapshot.pop()
+            elif self._scanning:
                 motion.append_shimmer(snapshot, rect, self._scan_phase)
             if self._seg_mode:
                 if self._reveal < 1.0:      # fade + gentle scale-in of overlays

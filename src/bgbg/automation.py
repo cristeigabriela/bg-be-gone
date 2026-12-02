@@ -259,6 +259,8 @@ class _Win32:
         self.user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
         self.user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
         self.user32.MapVirtualKeyW.restype = wt.UINT
+        self.user32.VkKeyScanW.argtypes = [wt.WCHAR]
+        self.user32.VkKeyScanW.restype = ctypes.c_short
         self.user32.GetKeyboardState.argtypes = [ctypes.c_char_p]
         self.user32.SetKeyboardState.argtypes = [ctypes.c_char_p]
         self.WNDPROC = ctypes.WINFUNCTYPE(wt.LPARAM, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -420,6 +422,15 @@ class _Win32:
         assert sys.platform == "win32"
         return self.user32.MapVirtualKeyW(vk, self.MAPVK_VK_TO_VSC)
 
+    def key_for(self, char: str) -> int | None:
+        """The virtual key that types ``char`` on the keyboard layout in use; None
+        when the layout has none."""
+        assert sys.platform == "win32"
+        found = self.user32.VkKeyScanW(char)
+        if found == -1:
+            return None
+        return found & 0xFF  # the low byte is the key; the high one, the shift it needs
+
     def set_keys_down(self, keys: set[int]) -> None:
         """HACK: make this thread's key state say ``keys`` are held: modifiers and
         mouse buttons both, and no other of them.
@@ -556,14 +567,25 @@ _BUTTONS = {
 }
 
 
+# Key names for characters whose key moves with the keyboard layout (ABNT2 has "\"
+# beside the left Shift, US above Enter): found through the layout in use.
+_LAYOUT_KEYS = {"backslash": "\\"}
+
+
 def virtual_key(name: str) -> int:
-    """The virtual-key code for a key name: a _KEYS name, a letter or a digit."""
+    """The virtual-key code for a key name: a _KEYS or _LAYOUT_KEYS name, a letter or a digit."""
     if name in _KEYS:
         return _KEYS[name]
+    if name in _LAYOUT_KEYS:
+        found = _w32().key_for(_LAYOUT_KEYS[name])
+        if found is None:
+            raise AutomationError(f"this keyboard layout has no key for {name!r}")
+        return found
     if len(name) == 1 and name.isascii() and name.isalnum():
         return ord(name.upper())  # VK_A..VK_Z and VK_0..VK_9 are their ASCII codes
     raise AutomationError(
-        f"unknown key {name!r}; known: {', '.join(sorted(_KEYS))}, letters and digits"
+        f"unknown key {name!r}; known: {', '.join(sorted(_KEYS))}, "
+        f"{', '.join(sorted(_LAYOUT_KEYS))}, letters and digits"
     )
 
 

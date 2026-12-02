@@ -146,6 +146,8 @@ if sys.platform == "win32":
     W.user32.CreateDesktopW.restype = wt.HANDLE
     W.user32.OpenDesktopW.restype = wt.HANDLE
     W.user32.GetForegroundWindow.restype = wt.HWND
+    W.user32.VkKeyScanW.argtypes = [wt.WCHAR]
+    W.user32.VkKeyScanW.restype = ctypes.c_short
     W.kernel32.OpenProcess.restype = wt.HANDLE
     W.kernel32.CreateMutexW.restype = wt.HANDLE
     W.kernel32.CreateToolhelp32Snapshot.restype = wt.HANDLE
@@ -925,9 +927,19 @@ _NAMED_VK = {
 }  # VK_F1 is 0x70
 
 
+# Characters whose key moves with the keyboard layout: found through the layout in use.
+_LAYOUT_VK = {"backslash": "\\"}
+
+
 def _vk(name: str) -> int:
     if name in _NAMED_VK:
         return _NAMED_VK[name]
+    if name in _LAYOUT_VK:
+        assert sys.platform == "win32"
+        found = W.user32.VkKeyScanW(_LAYOUT_VK[name])
+        if found == -1:
+            raise UidriveError(f"this keyboard layout has no key for {name!r}")
+        return found & 0xFF  # the low byte is the key; the high one, the shift it needs
     if len(name) == 1 and name.isascii() and name.isalnum():
         return ord(name.upper())
     raise UidriveError(f"unknown key {name!r}")

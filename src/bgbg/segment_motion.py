@@ -292,12 +292,16 @@ def with_alpha(col: Gdk.RGBA, a: float) -> Gdk.RGBA:
 
 
 # ---------- drawing ----------
-def append_shimmer(snapshot: Gtk.Snapshot, rect: Graphene.Rect, phase: float) -> None:
+def append_shimmer(snapshot: Gtk.Snapshot, rect: Graphene.Rect, phase: float,
+                   bounds: Graphene.Rect | None = None) -> None:
     """The "scanning" cue: a soft diagonal highlight band over ``rect``, at ``phase`` (0..1).
 
     A moving bright stop in an otherwise transparent linear gradient, from the
     top-left to the bottom-right. The band starts before the corner and ends
     past the other, so it enters and leaves rather than wrapping abruptly.
+
+    ``bounds`` draws only that part of it, the sweep unchanged: Edge quality's
+    band, whose box is often a small part of the picture.
     """
     p = -0.20 + 1.40 * phase
 
@@ -314,7 +318,8 @@ def append_shimmer(snapshot: Gtk.Snapshot, rect: Graphene.Rect, phase: float) ->
              stop(p + _SHIMMER_BAND, 0.0), stop(1.0, 0.0)]
     snapshot.push_opacity(_SHIMMER_OPACITY)
     snapshot.append_linear_gradient(
-        rect, Graphene.Point().init(rect.get_x(), rect.get_y()),
+        bounds if bounds is not None else rect,
+        Graphene.Point().init(rect.get_x(), rect.get_y()),
         Graphene.Point().init(rect.get_x() + rect.get_width(),
                               rect.get_y() + rect.get_height()), stops)
     snapshot.pop()

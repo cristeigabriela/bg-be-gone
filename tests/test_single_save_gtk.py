@@ -280,14 +280,14 @@ def test_a_background_change_keeps_results_rotate_and_flip(tmp_path, fixture, fr
     single.show_result(shown)
     view = single.res_panel.view
     view.rot, view.fh = 1, True
-    kept = app._Kept(str(tmp_path / "kept"), "transparent", 20, app.Matting.OFF)
+    kept = app._Kept(str(tmp_path / "kept"), "transparent", 20, app.EdgeQuality.OFF)
     single._kept = kept
     live = Path(single.tmpdir) / ("live-1" + Path(fixture).suffix)
     shutil.copyfile(TESTDATA / fixture, live)
     req = app._InFlight(
         app.Job.RECOMPOSITE,
         alpha=formats.Alpha.FLATTENED,
-        kept=app._Kept(kept.folder, "#ffffff", 20, app.Matting.OFF),
+        kept=app._Kept(kept.folder, "#ffffff", 20, app.EdgeQuality.OFF),
     )
     single.save_btn.set_sensitive(False)
 

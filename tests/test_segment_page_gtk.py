@@ -33,9 +33,19 @@ from segment_brush import SNAP_VERSION, coverage_reply  # noqa: E402
 from segment_controller import Keys  # noqa: E402
 from segment_document import WHOLE_PHOTO, Alpha, Eye  # noqa: E402
 from segment_hints import CHANGED_TOAST  # noqa: E402
-from segment_matte import MATTE_VERSION, Matting  # noqa: E402
+from edgequality import (  # noqa: E402
+    BACK_TO_SOFT,
+    EDGES_REFINED,
+    SAVE_WHEN_REFINED,
+    STOPPING,
+    UNDO,
+    EdgeQuality,
+)
+from edgesbutton import Offer, Slot  # noqa: E402
+from segment_matte import MATTE_VERSION  # noqa: E402
 from segment_page import (  # noqa: E402
     EDGE_PX,
+    REFINE_SHARE,
     RENDER_DELAY_MS,
     SegmentPage,
     Visibility,
@@ -61,6 +71,15 @@ def spin(until, deadline=DEADLINE_S):
         time.sleep(0.005)
 
 
+def settle_ms(ms):
+    """Run the main loop for ``ms``: long enough for what's not supposed to happen."""
+    end = time.monotonic() + ms / 1000
+    context = GLib.MainContext.default()
+    while time.monotonic() < end:
+        context.iteration(False)
+        time.sleep(0.005)
+
+
 class Panel:
     """Result's panel, as the window makes it: a box with an ImageView."""
 
@@ -68,9 +87,21 @@ class Panel:
         self.box = Gtk.Box()
         self.view = ImageView()
         self.box.append(self.view)
+        self.folds = []
 
     def add_tool(self, widget):
         self.box.append(widget)
+
+    def fold_orientation(self, fold):
+        self.folds.append(fold)
+
+
+class Bar(Enum):
+    """What the fake motion's bar shows."""
+
+    HIDDEN = "hidden"
+    PULSE = "pulse"  # working, with no count
+    FRACTION = "fraction"
 
 
 class Motion:
@@ -78,12 +109,19 @@ class Motion:
 
     def __init__(self, bar):
         self.bar = bar
+        self.shows = Bar.HIDDEN
 
     def move_to(self, fraction):
+        self.shows = Bar.FRACTION
         self.bar.set_visible(True)
         self.bar.set_fraction(fraction)
 
+    def unknown(self):
+        self.shows = Bar.PULSE
+        self.bar.set_visible(True)
+
     def fade_out(self):
+        self.shows = Bar.HIDDEN
         self.bar.set_visible(False)
 
 
@@ -118,6 +156,10 @@ class Host:
     toasts: list = field(default_factory=list)
     # Every Toast the page showed, with its button, in order.
     shown: list = field(default_factory=list)
+    # Requests the page asked the worker to stop, keeping their last reply (cancel_segment).
+    canceled: list = field(default_factory=list)
+    # Each refine's measured time, as (level, seconds) (refined_in).
+    timings: list = field(default_factory=list)
     saved: list = field(default_factory=list)
     footer: object = None
     sam: Sam = Sam.READY
@@ -131,6 +173,9 @@ class Host:
 
     def abandon_segment(self, rids):
         self.abandoned.extend(rids)
+
+    def cancel_segment(self, rid):
+        self.canceled.append(rid)
 
     def ensure_seg_loaded(self, ready, failed):
         if self.sam is Sam.LOADING:
@@ -150,13 +195,16 @@ class Host:
     def segment_input(self):
         return self.input
 
-    matting: Matting = Matting.OFF
+    matting: EdgeQuality = EdgeQuality.OFF
 
     def output_settings(self):
         return "transparent", 30, self.matting
 
     def output_button(self):
         return Gtk.Button(label="Output")
+
+    def set_output_label(self, button, shown):
+        pass
 
     def result_view(self):
         return Panel()
@@ -173,11 +221,17 @@ class Host:
     def remember(self, **values):
         self.settings.update(values)
 
-    def toast(self, text, button="", clicked=None):
+    def toast(self, text, button="", clicked=None, timeout=3):
         self.toasts.append(text)
         toast = Toast(text, button, clicked)
         self.shown.append(toast)
         return toast
+
+    def edges_toast(self, level, text, button, clicked, timeout):
+        return self.toast(text, button, clicked, timeout)
+
+    def refined_in(self, quality, seconds):
+        self.timings.append((quality, seconds))
 
     def open_help(self):
         pass
@@ -185,8 +239,15 @@ class Host:
     def set_footer_extra(self, widget):
         self.footer = widget
 
-    def set_matting(self, matting):
-        self.matting = matting
+    # The page, once built: the window tells it of a level change at once, as here.
+    page: SegmentPage | None = None
+
+    def set_edge_quality(self, quality):
+        if quality is self.matting:
+            return
+        self.matting = quality
+        if self.page is not None:
+            self.page.output_changed()
 
     def seg_cleanup(self):
         return {}
@@ -221,6 +282,7 @@ def strip_record(tmp_path, name, x, width):
 def page(tmp_path):
     host = Host(str(tmp_path))
     page = SegmentPage(host)
+    host.page = page
     page.restore()
     window = Gtk.Window(child=page.widget)
     window.set_default_size(1200, 700)
@@ -264,6 +326,14 @@ def rendered_into_result(page, rid, render):
     picture.savev(render["output"], "png", [], [])
     page.on_reply(rid, {"type": "seg_rendered", "output": render["output"], "id": rid})
     spin(lambda: page.result.view.has_image())
+
+
+def rendered_file(page, rid, render):
+    """``rendered``'s reply, for a render nothing waits on (Compare's)."""
+    picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+    assert picture is not None, "GdkPixbuf returns None only when out of memory"
+    picture.savev(render["output"], "png", [], [])
+    page.on_reply(rid, {"type": "seg_rendered", "output": render["output"], "id": rid})
 
 
 def rows(page):
@@ -344,7 +414,7 @@ def test_a_cut_renders_as_a_cut_in_the_recipe(page, tmp_path):
 
 def test_matting_solves_the_kept_edge_and_result_reads_the_matte(page, tmp_path):
     page, host = page
-    host.matting = Matting.ON
+    host.matting = EdgeQuality.SOFT
     page.output_changed()
     person, _shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
@@ -359,6 +429,474 @@ def test_matting_solves_the_kept_edge_and_result_reads_the_matte(page, tmp_path)
     spin(lambda: any(shape.get("leaf", {}).get("alpha", {}).get("path") == str(matte)
                      for _, req in host.requests("seg_render")
                      for shape in req["recipe"]["shapes"]))
+
+
+def edges_answer(page, rid, request, see_through=0.0, seconds=None):
+    """The worker's seg_edges for a refine: its coverage and colors files."""
+    for name in ("coverage", "colors"):
+        Path(request[name]).write_bytes(b"png")
+    reply = {"type": "seg_edges", "coverage": request["coverage"],
+             "colors": request["colors"], "see_through": see_through,
+             "solved": 1, "cached": 0, "id": rid}
+    if seconds is not None:
+        reply["seconds"] = seconds
+    page.on_reply(rid, reply)
+
+
+def composited(page, host, refine):
+    """The render that composites ``refine``'s files, once asked for, rendered and shown."""
+    files = {"coverage": refine["coverage"], "colors": refine["colors"]}
+    spin(lambda: host.requests("seg_render")[-1][1].get("edges") == files)
+    rendered(page, *host.requests("seg_render")[-1])
+
+
+def refining(page, host, tmp_path, quality=EdgeQuality.REFINED):
+    """Person kept at Off and shown; then ``quality`` picked: its refine is out.
+    Returns the refine's id and request."""
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    rendered(page, *host.requests("seg_render")[0])
+    host.set_edge_quality(quality)
+    spin(lambda: host.requests("seg_edges"))
+    return host.requests("seg_edges")[-1]
+
+
+def asked_to_save(page, monkeypatch):
+    """Save, when it asks: the question it presents, not shown on screen."""
+    presented = []
+    monkeypatch.setattr(Adw.AlertDialog, "present",
+                        lambda dialog, _parent: presented.append(dialog))
+    assert page.save() is True
+    (dialog,) = presented
+    return dialog
+
+
+def refined_toasts(host):
+    return [toast for toast in host.shown if toast.title == EDGES_REFINED]
+
+
+def refined_result(page, host, tmp_path, quality=EdgeQuality.REFINED, see_through=0.0):
+    """Person kept at Off and shown; then ``quality`` picked, refined and shown.
+    Returns the refine's request and the refined render's."""
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    rendered(page, *host.requests("seg_render")[0])
+    host.matting = quality
+    page.output_changed()
+    spin(lambda: host.requests("seg_edges"))
+    (rid, refine), = host.requests("seg_edges")
+    edges_answer(page, rid, refine, see_through)
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    rid, render = host.requests("seg_render")[-1]
+    rendered(page, rid, render)
+    return refine, render
+
+
+@pytest.mark.parametrize("quality", [EdgeQuality.REFINED, EdgeQuality.FINEST],
+                         ids=["refined", "finest"])
+def test_picking_a_refined_level_refines_result_and_renders_its_artifact(
+        page, tmp_path, quality):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    (rid, first), = host.requests("seg_render")
+    rendered(page, rid, first)
+    assert host.requests("seg_edges") == [], "Off refines nothing"
+    host.matting = quality
+    page.output_changed()
+    spin(lambda: host.requests("seg_edges"))
+    (rid, refine), = host.requests("seg_edges")
+    assert not host.requests("seg_matte"), "ViTMatte solves no object on its own"
+    assert refine["recipe"] == first["recipe"], "the refine is of Result as it shows"
+    assert refine["edge"] == quality.value and "base" not in refine, "no brush strokes"
+    assert page.slot.slot is Slot.STOP, "the slot offers Stop while it refines"
+    assert page.save_btn.get_sensitive(), "Save asks, rather than wait in silence"
+    edges_answer(page, rid, refine)
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    rid, second = host.requests("seg_render")[-1]
+    assert second["edges"] == {"coverage": refine["coverage"], "colors": refine["colors"]}, (
+        "Result composites the refine's own files")
+    rendered(page, rid, second)
+    assert (page.slot.slot, page.slot.offered()) == (Slot.COMPARE, Offer.ENABLED), (
+        "Compare, with Result at Off (the render before) to show")
+
+
+def test_save_waits_until_the_refined_render_is_on_screen(page, tmp_path):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    rid, render = host.requests("seg_render")[0]
+    picture = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, WIDTH, HEIGHT)
+    assert picture is not None, "GdkPixbuf returns None only when out of memory"
+    picture.savev(render["output"], "png", [], [])
+    page.on_reply(rid, {"type": "seg_rendered", "output": render["output"], "id": rid})
+    assert not page.can_save(), "the render is written, but Result still shows the one before"
+    spin(lambda: page.can_save())
+
+
+def test_an_edit_never_refines_by_itself_and_save_asks(page, tmp_path, monkeypatch):
+    page, host = page
+    refine, _render = refined_result(page, host, tmp_path)
+    shirt = page.binding.document.order[1]
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    _rid, edited = host.requests("seg_render")[-1]
+    assert "edges" not in edited, "the edit shows at once, with SAM's edges"
+    assert len(host.requests("seg_edges")) == 1, "an edit never reruns ViTMatte"
+    assert page.slot.slot is Slot.REFINE_AGAIN
+    assert "Refined · out of date" in page.status.get_text()
+    rendered(page, *host.requests("seg_render")[-1])
+    dialog = asked_to_save(page, monkeypatch)
+    assert host.saved == [], "Save asks first; it never saves old edges"
+    assert dialog.get_response_enabled("shown"), "Result as it shows is on screen"
+    page.refine_again()
+    spin(lambda: len(host.requests("seg_edges")) == 2)
+    assert host.requests("seg_edges")[-1][1]["recipe"] != refine["recipe"]
+
+
+def test_an_edit_cancels_the_refine_out(page, tmp_path):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    rendered(page, *host.requests("seg_render")[0])
+    host.matting = EdgeQuality.REFINED
+    page.output_changed()
+    spin(lambda: host.requests("seg_edges"))
+    (rid, refine), = host.requests("seg_edges")
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: rid in host.abandoned)
+    edges_answer(page, rid, refine)              # too late: it was abandoned
+    assert page.slot.slot is Slot.REFINE_AGAIN
+    assert len(host.requests("seg_edges")) == 1
+
+
+def test_undo_onto_a_refined_result_shows_it_without_refining(page, tmp_path):
+    page, host = page
+    refine, refined_render = refined_result(page, host, tmp_path)
+    shirt = page.binding.document.order[1]
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    rendered(page, *host.requests("seg_render")[-1])
+    page.binding.undo()
+    spin(lambda: len(host.requests("seg_render")) == 4)
+    _rid, back = host.requests("seg_render")[-1]
+    assert back["edges"] == refined_render["edges"], "the refined Result, at once"
+    assert len(host.requests("seg_edges")) == 1
+
+
+@pytest.mark.parametrize("end", ["seg_canceled", "error"])
+def test_stop_keeps_the_level_and_says_stopping_until_the_worker_answers(page, tmp_path, end):
+    page, host = page
+    rid, _refine = refining(page, host, tmp_path)
+    page.slot.button(Slot.STOP).emit("clicked")
+    assert host.canceled == [rid] and rid not in host.abandoned, "its last reply still comes"
+    assert host.matting is EdgeQuality.REFINED, "Stop keeps the level"
+    assert STOPPING in page.status.get_text()
+    assert (page.slot.slot, page.slot.offered()) == (Slot.STOP, Offer.DISABLED)
+    page.on_reply(rid, {"type": end, "message": "stopped", "id": rid})
+    assert "Refined · stopped" in page.status.get_text(), (
+        "a worker that errors on its way out stopped all the same")
+    assert (page.slot.slot, page.slot.offered()) == (Slot.REFINE_AGAIN, Offer.ENABLED)
+    assert not page.edges_bar.get_visible()
+
+
+def test_esc_stops_the_refine_and_keeps_the_level(page, tmp_path):
+    page, host = page
+    rid, _refine = refining(page, host, tmp_path, EdgeQuality.FINEST)
+    assert "Esc stops" in page.status.get_text()
+    assert page.escape() is True
+    assert host.canceled == [rid] and host.matting is EdgeQuality.FINEST
+    page.on_reply(rid, {"type": "seg_canceled", "id": rid})
+    assert page.escape() is False, "nothing left to stop: Esc goes on to the window"
+
+
+def test_soft_stops_and_resumes_its_edges(page, tmp_path):
+    page, host = page
+    host.set_edge_quality(EdgeQuality.SOFT)
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_matte"))
+    (rid, _request), = host.requests("seg_matte")
+    assert page.slot.slot is Slot.STOP
+    page.slot.button(Slot.STOP).emit("clicked")
+    assert rid in host.abandoned and host.matting is EdgeQuality.SOFT
+    assert page.slot.slot is Slot.RESUME
+    page.slot.button(Slot.RESUME).emit("clicked")
+    spin(lambda: len(host.requests("seg_matte")) == 2)
+
+
+def test_a_refine_toast_offers_undo_back_to_the_level_before(page, tmp_path):
+    page, host = page
+    refined_result(page, host, tmp_path)
+    spin(lambda: refined_toasts(host))
+    toast = host.shown[-1]
+    assert toast.button == UNDO
+    toast.clicked()
+    assert host.matting is EdgeQuality.OFF
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    rendered(page, *host.requests("seg_render")[-1])
+    assert len(refined_toasts(host)) == 1, "an Undo is no news: no toast for it"
+
+
+def test_undo_after_refine_again_goes_back_to_the_models_edges(page, tmp_path):
+    page, host = page
+    refined_result(page, host, tmp_path)
+    shirt = page.binding.document.order[1]
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    rendered(page, *host.requests("seg_render")[-1])
+    page.refine_again()
+    spin(lambda: len(host.requests("seg_edges")) == 2)
+    rid, refine = host.requests("seg_edges")[-1]
+    edges_answer(page, rid, refine)
+    spin(lambda: len(host.requests("seg_render")) == 4)
+    rendered(page, *host.requests("seg_render")[-1])
+    spin(lambda: len(refined_toasts(host)) == 2)
+    refined_toasts(host)[-1].clicked()
+    assert host.matting is EdgeQuality.REFINED, "the level was Refined before it too"
+    spin(lambda: len(host.requests("seg_render")) == 5)
+    _rid, back = host.requests("seg_render")[-1]
+    assert "edges" not in back, "Result goes back to the model's edges"
+    assert page.slot.slot is Slot.REFINE_AGAIN and "out of date" in page.status.get_text()
+    assert len(host.requests("seg_edges")) == 2, "Undo never refines"
+    rendered(page, *host.requests("seg_render")[-1])
+    page.refine_again()
+    spin(lambda: len(host.requests("seg_render")) == 6)
+    _rid, again = host.requests("seg_render")[-1]
+    assert again.get("edges") == {"coverage": refine["coverage"], "colors": refine["colors"]}, (
+        "the refine Undo took off shows again at once, from the cache")
+    assert len(host.requests("seg_edges")) == 2
+
+
+def test_a_refine_restored_by_undo_gets_no_toast_and_compare_renders_its_picture(
+        page, tmp_path):
+    page, host = page
+    first_refine, refined_render = refined_result(page, host, tmp_path)
+    spin(lambda: refined_toasts(host))
+    shirt = page.binding.document.order[1]
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    rendered(page, *host.requests("seg_render")[-1])
+    page.binding.undo()
+    spin(lambda: len(host.requests("seg_render")) == 4)
+    rendered(page, *host.requests("seg_render")[-1])
+    assert len(refined_toasts(host)) == 1, "a refine from the cache is no news"
+    # Result at Off for this state was shown before the edit, and since replaced:
+    # Compare renders it on its own.
+    spin(lambda: len(host.requests("seg_render")) == 5)
+    rid, off = host.requests("seg_render")[-1]
+    assert "edges" not in off and off["recipe"] == refined_render["recipe"]
+    assert page.slot.offered() is Offer.DISABLED, "nothing to compare with yet"
+    rendered_file(page, rid, off)
+    spin(lambda: page.slot.offered() is Offer.ENABLED)
+    assert page.slot.slot is Slot.COMPARE
+
+
+def test_compares_render_never_holds_up_an_edits(page, tmp_path):
+    """The worker takes requests in order: Compare's render, still out when an edit
+    comes, is taken back, so the edit's render is next. Compare asks again later."""
+    page, host = page
+    refined_result(page, host, tmp_path)
+    shirt = page.binding.document.order[1]
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    rendered(page, *host.requests("seg_render")[-1])
+    page.binding.undo()
+    spin(lambda: len(host.requests("seg_render")) == 4)
+    rendered(page, *host.requests("seg_render")[-1])
+    spin(lambda: len(host.requests("seg_render")) == 5)
+    compare_rid, compare = host.requests("seg_render")[-1]
+    assert "edges" not in compare, "Compare's render, of Result at Off"
+    page.binding.redo()
+    spin(lambda: len(host.requests("seg_render")) == 6)
+    assert compare_rid in host.abandoned, (
+        "the edit's render goes next: Compare's comes back out of the worker's queue")
+    page.binding.undo()                          # back to what Result shows: no render
+    spin(lambda: len(host.requests("seg_render")) == 7)
+    _rid, again = host.requests("seg_render")[-1]
+    assert again["recipe"] == compare["recipe"] and "edges" not in again, (
+        "once nothing else is out, Compare asks for its picture again")
+
+
+def results(host):
+    """Result's renders asked for so far, Compare's included; never a cut's hatch."""
+    return [(rid, req) for rid, req in host.requests("seg_render") if "proposed" not in req]
+
+
+def test_compares_render_waits_for_the_pages_own_work(page, tmp_path):
+    """Compare's picture is wanted while a cut's hatch is out: it goes once that ends."""
+    page, host = page
+    refined_result(page, host, tmp_path)
+    person, shirt = page.binding.document.order
+    page.binding.set_eye(shirt, Eye.ON)
+    spin(lambda: len(results(host)) == 3)
+    rendered(page, *results(host)[-1])
+    page.binding.undo()
+    spin(lambda: len(results(host)) == 4)
+    restored = results(host)[-1]
+    canvas = page.canvas
+    canvas._pointer = canvas.image_to_widget(15.5, 0.5)
+    canvas._keys = Keys.CTRL                   # Ctrl over Shirt: a cut's hatch goes out
+    canvas.rehover()
+    spin(lambda: any("proposed" in req for _, req in host.requests("seg_render")))
+    hatch_rid, hatch = next((rid, req) for rid, req in host.requests("seg_render")
+                            if "proposed" in req)
+    rendered(page, *restored)
+    settle_ms(3 * RENDER_DELAY_MS)
+    assert len(results(host)) == 4, "Compare's render waits while the hatch is out"
+    Path(hatch["output"]).write_bytes(bytes(hatch["box"][2] * hatch["box"][3]))
+    page.on_reply(hatch_rid, {"type": "seg_effect", "box": hatch["box"],
+                              "output": hatch["output"], "id": hatch_rid})
+    spin(lambda: len(results(host)) == 5)
+    assert "edges" not in results(host)[-1][1], "then it goes: Result at Off"
+
+
+def test_a_refine_that_made_parts_see_through_offers_soft(page, tmp_path):
+    page, host = page
+    refined_result(page, host, tmp_path, see_through=0.5)
+    spin(lambda: host.shown and "see-through" in host.shown[-1].title)
+    toast = host.shown[-1]
+    assert toast.button == BACK_TO_SOFT
+    toast.clicked()
+    assert host.matting is EdgeQuality.SOFT
+
+
+def test_a_newer_refine_takes_down_the_see_through_warning(page, tmp_path):
+    page, host = page
+    refined_result(page, host, tmp_path, see_through=0.5)
+    spin(lambda: host.shown and "see-through" in host.shown[-1].title)
+    warning = host.shown[-1]
+    page.binding.set_eye(page.binding.document.order[1], Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    page.refine_again()
+    spin(lambda: len(host.requests("seg_edges")) == 2)
+    assert warning.dismissed, "it was about the refine before"
+
+
+def test_save_when_refined_saves_once_the_refine_shows(page, tmp_path, monkeypatch):
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    dialog = asked_to_save(page, monkeypatch)
+    assert dialog.get_response_label("refined") == SAVE_WHEN_REFINED
+    dialog.emit("response", "refined")
+    assert host.saved == []
+    edges_answer(page, rid, refine)
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    rendered(page, *host.requests("seg_render")[-1])
+    spin(lambda: host.saved)
+    assert len(host.saved) == 1
+
+
+def test_save_when_refined_is_dropped_by_a_stop(page, tmp_path, monkeypatch):
+    """Stop, then Refine again of the same Result: the Save was for the refine the user stopped."""
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    asked_to_save(page, monkeypatch).emit("response", "refined")
+    page.stop_edges()
+    page.on_reply(rid, {"type": "seg_canceled", "id": rid})
+    page.refine_again()
+    spin(lambda: len(host.requests("seg_edges")) == 2)
+    rid, again = host.requests("seg_edges")[-1]
+    assert again["recipe"] == refine["recipe"], "the same Result, refined again"
+    edges_answer(page, rid, again)
+    spin(lambda: any("edges" in req for _, req in host.requests("seg_render")))
+    rendered(page, *host.requests("seg_render")[-1])
+    for _ in range(20):
+        GLib.MainContext.default().iteration(False)
+    assert host.saved == [], "Stop dropped the Save that waited for it"
+
+
+def test_a_level_picked_again_from_the_cache_gets_no_toast(page, tmp_path):
+    """Refined, Finest, then Refined again: its refine is kept, so it shows at once,
+    and that's no news."""
+    page, host = page
+    first, _render = refined_result(page, host, tmp_path)
+    host.set_edge_quality(EdgeQuality.FINEST)
+    spin(lambda: len(host.requests("seg_edges")) == 2)
+    rid, refine = host.requests("seg_edges")[-1]
+    edges_answer(page, rid, refine)
+    composited(page, host, refine)
+    spin(lambda: len(refined_toasts(host)) == 2)
+    host.set_edge_quality(EdgeQuality.REFINED)
+    composited(page, host, first)
+    assert len(host.requests("seg_edges")) == 2, "from the cache"
+    assert len(refined_toasts(host)) == 2
+
+
+def test_keep_none_cancels_the_refine_out(page, tmp_path):
+    page, host = page
+    rid, _refine = refining(page, host, tmp_path)
+    page.keep_none()
+    spin(lambda: rid in host.abandoned)
+    assert page.slot.slot is not Slot.STOP
+
+
+def test_a_refine_reports_its_time_for_the_cost_line(page, tmp_path):
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    edges_answer(page, rid, refine, seconds=12.5)
+    assert host.timings == [(EdgeQuality.REFINED, 12.5)]
+
+
+def test_the_footer_and_the_bar_follow_each_phase(page, tmp_path):
+    page, host = page
+    rid, _refine = refining(page, host, tmp_path)
+    motion = page._edges_motion
+    assert motion.shows is Bar.PULSE, "the bar pulses from the click"
+
+    def progress(phase, done=0, total=0):
+        page.on_reply(rid, {"type": "seg_progress", "phase": phase, "done": done,
+                            "total": total, "id": rid})
+        return page.status.get_text()
+    assert "Refined · preparing" in progress("prepare")
+    assert "downloading ViTMatte · 1.0 MB of 2.0 MB" in progress("download", 2**20, 2**21)
+    assert "loading ViTMatte" in progress("load")
+    assert motion.shows is Bar.PULSE, "no count to show yet"
+    assert "3 of 4" in progress("refine", 3, 4)
+    assert page.edges_bar.get_fraction() == pytest.approx(REFINE_SHARE * 3 / 4), (
+        "the tiles fill the bar's first part")
+    assert "matching colors · 1 of 2" in progress("colors", 1, 2)
+    assert page.edges_bar.get_fraction() == pytest.approx(
+        REFINE_SHARE + (1 - REFINE_SHARE) / 2), "the colors fill the rest"
+    text = progress("warming-up")
+    assert text.startswith("Refining edges · Refined"), "a phase it doesn't know is working"
+    assert motion.shows is Bar.PULSE
+
+
+def test_the_gpu_failing_twice_asks_before_the_cpu(page, tmp_path):
+    page, host = page
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: host.requests("seg_render"))
+    rendered(page, *host.requests("seg_render")[0])
+    host.matting = EdgeQuality.REFINED
+    page.output_changed()
+    spin(lambda: host.requests("seg_edges"))
+    (rid, refine), = host.requests("seg_edges")
+    assert "device" not in refine, "the GPU first"
+    page.on_reply(rid, {"type": "edge_ask_cpu", "quality": "refined", "reason": "out of memory",
+                        "seconds": 90, "message": "", "id": rid})
+    toast = host.shown[-1]
+    assert toast.button == "Run on the CPU (about 2 min)"
+    assert len(host.requests("seg_edges")) == 1, "nothing runs on the CPU until the user says so"
+    toast.clicked()
+    spin(lambda: len(host.requests("seg_edges")) == 2)
+    rid, refine = host.requests("seg_edges")[-1]
+    assert refine["device"] == "cpu"
+    edges_answer(page, rid, refine)
+    spin(lambda: len(host.requests("seg_render")) == 2)
+    rendered(page, *host.requests("seg_render")[-1])
+    page.binding.set_eye(page.binding.document.order[1], Eye.ON)
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    page.refine_again()
+    spin(lambda: len(host.requests("seg_edges")) == 3)
+    assert "device" not in host.requests("seg_edges")[-1][1], (
+        "the CPU was for that one refine: the next tries the GPU first")
 
 
 class DragGesture:
@@ -737,7 +1275,7 @@ def test_a_find_after_a_visit_that_held_nothing_goes_out_at_once(page):
 
 
 # Matting on, as in the report: live matting remembers Result's revision too.
-@pytest.mark.parametrize("matting", list(Matting))
+@pytest.mark.parametrize("matting", [EdgeQuality.OFF, EdgeQuality.SOFT], ids=["off", "soft"])
 def test_keeping_the_same_object_again_after_nothing_was_kept_renders_result(
         page, tmp_path, matting):
     page, host = page
@@ -778,7 +1316,7 @@ class RenderLoss(Enum):
     ERROR = "error"
 
 
-@pytest.mark.parametrize("matting", list(Matting))
+@pytest.mark.parametrize("matting", [EdgeQuality.OFF, EdgeQuality.SOFT], ids=["off", "soft"])
 @pytest.mark.parametrize("loss", list(RenderLoss))
 def test_a_render_lost_on_the_way_is_asked_again(page, tmp_path, loss, matting):
     page, host = page
@@ -805,9 +1343,10 @@ def test_with_no_image_result_offers_no_edges_actions(tmp_path):
     window = Gtk.Window(child=page.widget)
     window.present()
     page.page_shown(Visibility.SHOWN)
-    shown = (page.edges_menu.get_visible(), page.edges_bar.get_visible())
+    shown = (page.slot.slot, page.slot.offered(), page.edges_bar.get_visible())
     window.destroy()
-    assert shown == (False, False), "nothing is loaded, so there are no edges to finish"
+    assert shown == (Slot.COMPARE, Offer.DISABLED, False), (
+        "nothing is loaded, so there are no edges to finish")
 
 
 def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
@@ -815,8 +1354,9 @@ def test_with_matting_off_result_offers_no_edges_actions(page, tmp_path):
     person, _shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
     spin(lambda: host.requests("seg_render"))
-    assert not page.edges_menu.get_visible() and not page.edges_bar.get_visible(), \
-        "matting is off: Cancel and Turn off matting have nothing to act on"
+    shown = (page.slot.slot, page.slot.offered(), page.edges_bar.get_visible())
+    assert shown == (Slot.COMPARE, Offer.DISABLED, False), (
+        "the edges are off: nothing to stop, nor to compare with")
 
 
 def test_a_stroke_out_at_a_worker_restart_asks_the_next_worker_and_apply_waits(page, tmp_path):
@@ -853,6 +1393,7 @@ def test_a_stroke_out_at_a_worker_restart_asks_the_next_worker_and_apply_waits(p
 def test_with_no_image_the_list_is_closed_and_find_all_isnt_suggested(tmp_path):
     host = Host(str(tmp_path))
     page = SegmentPage(host)
+    host.page = page
     page.restore()
     window = Gtk.Window(child=page.widget)
     window.set_default_size(1600, 700)          # wide enough for the list to dock
@@ -888,7 +1429,7 @@ def render_alphas(request):
 
 def test_while_edges_finish_result_keeps_sams_edges_for_every_object(page, tmp_path):
     page, host = page
-    host.matting = Matting.ON
+    host.matting = EdgeQuality.SOFT
     page.output_changed()
     person, shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
@@ -900,7 +1441,7 @@ def test_while_edges_finish_result_keeps_sams_edges_for_every_object(page, tmp_p
     page.binding.set_eye(shirt, Eye.ON)          # a new edge to finish
     spin(lambda: len(host.requests("seg_render")) > before)
     (_, provisional), *_ = host.requests("seg_render")[before:]
-    assert page.edges_menu.get_visible(), "edges are unfinished: their menu is in Result's header"
+    assert page.slot.slot is Slot.STOP, "edges are unfinished: the slot offers Stop"
     assert page.waiting_lbl.get_text() == "", "Result's header says it; beside Save would repeat it"
     assert "Finishing edges" in (page.save_btn.get_tooltip_text() or "")
     assert matte not in render_alphas(provisional), \
@@ -1189,12 +1730,13 @@ def shows_the_stroke(host, tmp_path, target):
 
 
 def painted(page, host, tmp_path, edited, answered, tool=None):
-    """Matting on, a stroke painted in Edit shape on the ``edited`` object, every edge solved.
+    """Edge quality Soft, a stroke painted in Edit shape on the ``edited`` object, every
+    edge solved.
 
     The stroke runs over x 23 to 27, with ``tool``, or by default one that changes SAM's
     edge there. Returns the object in Edit shape.
     """
-    host.matting = Matting.ON
+    host.matting = EdgeQuality.SOFT
     page.output_changed()
     person, shirt = found_all(page, host, tmp_path)
     binding = page.binding

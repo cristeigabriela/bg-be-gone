@@ -347,6 +347,87 @@ def render_alpha(recipe: Recipe, crops: Crops, cancel: threading.Event | None = 
 
 
 @dataclass(frozen=True)
+class Layers:
+    """What Edge quality refines Result from, over the whole photo (seg_edges).
+
+    ``coverage`` is Result's before the photo's own alpha, uint8.
+    ``source`` is that alpha (uint8), or None for an opaque photo.
+    ``objects`` are each kept shape's hard pixels after its cuts, as
+    (box, bool crop): they size the band around each. ``cutters`` are the
+    hard pixels of everything cut out of a shape Result reads (bool HxW).
+    """
+
+    coverage: np.ndarray
+    source: np.ndarray | None
+    objects: tuple[tuple[Region, np.ndarray], ...]
+    cutters: np.ndarray
+
+
+def source_alpha(recipe: Recipe, crops: Crops) -> np.ndarray | None:
+    """The photo's own alpha over the whole photo (uint8 HxW), or None for an opaque one."""
+    source = recipe.source_alpha
+    if source is None:
+        return None
+    # Clear outside its box, as _Band.scale places it.
+    alpha = np.zeros((recipe.height, recipe.width), np.uint8)
+    x, y, width, height = source.box
+    alpha[y : y + height, x : x + width] = crops.alpha(source)
+    return alpha
+
+
+def _cutters_of(recipe: Recipe) -> set[int]:
+    """Every shape cut out of a shape Result reads, at any depth."""
+    found: set[int] = set()
+    pending = list(recipe.result)
+    seen: set[int] = set()
+    while pending:
+        ident = pending.pop()
+        if ident in seen:
+            continue
+        seen.add(ident)
+        shape = recipe.shape(ident)
+        found.update(shape.cuts)
+        if isinstance(shape, Compound):
+            pending.extend(shape.parts)
+    return found
+
+
+def render_layers(recipe: Recipe, crops: Crops, cancel: threading.Event | None = None,
+                  rows: int = BAND_ROWS) -> Layers:
+    """Result's coverage, the photo's alpha, the kept shapes and the cutters, ``rows`` at a time.
+
+    Raises:
+        RenderCanceled: ``cancel`` was set between two bands.
+    """
+    width, height = recipe.width, recipe.height
+    coverage = np.empty((height, width), np.uint8)
+    source = np.empty((height, width), np.uint8) if recipe.source_alpha is not None else None
+    kept = {ident: np.zeros((height, width), bool) for ident in recipe.result}
+    cutters = np.zeros((height, width), bool)
+    cut_ids = _cutters_of(recipe)
+    for region in bands(width, height, rows):
+        if cancel is not None and cancel.is_set():
+            raise RenderCanceled()
+        left, top, right, bottom = region
+        band = _Band(recipe, crops, region)
+        coverage[top:bottom, left:right] = np.rint(band.selection() * OPAQUE)[band.inner]
+        if source is not None:
+            source[top:bottom, left:right] = np.asarray(band.scale())[band.inner]
+        for ident, mask in kept.items():
+            mask[top:bottom, left:right] = band.hard(ident)[band.inner]
+        for ident in cut_ids:
+            cutters[top:bottom, left:right] |= band.hard(ident)[band.inner]
+    objects = []
+    for mask in kept.values():
+        ys, xs = np.nonzero(mask)
+        if not len(xs):
+            continue
+        box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+        objects.append((box, mask[box[1] : box[3], box[0] : box[2]].copy()))
+    return Layers(coverage, source, tuple(objects), cutters)
+
+
+@dataclass(frozen=True)
 class EffectTile:
     """What an action does to Result over one rectangle: Document.effect_at, pixel by pixel.
 

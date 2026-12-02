@@ -1946,13 +1946,17 @@ def _hex_to_rgb(s):
 
 
 def composite_extract(src_pil, alpha, bg, dst, blur=background.STRENGTH_DEFAULT,
-                      png_options=None):
+                      png_options=None, foreground=None):
     """Composite the ``alpha`` (uint8 HxW) cutout of ``src_pil`` over ``bg`` and
     save to ``dst``. ``bg`` is "transparent" / "blur" / "#rrggbb"; ``blur`` is
     the blur strength (background.py). ``png_options`` go to Pillow's PNG
-    encoder; none gives its defaults."""
+    encoder; none gives its defaults.
+
+    ``foreground``, when given, is the cut-out's own colors (a PIL RGB of the
+    same size: Edge quality's, estimated under a refined edge); a blurred
+    background still comes from ``src_pil``, the photo itself."""
     src = src_pil.convert("RGB")
-    cutout = src.convert("RGBA")
+    cutout = (foreground if foreground is not None else src).convert("RGBA")
     cutout.putalpha(Image.fromarray(alpha.astype(np.uint8), "L"))
     options = png_options or {}
     if bg == "transparent":

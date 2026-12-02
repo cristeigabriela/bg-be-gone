@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+from edgequality import EdgeQuality
 from segment_document import (
     WHOLE_PHOTO,
     Document,
@@ -21,13 +22,15 @@ from segment_matte import (
     Canceled,
     EditingShape,
     Edges,
+    EdgesArtifact,
+    EdgesKey,
+    EdgeStatus,
     Failed,
     LiveMatting,
     MatteAsset,
     MatteReplyError,
     MatteVersionError,
     MatteWorkerError,
-    Matting,
     Need,
     Progress,
     SaveReady,
@@ -90,10 +93,10 @@ def test_switching_matting_off_and_on_again_solves_nothing_new(matting):
     document = scene(PERSON, SHIRT)
     solver = Solver(matting)
     assert solver.drain(document) == [PERSON, SHIRT]
-    matting.switch(Matting.OFF)
+    matting.switch(EdgeQuality.OFF)
     off = matting.plan(document)
     assert matting.revision(off, "v1").stage is Stage.FINAL, "off, SAM's edges are final"
-    matting.switch(Matting.ON)
+    matting.switch(EdgeQuality.SOFT)
     assert solver.drain(document) == [], "both edges were solved for these very decodes"
     assert matting.plan(document).stage() is Stage.FINAL
 
@@ -173,7 +176,7 @@ def test_turning_matting_off_after_a_cancel_makes_sams_edges_final(matting):
     document = scene(PERSON)
     matting.next_job(matting.plan(document))
     matting.cancel()
-    assert matting.switch(Matting.OFF) is not None, "the solve still out is cancelled too"
+    assert matting.switch(EdgeQuality.OFF) is not None, "the solve still out is canceled too"
     revision = matting.revision(matting.plan(document), "v1")
     assert revision.stage is Stage.FINAL and revision.mattes == ()
 
@@ -340,3 +343,174 @@ def test_a_reply_names_the_solved_crop_under_the_jobs_key(matting):
     }
     assert job.answer(reply) == Solved(MatteAsset(job.key, "m.matte8", (1, 0, 3, 1)))
     assert job.answer({"type": "seg_canceled"}) is Canceled.CANCELED
+
+
+# ---------- Refined and Finest: a refine of Result, asked for, never automatic ----------
+def refined(quality=EdgeQuality.REFINED):
+    return LiveMatting(image=object(), quality=quality)
+
+
+def key(recipe="r1", quality=EdgeQuality.REFINED):
+    """Result's refine inputs, as the page makes them: its recipe digest, the photo, the level."""
+    return EdgesKey(recipe, None, "photo.png", quality)
+
+
+def artifact(of):
+    return EdgesArtifact(of, f"{of.recipe}.coverage.png", f"{of.recipe}.colors.png")
+
+
+def show(matting, revision):
+    """Render ``revision`` and show it, as the page does once its texture loaded."""
+    matting.want(revision)
+    matting.rendered(revision, f"render of {revision.edges}")
+
+
+def sent(matting):
+    """The refine that goes out now; one must."""
+    job = matting.next_edges()
+    assert job is not None, "a refine goes out"
+    return job
+
+
+def refine(matting, of):
+    """Pick the level (or Refine again) with Result at ``of``; the worker answers."""
+    matting.refine_now()
+    assert matting.at(of) is None
+    job = sent(matting)
+    assert job.key == of, "the refine is of Result as it is"
+    matting.edges_answer(job, artifact(of))
+    return job
+
+
+def test_picking_refined_shows_sams_edges_until_the_refine_lands():
+    matting = refined()
+    document = scene(PERSON)
+    plan = matting.plan(document)
+    assert matting.next_job(plan) is None, "ViTMatte solves no object's edge on its own"
+    matting.refine_now()
+    matting.at(key())
+    job = sent(matting)
+    assert job.key == key()
+    assert matting.status(plan).edges is Edges.FINISHING
+    first = matting.revision(plan, "v1")
+    assert (first.stage, first.edges) == (Stage.PROVISIONAL, None), (
+        "Result shows at once, with SAM's edges")
+    matting.edges_answer(job, artifact(key()))
+    final = matting.revision(plan, "v1")
+    assert (final.stage, final.edges, final.level) == (
+        Stage.FINAL, artifact(key()), EdgeQuality.REFINED)
+    assert matting.status(plan).edges is Edges.FINISHED
+
+
+def test_save_waits_until_the_refined_render_is_on_screen():
+    matting = refined()
+    document = scene(PERSON)
+    plan = matting.plan(document)
+    refine(matting, key())
+    final = matting.revision(plan, "v1")
+    matting.want(final)
+    assert matting.save(document, plan, "v1") == SaveWaiting(Wait.UPDATING), (
+        "the render is written but not shown yet: Save waits for the screen")
+    matting.rendered(final, "render.png")
+    assert matting.save(document, plan, "v1") == SaveReady(final, "render.png")
+
+
+def test_an_edit_never_refines_again_by_itself():
+    matting = refined()
+    document = scene(PERSON)
+    plan = matting.plan(document)
+    refine(matting, key("r1"))
+    assert matting.at(key("r2")) is None, "nothing was out to cancel"
+    assert matting.next_edges() is None, "an edit never reruns ViTMatte"
+    assert matting.status(plan).edges is Edges.OUT_OF_DATE
+    edited = matting.revision(plan, "v2")
+    assert edited.stage is Stage.PROVISIONAL, "Result shows the edit at once, with SAM's edges"
+    matting.want(edited)
+    assert matting.save(document, plan, "v2") == SaveWaiting(Wait.UPDATING), (
+        "until the edit is on screen, the refined Result there is old: never saved")
+    matting.rendered(edited, "edited.png")
+    assert matting.save(document, plan, "v2") == SaveWaiting(Wait.OUT_OF_DATE), (
+        "Save asks: refine first, or save as shown")
+    matting.refine_now()
+    assert matting.at(key("r2")) is None
+    assert sent(matting).key == key("r2"), "Refine again refines Result as it is"
+
+
+def test_undo_onto_a_refined_result_shows_it_at_once():
+    matting = refined()
+    plan = matting.plan(scene(PERSON))
+    refine(matting, key("r1"))
+    matting.at(key("r2"))
+    matting.at(key("r1"))
+    assert matting.next_edges() is None, "no refine again: it's cached"
+    back = matting.revision(plan, "v1")
+    assert (back.stage, back.edges) == (Stage.FINAL, artifact(key("r1")))
+    assert matting.status(plan).edges is Edges.FINISHED
+
+
+def test_an_edit_cancels_the_refine_out_and_its_late_answer_is_dropped():
+    matting = refined()
+    plan = matting.plan(scene(PERSON))
+    matting.refine_now()
+    matting.at(key("r1"))
+    job = sent(matting)
+    assert matting.at(key("r2")) == job, "the refine out is for Result before the edit"
+    matting.edges_lost()
+    assert matting.status(plan).edges is Edges.OUT_OF_DATE
+    assert matting.edges_answer(job, artifact(key("r1"))) is Outcome.IGNORED
+    matting.at(key("r1"))
+    assert matting.refined() is None, "an abandoned refine's answer is never shown"
+
+
+def test_refined_and_finest_are_never_taken_for_each_other():
+    matting = refined()
+    plan = matting.plan(scene(PERSON))
+    refine(matting, key(quality=EdgeQuality.REFINED))
+    matting.switch(EdgeQuality.FINEST)
+    matting.at(key(quality=EdgeQuality.FINEST))
+    assert matting.refined() is None
+    assert matting.revision(plan, "v1").edges is None, "Finest never shows Refined's edges"
+
+
+def test_cancel_pauses_and_refine_again_resumes():
+    matting = refined()
+    document = scene(PERSON)
+    plan = matting.plan(document)
+    matting.refine_now()
+    matting.at(key())
+    job = sent(matting)
+    assert matting.cancel() == job, "Cancel stops the refine out in the worker"
+    assert matting.status(plan).edges is Edges.PAUSED
+    assert matting.save(document, plan, "v1") == SaveWaiting(Wait.EDGES_PAUSED, Progress(0, 0))
+    matting.edges_answer(job, Canceled.CANCELED)
+    assert matting.next_edges() is None, "a canceled refine waits for Refine again"
+    matting.refine_now()
+    matting.at(key())
+    assert sent(matting).key == key()
+
+
+def test_a_failed_refine_stops_until_refine_again():
+    matting = refined()
+    plan = matting.plan(scene(PERSON))
+    matting.refine_now()
+    matting.at(key())
+    job = sent(matting)
+    cause = MatteWorkerError("ViTMatte couldn't load")
+    matting.edges_answer(job, Failed(cause))
+    assert matting.status(plan) == EdgeStatus(Edges.FAILED, Progress(0, 0), cause)
+    assert matting.next_edges() is None, "no refine goes out again by itself"
+    matting.refine_now()
+    matting.at(key())
+    assert sent(matting).key == key()
+
+
+def test_leaving_soft_cancels_the_matte_out_and_soft_again_keeps_its_solves(matting):
+    document = scene(PERSON, SHIRT)
+    solver = Solver(matting)
+    solver.solve(matting.next_job(matting.plan(document)))
+    out = matting.next_job(matting.plan(document))
+    assert matting.switch(EdgeQuality.REFINED) == out, "Soft's solve still out is canceled"
+    assert matting.plan(document).wanted == (), "Refined wants no per-object mattes"
+    matting.lost()
+    matting.switch(EdgeQuality.SOFT)
+    assert solver.drain(document) == [SHIRT], "Person's matte, solved before, stays"
