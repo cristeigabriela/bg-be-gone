@@ -157,6 +157,54 @@ def test_single_s_band_is_narrow_where_the_model_was_sure_and_whole_where_unsure
     assert tri[200, 1790] == UNKNOWN, f"the unsure haze keeps the whole {own} px band around it"
 
 
+def test_single_s_band_leaves_a_nearly_sure_speck_deep_inside_a_solid_part_alone():
+    # A drawing's white hair: solid, but for a 10 px square the model held at 240, 100 px
+    # from any edge. A band island there let ViTMatte take the white fill for paper.
+    soft = np.zeros((400, 2000), np.uint8)
+    soft[100:300, 200:1800] = 255
+    soft[195:205, 995:1005] = 240
+    own = edge_refine.band_px(soft >= edge_refine.HARD, edge_refine.SINGLE_BAND)
+    tri = edge_refine.trimap(soft, shape=BandShape.NARROW_SOFT)
+    around = tri[195 - own : 205 + own, 995 - own : 1005 + own]
+    undecided = int((around == UNKNOWN).sum())
+    assert undecided == 0, (
+        f"{undecided} px around the speck are left to ViTMatte: the model left nothing out "
+        f"within the {own} px band of it, so it stays kept"
+    )
+
+
+class Ring(Enum):
+    """An unsure ring along the right edge, 20 px deep: past the narrow band."""
+
+    LEFT_OUT = "left out"
+    KEPT = "kept"
+
+
+@pytest.mark.parametrize(
+    "ring, value",
+    [(Ring.LEFT_OUT, 120), (Ring.KEPT, 200)],
+    ids=[
+        # The ring is itself left out (under HARD): the hard edge moves in to it.
+        "ring-the-model-left-out",
+        # The odd one out: the ring is kept (200), with the background just past it.
+        # Its unsure pixels lie within the band of what the model left out, so they count.
+        "kept-ring-beside-the-background",
+    ],
+)
+def test_single_s_band_stays_whole_around_an_unsure_edge_beside_the_background(ring, value):
+    soft = np.zeros((400, 2000), np.uint8)
+    soft[100:300, 200:1800] = 255
+    soft[100:300, 1780:1800] = value
+    own = edge_refine.band_px(soft >= edge_refine.HARD, edge_refine.SINGLE_BAND)
+    tri = edge_refine.trimap(soft, shape=BandShape.NARROW_SOFT)
+    # Half a band in from the ring: only the whole band around the ring reaches it.
+    inside = 1780 - own // 2
+    assert tri[200, inside] == UNKNOWN, (
+        f"{ring.value} ring: its unsure pixels lie beside the background, so they keep "
+        f"the whole {own} px band around them, to col {inside} and past"
+    )
+
+
 # ---------- the haze fallback ----------
 class Matte(Enum):
     """What the stand-in ViTMatte answers over the band."""
