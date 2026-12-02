@@ -44,6 +44,8 @@ from edgesbutton import (
     EdgesButton,
     Offer,
     Slot,
+    SlotText,
+    Width,
 )
 from segment_binding import (
     ApplyAnswer,
@@ -156,6 +158,21 @@ The panel, both panes at their least, and the gaps between. It starts closed the
 """
 SWITCHER_BELOW_PX = 580
 """Narrower than this, Source and Result become a switcher."""
+
+# Result's header is one row at every width: narrower, it folds more (Tier). Each is
+# the least width of Result's column that holds the tier before it whole, measured from
+# the built header with the widest level, slot action and background name (567, 386,
+# 349 and 270 px), with a few pixels to spare, and pinned by
+# tests/test_segment_layout_gtk.py.
+TIER_FOLD_BELOW_PX = 576
+"""Narrower than this, rotate and flip fold into one menu, and the slot shows only icons."""
+TIER_NARROW_BELOW_PX = 396
+"""Narrower than this, the Edges button drops its "Edges:"."""
+TIER_ICONS_BELOW_PX = 356
+"""Narrower than this, Background shows only its icon."""
+RESULT_MIN_PX = 280
+"""The least width of Result's column: its header at the narrowest tier, whole. The
+divider stops there, so dragging it never pushes the header out of view."""
 
 RENDER_DELAY_MS = 150
 """Result follows a change once the changes rest this long."""
@@ -338,11 +355,15 @@ class SegmentHost(Protocol):
 
     def output_button(self) -> Gtk.Widget: ...
 
+    def set_output_label(self, button: Gtk.Widget, shown: OutputLabel) -> None:
+        """Show an Output button's background name beside its icon, or only the icon."""
+
     def progress_motion(self, bar: Gtk.ProgressBar) -> Any:
         """The window's motion for a progress bar: eased steps, sheen and fade."""
 
     def result_view(self) -> Any:
-        """A Result panel: .box to show, .view an ImageView, .add_tool(widget)."""
+        """A Result panel: .box to show, .view an ImageView, .add_tool(widget), and
+        .fold_orientation(Fold) for its rotate and flip."""
 
     def save_segment(self, path: str, background: str) -> None:
         """Offer the rendered result at ``path`` in the Save dialog."""
@@ -434,6 +455,34 @@ class _Rebuild(Enum):
 
     IDLE = "idle"
     RUNNING = "running"
+
+
+class Fold(Enum):
+    """How a Result panel shows rotate and flip."""
+
+    BUTTONS = "buttons"  # four buttons
+    MENU = "menu"  # one Orientation menu: a narrow header
+
+
+class OutputLabel(Enum):
+    """Whether an Output button names the background beside its icon."""
+
+    SHOWN = "shown"
+    HIDDEN = "hidden"  # the icon only, its name in the tooltip: a narrow header
+
+
+class Tier(Enum):
+    """How much Result's one-row header folds, by Result's own width (TIER_*_BELOW_PX).
+    Each tier keeps the folds of the ones before it."""
+
+    # Everything at full size.
+    FULL = "full"
+    # Rotate and flip in one menu; the action slot shows only its icon.
+    FOLDED = "folded"
+    # And the Edges button says only the level.
+    NARROW = "narrow"
+    # And Background shows only its icon.
+    ICONS = "icons"
 
 
 class _Width(Enum):
@@ -589,6 +638,7 @@ class SegmentPage:
         # The Off render key Compare still needs a picture for, sent once nothing
         # else is out (_ask_compare).
         self._compare_for: str | None = None
+        self._tier = Tier.FULL
         self._mattes: dict[str, Alpha] = {}
         self._revisions: dict[RenderTicket, ResultRevision] = {}
         self._link = _Link(self)
@@ -680,6 +730,7 @@ class SegmentPage:
         bin_.set_size_request(360, 320)
         bin_.set_vexpand(True)
         bin_.set_child(self.split)
+        # The narrower one second, so it wins where both match: only one applies at a time.
         overlay = Adw.Breakpoint.new(
             Adw.BreakpointCondition.parse(f"max-width: {OVERLAY_BELOW_PX}px"))
         overlay.add_setter(self.split, "collapsed", True)
@@ -969,7 +1020,8 @@ class SegmentPage:
         self.paned.add_css_class("card-split")
         self.paned.set_start_child(self._build_source())
         self.result = self.host.result_view()
-        self.result.add_tool(self.host.output_button())
+        self.output_button = self.host.output_button()
+        self.result.add_tool(self.output_button)
         # How edges are going, in one place and one row: the Edges button (its level,
         # and a refine's progress along its bottom edge) and the action slot beside it.
         # Their words go to the footer. Neither changes width with what it says.
@@ -990,9 +1042,25 @@ class SegmentPage:
         self.slot.connect("retry", lambda _s: self._resume_edges())
         self.result_state.append(self.slot)
         self.result.add_tool(self.result_state)
-        self.paned.set_end_child(self.result.box)
+        # Result's header folds by Result's own width, not the page's: the divider and
+        # the Objects panel change it too.
+        self.result_bin = Adw.BreakpointBin(child=self.result.box)
+        self.result_bin.set_size_request(RESULT_MIN_PX, 1)
+        self._tiers: dict[Adw.Breakpoint, Tier] = {}
+        for below, tier in ((TIER_FOLD_BELOW_PX, Tier.FOLDED),
+                            (TIER_NARROW_BELOW_PX, Tier.NARROW),
+                            (TIER_ICONS_BELOW_PX, Tier.ICONS)):
+            # Narrower ones later: where several match, the last applies.
+            breakpoint = Adw.Breakpoint.new(
+                Adw.BreakpointCondition.parse(f"max-width: {below - 1}px"))
+            self.result_bin.add_breakpoint(breakpoint)
+            self._tiers[breakpoint] = tier
+        self.result_bin.connect("notify::current-breakpoint", lambda *_: self._sync_tier())
+        self.paned.set_end_child(self.result_bin)
         self.paned.set_resize_start_child(True)
         self.paned.set_resize_end_child(True)
+        # The divider stops where Result's header still fits at its narrowest tier.
+        self.paned.set_shrink_end_child(False)
         self._centring = self.paned.connect("notify::max-position", self._center_paned)
         content.append(self.paned)
         return content
@@ -1000,8 +1068,9 @@ class SegmentPage:
     def _center_paned(self, paned: Gtk.Paned, *_: object) -> None:
         maximum = paned.get_property("max-position")
         if maximum > 0:
-            # Once: after that, the divider stays where it's dragged.
-            paned.set_position(maximum // 2)
+            # Once: after that, the divider stays where it's dragged. Halfway across the
+            # paned, not to its maximum: that stops short of Result's least width.
+            paned.set_position(min(maximum, paned.get_width() // 2))
             paned.disconnect(self._centring)
 
     def _build_source(self) -> Gtk.Widget:
@@ -1073,11 +1142,32 @@ class SegmentPage:
         self.source_box = box
         return box
 
+    def _sync_tier(self) -> None:
+        """Fold Result's header as its width's tier says (Tier)."""
+        current = self.result_bin.get_current_breakpoint()
+        tier = self._tiers.get(current, Tier.FULL) if current is not None else Tier.FULL
+        self._tier = tier
+        order = list(Tier)
+        folded = order.index(tier)
+        self.result.fold_orientation(
+            Fold.MENU if folded >= order.index(Tier.FOLDED) else Fold.BUTTONS)
+        self.slot.set_text(
+            SlotText.HIDDEN if folded >= order.index(Tier.FOLDED) else SlotText.SHOWN)
+        self.edges_button.set_width(
+            Width.NARROW if folded >= order.index(Tier.NARROW) else Width.WIDE)
+        self.host.set_output_label(
+            self.output_button,
+            OutputLabel.HIDDEN if folded >= order.index(Tier.ICONS) else OutputLabel.SHOWN)
+
+    @property
+    def tier(self) -> Tier:
+        return self._tier
+
     def _narrow(self, width: _Width) -> None:
         """In a narrow page, Source and Result take turns, by the switcher."""
         result = self.switcher.get_active_name() == "result"
         self.source_box.set_visible(width is _Width.WIDE or not result)
-        self.result.box.set_visible(width is _Width.WIDE or result)
+        self.result_bin.set_visible(width is _Width.WIDE or result)
 
     @staticmethod
     def _menu_item(label: str, action: str, accel: str = "",

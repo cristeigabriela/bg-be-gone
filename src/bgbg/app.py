@@ -66,7 +66,7 @@ from batchpage import BatchPage, Cancel  # noqa: E402
 import edgequality  # noqa: E402
 from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
 from edgesbutton import COMPARE_KEY, CompareButton, EdgesButton, EdgesState, Width  # noqa: E402
-from segment_page import SegmentPage, Visibility  # noqa: E402
+from segment_page import Fold, OutputLabel, SegmentPage, Visibility  # noqa: E402
 from options import (  # noqa: E402
     BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, subject_model,
 )
@@ -488,26 +488,47 @@ class Panel:
         tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         # Rotate/flip re-orient the image; the Segment page hides them because
         # its overlays register to un-rotated image pixels.
-        buttons = []
+        orient = []
         if transforms:
-            buttons += [
-                ("object-rotate-left-symbolic", "Rotate left",
+            orient = [
+                ("rotate-left", "object-rotate-left-symbolic", "Rotate left",
                  lambda *_: self.view._rotate(-1)),
-                ("object-rotate-right-symbolic", "Rotate right",
+                ("rotate-right", "object-rotate-right-symbolic", "Rotate right",
                  lambda *_: self.view._rotate(1)),
-                ("object-flip-horizontal-symbolic", "Flip horizontal",
+                ("flip-horizontal", "object-flip-horizontal-symbolic", "Flip horizontal",
                  lambda *_: self.view._flip(True)),
-                ("object-flip-vertical-symbolic", "Flip vertical",
+                ("flip-vertical", "object-flip-vertical-symbolic", "Flip vertical",
                  lambda *_: self.view._flip(False)),
             ]
-        buttons.append(("zoom-fit-best-symbolic", "Reset view", self._reset))
-        for icon, tip, cb in buttons:
+        # The same four as one menu, for a header too narrow for them (fold_orientation).
+        actions = Gio.SimpleActionGroup()
+        menu = Gio.Menu()
+        self._orientation = []
+        for name, icon, tip, cb in orient:
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", cb)
+            actions.add_action(action)
+            menu.append(tip, "panel." + name)
             b = Gtk.Button(icon_name=icon)
             b.set_tooltip_text(tip)
             b.add_css_class("flat")
             b.connect("clicked", cb)
             tools.append(b)
+            self._orientation.append(b)
+        header.insert_action_group("panel", actions)
+        self.orientation_menu = menus.menu_button(
+            menu, icon_name="object-rotate-right-symbolic", tooltip_text="Orientation",
+            visible=False)
+        self.orientation_menu.add_css_class("flat")
+        if orient:
+            tools.append(self.orientation_menu)
+        b = Gtk.Button(icon_name="zoom-fit-best-symbolic")
+        b.set_tooltip_text("Reset view")
+        b.add_css_class("flat")
+        b.connect("clicked", self._reset)
+        tools.append(b)
         header.set_end_widget(tools)
+        self.header = header
         self._tools = tools
         self.box.append(header)
 
@@ -592,6 +613,14 @@ class Panel:
     def add_tool(self, widget):
         """Put `widget` first among the header's tools."""
         self._tools.prepend(widget)
+
+    def fold_orientation(self, fold):
+        """Rotate and flip as four buttons (Fold.BUTTONS), or one menu (Fold.MENU)."""
+        if not self._orientation:
+            return
+        for button in self._orientation:
+            button.set_visible(fold is Fold.BUTTONS)
+        self.orientation_menu.set_visible(fold is Fold.MENU)
 
     def _reset(self, *_):
         self.view.reset_view()
@@ -1080,6 +1109,7 @@ class Window(Adw.ApplicationWindow):
         self.blur_row.connect("notify::value", self._on_output_changed)
         self.output_list.append(self.blur_row)
         self._output_buttons = []
+        self._output_hidden = set()     # Output buttons showing only their icon
         self._output_owner = None       # the popover holding the rows, if any
 
     def _output_button(self):
@@ -1106,12 +1136,23 @@ class Window(Adw.ApplicationWindow):
         self._sync_output_buttons()
         return button
 
+    def set_output_label(self, button, shown):
+        """An Output button with the background's name beside its icon (OutputLabel.SHOWN),
+        or only the icon, its name in the tooltip (OutputLabel.HIDDEN): a narrow header."""
+        if shown is OutputLabel.HIDDEN:
+            self._output_hidden.add(button)
+        else:
+            self._output_hidden.discard(button)
+        self._sync_output_buttons()
+
     def _sync_output_buttons(self):
         """Name the background on every Output button: in its label, tooltip
         and accessible name, so it reads without the colour swatch."""
         name = BG_SHORT_NAMES[BGS[self.bg_row.get_selected()][1]]
+        hidden = getattr(self, "_output_hidden", set())
         for button, content in getattr(self, "_output_buttons", []):
-            content.set_label(name)
+            # Only the icon: Adw.ButtonContent drops an empty label and its spacing.
+            content.set_label("" if button in hidden else name)
             button.set_tooltip_text("Background: %s" % name)
             button.update_property([Gtk.AccessibleProperty.LABEL],
                                    ["Output background: %s" % name])

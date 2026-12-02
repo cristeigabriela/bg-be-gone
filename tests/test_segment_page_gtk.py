@@ -87,9 +87,13 @@ class Panel:
         self.box = Gtk.Box()
         self.view = ImageView()
         self.box.append(self.view)
+        self.folds = []
 
     def add_tool(self, widget):
         self.box.append(widget)
+
+    def fold_orientation(self, fold):
+        self.folds.append(fold)
 
 
 class Bar(Enum):
@@ -198,6 +202,9 @@ class Host:
 
     def output_button(self):
         return Gtk.Button(label="Output")
+
+    def set_output_label(self, button, shown):
+        pass
 
     def result_view(self):
         return Panel()
