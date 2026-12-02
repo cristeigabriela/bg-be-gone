@@ -196,9 +196,10 @@ class Host:
         return self.input
 
     matting: EdgeQuality = EdgeQuality.OFF
+    background: str = "transparent"
 
     def output_settings(self):
-        return "transparent", 30, self.matting
+        return self.background, 30, self.matting
 
     def output_button(self):
         return Gtk.Button(label="Output")
@@ -695,6 +696,29 @@ def test_a_refine_restored_by_undo_gets_no_toast_and_compare_renders_its_picture
     rendered_file(page, rid, off)
     spin(lambda: page.slot.offered() is Offer.ENABLED)
     assert page.slot.slot is Slot.COMPARE
+
+
+def test_compare_after_a_background_change_waits_for_the_models_edges_on_it(page, tmp_path):
+    """Single's Compare showed the old background after a change: Segment's renders
+    Result at Off again, on the new background, and offers nothing until it comes."""
+    page, host = page
+    _refine, refined_render = refined_result(page, host, tmp_path)
+    assert page.slot.offered() is Offer.ENABLED, "Compare, on the transparent background"
+    host.background = "#00ff00"
+    page.output_changed()
+    spin(lambda: len(host.requests("seg_render")) == 3)
+    rid, recolored = host.requests("seg_render")[-1]
+    assert (recolored["bg"], recolored["edges"]) == ("#00ff00", refined_render["edges"]), (
+        "Result keeps its refine, on the green screen")
+    assert page.slot.offered() is Offer.ENABLED, "until then, Result and Compare match"
+    rendered(page, rid, recolored)
+    spin(lambda: len(host.requests("seg_render")) == 4)
+    rid, off = host.requests("seg_render")[-1]
+    assert "edges" not in off and off["bg"] == "#00ff00", "Result at Off, on the green screen"
+    assert not page.result.view.has_before(), "the transparent one is let go"
+    assert page.slot.offered() is Offer.DISABLED, "nothing to compare with yet"
+    rendered_file(page, rid, off)
+    spin(lambda: page.slot.offered() is Offer.ENABLED)
 
 
 def test_compares_render_never_holds_up_an_edits(page, tmp_path):
