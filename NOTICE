@@ -75,6 +75,31 @@ PyTorch the anime Subject runs IS-Net Anime instead.
     https://huggingface.co/joelseytre/toonout (revision cbf720e)
 
 ================================================================================
+Edge quality: ViTMatte (Refined and Finest)
+================================================================================
+Edge quality's Refined and Finest stops solve a cut-out's edge again with
+ViTMatte, on PyTorch.
+
+  - ViTMatte (Yao et al., "ViTMatte: Boosting Image Matting with Pretrained
+    Plain Vision Transformers")
+    Copyright (c) 2023 HUST Vision Lab. Licensed under the MIT License.
+    https://github.com/hustvl/ViTMatte
+  - Its model code, vendored in src/bgbg/vitmatte/ (inference only), from
+    Hugging Face transformers 5.24.1 (modeling_vitmatte.py, modeling_vitdet.py)
+    Copyright 2023 HUST-VL and The HuggingFace Inc. team. Licensed under the
+    Apache License, Version 2.0 (src/bgbg/vitmatte/LICENSE).
+    https://github.com/huggingface/transformers
+  - Weights, downloaded on first use from the Hugging Face Hub, at pinned
+    revisions:
+      Refined: hustvl/vitmatte-small-distinctions-646, trained on
+        Distinctions-646 (Qiao et al., CVPR 2020).
+      Finest: hustvl/vitmatte-base-composition-1k, trained on Composition-1k
+        (Xu et al., "Deep Image Matting", CVPR 2017), Adobe's matting dataset,
+        released for non-commercial research only. Its ViT-Base backbone was
+        pretrained with MAE, whose weights are licensed CC BY-NC 4.0. The
+        window marks this stop "non-commercial weights".
+
+================================================================================
 HEIC / HEIF images (pi-heif, libheif, libde265)
 ================================================================================
 The worker reads HEIC/HEIF photos with pi-heif, the decode-only build of
