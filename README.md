@@ -45,6 +45,18 @@ Your pictures do not get sent anywhere, are not used for AI/ML training, and do 
 <br><sub>The scan, in motion.</sub>
 </td>
 </tr>
+<tr>
+<td width="50%" align="center" valign="top">
+<img src="media/edge-quality-hair.png" alt="A photo of light, curly hair over black, Off beside Finest. At Off the edge is a soft, blotchy outline that cuts the loose strands off; at Finest the single strands stand clear against the black." width="100%">
+<br><b>Edge quality</b>
+<br><sub>Hair, Off beside Finest: the loose strands come back.</sub>
+</td>
+<td width="50%" align="center" valign="top">
+<img src="media/edge-quality-drawing-dain.png" alt="A drawing of Suletta's red hair over black, Off beside Finest. At Off a white halo of paper rings the hair and its loose strands; at Finest the strands meet the black cleanly. Art by DAiN (@whoisdain), https://x.com/whoisdain/status/2096504248163000516" width="100%">
+<br><b>Drawings too</b>
+<br><sub>Off beside Finest: no white halo from the paper.</sub>
+</td>
+</tr>
 </table>
 
 ## What it does
@@ -52,6 +64,7 @@ Your pictures do not get sent anywhere, are not used for AI/ML training, and do 
 - **Single** cuts the subject out of one image. Keep it transparent, blur what was behind it, or put it on a color.
 - **Batch** does the same to a whole folder. Nothing is ever overwritten, and one bad file doesn't stop the run.
 - **Segment** finds the objects in a picture, and you keep only what you want. Click, drag a box, paint in, paint out.
+- **Edge quality** works the edge again where the model was unsure, for hair, fur and soft outlines. Hold `\` to compare it with the model's own.
 
 Under the hood it's [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) for backgrounds and Meta's [SAM 2.1](https://github.com/facebookresearch/sam2) for objects.
 
@@ -93,6 +106,7 @@ If the GPU runs out of memory, that image falls back to the CPU instead of faili
 | --- | --- |
 | [Using bg-be-gone](../../wiki/Using-bg-be-gone) | The three pages, saving, and what every button does. |
 | [Hotkeys](../../wiki/Hotkeys) | Every shortcut, shown in the moment it matters. |
+| [Edge quality](../../wiki/Edge-quality) | Off, Soft, Refined and Finest, what each costs, and Compare. |
 | [Where things live](../../wiki/Where-things-live) | Models, settings, the log, and what to do when something breaks. |
 
 ## Credits
@@ -100,6 +114,7 @@ If the GPU runs out of memory, that image falls back to the CPU instead of faili
 - Background removal by [rembg](https://github.com/danielgatis/rembg) and [BiRefNet](https://github.com/ZhengPeng7/BiRefNet).
 - Anime and illustrations, on PyTorch, by [ToonOut](https://huggingface.co/joelseytre/toonout) (MIT), BiRefNet fine-tuned on anime.
 - Object segmentation by Meta's [Segment Anything / SAM 2.1](https://github.com/facebookresearch/sam2) and [MobileSAM](https://github.com/ChaoningZhang/MobileSAM) (Apache-2.0), through ONNX exports, or on PyTorch from their own code and checkpoints. See [NOTICE](NOTICE) for model and library attribution.
+- Edge quality's Refined and Finest by [ViTMatte](https://github.com/hustvl/ViTMatte) (MIT), with its model code ported from [Hugging Face transformers](https://github.com/huggingface/transformers) (Apache-2.0). Refined runs ViTMatte Small trained on Distinctions-646. Finest runs ViTMatte Base trained on Composition-1k, and its weights are for non-commercial use only. Soft by [pymatting](https://github.com/pymatting/pymatting) (MIT).
 - The app icon uses the rabbit from [Fluent Emoji](https://github.com/microsoft/fluentui-emoji) (MIT).
 
 ## License

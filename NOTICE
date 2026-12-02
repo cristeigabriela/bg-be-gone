@@ -75,6 +75,18 @@ PyTorch the anime Subject runs IS-Net Anime instead.
     https://huggingface.co/joelseytre/toonout (revision cbf720e)
 
 ================================================================================
+Edge quality: pymatting (Soft)
+================================================================================
+Edge quality's Soft stop solves a cut-out's edge again with pymatting's
+closed-form alpha matting: directly on Segment, and through rembg's alpha
+matting on Single and Batch. Refined and Finest estimate the subject's colors
+along the edge with pymatting's multilevel foreground estimate.
+
+  - pymatting
+    Copyright (c) 2020 PyMatting. Licensed under the MIT License.
+    https://github.com/pymatting/pymatting
+
+================================================================================
 Edge quality: ViTMatte (Refined and Finest)
 ================================================================================
 Edge quality's Refined and Finest stops solve a cut-out's edge again with
@@ -92,7 +104,10 @@ ViTMatte, on PyTorch.
   - Weights, downloaded on first use from the Hugging Face Hub, at pinned
     revisions:
       Refined: hustvl/vitmatte-small-distinctions-646, trained on
-        Distinctions-646 (Qiao et al., CVPR 2020).
+        Distinctions-646 (Qiao et al., CVPR 2020). The dataset has no license
+        file; its authors share it for non-commercial use and academic
+        research.
+        https://github.com/yuhaoliu7456/CVPR2020-HAttMatting
       Finest: hustvl/vitmatte-base-composition-1k, trained on Composition-1k
         (Xu et al., "Deep Image Matting", CVPR 2017), Adobe's matting dataset,
         released for non-commercial research only. Its ViT-Base backbone was
