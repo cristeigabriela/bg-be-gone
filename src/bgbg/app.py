@@ -37,6 +37,7 @@ from viewer import (  # noqa: E402
     KeyRoute,
     Loaded,
     Transform,
+    load_texture_async,
     transform_pixbuf,
 )
 import background  # noqa: E402
@@ -125,6 +126,8 @@ class Job(enum.Enum):
     SEG_PREVIEW = "seg_preview"
     SEG_SAVE = "seg_save"
     RECOMPOSITE = "recomposite"  # the shown result, put onto a changed background
+    # Single's Compare picture: the shown result at Off, on its own background.
+    COMPARE = "compare"
     # The Segment page's own work: finds, Find all, Edit shape decodes and Result.
     SEGMENT_PAGE = "segment_page"
 
@@ -737,6 +740,11 @@ class Window(Adw.ApplicationWindow):
         # result showing is no news, so it gets no toast (undo_refine).
         self._undone = None
         self._result_decode = _Decode.SHOWN
+        # Single's result at Off as last shown, for Compare: (its _Kept at Off,
+        # Gdk.Texture). Compare shows it while the result has its folder, background
+        # and blur; Compare's own recomposite makes another (_sync_compare).
+        self._off_seen = None
+        self._compares_made = 0        # Compare's pictures so far, to name each one's file
         self._edge_footer = _EdgeFooter.NONE
         self.seg_busy = False
         self.seg_objects = []
@@ -1640,7 +1648,7 @@ class Window(Adw.ApplicationWindow):
                 button.show_level(quality)
         if getattr(self, "res_edges_button", None) is not None:
             self.res_edges_button.show_state(self._single_edges_state())
-            self.res_compare_button.set_sensitive(self.res_panel.view.has_previous())
+            self.res_compare_button.set_sensitive(self.res_panel.view.has_before())
         if getattr(self, "batch", None) is not None:
             self.batch.show_edge_quality(quality, costs)
 
@@ -1805,6 +1813,7 @@ class Window(Adw.ApplicationWindow):
             changed.append("Edge quality: %s" % req.kept.edge.label)
         self.status.set_text(" · ".join(changed) + ".")
         if msg["frames"] > 1:
+            self._sync_compare()
             self.save_btn.set_sensitive(True)
             return
         self.save_btn.set_sensitive(False)
@@ -1814,6 +1823,7 @@ class Window(Adw.ApplicationWindow):
             if loaded is Loaded.SHOWN and self.result_output == output \
                     and not self._has_job(Job.OPEN):
                 self.save_btn.set_sensitive(True)
+                self._sync_compare()
                 if refined:
                     self._refined_shown(req.kept.edge, msg.get("see_through", 0.0))
         self.res_panel.view.load_file_async(output, Transform.KEEP, done=decoded)
@@ -1838,6 +1848,81 @@ class Window(Adw.ApplicationWindow):
         self.gen_cancel_btn.set_sensitive(self.busy and self._has_job(Job.SINGLE))
         self._hide_footer_progress()
         self._sync_edges_buttons()
+
+    # ---------- Compare: the shown result at Off ----------
+    def _sync_compare(self):
+        """Single's result just showed: Compare's picture follows it.
+
+        Compare shows the model's own edges on the result's own background and
+        blur. A result at Off is that picture itself, kept for the refine after
+        it; a refined one takes the last one kept when it still matches, and
+        else Compare waits, grayed, for one recomposited at Off.
+        """
+        kept = self._kept
+        view = self.res_panel.view
+        if kept is None or kept.animation is not None:
+            self._drop_compare()          # an animation is never refined
+            return
+        at_off = dataclasses.replace(kept, edge=EdgeQuality.OFF)
+        if kept.edge is EdgeQuality.OFF:
+            self._abandon_jobs({Job.COMPARE})
+            self._off_seen = (at_off, view.shown_texture())
+            view.set_before(None)         # nothing refined to compare with
+        elif not kept.edge.runs_vitmatte:
+            self._abandon_jobs({Job.COMPARE})
+            view.set_before(None)         # Soft: Compare is for a refine
+        elif self._off_seen is not None and self._off_seen[0] == at_off:
+            self._abandon_jobs({Job.COMPARE})
+            view.set_before(self._off_seen[1])
+        else:
+            view.set_before(None)
+            self._ask_compare(at_off)
+        self._sync_edges_buttons()
+
+    def _ask_compare(self, at_off):
+        """Recomposite the shown result at Off for Compare; one asked before goes.
+
+        Off reads the model's own cut-out, so no ViTMatte runs: it's quick.
+        """
+        self._abandon_jobs({Job.COMPARE})
+        self._compares_made += 1
+        output = os.path.join(self.tmpdir, "compare-%d.png" % self._compares_made)
+        self._send_job(Job.COMPARE, {
+            "op": "recomposite", "keep_dir": at_off.folder, "bg": at_off.bg,
+            "blur": at_off.blur, EDGE_KEY: EdgeQuality.OFF.value, "output": output,
+            "preview": False, "png": "fast"}, kept=at_off)
+
+    def _on_compare_reply(self, req, msg):
+        """Compare's picture, for the result shown when it was asked.
+
+        A failed one leaves Compare grayed, as Segment's does: the result shows,
+        and only the comparison is missing.
+        """
+        if msg.get("type") != "recomposited":
+            if msg.get("type") == "error":
+                _log.warning("Compare's picture failed: %s", msg.get("message"))
+            return
+        output = msg["output"]
+
+        def loaded(texture):
+            _remove_quietly(output)       # the texture holds its pixels now
+            if isinstance(texture, Exception):
+                _log.warning("Compare's picture didn't load: %s", texture)
+                return
+            self._off_seen = (req.kept, texture)
+            kept = self._kept
+            if kept is not None and dataclasses.replace(kept, edge=EdgeQuality.OFF) == req.kept \
+                    and kept.edge.runs_vitmatte:
+                self.res_panel.view.set_before(texture)
+                self._sync_edges_buttons()
+        load_texture_async(output, loaded)
+
+    def _drop_compare(self):
+        """The result changed for good: Compare has nothing to show until it's refined."""
+        self._abandon_jobs({Job.COMPARE})
+        self._off_seen = None
+        if getattr(self, "res_panel", None) is not None:
+            self.res_panel.view.set_before(None)
 
     def _stop_recomposite(self):
         """Drop a pending or running background change: a new result replaces it."""
@@ -1872,6 +1957,7 @@ class Window(Adw.ApplicationWindow):
         self._kept = None
         if getattr(self, "res_panel", None) is not None:
             self.res_panel.view.forget_previous()
+        self._drop_compare()
         self._sync_edges_buttons()
 
     def _drop_kept(self, kept):
@@ -4057,6 +4143,7 @@ class Window(Adw.ApplicationWindow):
         if self._worker_state is WorkerState.DOWN:
             return
         self._stop_recomposite()             # Generate makes a new result anyway
+        self._drop_compare()                 # and Compare's picture is of the old one
         model, bg, edge, blur = self.get_settings()
         if self._source_animated is not None:
             self._generate_animation(self._source_animated, model, bg, edge, blur)
@@ -4182,6 +4269,9 @@ class Window(Adw.ApplicationWindow):
         if job is Job.SAVE:
             self._on_save_reply(req.save, msg)
             return False
+        if job is Job.COMPARE:
+            self._on_compare_reply(req, msg)
+            return False
         if job is Job.THUMB:
             self.batch.on_thumb_reply(rid, msg)
             return False
@@ -4284,6 +4374,8 @@ class Window(Adw.ApplicationWindow):
                 if self.result_output != output:
                     return            # a newer result replaced it
                 self._result_decode = _Decode.SHOWN
+                if loaded is Loaded.SHOWN:
+                    self._sync_compare()      # at Off: Compare's picture once it's refined
                 self._schedule_recomposite()
                 if loaded is not Loaded.SHOWN or self._has_job(Job.OPEN):
                     return            # failed, or a new image is on its way

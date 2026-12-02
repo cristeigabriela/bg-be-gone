@@ -129,6 +129,9 @@ class Single(Adw.Window):
     def _recomposite_over(self) -> None:
         pass
 
+    def _sync_compare(self) -> None:
+        pass  # Compare's picture: test_single_compare_gtk.py
+
     def show_result(self, path: Path) -> None:
         """Show `path` in Result as Single's result."""
         assert self.res_panel.view.load_file(str(path))
