@@ -6,6 +6,7 @@ import io
 
 import pytest
 
+import download
 import segmentation as seg
 
 
@@ -29,7 +30,7 @@ def test_a_cancel_stops_a_download_of_unknown_size_and_removes_its_part(tmp_path
                                                                         monkeypatch):
     """Without Content-Length the callback that checks the cancel never ran,
     and a cancelled download left its .part file."""
-    monkeypatch.setattr(seg.urllib.request, "urlopen",
+    monkeypatch.setattr(download.urllib.request, "urlopen",
                         lambda url, timeout=None: ChunkedResponse(b"x" * (3 << 20)))
     calls = []
 
@@ -53,7 +54,7 @@ class ShortResponse(ChunkedResponse):
 def test_a_download_that_ends_early_is_an_error_and_publishes_nothing(tmp_path, monkeypatch):
     """The short file was published as the model, and its damage surfaced later
     as a load failure that stepped down to a smaller model."""
-    monkeypatch.setattr(seg.urllib.request, "urlopen",
+    monkeypatch.setattr(download.urllib.request, "urlopen",
                         lambda url, timeout=None: ShortResponse(b"x" * (1 << 20)))
     dst = tmp_path / "model.zip"
     with pytest.raises(seg.SegDownloadIncompleteError) as raised:

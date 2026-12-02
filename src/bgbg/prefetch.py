@@ -8,18 +8,26 @@ the same code the worker loads it with, into the folder the worker reads:
 
 "onnx" is rembg's own ONNX download (any ONNX Runtime worker); "torch" is
 BiRefNet's original checkpoint, which the PyTorch engine loads. Both verify
-the file's hash and print progress. Exit status 0 means the model is in
-place; anything else is safe to ignore, since the app downloads on first use.
+the file's hash, print progress, and resume a connection that stalls or
+crawls (download.py). Exit status 0 means the model is in place; anything
+else is safe to ignore, since the app downloads on first use.
 """
 
 import enum
 import os
 import sys
 
+import download
+
 
 class Engine(enum.Enum):
     ONNX = "onnx"
     TORCH = "torch"
+
+
+def _progress(done, total):
+    if total:
+        print(f"\r{done >> 20} / {total >> 20} MB", end="", flush=True)
 
 
 def _fetch_onnx(model, dest):
@@ -29,18 +37,17 @@ def _fetch_onnx(model, dest):
 
     for cls in sessions_class:
         if cls.name() == model:
-            return cls.download_models()
+            with download.rembg_downloads(_progress):
+                path = cls.download_models()
+            print()
+            return path
     raise SystemExit(f"rembg has no model named {model}")
 
 
 def _fetch_torch(model, dest):
     from engines import torch_birefnet  # needs no torch to download
 
-    def progress(done, total):
-        if total:
-            print(f"\r{done >> 20} / {total >> 20} MB", end="", flush=True)
-
-    path = torch_birefnet.ensure_checkpoint(model, dest, progress)
+    path = torch_birefnet.ensure_checkpoint(model, dest, _progress)
     print()
     return path
 

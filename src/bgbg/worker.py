@@ -274,6 +274,7 @@ from engines.gpufault import Failure  # noqa: E402
 import background  # noqa: E402
 import batchformat  # noqa: E402
 import batchnames  # noqa: E402
+import download  # noqa: E402
 import formats  # noqa: E402
 import modelinfo  # noqa: E402
 from segment_matte import MATTE_VERSION  # noqa: E402
@@ -436,7 +437,8 @@ def _fetch_checkpoint(model, req_id):
 
 
 # How often download progress goes out, at most: often enough for a smooth
-# bar, rare enough not to flood the window (pooch updates per KB).
+# bar, rare enough not to flood the window (a download reports every read,
+# often a few KB).
 _DOWNLOAD_REPORT_S = 0.25
 
 
@@ -460,25 +462,6 @@ def _download_reporter(model, req_id):
     return progress
 
 
-class _PoochProgress:
-    """A pooch progress bar (total, update, reset, close) that reports to the window."""
-
-    def __init__(self, progress):
-        self._progress = progress
-        self.total = 0
-        self.n = 0
-
-    def update(self, n):
-        self.n += n
-        self._progress(min(self.n, self.total or self.n), self.total)
-
-    def reset(self):
-        self.n = 0
-
-    def close(self):
-        pass
-
-
 # What pooch's hash check says when a download's bytes aren't the model's
 # (pooch.utils.hash_matches; it raises a plain ValueError).
 _POOCH_HASH_MISMATCH = "does not match the known hash"
@@ -486,38 +469,21 @@ _POOCH_HASH_MISMATCH = "does not match the known hash"
 
 @contextlib.contextmanager
 def _rembg_download(model, progress):
-    """Report rembg's downloads of `model` through `progress` while the block runs.
+    """Download rembg's models of `model` through download.fetch while the block runs.
 
-    A download that arrives cut off or damaged raises ModelDownloadError, so the
+    Progress goes to `progress`, and a connection that stalls or crawls is
+    resumed (download.rembg_downloads). A download that arrives cut off or
+    damaged fails pooch's hash check and raises ModelDownloadError, so the
     window says what happened and that trying again fixes it.
-
-    HACK: rembg's sessions call ``pooch.retrieve(..., progressbar=True)``, which
-    draws a tqdm bar on stderr, the log, so the window saw nothing during a
-    ~1 GB download. This swaps in a progress object for that call. The real
-    fix is a progress hook in rembg's ``download_models``.
     """
-    import pooch
-    import requests      # what pooch downloads with
-    real = pooch.retrieve
-
-    def retrieve(*args, **kwargs):
-        if kwargs.get("progressbar") is True:
-            kwargs["progressbar"] = _PoochProgress(progress)
-        try:
-            return real(*args, **kwargs)
-        except requests.exceptions.ChunkedEncodingError as err:
-            # The connection broke before the body's announced length.
-            raise ModelDownloadError(model, str(err)) from err
-        except ValueError as err:
-            # A body cut off with no length to check against, or the wrong bytes.
-            if _POOCH_HASH_MISMATCH not in str(err):
-                raise
-            raise ModelDownloadError(model, str(err)) from err
-    pooch.retrieve = retrieve
     try:
-        yield
-    finally:
-        pooch.retrieve = real
+        with download.rembg_downloads(progress):
+            yield
+    except ValueError as err:
+        # A body cut off, with or without a length to check against, or the wrong bytes.
+        if _POOCH_HASH_MISMATCH not in str(err):
+            raise
+        raise ModelDownloadError(model, str(err)) from err
 
 
 def get_session(key, req_id):
@@ -954,13 +920,12 @@ def _causes(exc):
 
 def _is_network_error(exc):
     """True when `exc` comes from a download that couldn't reach the server."""
+    causes = _causes(exc)
+    # An HTTP error is an answer: the server was reached. HTTPError is also a URLError.
+    if any(isinstance(e, urllib.error.HTTPError) for e in causes):
+        return False
     network = (urllib.error.URLError, ConnectionError, TimeoutError)
-    try:
-        import requests      # what pooch, and so rembg's downloads, run on
-        network += (requests.ConnectionError, requests.Timeout)
-    except ImportError:
-        pass
-    return any(isinstance(e, network) for e in _causes(exc))
+    return any(isinstance(e, network) for e in causes)
 
 
 def describe_error(exc, req):

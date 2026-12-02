@@ -27,7 +27,6 @@ import functools
 import zipfile
 import tempfile
 import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
@@ -37,6 +36,7 @@ from PIL import Image, ImageFilter
 import onnxruntime as ort
 
 import background
+import download
 import modelinfo
 from engines.gpufault import ALLOCATION_FAILURES as _ALLOCATION_FAILURES
 from engines.selection import Engine
@@ -240,26 +240,18 @@ def _download(url, dst, progress=None):
 
     ``progress(done, total)`` runs after every chunk, with total 0 when the
     server sends no size; it may raise to stop the download (the worker's
-    cancel does). Whatever stops it, the partial file is removed.
+    cancel does). Whatever stops it, the partial file is removed. A
+    connection that stalls or crawls is resumed on a new one (download.fetch).
     """
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst),
                                prefix=os.path.basename(dst) + ".", suffix=".part")
     try:
-        with os.fdopen(fd, "wb") as f, urllib.request.urlopen(url, timeout=60) as r:
-            total = int(r.headers.get("Content-Length", 0))
-            done = 0
-            while True:
-                chunk = r.read(1 << 20)
-                if not chunk:
-                    break
-                f.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
+        with os.fdopen(fd, "wb") as f:
+            fetched = download.fetch(url, f, progress)
         # A connection that drops can still end the read cleanly.
-        if total and done != total:
-            raise SegDownloadIncompleteError(url, done, total)
+        if fetched.total and fetched.done != fetched.total:
+            raise SegDownloadIncompleteError(url, fetched.done, fetched.total)
         os.replace(tmp, dst)
     finally:
         if os.path.exists(tmp):

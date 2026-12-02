@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+import download
 from engines import torch_birefnet
 from resumeserver import Connection, Pace, Ranges, Request, ResumeServer, Route
 from workerpipe import TESTDATA, WORKER, Worker
@@ -613,7 +614,7 @@ def test_each_checkpoint_downloads_from_its_own_source(tmp_path, monkeypatch, mo
         asked.append(requested)
         raise Asked()
 
-    monkeypatch.setattr(torch_birefnet.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(download.urllib.request, "urlopen", urlopen)
     with pytest.raises(Asked):
         torch_birefnet.ensure_checkpoint(model, str(tmp_path))
     assert asked == [url], "the download asks the model's own source, once"
@@ -748,6 +749,21 @@ def test_a_toonout_download_that_stalls_on_every_connection_fails_the_job(toonou
     ), "bytes came, then stopped: the download was cut off, not the internet"
     assert not [r for r in seen if r.get("type") == "device"], "no model ran in its place"
     assert checkpoint_files(tmp_path) == [], "neither the checkpoint nor a partial one is left"
+
+
+def test_a_toonout_server_that_answers_404_is_not_called_offline(toonout_worker, tmp_path):
+    """It said "No internet connection", which sent the user to check a network that was fine."""
+    # It serves another name, so ToonOut's path answers 404.
+    server = ResumeServer("other.pth", b"", [Connection(Pace.WHOLE)])
+    try:
+        w = toonout_worker(server)
+        reply, _seen = w.ask(toonout_job(tmp_path), until={"done_single", "error"})
+    finally:
+        server.close()
+    assert reply["type"] == "error", reply
+    assert reply["message"] == "Something went wrong: HTTP Error 404: Not Found", (
+        "the server answered, so the error says what it answered"
+    )
 
 
 # A checkpoint whose connections go bad: 1 MiB, so a crawl after its first
