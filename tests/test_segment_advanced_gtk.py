@@ -132,18 +132,35 @@ def setting_rows(root: Gtk.Widget) -> list[Adw.PreferencesRow]:
     return found
 
 
+def expander_of(row: Gtk.Widget) -> Gtk.Widget | None:
+    """The expander a row sits in, or None for a row at the group's top level.
+
+    An expander is its own ancestor, so the search starts at the row's parent.
+    """
+    parent = row.get_parent()
+    return parent.get_ancestor(Adw.ExpanderRow) if parent is not None else None
+
+
 def in_advanced(sidebar: Sidebar) -> list[Adw.PreferencesRow]:
     return [row for row in setting_rows(sidebar.group)
-            if row.get_parent().get_ancestor(Adw.ExpanderRow) is sidebar.window.seg_advanced]
+            if expander_of(row) is sidebar.window.seg_advanced]
+
+
+def chosen(row: Adw.ComboRow) -> str:
+    """The text of the choice a combo row shows."""
+    item = row.get_selected_item()
+    assert isinstance(item, Gtk.StringObject), f"{row.get_title()} lists plain strings"
+    return item.get_string()
 
 
 def row_titled(sidebar: Sidebar, title: str) -> Adw.ComboRow:
-    return next(row for row in in_advanced(sidebar) if row.get_title() == title)
+    return next(row for row in in_advanced(sidebar)
+                if isinstance(row, Adw.ComboRow) and row.get_title() == title)
 
 
 def test_advanced_is_the_groups_last_row_and_holds_the_three_rows_in_order(sidebar):
     top = [row.get_title() for row in setting_rows(sidebar.group)
-           if row.get_parent().get_ancestor(Adw.ExpanderRow) is None]
+           if expander_of(row) is None]
     assert top[-1] == "Advanced", f"Advanced ends the Segmentation group: {top}"
     assert not set(ADVANCED_ROWS) & set(top), f"the three rows moved into Advanced: {top}"
     assert [row.get_title() for row in in_advanced(sidebar)] == ADVANCED_ROWS
@@ -207,7 +224,7 @@ def test_saved_choices_show_on_the_rows_in_advanced(tmp_path):
 
     page.restore()
 
-    shown = {row.get_title(): row.get_selected_item().get_string()
-             for row in setting_rows(window.seg_advanced)}
+    shown = {row.get_title(): chosen(row)
+             for row in setting_rows(window.seg_advanced) if isinstance(row, Adw.ComboRow)}
     assert shown["Show overlapping objects after"] == "Never", "the saved delay, put back"
     assert shown["Pointer labels"] == "Always full", "the saved labels, put back"
