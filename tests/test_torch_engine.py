@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+import download
 from engines import torch_birefnet
 from resumeserver import Connection, Pace, Ranges, Request, ResumeServer, Route
 from workerpipe import TESTDATA, WORKER, Worker
@@ -613,7 +614,7 @@ def test_each_checkpoint_downloads_from_its_own_source(tmp_path, monkeypatch, mo
         asked.append(requested)
         raise Asked()
 
-    monkeypatch.setattr(torch_birefnet.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(download.urllib.request, "urlopen", urlopen)
     with pytest.raises(Asked):
         torch_birefnet.ensure_checkpoint(model, str(tmp_path))
     assert asked == [url], "the download asks the model's own source, once"

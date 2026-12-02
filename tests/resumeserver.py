@@ -1,7 +1,7 @@
 """A stand-in download server whose connections go bad, and that can resume.
 
-A checkpoint's download reconnects when its connection stalls or crawls, and
-asks for the rest with a Range request (engines/torch_birefnet._Download).
+A model's download reconnects when its connection stalls or crawls, and
+asks for the rest with a Range request (download.fetch).
 This server plays each connection as its test says, and answers Range as a
 real server does, or ignores it as some do.
 """
