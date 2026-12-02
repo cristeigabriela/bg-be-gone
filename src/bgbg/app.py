@@ -844,7 +844,7 @@ class Window(Adw.ApplicationWindow):
         # reach its widgets until its code is removed.
         self._old_segment = self._build_segment()
         self.segment = SegmentPage(self)
-        self.segment.settings_rows(self.seg_grp, self.seg_focus_row, self.seg_detail_row)
+        self.segment.settings_rows(self.seg_advanced, self.seg_focus_row, self.seg_detail_row)
         # Loading the model reports on the old page's label: the page shows it while it waits.
         self.seg_status.connect("notify::label", lambda *_: self.segment.model_status(
             self.seg_status.get_text()))
@@ -2046,7 +2046,11 @@ class Window(Adw.ApplicationWindow):
         # Offered only where Single offers it: when the worker can run PyTorch.
         self.model_adv.bind_property("visible", self.seg_engine_row, "visible",
                                      GObject.BindingFlags.SYNC_CREATE)
-        grp.add(self.seg_engine_row)
+        # Collapsed, as on Single: Engine here, and the page adds its own
+        # rows after it (SegmentPage.settings_rows).
+        self.seg_advanced = Adw.ExpanderRow(title="Advanced")
+        self.seg_advanced.add_row(self.seg_engine_row)
+        grp.add(self.seg_advanced)
         grp.set_visible(False)
         self._refresh_seg_subtitles()
         return grp

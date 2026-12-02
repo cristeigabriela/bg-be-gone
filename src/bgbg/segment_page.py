@@ -1201,9 +1201,10 @@ class SegmentPage:
                 row.set_selected(index)
         self._sync()
 
-    def settings_rows(self, group: Adw.PreferencesGroup, focus_row: Gtk.Widget,
+    def settings_rows(self, advanced: Adw.ExpanderRow, focus_row: Gtk.Widget,
                       detail_row: Adw.ComboRow) -> None:
-        """Segment's sidebar rows: the old focus speed becomes "Show overlapping objects after"."""
+        """Segment's sidebar rows, in its Advanced expander: the old focus speed
+        becomes "Show overlapping objects after"."""
         focus_row.set_visible(False)
         detail_row.set_subtitle("For Find all objects")
         peek = Adw.ComboRow(title="Show overlapping objects after",
@@ -1211,13 +1212,13 @@ class SegmentPage:
         peek.set_selected(self._peek_index)
         self._peek_row = peek
         peek.connect("notify::selected", lambda row, _: self._set_peek(row.get_selected()))
-        group.add(peek)
+        advanced.add_row(peek)
         labels = Adw.ComboRow(title="Pointer labels",
                               model=Gtk.StringList.new([p[0] for p in POINTER_LABELS]))
         labels.set_selected(next(i for i, p in enumerate(POINTER_LABELS) if p[1] is self._labels))
         self._labels_row = labels
         labels.connect("notify::selected", lambda row, _: self._set_labels(row.get_selected()))
-        group.add(labels)
+        advanced.add_row(labels)
 
     def _show_list(self, image: Image) -> None:
         """The Objects list: closed with no image, since it has nothing to list; else as left.
