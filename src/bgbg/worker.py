@@ -11,8 +11,12 @@ Background removal needs ``rembg`` (imported lazily); segmentation needs only
 can be absent — a segmentation-only install ships without rembg.
 
 Requests (one JSON object per line on stdin):
-  {"op":"single","input":P,"output":P,"model":M,"alpha":bool,"bg":BG,"blur":S,
+  {"op":"single","input":P,"output":P,"model":M,"edge":E,"bg":BG,"blur":S,
    "keep_dir":D?,"preview":bool?,"png":"fast"?,"id":N}
+      # edge, on "batch", "gif" and "recomposite" too: the Edge quality
+      #   (edgequality.EdgeQuality), "off" when left out. An older window's
+      #   "alpha":true means "soft". "refined" and "finest" run ViTMatte,
+      #   with "edge_progress" replies per tile, and need PyTorch
       # keep_dir: keep what recomposite needs
       # preview: false skips the checkered preview of a transparent result;
       #   the reply's "preview" is then the output itself
@@ -23,7 +27,7 @@ Requests (one JSON object per line on stdin):
       #   BiRefNet runs in on PyTorch; fp16 when left out. The window sends
       #   fp32 when its "Full precision" setting is on. fp16 gives way to
       #   fp32 for this worker's life once it breaks (a "precision" reply).
-  {"op":"batch","input_dir":D,"output_dir":D,"model":M,"alpha":bool,"bg":BG,
+  {"op":"batch","input_dir":D,"output_dir":D,"model":M,"edge":E,"bg":BG,
    "pattern":"{name}_nobg","id":N}
       # optional "format":"original|png|webp|jpeg": what each still is
       #   written as, png by default; jpeg only with a background to flatten
@@ -36,7 +40,7 @@ Requests (one JSON object per line on stdin):
       #   in its batch_file reply
       # an animated GIF, WebP or PNG is written as one again, in its own
       #   format, every frame cut out as "gif" cuts them
-  {"op":"gif","input":P,"output":P,"model":M,"alpha":bool,"bg":BG,"blur":S,
+  {"op":"gif","input":P,"output":P,"model":M,"edge":E,"bg":BG,"blur":S,
    "rot":0..3,"fh":bool,"fv":bool,"keep_dir":D?,"id":N}   # per-frame removal;
                                      # an animated GIF, WebP or PNG by output
   {"op":"convert","input":P,"output":P,"max_size":int,"id":N}
@@ -85,11 +89,33 @@ Requests (one JSON object per line on stdin):
       # mask already solved for this image is reused. A cancel stops it
       # between objects.
   {"op":"seg_render","recipe":R,"input":P,"output":P,"bg":BG,"blur":S,"png":"fast"?,
-   "id":N}                                   # needs no model
+   "edges":{"coverage":P,"colors":P}?,"id":N}      # needs no model
       # Segment's Result from a segment_recipe recipe R (its to_json), as a
       # PNG. Runs on a render lane of its own, so it answers while a Find all
       # or a model load holds every other request; its cancel stops only it,
       # between bands. output must not exist yet: each attempt has its own.
+      # edges: a refined Result, seg_edges's artifact for this recipe. Its
+      # coverage is drawn with the photo's own alpha multiplied in once, and its
+      # colors stand in for the photo's.
+  {"op":"seg_edges","recipe":R,"base":R?,"input":P,"edge":E,"coverage":P,
+   "colors":P,"band":P,"device":"cpu"?,"id":N}
+      # Edge quality's Refined or Finest on Segment's Result (edge_refine), on
+      # an edges lane of its own. ViTMatte refines only edges between kept
+      # pixels and transparency, never a seam between kept objects.
+      # - base: the recipe without brush strokes, when the edit has any. The
+      #   refine reads it, and the strokes apply again after.
+      # - Kept as they are: what a stroke fully covers, the photo's clear
+      #   pixels, the inside of a cut, and a thin hole.
+      # - Writes the artifact: coverage (L PNG, before the photo's own alpha)
+      #   and colors (the photo, with the subject's colors under the band).
+      # - Replies seg_progress per phase, in order (RefinePhase), each with
+      #   "seconds" since the request began: "prepare" (layers, constraints,
+      #   the trimap); "band", the band on the side Result keeps at Off (for
+      #   the shimmer), before ViTMatte loads; "download" (bytes) or "load";
+      #   "refine" per tile ("warming" as on edge_progress); "colors" per
+      #   tile. edge_waiting while another GPU job runs.
+      # - A cancel stops it at any step, its wait for the GPU too, and it
+      #   answers seg_canceled.
   {"op":"seg_render","recipe":R,"proposed":R,"box":[x,y,w,h]?,"output":P,"id":N}
       # the hatch of turning recipe into proposed, over box (the whole photo
       # by default): one segment_document.Loss byte a pixel, row by row
@@ -108,12 +134,12 @@ strength, 1-100, relative to the picture's size (background.py).
 
 Re-compositing a kept result onto another background, with no model, from
 the keep_dir its "single" or "gif" wrote:
-  {"op":"recomposite","keep_dir":D,"output":P,"bg":BG,"blur":S,"alpha":bool?,
+  {"op":"recomposite","keep_dir":D,"output":P,"bg":BG,"blur":S,"edge":E?,
    "preview":bool?,"png":"fast"?,"id":N}    # a still; preview and png as for "single"
   {"op":"recomposite","keep_dir":D,"input":P,"output":P,"bg":BG,"blur":S,
-   "alpha":bool?,"rot":0..3,"fh":bool,"fv":bool,"id":N}
+   "edge":E?,"rot":0..3,"fh":bool,"fv":bool,"id":N}
       # an animation: its source, as for "gif"
-      # alpha: alpha matting, as for "single", whatever the Generate had:
+      # edge: as for "single", whatever the Generate had:
       # the keep_dir holds the model's own mask, so no model runs for it
 
 Responses (one JSON object per line on stdout):
@@ -122,7 +148,10 @@ Responses (one JSON object per line on stdout):
    "engine":"ort"|"torch",                   # what runs BiRefNet and SAM
    "engine_why":str,                         # why, in a few words: "it's installed"
    "torch_stack":"rocm"|"cuda"|"unknown",    # what the installed torch was built for
-   "settings":P}                             # the settings.json this worker reads
+   "settings":P,                             # the settings.json this worker reads
+   "vitmatte":{"unavailable":str|null,"downloaded":[E,...]}}
+      # vitmatte: why Edge quality's Refined and Finest can't run here (no
+      # PyTorch), and the stops whose weights are already in the models folder
   {"type":"engine_status","engine":"ort"|"torch","state":"ready"|"failed"|...,
    "reason":str|null,"device":str|null,"failed":{"birefnet"|"sam":why},"id":N}
   {"type":"engine_started","engine":"torch","state":"ready"|"failed",
@@ -142,6 +171,23 @@ Responses (one JSON object per line on stdout):
       # an fp16 result came out non-finite: BiRefNet runs in fp32 from now
       # on, whatever is asked, until the worker restarts
   {"type":"progress","done":i,"total":n,"name":str,"id":N}
+  {"type":"edge_progress","done":i,"total":n,"warming":true?,"id":N}
+      # ViTMatte's tiles, for a cut-out. warming: on the first report of its
+      # first run on the GPU in this worker, which compiles kernels (10-14 s)
+  {"type":"edge_progress","phase":"band","band":{"path":P,"box":[x,y,w,h]},"id":N}
+      # the band a cut-out's refine solves (255 in it), before any tile runs
+  {"type":"edge_waiting","for":str,"id":N}   # a refine waits for another GPU job
+  {"type":"edge_device","quality":E,"gpu":bool,"id":N}   # a ViTMatte loaded
+  {"type":"edge_ask_cpu","quality":E,"reason":str,"seconds":n,"message":str,"id":N}
+      # the GPU couldn't run a refine (out of memory twice, or a fault): it
+      # stopped. Sent again with "device":"cpu", it runs on the CPU (about
+      # seconds); nothing runs on the CPU without that
+  {"type":"seg_edges","coverage":P,"colors":P,"see_through":f,"solved":n,
+   "cached":n,"seconds":f,"id":N}
+      # see_through: the share of solid pixels the refine made see-through
+      # (edge_refine.see_through); recomposited and a batch's batch_file carry
+      # it too, after a refine. An animation's batch_file says "edge":"soft"
+      # when it kept Soft for a heavier level
   {"type":"done_single","output":P,"preview":P,"seconds":f,"device":D,"id":N}
       # D: {"provider","label","gpu"} it last ran on; done_batch and gif_done
       # carry it too, so every finished job says where it ran
@@ -167,7 +213,8 @@ Responses (one JSON object per line on stdout):
       # vram_free: what Auto's pick was based on; null when nothing was probed
       # prompts: what seg_refine can use with this model
       # gpu_failed: why Segment runs on the CPU, once a GPU fault moved it there
-  {"type":"seg_progress","phase":"points|layers|matte","done":i,"total":n,"id":N}
+  {"type":"seg_progress","phase":"points|layers|matte|refine","done":i,"total":n,"id":N}
+      # seg_edges's phases: prepare|band|download|load|refine|colors, with "seconds"
   {"type":"seg_objects","label_map":P,"count":n,"objects":[...],"id":N}
       # an object: id, color, bbox, area, mask, contour; and hit and alpha,
       # as on seg_mask, for one seg_everything found
@@ -243,6 +290,7 @@ import plat  # noqa: E402
 plat.prepare_process()
 
 import gc  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import contextlib  # noqa: E402
 import enum  # noqa: E402
@@ -262,6 +310,7 @@ import urllib.error  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
 from typing import Optional  # noqa: E402
 
+import numpy as np  # noqa: E402
 from PIL import Image, ImageOps, PngImagePlugin, UnidentifiedImageError, features  # noqa: E402
 # Imports onnxruntime, then rembg when it is installed.
 from engines import Device, HalfPrecision, Precision, TorchModel  # noqa: E402
@@ -269,6 +318,7 @@ from engines import gpufault  # noqa: E402
 from engines import ort as ort_engine  # noqa: E402
 from engines import selection  # noqa: E402
 from engines import torch_birefnet  # noqa: E402  (imports no torch itself)
+from engines import torch_vitmatte  # noqa: E402  (nor does this)
 from engines.describe import CPU_PROVIDER, TORCH_PROVIDER  # noqa: E402
 from engines.gpufault import Failure  # noqa: E402
 import background  # noqa: E402
@@ -277,6 +327,9 @@ import batchnames  # noqa: E402
 import download  # noqa: E402
 import formats  # noqa: E402
 import modelinfo  # noqa: E402
+import edge_refine  # noqa: E402
+import edgequality  # noqa: E402
+from edgequality import VITMATTE, EdgeQuality, Kernels  # noqa: E402
 from segment_matte import MATTE_VERSION  # noqa: E402
 
 # HEIC/HEIF (phone photos) needs libheif; pi-heif is its decode-only build.
@@ -442,21 +495,26 @@ def _fetch_checkpoint(model, req_id):
 _DOWNLOAD_REPORT_S = 0.25
 
 
-def _download_reporter(model, req_id):
+def _download_reporter(model, req_id, cancel=None, phases=None):
     """progress(done, total) in bytes for a model's first download.
 
-    Sends ``download`` replies, at most every _DOWNLOAD_REPORT_S and always the
-    last one, and raises _Canceled once a cancel arrives, which stops the download.
+    Sends ``download`` replies (or, given Segment's refine's `phases`, its
+    "download" phase), at most every _DOWNLOAD_REPORT_S and always the last
+    one, and raises _Canceled once a cancel arrives, which stops the
+    download: `cancel`, the worker thread's _cancel by default.
     """
     last = [0.0]
 
     def progress(done, total):
-        if _cancel.is_set():
+        if (cancel or _cancel).is_set():
             raise _Canceled()
         now = time.monotonic()
         if done < total and now - last[0] < _DOWNLOAD_REPORT_S:
             return
         last[0] = now
+        if phases is not None:
+            phases(RefinePhase.DOWNLOAD, done=done, total=total)
+            return
         out({"type": "download", "model": model, "done": done, "total": total,
              "id": req_id})
     return progress
@@ -779,11 +837,402 @@ class _KnownMask:
         return [self._mask]
 
 
-def _cutout_of(img, mask, alpha_matting):
-    """The cut-out of the model's `mask` of `img`, with alpha matting or without:
-    what Generate, a batch and a recomposite all compose."""
-    cut = ort_engine.remove(img, session=_KnownMask(mask), alpha_matting=alpha_matting)
-    return _straight_cutout(img, cut, alpha_matting)
+def _cutout_of(img, mask, edge, req_id=None, report=None, band=None, device=None):
+    """The cut-out of the model's `mask` of `img` at EdgeQuality `edge`: what
+    Generate, a batch and a recomposite all compose.
+
+    Off and Soft are rembg's own cut-out, without alpha matting and with
+    it. Refined and Finest solve the mask's edge with ViTMatte, in a band
+    narrow where the model was sure (edge_refine.BandShape.NARROW_SOFT),
+    then estimate the foreground's colors under it as Soft does. The photo's own
+    transparency caps every level's alpha, multiplied in once.
+
+    `report`, when given, is filled with what a refine found: "see_through", the
+    share of the model's solid pixels it made see-through (edge_refine.see_through).
+    `band`, when given, is where a refine writes its band, for the window's
+    shimmer, before any tile runs: an edge_progress "band" reply names it.
+    `device` Device.CPU runs a refine on the CPU, as the user chose after
+    edge_ask_cpu; None picks the GPU when there is one.
+    """
+    if edge.runs_vitmatte:
+        source = np.asarray(img.getchannel("A")) if img.mode == "RGBA" else None
+        model = np.asarray(mask.convert("L"))
+        constraints = edge_refine.Constraints(cut=source == 0) if source is not None else \
+            edge_refine.Constraints()
+        refined = _refine(img, model, edge, req_id, _cancel, _edge_reporter(req_id),
+                          cache=_tiles, constraints=constraints, device=device,
+                          band_ready=_band_writer(band, _cutout_band(req_id)) if band else None,
+                          shape=edge_refine.BandShape.NARROW_SOFT)
+        if report is not None:
+            report["see_through"] = edge_refine.see_through(model, refined.coverage,
+                                                            refined.band)
+        return _foreground_cutout(img, edge_refine.with_source(refined.coverage, source))
+    soft = edge is EdgeQuality.SOFT
+    cut = ort_engine.remove(img, session=_KnownMask(mask), alpha_matting=soft)
+    return _straight_cutout(img, cut, soft)
+
+
+def _estimate_foreground(image, alpha):
+    """The foreground's colors (RGB float, 0 to 1) under `alpha`, as rembg's alpha
+    matting estimates them (pymatting's multilevel estimate)."""
+    from pymatting import estimate_foreground_ml
+
+    return estimate_foreground_ml(image, alpha)
+
+
+def _foreground_cutout(img, alpha):
+    """`img` cut out by `alpha` (uint8), its colors under a soft edge estimated
+    without the background's, as rembg's alpha matting does (pymatting's
+    multilevel estimate)."""
+    image = np.asarray(img.convert("RGB"), np.float64) / 255.0
+    foreground = _estimate_foreground(image, alpha.astype(np.float64) / 255.0)
+    rgba = np.dstack([np.clip(foreground * 255.0, 0, 255).astype(np.uint8), alpha])
+    return Image.fromarray(np.ascontiguousarray(rgba), "RGBA")
+
+
+# ---------------------------------------------------------------------------
+# Edge quality: ViTMatte (Refined and Finest)
+# ---------------------------------------------------------------------------
+# The ViTMatte models loaded, by EdgeQuality, and how many runs hold each: the
+# worker thread (Single, Batch) and the edges lane (Segment) share them. An
+# unload while a run holds one releases it when the run ends, never midway.
+_matters = {}
+_leases = {}
+_release_after = set()
+_matter_lock = threading.Lock()
+# Whether ViTMatte's fp16 holds up on this GPU: unusable once an alpha came out non-finite.
+_vitmatte_half = HalfPrecision.USABLE
+# Whether ViTMatte ran on the GPU in this worker yet: its first run compiles kernels.
+_vitmatte_kernels = Kernels.COMPILING
+# Solved tiles and their colors, for every picture refined, under exactly what each
+# read (edge_refine.TileCache): a small edit, a touching keep or a background change
+# solves only what changed.
+TILE_CACHE_BYTES = 256 * 1024 * 1024
+_tiles = edge_refine.TileCache(TILE_CACHE_BYTES)
+# ViTMatte's seconds per 1024 px tile on the CPU, for "Run on the CPU (about N min)":
+# the trial's Small took 86 s for a 1600 px photo's 4 tiles; Base is about 3 times that.
+CPU_TILE_SECONDS = {edgequality.Size.SMALL: 22, edgequality.Size.BASE: 66}
+
+
+class GpuQueue:
+    """One GPU job at a time across the worker's lanes: SAM and BiRefNet on the
+    worker thread, ViTMatte's tiles on the edges lane.
+
+    Reentrant: a refine on the worker thread (Single's) holds it already.
+    ``holder`` names what holds it, for "Waiting for Find all".
+    """
+
+    # How often a wait for the GPU looks at its cancel.
+    CANCEL_POLL_S = 0.1
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.holder = None
+
+    @contextlib.contextmanager
+    def held(self, what, waiting=None, cancel=None):
+        """Hold the GPU for `what`; `waiting(holder)` first if another job has it.
+
+        Raises:
+            _Canceled: `cancel` was set while it waited.
+        """
+        if not self._lock.acquire(blocking=False):
+            if waiting is not None:
+                waiting(self.holder)
+            while not self._lock.acquire(timeout=self.CANCEL_POLL_S):
+                if cancel is not None and cancel.is_set():
+                    raise _Canceled()
+        before, self.holder = self.holder, what
+        try:
+            yield
+        finally:
+            self.holder = before
+            self._lock.release()
+
+
+_gpu = GpuQueue()
+# The worker thread's requests that run a model on the GPU, and what the footer
+# calls each while a refine waits for it.
+_GPU_OPS = {
+    "single": "Generate",
+    "gif": "Generate",
+    "batch": "the batch",
+    "seg_load": "Segment's model",
+    "seg_everything": "Find all",
+    "seg_refine": "a find",
+}
+
+
+def _vitmatte_name(quality):
+    """What the window calls a stop's ViTMatte, in its download and loading lines."""
+    return f"ViTMatte {VITMATTE[quality].size_of.value}"
+
+
+def _edge_reporter(req_id):
+    """progress(done, total, **extra) in tiles for a refine: an "edge_progress" reply each."""
+    def progress(done, total, **extra):
+        out({"type": "edge_progress", "done": done, "total": total, **extra, "id": req_id})
+    return progress
+
+
+class RefinePhase(enum.Enum):
+    """Where Segment's refine is, in its seg_progress replies, in the order they come."""
+
+    PREPARE = "prepare"      # Result's layers, the constraints, the plan and its trimap
+    BAND = "band"            # the band is written, for the shimmer: before the model loads
+    DOWNLOAD = "download"    # ViTMatte's first download, in bytes
+    LOAD = "load"            # ViTMatte loads
+    REFINE = "refine"        # its tiles
+    COLORS = "colors"        # the subject's colors under the band, in tiles
+
+
+class _Phases:
+    """Segment's refine's seg_progress replies: its phase, and the seconds since it began."""
+
+    def __init__(self, req_id, began):
+        self._req_id = req_id
+        self._began = began
+
+    def __call__(self, phase, **fields):
+        out({"type": "seg_progress", "phase": phase.value, **fields,
+             "seconds": round(time.time() - self._began, 2), "id": self._req_id})
+
+
+def _stop_if(cancel):
+    """Raise _Canceled once `cancel` is set: between two steps of a refine."""
+    if cancel is not None and cancel.is_set():
+        raise _Canceled()
+
+
+def _band_writer(path, say, kept=None):
+    """band_ready for a refine: the band, cropped to its box, as a PNG at `path`, and
+    `say(band)` naming it (the window's shimmer); nothing when it's empty.
+
+    `kept`, when given, is the side of the edge the shimmer plays on (Segment's: Result's
+    coverage at Off kept), so it never reads as a gray fringe outside the subject.
+    """
+    def band_ready(band):
+        if kept is not None:
+            band = band & kept
+        ys, xs = np.nonzero(band)
+        if not len(xs):
+            return
+        left, top = int(xs.min()), int(ys.min())
+        right, bottom = int(xs.max()) + 1, int(ys.max()) + 1
+        part = path + ".part"
+        Image.fromarray(band[top:bottom, left:right].astype(np.uint8) * 255, "L").save(
+            part, format="PNG", **_PNG_OPTIONS[Png.FAST])
+        os.replace(part, path)
+        say({"path": path, "box": [left, top, right - left, bottom - top]})
+    return band_ready
+
+
+def _cutout_band(req_id):
+    """A cut-out's band reply: edge_progress with phase "band"."""
+    def say(band):
+        out({"type": "edge_progress", "phase": "band", "band": band, "id": req_id})
+    return say
+
+
+def _lease(quality, req_id, cancel, device, precision, phases=None):
+    """The stop's ViTMatte on `device` in `precision`, held until _unlease; its weights
+    downloaded on first use, outside the lock, so an unload never waits for a download.
+
+    `phases` (Segment's) says "download" and "load" as seg_progress; without, a
+    cut-out's "download" and "loading" replies.
+
+    Raises:
+        EdgeUnavailableError: this install has no PyTorch to run it.
+        ModelDownloadError: its first download came cut off or damaged.
+        _Canceled: a cancel stopped its download.
+    """
+    why = torch_vitmatte.unavailable()
+    if why is not None:
+        raise EdgeUnavailableError(quality, why)
+    name = _vitmatte_name(quality)
+
+    def loading():
+        if phases is not None:
+            phases(RefinePhase.LOAD)
+        else:
+            out({"type": "loading", "model": name, "id": req_id})
+    if phases is None and not torch_vitmatte.downloaded(quality):
+        # A cut-out's window says "loading" before the download; Segment's says "download".
+        loading()
+    try:
+        path = torch_vitmatte.ensure_weights(
+            quality, progress=_download_reporter(name, req_id, cancel, phases))
+    except (http.client.IncompleteRead, torch_birefnet.ChecksumMismatchError) as err:
+        raise ModelDownloadError(name, str(err)) from err
+    with _matter_lock:
+        matter = _matters.get(quality)
+        if matter is None or (matter.device, matter.precision) != (device, precision):
+            if matter is not None and not _leases.get(quality):
+                matter.release()
+            loading()
+            matter = _matters[quality] = torch_vitmatte.Matter(quality, path, device, precision)
+            out({"type": "edge_device", "quality": quality.value,
+                 "gpu": device is Device.GPU, "id": req_id})
+        _leases[quality] = _leases.get(quality, 0) + 1
+        _release_after.discard(quality)
+        return matter
+
+
+def _unlease(quality, matter):
+    """A run is done with `matter`: an unload asked for meanwhile releases it now."""
+    with _matter_lock:
+        _leases[quality] = max(0, _leases.get(quality, 0) - 1)
+        if _leases[quality] == 0 and quality in _release_after:
+            _release_after.discard(quality)
+            if _matters.get(quality) is matter:
+                del _matters[quality]
+            matter.release()
+
+
+def _drop_matters():
+    """Release every ViTMatte no run holds; one a run holds goes when that run ends.
+
+    Returns:
+        (released, deferred): the qualities released now, and those left to their run.
+    """
+    released, deferred = [], []
+    with _matter_lock:
+        for quality, matter in list(_matters.items()):
+            if _leases.get(quality):
+                _release_after.add(quality)
+                deferred.append(quality)
+                continue
+            del _matters[quality]
+            matter.release()
+            released.append(quality)
+    return released, deferred
+
+
+def _vitmatte_precision(device):
+    """fp16 on the GPU (within 0.1/255 of fp32 in the band, at half the VRAM), unless it
+    broke here; fp32 on the CPU."""
+    if device is Device.GPU and _vitmatte_half is HalfPrecision.USABLE:
+        return Precision.HALF
+    return Precision.FULL
+
+
+class _GpuTiles:
+    """matter.infer, one tile at a time through the GPU queue, saying when it waits; a
+    cancel stops the wait."""
+
+    def __init__(self, matter, req_id, cancel):
+        self._matter = matter
+        self._req_id = req_id
+        self._cancel = cancel
+        self._said = False
+
+    def _waiting(self, holder):
+        if not self._said:
+            self._said = True
+            out({"type": "edge_waiting", "for": holder, "id": self._req_id})
+
+    def __call__(self, rgb, tri):
+        if self._matter.device is not Device.GPU:
+            return self._matter.infer(rgb, tri)
+        with _gpu.held("Refine", self._waiting, self._cancel):
+            return self._matter.infer(rgb, tri)
+
+
+def _refine(picture, soft, quality, req_id, cancel, progress, image_key=None, cache=None,
+            share=edge_refine.SINGLE_BAND, estimate=None, pieces=None,
+            constraints=edge_refine.Constraints(), device=None, band_ready=None,
+            shape=edge_refine.BandShape.WHOLE, phases=None, coverage_ready=None):
+    """`soft` (uint8 HxW), a coverage of PIL `picture`, with its band solved by the
+    stop's ViTMatte (edge_refine.refine), tile by tile through the GPU queue.
+
+    The plan (the trimap and its tiles) comes first and `band_ready` gets the
+    band, before ViTMatte loads: the shimmer starts while it does.
+
+    On the GPU when PyTorch has one, in fp16; `device` Device.CPU runs it on
+    the CPU, as the user chose after edge_ask_cpu. An fp16 alpha that came
+    out non-finite runs it in fp32 from then on. Running out of VRAM waits
+    for the other GPU job and tries once more; then, or after a GPU fault,
+    the run stops and asks before any CPU work (EdgeAskCpuError).
+
+    The first tiles on the GPU compile its kernels (10-14 s, once: MIOpen
+    keeps them): progress's first report says so, with warming=True.
+
+    `phases` (Segment's) says the model's download and load, and the colors'
+    tiles, as seg_progress; without it, a cut-out's own replies.
+    `coverage_ready` gets the refined coverage before the colors run
+    (edge_refine.refine's).
+
+    Raises:
+        _Canceled: `cancel` was set: it's checked while the trimap is made, around the
+            model's load, while it waits for the GPU, between tiles and between colors.
+        EdgeAskCpuError: the GPU can't run it; the user decides about the CPU.
+    """
+    global _vitmatte_half, _vitmatte_kernels
+    image = np.asarray(picture.convert("RGB"))
+    key = image_key or hashlib.sha256(image.tobytes()).hexdigest()
+    model = VITMATTE[quality].name
+    try:
+        planned = edge_refine.plan(image, soft, key, model, cache, share, pieces, constraints,
+                                   shape=shape, cancel=cancel)
+    except edge_refine.RefineCanceled:
+        raise _Canceled() from None
+    if band_ready is not None:
+        band_ready(planned.trimap == edge_refine.UNKNOWN)
+
+    def colors(done, total):
+        if phases is not None:
+            phases(RefinePhase.COLORS, done=done, total=total)
+    if device is None:
+        device = Device.GPU if torch_vitmatte.gpu_available() else Device.CPU
+    out_of_memory = 0
+    while True:
+        _stop_if(cancel)
+        matter = _lease(quality, req_id, cancel, device, _vitmatte_precision(device), phases)
+        kernels = _vitmatte_kernels if device is Device.GPU else Kernels.READY
+
+        def report(done, total, kernels=kernels):
+            if kernels is Kernels.COMPILING and done == 0:
+                progress(done, total, warming=True)
+            else:
+                progress(done, total)
+        try:
+            # Loading the model can take seconds, and can't be stopped midway.
+            _stop_if(cancel)
+            refined = edge_refine.refine(image, soft, _GpuTiles(matter, req_id, cancel), key,
+                                         model, cache, cancel, report, share=share,
+                                         estimate=estimate, pieces=pieces,
+                                         constraints=constraints, shape=shape, planned=planned,
+                                         colors_progress=colors, coverage_ready=coverage_ready)
+        except edge_refine.RefineCanceled:
+            raise _Canceled() from None
+        except _Canceled:
+            raise
+        except torch_vitmatte.NonFiniteAlphaError as err:
+            if err.precision is not Precision.HALF:
+                raise
+            print(f"ViTMatte runs in fp32 from now on: {err}", file=sys.stderr, flush=True)
+            _vitmatte_half = HalfPrecision.UNUSABLE
+            continue
+        except Exception as err:  # noqa: BLE001  (judged below; anything else re-raised)
+            failure = gpufault.classify(err)
+            if device is Device.CPU or failure is Failure.OTHER:
+                raise
+            torch_vitmatte.empty_cache()
+            if failure is Failure.OUT_OF_MEMORY and out_of_memory == 0:
+                out_of_memory += 1
+                # The other GPU job's memory comes back when it ends: wait for it, once.
+                with _gpu.held("Refine", cancel=cancel):
+                    pass
+                continue
+            # The tiles left: those solved before the fault stay cached.
+            todo = sum(1 for tile in planned.keys if cache is None or tile not in cache)
+            seconds = todo * CPU_TILE_SECONDS[VITMATTE[quality].size_of]
+            raise EdgeAskCpuError(quality, failure, gpufault.reason(err), seconds) from err
+        finally:
+            _unlease(quality, matter)
+        if device is Device.GPU:
+            _vitmatte_kernels = Kernels.READY
+        return refined
 
 
 def _straight_cutout(img, cut, alpha_matting):
@@ -907,6 +1356,31 @@ class ModelDownloadError(WorkerError):
         self.reason = reason
         self.user_message = (f"The {model} model's download was cut off or damaged, "
                              "so none of it was kept. Try again.")
+
+
+class EdgeUnavailableError(WorkerError):
+    """Refined or Finest was asked for where ViTMatte can't run: no PyTorch."""
+
+    def __init__(self, quality, why):
+        super().__init__(f"{quality.label} edges can't run: {why}")
+        self.quality = quality
+        self.why = why
+        self.user_message = (f"{quality.label} edges need PyTorch, and {why}. "
+                             "Pick Off or Soft.")
+
+
+class EdgeAskCpuError(WorkerError):
+    """The GPU can't run this refine (out of memory twice, or a fault): it stopped, and the
+    user decides whether it runs on the CPU, which takes minutes. Answered as edge_ask_cpu."""
+
+    def __init__(self, quality, failure, reason, seconds):
+        super().__init__(f"{quality.label} edges stopped on the GPU ({failure.value}: {reason})")
+        self.quality = quality
+        self.failure = failure
+        self.reason = reason
+        self.seconds = seconds
+        self.user_message = (f"{quality.label} edges couldn't run on the GPU ({reason}). "
+                             "Run them on the CPU, or Cancel.")
 
 
 def _causes(exc):
@@ -1128,35 +1602,37 @@ def handle_frames(req):
     out({"type": "frames", "frames": getattr(im, "n_frames", 1), "id": req.get("id")})
 
 
-def process_one(model, asked, req_id, src, dst, alpha, bg, blur=background.STRENGTH_DEFAULT,
+def process_one(model, asked, req_id, src, dst, edge, bg, blur=background.STRENGTH_DEFAULT,
                 want_preview=False, keep_dir=None, png=Png.SAVED):
-    """Cut `src` out with `model`, `asked` precision, and write it onto `bg` at `dst`.
+    """Cut `src` out with `model`, `asked` precision, at EdgeQuality `edge`,
+    and write it onto `bg` at `dst`.
 
     `keep_dir`, when given, keeps the picture, the model's mask and the cut-out
-    there, so recomposite can put the result onto another background, or turn
-    alpha matting on or off, without the model. `png` is how hard the result,
+    there, so recomposite can put the result onto another background, or
+    change its edge quality, without the model. `png` is how hard the result,
     the kept picture and the kept cut-out are compressed.
     """
-    img, mask, res = _cut_out(model, asked, req_id, src, alpha)
+    img, mask, res = _cut_out(model, asked, req_id, src, edge)
     kept = None
     if keep_dir:
         os.makedirs(keep_dir, exist_ok=True)
         _save(img, os.path.join(keep_dir, _KEPT_PICTURE), png)
         mask.save(os.path.join(keep_dir, _KEPT_MASK))
-        kept = _kept_cutout(keep_dir, alpha)
+        kept = _kept_cutout(keep_dir, edge)
         _save(res, kept, png)
         _remember_own_cutout(kept, png)
     return _write_result(img, res, dst, bg, blur, want_preview, png, encoded=kept)
 
 
-def _cut_out(model, asked, req_id, src, alpha):
+def _cut_out(model, asked, req_id, src, edge, report=None, device=None):
     """The upright picture at `src`, the model's mask of it, and its cut-out
-    with the picture's own colours: what Generate and a batch both composite."""
+    with the picture's own colours: what Generate and a batch both composite.
+    `report` and `device` as _cutout_of's."""
     # Upright first: rembg would turn its mask by the EXIF orientation, and
     # the cut-out, kept picture and composite must all match that mask.
     img = _plain(ImageOps.exif_transpose(open_image(src)))
     mask = _mask_resilient(model, asked, req_id, img)
-    return img, mask, _cutout_of(img, mask, alpha)
+    return img, mask, _cutout_of(img, mask, edge, req_id, report, device=device)
 
 
 # A still's kept files, in its keep_dir; an animation keeps a mask and a
@@ -1177,24 +1653,30 @@ def _remember_own_cutout(path, png):
         _own_cutouts[os.path.abspath(path)] = (hashlib.sha256(f.read()).digest(), png)
 
 
-def _matted_suffix(alpha):
-    """What tells a kept cut-out with alpha matting from one without."""
-    return "-matted" if alpha else ""
+# What tells a kept cut-out of each EdgeQuality from the others. Soft's
+# keeps alpha matting's old name.
+_EDGE_SUFFIXES = {
+    EdgeQuality.OFF: "",
+    EdgeQuality.SOFT: "-matted",
+    EdgeQuality.REFINED: "-refined",
+    EdgeQuality.FINEST: "-finest",
+}
 
 
-def _kept_cutout(folder, alpha):
-    """Where a still's cut-out, with alpha matting or without, is kept."""
-    return os.path.join(folder, "cutout%s.png" % _matted_suffix(alpha))
+def _kept_cutout(folder, edge):
+    """Where a still's cut-out at EdgeQuality `edge` is kept."""
+    return os.path.join(folder, "cutout%s.png" % _EDGE_SUFFIXES[edge])
 
 
-def _kept_cut(path, mask_path, picture, alpha, png=Png.SAVED):
-    """The kept cut-out at `path`; the first time this matting is asked for,
-    the one cut from the kept mask at `mask_path`, kept there for next time,
-    compressed as `png` says."""
+def _kept_cut(path, mask_path, picture, edge, png=Png.SAVED, req_id=None, report=None,
+              band=None, device=None):
+    """The kept cut-out at `path`; the first time this edge quality is asked
+    for, the one cut from the kept mask at `mask_path`, kept there for next
+    time, compressed as `png` says. `report` and `band` as _cutout_of's."""
     if os.path.exists(path):
         return Image.open(path).convert("RGBA")
     with Image.open(mask_path) as mask:
-        cut = _cutout_of(picture, mask, alpha)
+        cut = _cutout_of(picture, mask, edge, req_id, report, band, device)
     # Whole or not at all: a cut-out half written by a killed worker would be read back.
     part = path + ".part"
     cut.save(part, format="PNG", **_PNG_OPTIONS[png])
@@ -1257,7 +1739,7 @@ def handle_single(req):
     # "preview": false skips the checkered copy of a transparent result: a
     # frontend that draws its own checkerboard doesn't read it (2 s at 4K).
     preview = process_one(req["model"], asked, rid, req["input"], req["output"],
-                          req.get("alpha", False), req.get("bg", "transparent"),
+                          edgequality.of_request(req), req.get("bg", "transparent"),
                           req.get("blur", background.STRENGTH_DEFAULT),
                           want_preview=req.get("preview", True),
                           keep_dir=req.get("keep_dir"), png=_png_of(req))
@@ -1322,11 +1804,11 @@ def _batch_format(req, bg):
     return choice
 
 
-def _batch_render(model, asked, req_id, src, alpha, bg, blur):
+def _batch_render(model, asked, req_id, src, edge, bg, blur, report=None, device=None):
     """One batch result, in memory, made as Generate makes it. Nothing is on
     disk yet, so a quit or a crash during the slow part, the model, leaves no
-    file behind."""
-    img, _mask, res = _cut_out(model, asked, req_id, src, alpha)
+    file behind. `report` and `device` as _cutout_of's."""
+    img, _mask, res = _cut_out(model, asked, req_id, src, edge, report, device)
     return _composite(img, res, bg, blur)
 
 
@@ -1335,13 +1817,14 @@ def _batch_animation(req, src, framedir, on_frame):
     as Single's Generate makes them: the _Frames, or None once a cancel
     arrived between frames. Only the frames are on disk, outside the output
     folder, so a quit or a crash leaves no file there."""
-    model, rid, alpha = req["model"], req.get("id"), req.get("alpha", False)
+    model, rid = req["model"], req.get("id")
+    edge = _animation_edge(edgequality.of_request(req))
     asked = _asked_precision(req)
     with open_image(src) as im:
         on_frame(0, _frame_count(im))      # before the first, slowest frame
         return _render_frames(im, src, framedir,
                               lambda _i, frame: _cutout_of(
-                                  frame, _mask_resilient(model, asked, rid, frame), alpha),
+                                  frame, _mask_resilient(model, asked, rid, frame), edge, rid),
                               req, on_frame)
 
 
@@ -1376,12 +1859,14 @@ def _batch_animation_file(req, src, animated, stem, outdir, taken, on_frame):
     return published, lambda: _first_frame(published.path)
 
 
-def _batch_still(req, src):
-    """A still batch file's result, in memory: the slow part, the model."""
+def _batch_still(req, src, report=None):
+    """A still batch file's result, in memory: the slow part, the model. `report`
+    as _cutout_of's."""
     return _batch_render(req["model"], _asked_precision(req), req.get("id"), src,
-                         req.get("alpha", False),
+                         edgequality.of_request(req),
                          req.get("bg", "transparent"),
-                         req.get("blur", background.STRENGTH_DEFAULT))
+                         req.get("blur", background.STRENGTH_DEFAULT), report,
+                         Device.CPU if req.get("device") == Device.CPU.value else None)
 
 
 def _publish_still(result, outdir, stem, target, taken):
@@ -1541,27 +2026,29 @@ def handle_batch(req):
         out({"type": "batch_file", "input": f, "name": name, "state": "failed",
              "message": message, "id": rid})
 
-    def finish(i, f, name, written, reason):
+    def finish(i, f, name, written, reason, notes=None):
         """File `i` is published: its thumbnail and its "done" reply, which
-        says why it's in its format (a batchformat.Reason)."""
+        says why it's in its format (a batchformat.Reason), with `notes`: what a
+        refine found ("see_through"), or the edge quality an animation kept ("edge")."""
         published, shown = written
         if batchnames.Change.NUMBERED in published.change:
             writes.renamed += 1
         if batchnames.Change.SHORTENED in published.change:
             writes.shortened += 1
         done = {"type": "batch_file", "input": f, "name": name, "state": "done",
-                "output": published.path, "reason": reason.value, "id": rid}
+                "output": published.path, "reason": reason.value, **(notes or {}),
+                "id": rid}
         if thumbs:
             done["thumb"] = _write_batch_thumb(shown(), thumbs, i, bg)
         out(done)
 
-    def write_still(i, f, name, stem, result, target):
+    def write_still(i, f, name, stem, result, target, notes):
         try:
             published = _publish_still(result, outdir, stem, target, taken)
         except Exception as e:  # noqa: BLE001 - reported per file, run goes on
             fail(i, f, name, e)
             return
-        finish(i, f, name, (published, lambda: result), target.reason)
+        finish(i, f, name, (published, lambda: result), target.reason, notes)
 
     def canceled(i):
         writes.wait()                      # file i - 1's write ends first
@@ -1588,21 +2075,28 @@ def handle_batch(req):
             animated = _animation_format(f)
             if animated is None:
                 target = batchformat.still_target(f, choice, _batch_alpha(bg), _still_writes())
-                result = _batch_still(req, f)
-                writes.start(functools.partial(write_still, i, f, name, stem, result, target))
+                notes = {}
+                result = _batch_still(req, f, notes)
+                writes.start(functools.partial(write_still, i, f, name, stem, result, target,
+                                               notes))
                 continue
             writes.wait()                  # an animation writes itself, after the still before it
             written = _batch_animation_file(req, f, animated, stem, outdir, taken, on_frame)
-        except _Canceled:
+        except (_Canceled, EdgeAskCpuError):
+            # A cancel that stopped a model download; or the GPU can't refine: the
+            # run stops and asks once, rather than failing every file after it.
             writes.wait()
-            raise                          # a cancel that stopped a model download
+            raise
         except Exception as e:  # noqa: BLE001 - reported per file, run goes on
             fail(i, f, name, e)
             continue
         if written is None:                # a cancel between an animation's frames
             canceled(i)
             return
-        finish(i, f, name, written, batchformat.Reason.OWN)
+        # An animation keeps Soft at most (_animation_edge): its summary says so.
+        asked = edgequality.of_request(req)
+        notes = {"edge": _animation_edge(asked).value} if asked.runs_vitmatte else None
+        finish(i, f, name, written, batchformat.Reason.OWN, notes)
     writes.wait()
     failed = [entry for _, entry in sorted(writes.failed, key=lambda item: item[0])]
     out({"type": "progress", "done": total, "total": total, "name": "",
@@ -1814,11 +2308,11 @@ def handle_gif(req):
     between frames.
 
     With "keep_dir", each frame's mask and cut-out are kept there too, for
-    recomposite to put onto another background, or turn alpha matting on or
-    off, later.
+    recomposite to put onto another background, or change the edge quality,
+    later.
     """
     rid = req.get("id")
-    model, alpha = req["model"], req.get("alpha", False)
+    model, edge = req["model"], _animation_edge(edgequality.of_request(req))
     asked = _asked_precision(req)
     kept = req.get("keep_dir")
     loaded = []
@@ -1828,10 +2322,10 @@ def handle_gif(req):
             get_session(_session_key(model, asked), rid)   # once; reused for every frame
             loaded.append(True)
         mask = _mask_resilient(model, asked, rid, frame)
-        cut = _cutout_of(frame, mask, alpha)
+        cut = _cutout_of(frame, mask, edge, rid)
         if kept:
             mask.save(_kept_frame_mask(kept, i))
-            cut.save(_kept_frame(kept, i, alpha))
+            cut.save(_kept_frame(kept, i, edge))
         return cut
 
     if kept:
@@ -1852,10 +2346,9 @@ def _file_stamp(path):
     return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
-def _kept_frame(folder, i, alpha):
-    """Where frame `i`'s cut-out, with alpha matting or without, is kept for
-    re-compositing."""
-    return os.path.join(folder, "f%05d%s.png" % (i, _matted_suffix(alpha)))
+def _kept_frame(folder, i, edge):
+    """Where frame `i`'s cut-out at EdgeQuality `edge` is kept for re-compositing."""
+    return os.path.join(folder, "f%05d%s.png" % (i, _EDGE_SUFFIXES[edge]))
 
 
 def _kept_frame_mask(folder, i):
@@ -1939,15 +2432,17 @@ def handle_recomposite(req):
     """Put a kept cut-out onto another background, without the model.
 
     The cut-out is the one "single" or "gif" kept for this input, or, for
-    the other alpha matting setting, one cut from its kept mask. So the
-    result is the file Generate would write with these settings. A still is
-    one compose; an animation recomposes every frame, with progress, and a
+    another edge quality, one cut from its kept mask. So the result is the
+    file Generate would write with these settings. A still is one compose
+    (with "edge_progress" while ViTMatte refines it, and a cancel between
+    its tiles); an animation recomposes every frame, with progress, and a
     cancel stops it between frames.
     """
     rid = req.get("id")
     folder = req["keep_dir"]
-    alpha = req.get("alpha", False)
+    edge = edgequality.of_request(req)
     if "input" in req:                     # an animation, re-read from its source
+        edge = _animation_edge(edge)
         with open(os.path.join(folder, _KEPT_SOURCE), encoding="utf-8") as f:
             kept_stamp = json.load(f)
         if _file_stamp(req["input"]) != kept_stamp:
@@ -1955,15 +2450,17 @@ def handle_recomposite(req):
             out({"type": "error", "message": SOURCE_CHANGED, "id": rid})
             return
         _render_animation(
-            req, lambda i, frame: _kept_cut(_kept_frame(folder, i, alpha),
-                                            _kept_frame_mask(folder, i), frame, alpha),
+            req, lambda i, frame: _kept_cut(_kept_frame(folder, i, edge),
+                                            _kept_frame_mask(folder, i), frame, edge,
+                                            req_id=rid),
             "recomposited", "recomposite")
         return
     bg, dst = req.get("bg", "transparent"), req["output"]
     want_preview = req.get("preview", True)       # as for "single"
     png = _png_of(req)
-    kept = _kept_cutout(folder, alpha)
+    kept = _kept_cutout(folder, edge)
     own = None
+    report = {}
     if bg == "transparent" and not want_preview and _copies_to(kept, dst):
         own = _own_cutout_bytes(kept, png)
     if own is not None:
@@ -1974,12 +2471,20 @@ def handle_recomposite(req):
         preview = None
     else:
         img = Image.open(os.path.join(folder, _KEPT_PICTURE))
-        res = _kept_cut(kept, os.path.join(folder, _KEPT_MASK), img, alpha, png)
+        device = Device.CPU if req.get("device") == Device.CPU.value else None
+        res = _kept_cut(kept, os.path.join(folder, _KEPT_MASK), img, edge, png, rid, report,
+                        os.path.join(folder, f"band-{rid}.png"), device)
         preview = _write_result(img, res, dst, bg,
                                 req.get("blur", background.STRENGTH_DEFAULT), want_preview,
                                 png)
     out({"type": "recomposited", "output": dst, "preview": preview or dst,
-         "frames": 1, "id": rid})
+         "frames": 1, **report, "id": rid})
+
+
+def _animation_edge(edge):
+    """An animation's edge quality: Soft at most. ViTMatte frame by frame would
+    flicker between frames, and cost minutes."""
+    return EdgeQuality.SOFT if edge.runs_vitmatte else edge
 
 
 def _own_cutout_bytes(path, png):
@@ -2070,6 +2575,10 @@ _mattes = {}
 
 class _Canceled(Exception):
     pass
+
+
+# What a canceled request raises: its own _Canceled, or Segment's layers stopping midway.
+_CANCELS = (_Canceled, segment_render.RenderCanceled) if _HAVE_SEG else (_Canceled,)
 
 
 def _gpu_hint():
@@ -2829,14 +3338,136 @@ def _render_result(req, recipe, cancel):
     picture = _render_source(req["input"])
     if picture.size != (recipe.width, recipe.height):
         raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
-    # Result's alpha already holds the photo's own (the recipe's source_alpha), once.
-    alpha = segment_render.render_alpha(recipe, _render_crops, cancel)
+    edges = req.get("edges")
+    foreground = None
+    if edges is None:
+        # Result's alpha already holds the photo's own (the recipe's source_alpha), once.
+        alpha = segment_render.render_alpha(recipe, _render_crops, cancel)
+    else:
+        # A refined Result (seg_edges's artifact): its coverage, the photo's own alpha
+        # multiplied in once, and the subject's colors under the refined edge. A
+        # blurred background still comes from the photo itself.
+        with Image.open(edges["coverage"]) as coverage:
+            alpha = edge_refine.with_source(np.asarray(coverage.convert("L")),
+                                            segment_render.source_alpha(recipe, _render_crops))
+        with Image.open(edges["colors"]) as colors:
+            foreground = colors.convert("RGB")
     options = {**_PNG_OPTIONS[_png_of(req)], "format": "PNG"}
     blur = req.get("blur", background.STRENGTH_DEFAULT)
     bg = req.get("bg", "transparent")
     _write_new(req["output"], lambda stream: seg.composite_extract(
-        picture, alpha, bg, stream, blur=blur, png_options=options))
+        picture, alpha, bg, stream, blur=blur, png_options=options, foreground=foreground))
     return {"type": "seg_rendered", "digest": recipe.digest}
+
+
+# The edges lane's one decoded source, as the render lane's: {(path, its stamp): RGB},
+# and its own decoded crops (segment_render.Crops isn't shared across threads).
+_edges_sources = {}
+_edges_crops = None
+# How deep inside a cut a pixel is sure to stay cut, past the cut's own soft edge.
+CUT_SEAM = 2
+
+
+def _edges_source(path):
+    key = (path, _stamp_or_none(path))
+    picture = _edges_sources.get(key)
+    if picture is None:
+        _edges_sources.clear()
+        picture = _edges_sources[key] = _seg_rgb(path)
+    return picture
+
+
+def _write_png(path, array, mode):
+    """A uint8 array as a PNG at `path`, which must not exist yet (an attempt's own)."""
+    _write_new(path, lambda stream: stream.write(_png_bytes(array, mode)))
+
+
+def _png_bytes(array, mode):
+    """A uint8 array as a PNG's bytes, as _write_png writes them."""
+    stream = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(array), mode).save(stream, format="PNG",
+                                                            **_PNG_OPTIONS[Png.FAST])
+    return stream.getvalue()
+
+
+def handle_seg_edges(req, cancel):
+    """Segment's Result refined at Refined or Finest (edge_refine), as an artifact the
+    renders composite from: its coverage, and the photo with the subject's colors under
+    the refined edge.
+
+    In order: Result's coverage before the strokes ("base", when the edit has any),
+    the constraints (what a stroke fully covers, the photo's clear pixels, the inside
+    of a cut), the plan and the band, the refine, the colors, the strokes again
+    (edge_refine.restroke). The photo's own alpha comes last, in seg_render.
+
+    Says each RefinePhase as it starts. A cancel is seen at every step, and
+    answered seg_canceled (_dispatch).
+    """
+    rid = req.get("id")
+    t = time.time()
+    phases = _Phases(rid, t)
+    phases(RefinePhase.PREPARE)
+    global _edges_crops
+    if _edges_crops is None:
+        _edges_crops = segment_render.Crops()
+    crops = _edges_crops
+    recipe = segment_recipe.Recipe.from_json(req["recipe"])
+    after = segment_render.render_layers(recipe, crops, cancel)
+    before = after
+    if req.get("base") is not None:
+        before = segment_render.render_layers(segment_recipe.Recipe.from_json(req["base"]),
+                                              crops, cancel)
+    _stop_if(cancel)
+    picture = _edges_source(req["input"])
+    if picture.size != (recipe.width, recipe.height):
+        raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
+    inside_cuts = (edge_refine.window_count(after.cutters, CUT_SEAM)
+                   == (2 * CUT_SEAM + 1) ** 2) & (before.coverage == 0)
+    constraints = edge_refine.merged(
+        edge_refine.stroke_constraints(before.coverage, after.coverage),
+        edge_refine.Constraints(cut=inside_cuts),
+        edge_refine.Constraints(cut=after.source == 0) if after.source is not None
+        else edge_refine.Constraints())
+    pieces = [edge_refine.Piece(box, hard) for box, hard in after.objects]
+    image_key = f"{os.path.abspath(req['input'])}\0{_stamp_or_none(req['input'])}"
+    _stop_if(cancel)
+
+    def progress(done, total, **extra):
+        phases(RefinePhase.REFINE, done=done, total=total, **extra)
+
+    def band(written):
+        phases(RefinePhase.BAND, band=written)
+    edge = edgequality.of_request(req)
+    device = Device.CPU if req.get("device") == Device.CPU.value else None
+    # The shimmer plays on the side Result keeps at Off.
+    kept = after.coverage >= edge_refine.HARD
+    # The strokes again, and the coverage's PNG, run beside the colors: they need only the
+    # refined coverage. The PNG is written once the refine ends, so a cancel leaves none.
+    restroked = []
+
+    def coverage_ready(refined_coverage):
+        def restroke(halt):
+            coverage = edge_refine.restroke(refined_coverage, before.coverage, after.coverage)
+            _stop_if(halt)
+            return coverage, _png_bytes(coverage, "L")
+        restroked.append(edge_refine.Beside("edges-restroke", restroke, cancel))
+    try:
+        refined = _refine(picture, before.coverage, edge, rid, cancel, progress, image_key,
+                          _tiles, edge_refine.SEGMENT_BAND, _estimate_foreground, pieces,
+                          constraints, device, _band_writer(req["band"], band, kept),
+                          edge_refine.BandShape.WHOLE, phases, coverage_ready)
+        _stop_if(cancel)
+    except BaseException:
+        for beside in restroked:
+            beside.stop()
+        raise
+    coverage, png = restroked[-1].wait()
+    _write_new(req["coverage"], lambda stream: stream.write(png))
+    _write_png(req["colors"], refined.colors, "RGB")
+    out({"type": "seg_edges", "coverage": req["coverage"], "colors": req["colors"],
+         "see_through": edge_refine.see_through(after.coverage, coverage, refined.band),
+         "solved": refined.solved, "cached": refined.cached,
+         "seconds": round(time.time() - t, 2), "id": rid})
 
 
 def _render_effect(req, recipe, cancel):
@@ -2872,11 +3503,16 @@ def _write_new(path, write):
 def handle_unload(req):
     """Release resident models to reclaim memory (RAM/VRAM). Runs on the worker
     thread, so it only fires when no task is in flight — never freeing a model
-    out from under a running pass. Scope: "bg", "seg", or "all"."""
+    out from under a running pass. Scope: "bg", "seg", or "all".
+
+    Replies "unloaded" with the "scope" it freed now, and "deferred": the
+    ViTMatte models a running refine holds, released when it ends.
+    """
     global _seg
     rid = req.get("id")
     scope = req.get("scope", "all")
     freed = []
+    deferred = []
     if scope in ("bg", "all") and (_sessions or _cpu_sessions or _torch_cpu_sessions):
         _drop_bg_sessions()
         freed.append("bg")
@@ -2885,12 +3521,23 @@ def handle_unload(req):
         # the objects the window kept.
         _seg["session"] = None
         freed.append("seg")
+    if _matters:
+        # Edge quality's ViTMatte serves every page: any page's leave frees it,
+        # at once, or when the refine holding it ends (never blocking this lane).
+        released, held = _drop_matters()
+        if released:
+            freed.append("vitmatte")
+        if held:
+            deferred.append("vitmatte")
+            print("unload: ViTMatte "
+                  + ", ".join(VITMATTE[quality].size_of.value for quality in held)
+                  + " stays loaded until its refine ends", file=sys.stderr, flush=True)
     if freed:
         gc.collect()
     if "seg" in freed:
         # On PyTorch the model's VRAM stays in its cache, out of other apps' reach.
         _torch.release_memory()
-    out({"type": "unloaded", "scope": freed, "id": rid})
+    out({"type": "unloaded", "scope": freed, "deferred": deferred, "id": rid})
 
 
 def _settle_engine():
@@ -3054,7 +3701,7 @@ _HANDLERS = {
     "engine_status": handle_engine_status,
 }
 _SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
-            "seg_matte", "seg_extract", "seg_render", "seg_snap"}
+            "seg_matte", "seg_extract", "seg_render", "seg_snap", "seg_edges"}
 # The requests the render lane runs, never the worker thread (see _lane_loop).
 # Each handler takes its request's own cancel event too.
 _RENDER_HANDLERS = {
@@ -3064,6 +3711,12 @@ _RENDER_HANDLERS = {
 # render of the whole photo, or for the worker thread's decode, matte or Find all.
 _BRUSH_HANDLERS = {
     "seg_snap": handle_seg_snap,
+}
+# The edges lane's: Edge quality's refine of Segment's Result takes seconds, so it
+# runs beside Result's renders and the worker thread's finds, never in their way;
+# its tiles take turns on the GPU with them (GpuQueue).
+_EDGES_HANDLERS = {
+    "seg_edges": handle_seg_edges,
 }
 _BG_OPS = {"single", "batch", "gif"}
 
@@ -3112,7 +3765,12 @@ def _ready():
          "seg": _HAVE_SEG,
          "seg_models": ([{"rung": r, "label": seg.MODELS[r]["label"],
                           "vram": seg.MODELS[r]["vram_gate"]}
-                         for r in seg.LADDER] if _HAVE_SEG else [])})
+                         for r in seg.LADDER] if _HAVE_SEG else []),
+         # Edge quality's Refined and Finest: why they can't run here (null when
+         # they can), and the stops whose weights are already downloaded.
+         "vitmatte": {"unavailable": torch_vitmatte.unavailable(),
+                      "downloaded": [q.value for q in VITMATTE
+                                     if torch_vitmatte.downloaded(q)]}})
 
 
 def _dispatch(req, handler=None):
@@ -3133,10 +3791,19 @@ def _dispatch(req, handler=None):
                  "Segmentation is not installed in this build.", "id": rid})
             return
         handler = handler or _HANDLERS.get(op)
-        if handler:
+        if handler and op in _GPU_OPS:
+            # One GPU job at a time across lanes: a refine's tiles wait for this one.
+            with _gpu.held(_GPU_OPS[op]):
+                handler(req)
+        elif handler:
             handler(req)
-    except _Canceled:
-        # A cancel that stopped a model download (see _download_reporter).
+    except EdgeAskCpuError as e:
+        print(f"request {op} (id {rid}) stopped: {e}", file=sys.stderr, flush=True)
+        out({"type": "edge_ask_cpu", "quality": e.quality.value, "reason": e.reason,
+             "seconds": e.seconds, "message": e.user_message, "id": rid})
+    except _CANCELS:
+        # A cancel that stopped a model download (see _download_reporter), a refine at
+        # any step, or the drawing of Result's layers it starts with.
         if op in _SEG_OPS:
             out({"type": "seg_canceled", "id": rid})
         else:
@@ -3284,6 +3951,10 @@ def main():
     brush_thread = threading.Thread(target=_lane_loop, args=(brush_q, _BRUSH_HANDLERS),
                                     name="brush", daemon=True)
     brush_thread.start()
+    edges_q = queue.Queue()
+    edges_thread = threading.Thread(target=_lane_loop, args=(edges_q, _EDGES_HANDLERS),
+                                    name="edges", daemon=True)
+    edges_thread.start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -3308,9 +3979,11 @@ def main():
                                  "it isn't queued or running\n")
             continue
         _cancels.queue(req.get("id"))
-        lane = render_q if op in _RENDER_HANDLERS else brush_q if op in _BRUSH_HANDLERS else q
+        lane = (render_q if op in _RENDER_HANDLERS else brush_q if op in _BRUSH_HANDLERS
+                else edges_q if op in _EDGES_HANDLERS else q)
         lane.put(req)
-    _exit_cleanly(q, worker_thread, ((render_q, render_thread), (brush_q, brush_thread)))
+    _exit_cleanly(q, worker_thread, ((render_q, render_thread), (brush_q, brush_thread),
+                                     (edges_q, edges_thread)))
 
 
 # How long an exit gives the worker thread to end its request once no write is
