@@ -32,6 +32,7 @@ from viewer import (  # noqa: E402
     ICC_PROFILE,
     BoxChange,
     BoxDecode,
+    Compare,
     ImageView,
     KeyRoute,
     Loaded,
@@ -61,9 +62,11 @@ import offmain  # noqa: E402
 import saving  # noqa: E402
 import selftest  # noqa: E402
 import settings  # noqa: E402
-from batchpage import BatchPage, Cancel, Matting  # noqa: E402
+from batchpage import BatchPage, Cancel  # noqa: E402
+import edgequality  # noqa: E402
+from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
+from edgesbutton import COMPARE_KEY, CompareButton, EdgesButton, EdgesState, Width  # noqa: E402
 from segment_page import SegmentPage, Visibility  # noqa: E402
-from segment_matte import Matting as SegmentMatting  # noqa: E402
 from options import (  # noqa: E402
     BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, subject_model,
 )
@@ -87,6 +90,15 @@ def _alpha_of(bg):
     if bg == "transparent":
         return formats.Alpha.TRANSPARENT
     return formats.Alpha.FLATTENED
+
+
+def _edge_change_text(edge):
+    """The status while the shown result's edge quality changes to `edge`."""
+    if edge.runs_vitmatte:
+        return "Refining edges with ViTMatte (%s)…" % edge.label
+    if edge is EdgeQuality.SOFT:
+        return "Refining edges with alpha matting…"
+    return "Taking the edge refinement off…"
 
 
 class Job(enum.Enum):
@@ -123,14 +135,17 @@ _JOB_REPLIES = {
     "done_batch", "converted", "frames", "seg_ready", "seg_download", "seg_step",
     "seg_progress", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "download", "recomposited", "batch_file", "seg_matte", "seg_found", "seg_rendered",
-    "seg_effect", "seg_snap",
+    "seg_effect", "seg_snap", "edge_progress", "edge_waiting", "edge_ask_cpu", "seg_edges",
 }
 # Reply types that end their request.
 _JOB_ENDS = {
     "done_single", "gif_done", "canceled", "done_batch", "converted", "frames",
     "seg_ready", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "recomposited", "seg_matte", "seg_found", "seg_rendered", "seg_effect", "seg_snap",
+    "edge_ask_cpu", "seg_edges",
 }
+# Below this window width, Single's Edges button says "Refined", not "Edges: Refined".
+_EDGES_NARROW_BELOW_SP = 1600
 # How long a background setting rests before the shown result follows it.
 _RECOMPOSITE_DELAY_MS = 150
 # Replies after which a Generate's kept folder belongs to the shown result.
@@ -293,6 +308,22 @@ class Spinner(enum.Enum):
     STILL = "still"    # a batch shows its own progress on its page instead
 
 
+class _Decode(enum.Enum):
+    """Whether a Generate's result is still decoding into Result: a refine after it
+    waits until it's on screen."""
+
+    SHOWN = "shown"
+    DECODING = "decoding"
+
+
+class _EdgeFooter(enum.Enum):
+    """What the footer's progress shows for Segment: nothing of Edge quality's, or
+    ViTMatte's first download, until that refine's job ends."""
+
+    NONE = "none"
+    DOWNLOAD = "download"
+
+
 @dataclass
 class _PendingOpen:
     """A source the worker is decoding into a PNG before the app adopts it."""
@@ -346,7 +377,7 @@ class _InFlight:
 
 @dataclass
 class _Kept:
-    """What a result was made from, so its background and alpha matting can
+    """What a result was made from, so its background and edge quality can
     change without the model.
 
     The worker writes it into `folder`, in the window's temp folder; the
@@ -358,15 +389,10 @@ class _Kept:
     folder: str
     bg: str                           # the background the shown result has
     blur: int
-    matting: Matting                  # whether the shown result's edges are matted
+    edge: EdgeQuality                 # the shown result's edge quality
     # An animation's source and its baked rotate/flip, which recomposite
     # reads again; None for a still.
     animation: Optional[dict] = None
-
-
-def _matting_of(alpha):
-    """The Alpha matting switch's state as a Matting."""
-    return Matting.ON if alpha else Matting.OFF
 
 
 class PasteWriteError(OSError):
@@ -659,6 +685,30 @@ class Window(Adw.ApplicationWindow):
         # "precision" reply), and model -> what its PyTorch session runs in.
         self._half = HalfPrecision.USABLE
         self._precision_used = {}
+        # Edge quality's ViTMatte, from "ready" and "edge_device": why it can't
+        # run here (None when it can), the stops downloaded, where it runs, and
+        # the stops whose first-use download was already said.
+        self._vitmatte_unavailable = None
+        self._vitmatte_downloaded = set()
+        self._vitmatte_runs = edgequality.Runs.UNKNOWN
+        self._vitmatte_noticed = set()
+        # Each level's last refine on Segment, in seconds: its cost line says it.
+        self._edge_seconds = {}
+        # The window's Edge quality: one setting for Single, Segment and Batch, for
+        # this session. Then where Single's and Batch's next refine runs (the CPU
+        # once chosen after the GPU couldn't), and the level Single's result had
+        # before its refine (the toast's Undo goes back to it).
+        self._edge_quality = EdgeQuality.OFF
+        self._edges_on = EdgesDevice.AUTO
+        self._batch_on = EdgesDevice.AUTO
+        self._refine_from = EdgeQuality.OFF
+        # The toast about the last refine, on any page, while it's up (edges_toast).
+        self._edges_toast = None
+        # The level a toast's Undo went back to, until the level changes again: its
+        # result showing is no news, so it gets no toast (undo_refine).
+        self._undone = None
+        self._result_decode = _Decode.SHOWN
+        self._edge_footer = _EdgeFooter.NONE
         self.seg_busy = False
         self.seg_objects = []
         self.seg_points = []           # accumulated [x, y, label] in point mode
@@ -757,8 +807,7 @@ class Window(Adw.ApplicationWindow):
         # reach its widgets until its code is removed.
         self._old_segment = self._build_segment()
         self.segment = SegmentPage(self)
-        self.segment.settings_rows(self.seg_grp, self.seg_focus_row, self.seg_detail_row,
-                                   self.seg_alpha_row)
+        self.segment.settings_rows(self.seg_grp, self.seg_focus_row, self.seg_detail_row)
         # Loading the model reports on the old page's label: the page shows it while it waits.
         self.seg_status.connect("notify::label", lambda *_: self.segment.model_status(
             self.seg_status.get_text()))
@@ -965,13 +1014,6 @@ class Window(Adw.ApplicationWindow):
         self.model_row.connect("notify::selected", self._on_bg_model_changed)
         model_grp.add(self.model_row)
         self._refresh_bg_subtitles()
-
-        # It changes the cut-out itself, so it sits with the model. It applies
-        # live all the same: the result keeps the model's mask to matte again.
-        self.alpha_row = Adw.SwitchRow(
-            title="Alpha matting", subtitle="Cleaner edges, a little slower")
-        self.alpha_row.connect("notify::active", self._on_output_changed)
-        model_grp.add(self.alpha_row)
 
         # Shown only when the worker says it can run PyTorch, so an install
         # without it looks as it always did.
@@ -1481,6 +1523,146 @@ class Window(Adw.ApplicationWindow):
         self._sync_output_buttons()
         self._on_output_changed()
 
+    # ---------- Edge quality ----------
+    def set_edge_quality(self, quality):
+        """Choose the window's Edge quality (an Edges button, the Batch row, a toast's
+        Undo, Esc): every Edges button follows, and so does the shown result."""
+        if quality is self._edge_quality:
+            return
+        self._edge_quality = quality
+        self._undone = None
+        # Its Undo or Back to Soft would act on a level that's no longer the last change.
+        self._dismiss_edges_toast()
+        self._on_edge_quality_changed()
+
+    def undo_refine(self, level):
+        """A refine toast's Undo: back to `level`, with no toast when its result shows.
+
+        The Edges button and the footer already say the level; another "Edges
+        refined · Undo" would make Undo a toggle between the two.
+        """
+        if level is self._edge_quality:
+            return              # nothing changed: the next real refine keeps its toast
+        self.set_edge_quality(level)
+        self._undone = level
+
+    def edges_toast(self, level, text, button, clicked, timeout):
+        """The toast about the refine to `level`, on any page, in place of the one before.
+
+        libadwaita queues a new toast behind the one on screen: the first refine's
+        Undo would still show after a second, and set the level the second replaced.
+        None when the refine is an Undo's (undo_refine).
+        """
+        if level is self._undone:
+            self._undone = None
+            return None
+        self._dismiss_edges_toast()
+        self._edges_toast = self.toast(text, button, clicked, timeout=timeout)
+        return self._edges_toast
+
+    def _dismiss_edges_toast(self):
+        toast = getattr(self, "_edges_toast", None)  # also before the window is built
+        if toast is not None:
+            self._edges_toast = None
+            toast.dismiss()
+
+    def _on_edge_quality_changed(self):
+        """A level was picked, or set back: the result follows."""
+        self._sync_edges_buttons()
+        stack = getattr(self, "stack", None)            # also before the window is built
+        if stack is not None and stack.get_visible_child_name() == "segment":
+            # Result follows at once there; Single and Batch say it when they run.
+            self._edge_download_notice(self._edge_quality)
+        self._on_output_changed()
+
+    def _sync_edges_buttons(self):
+        """Every Edges button and the Batch row: the level, what each level costs
+        here, how far they reach, and on Single what the button offers now."""
+        quality = self._edge_quality
+        runs = self._vitmatte_runs_here()
+        costs = {}
+        for level in STOPS:
+            download = (edgequality.Download.DONE if level in self._vitmatte_downloaded
+                        else edgequality.Download.NEEDED)
+            costs[level] = edgequality.cost(level, runs, download, self._vitmatte_unavailable,
+                                            self._edge_seconds.get(level))
+        highest = (EdgeQuality.SOFT if self._vitmatte_unavailable is not None
+                   else EdgeQuality.FINEST)
+        buttons = [getattr(self, "res_edges_button", None)]
+        segment = getattr(self, "segment", None)
+        if segment is not None:
+            buttons.append(segment.edges_button)
+        for button in buttons:
+            if button is not None:
+                button.set_costs(costs)
+                button.set_reachable(highest)
+                button.show_level(quality)
+        if getattr(self, "res_edges_button", None) is not None:
+            self.res_edges_button.show_state(self._single_edges_state())
+            self.res_compare_button.set_sensitive(self.res_panel.view.has_previous())
+        if getattr(self, "batch", None) is not None:
+            self.batch.show_edge_quality(quality, costs)
+
+    def _single_edges_state(self):
+        """What Single's Edges button offers: Cancel while a refine runs; before
+        any result, the note that a pick applies at the next Generate."""
+        if self._has_job(Job.RECOMPOSITE) and self._edge_quality.runs_vitmatte:
+            return EdgesState.RUNNING
+        if self._kept is None:
+            return EdgesState.ARMED
+        return EdgesState.IDLE
+
+    def _vitmatte_runs_here(self):
+        """Where ViTMatte runs: as it last loaded, else as PyTorch's start-up said."""
+        if self._vitmatte_runs is not edgequality.Runs.UNKNOWN:
+            return self._vitmatte_runs
+        if self._engine_report.start is TorchStart.READY:
+            return edgequality.Runs.GPU
+        return edgequality.Runs.UNKNOWN
+
+    def _edge_download_notice(self, edge):
+        """The first use of Refined or Finest says what it downloads, once."""
+        if (not edge.runs_vitmatte or edge in self._vitmatte_downloaded
+                or edge in self._vitmatte_noticed or self._vitmatte_unavailable is not None):
+            return
+        self._vitmatte_noticed.add(edge)
+        weights = VITMATTE[edge]
+        self._toast("%s downloads ViTMatte %s (%s) once, then runs from disk."
+                    % (edge.label, weights.size_of.value, modelinfo.size_text(weights.size)))
+
+    def _on_edge_device(self, msg):
+        """A ViTMatte loaded: where it runs, and its weights are on disk now."""
+        quality = EdgeQuality(msg["quality"])
+        self._vitmatte_downloaded.add(quality)
+        self._vitmatte_runs = edgequality.Runs.GPU if msg.get("gpu") else edgequality.Runs.CPU
+        self._sync_edges_buttons()
+
+    def _edge_step_back(self):
+        """Esc on Single while its edges are being refined: back to the level the
+        result shows, which drops the run still out. False when nothing runs.
+
+        Segment's Esc keeps the level instead: it stops the refine (SegmentPage.escape).
+        """
+        page = self.stack.get_visible_child_name()
+        if page == "single" and self._kept is not None and self._has_job(Job.RECOMPOSITE) \
+                and self._edge_quality is not self._kept.edge:
+            self.set_edge_quality(self._kept.edge)
+            self.status.set_text("Edge quality back to %s." % self._kept.edge.label)
+            return True
+        return False
+
+    def refined_in(self, quality, seconds):
+        """Segment's refine at `quality` took `seconds`: its cost line says so from now."""
+        self._edge_seconds[quality] = seconds
+        self._sync_edges_buttons()
+
+    def _edge_back_to_shown(self):
+        """The level back to the one Single's result shows, after a change failed or stopped."""
+        self.res_panel.view.set_scanning(False)
+        if self._kept is not None and self._edge_quality is not self._kept.edge:
+            self.set_edge_quality(self._kept.edge)
+        self._sync_edges_buttons()
+
     def _on_output_changed(self, *_):
         """A background setting changed: the shown result follows, live."""
         self._seg_bg_changed()
@@ -1503,25 +1685,39 @@ class Window(Adw.ApplicationWindow):
         self._recomposite_timer = GLib.timeout_add(_RECOMPOSITE_DELAY_MS, self._recomposite)
 
     def _recomposite(self):
-        """Put the shown result onto the current background, with alpha matting
-        as the switch says, without the model.
+        """Put the shown result onto the current background, at the edge
+        quality the Edges button says, without the model.
 
         One job at a time, the latest wins: one still out is abandoned, and
         its reply dropped. Waits while a Generate or a batch runs: _set_busy applies it after.
         """
         self._recomposite_timer = 0
         kept = self._kept
-        _model, bg, alpha, blur = self.get_settings()
-        matting = _matting_of(alpha)
-        if kept is None or self.busy or (bg, blur, matting) == (kept.bg, kept.blur, kept.matting):
+        _model, bg, edge, blur = self.get_settings()
+        if kept is None or self.busy or (bg, blur, edge) == (kept.bg, kept.blur, kept.edge):
             return False
+        if self._result_decode is _Decode.DECODING:
+            return False                 # the result's decode schedules it again
         self._abandon_jobs({Job.RECOMPOSITE})
         req = {"op": "recomposite", "keep_dir": kept.folder, "bg": bg, "blur": blur,
-               "alpha": alpha}
-        if matting is not kept.matting:
-            # Matting the edges again takes seconds on a big photo.
-            self.status.set_text("Refining edges with alpha matting…" if matting is Matting.ON
-                                 else "Taking alpha matting off…")
+               EDGE_KEY: edge.value}
+        if edge is not kept.edge:
+            # Solving the edges again takes seconds on a big photo; ViTMatte
+            # can be canceled between its tiles (Esc steps back).
+            self.status.set_text(_edge_change_text(edge))
+            self._edge_download_notice(edge)
+            self.gen_cancel_btn.set_sensitive(edge.runs_vitmatte)
+            view = self.res_panel.view
+            if edge.runs_vitmatte and kept.animation is None:
+                # Result keeps what it shows, shimmering along the band once the
+                # worker says where it is (set_scan_band); the refined one is
+                # revealed over it.
+                view.keep_previous()
+                self._refine_from = kept.edge
+                if self._edges_on is EdgesDevice.CPU:
+                    req["device"] = EdgesDevice.CPU.value
+            else:
+                view.forget_previous()
         if kept.animation is None:
             self._live_made += 1
             req["output"] = os.path.join(self.tmpdir, "live-%d.png" % self._live_made)
@@ -1534,10 +1730,11 @@ class Window(Adw.ApplicationWindow):
                 self.tmpdir, "result-%d%s" % (self._animations_made, kept.animation["suffix"]))
             req.update({k: kept.animation[k] for k in ("input", "rot", "fh", "fv")})
             self.gen_cancel_btn.set_sensitive(True)
-            if matting is kept.matting:
+            if edge is kept.edge:
                 self.status.set_text("Changing the background…")
         self._send_job(Job.RECOMPOSITE, req, alpha=_alpha_of(bg),
-                       kept=_Kept(kept.folder, bg, blur, matting, kept.animation))
+                       kept=_Kept(kept.folder, bg, blur, edge, kept.animation))
+        self._sync_edges_buttons()
         return False
 
     def _on_recomposited(self, req, msg):
@@ -1560,26 +1757,46 @@ class Window(Adw.ApplicationWindow):
         was = self._kept
         self._kept = req.kept
         changed = []
-        matting_changed = req.kept.matting is not was.matting
-        if (req.kept.bg, req.kept.blur) != (was.bg, was.blur) or not matting_changed:
+        edge_changed = req.kept.edge is not was.edge
+        if (req.kept.bg, req.kept.blur) != (was.bg, was.blur) or not edge_changed:
             changed.append("Background: %s" % BG_SHORT_NAMES.get(req.kept.bg, "Custom"))
-        if matting_changed:
-            changed.append("Alpha matting %s" % req.kept.matting.value)
+        if edge_changed:
+            changed.append("Edge quality: %s" % req.kept.edge.label)
         self.status.set_text(" · ".join(changed) + ".")
         if msg["frames"] > 1:
             self.save_btn.set_sensitive(True)
             return
         self.save_btn.set_sensitive(False)
+        refined = edge_changed and req.kept.edge.runs_vitmatte
 
         def decoded(loaded):
             if loaded is Loaded.SHOWN and self.result_output == output \
                     and not self._has_job(Job.OPEN):
                 self.save_btn.set_sensitive(True)
+                if refined:
+                    self._refined_shown(req.kept.edge, msg.get("see_through", 0.0))
         self.res_panel.view.load_file_async(output, Transform.KEEP, done=decoded)
+
+    def _refined_shown(self, level, see_through):
+        """Single's refined result is on screen: the reveal, and its toast."""
+        view = self.res_panel.view
+        view.set_scanning(False)
+        view.reveal_from_previous()
+        self._sync_edges_buttons()
+        if see_through > edgequality.SEE_THROUGH_WARN:
+            self.edges_toast(level, edgequality.see_through(level), edgequality.BACK_TO_SOFT,
+                             lambda: self.set_edge_quality(EdgeQuality.SOFT),
+                             timeout=edgequality.STAYS)
+            return
+        before = self._refine_from
+        self.edges_toast(level, edgequality.EDGES_REFINED, edgequality.UNDO,
+                         lambda: self.undo_refine(before),
+                         timeout=edgequality.REFINED_TOAST_S)
 
     def _recomposite_over(self):
         self.gen_cancel_btn.set_sensitive(self.busy and self._has_job(Job.SINGLE))
         self._hide_footer_progress()
+        self._sync_edges_buttons()
 
     def _stop_recomposite(self):
         """Drop a pending or running background change: a new result replaces it."""
@@ -1589,11 +1806,11 @@ class Window(Adw.ApplicationWindow):
         if self._abandon_jobs({Job.RECOMPOSITE}) is Abandoned.SOME:
             self._recomposite_over()
 
-    def _new_kept(self, bg, blur, matting, animation=None):
+    def _new_kept(self, bg, blur, edge, animation=None):
         """A new folder for what a Generate keeps; the result owns it once shown."""
         self._kept_made += 1
         folder = os.path.join(self.tmpdir, "kept-%d" % self._kept_made)
-        return _Kept(folder, bg, blur, matting, animation)
+        return _Kept(folder, bg, blur, edge, animation)
 
     def _adopt_kept(self, kept):
         """The shown result was made from `kept`: the one before goes."""
@@ -1602,13 +1819,19 @@ class Window(Adw.ApplicationWindow):
         if self._kept is not None and self._kept.folder != kept.folder:
             shutil.rmtree(self._kept.folder, ignore_errors=True)
         self._kept = kept
-        self._schedule_recomposite()     # a change made while it generated applies now
+        self._sync_edges_buttons()
+        # A change made while it generated applies now; so does Refined or Finest
+        # after a Generate's first pass, which is Off (_on_generate).
+        self._schedule_recomposite()
 
     def _forget_kept(self):
         """The result is gone: so is what it was made from."""
         if self._kept is not None:
             shutil.rmtree(self._kept.folder, ignore_errors=True)
         self._kept = None
+        if getattr(self, "res_panel", None) is not None:
+            self.res_panel.view.forget_previous()
+        self._sync_edges_buttons()
 
     def _drop_kept(self, kept):
         """Delete a request's kept folder, unless the shown result owns it."""
@@ -1634,7 +1857,7 @@ class Window(Adw.ApplicationWindow):
             c = self.color_btn.get_rgba()
             bg = "#%02x%02x%02x" % (round(c.red * 255), round(c.green * 255),
                                     round(c.blue * 255))
-        return model, bg, self.alpha_row.get_active(), int(self.blur_row.get_value())
+        return model, bg, self._edge_quality, int(self.blur_row.get_value())
 
     # ---------- segmentation sidebar + page ----------
     def _build_seg_group(self):
@@ -1663,15 +1886,6 @@ class Window(Adw.ApplicationWindow):
         self.seg_focus_row.set_selected(1)     # Normal
         self.seg_focus_row.connect("notify::selected", self._on_seg_focus_changed)
         grp.add(self.seg_focus_row)
-
-        # Single's Alpha matting, shown here too: one setting, two rows.
-        self.seg_alpha_row = Adw.SwitchRow(
-            title="Alpha matting",
-            subtitle="Soft edges for hair and fur, in the result and what's saved. Slower")
-        self.alpha_row.bind_property(
-            "active", self.seg_alpha_row, "active",
-            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE)
-        grp.add(self.seg_alpha_row)
 
         # SAM's masks come with specks around them and pinholes in them. The
         # cleanup goes by size, so it can't tell a speck from a stud, or a
@@ -1969,19 +2183,24 @@ class Window(Adw.ApplicationWindow):
             return False
         if not self._segment_takes_keys():
             return False
+        # The page's own escape order: Find all and the rest first, then a refine.
         return self.segment.escape()
 
-    def _segment_takes_keys(self):
-        """Whether a key may go to Segment before the focused widget: Segment shows,
+    def _segment_takes_keys(self, page="segment"):
+        """Whether a key may go to `page` before the focused widget: it shows,
         and no dialog is open and no text field has focus (those keep theirs)."""
-        if self.stack.get_visible_child_name() != "segment" or self.get_visible_dialog():
+        if self.stack.get_visible_child_name() != page or self.get_visible_dialog():
             return False
         focus = self.get_focus()
         return focus is None or not (isinstance(focus, Gtk.Editable)
                                      or focus.get_ancestor(Gtk.Editable) is not None)
 
     def _capture_segment_key(self, keyval, mods):
-        """A key for Segment's views, by where the pointer is. False hands it on."""
+        """A key for Segment's views, by where the pointer is; on Single, Compare's
+        key held. False hands it on."""
+        if keyval == COMPARE_KEY and self._segment_takes_keys("single"):
+            self.res_panel.view.compare(Compare.BEFORE)
+            return True
         if not self._segment_takes_keys():
             return False
         return self.segment.key_pressed(keyval, mods)
@@ -1990,6 +2209,8 @@ class Window(Adw.ApplicationWindow):
         # Every release on Segment: a held Space or Ctrl ends even in a text field.
         if self.stack.get_visible_child_name() == "segment":
             self.segment.key_released(keyval, mods)
+        if keyval == COMPARE_KEY:
+            self.res_panel.view.compare(Compare.NOW)
 
     def _accel_cancel(self):
         """Esc: cancel what the current page is running. False when nothing
@@ -1999,6 +2220,8 @@ class Window(Adw.ApplicationWindow):
             # The page's own Esc, as its footer says. The old page's cancel
             # failed every find waiting for the model with "Canceled.".
             return self.segment.escape()
+        if p == "single" and self._edge_step_back():
+            return True
         if p == "single" and self.busy and self.gen_cancel_btn.get_sensitive():
             self._on_bg_cancel()
             return True
@@ -2922,9 +3145,10 @@ class Window(Adw.ApplicationWindow):
         # dropped its objects (a reload, a restart) while the page kept them.
         # The masks are SAM's own; the worker mattes them, and reuses each
         # mask's matte, so switching matting back on or saving costs nothing new.
+        # NOTE: the old page knows only alpha matting: any stop but Off is Soft here.
         return {"op": "seg_extract", "bg": bg, "blur": blur, "output": outp,
                 "input": self._seg_input, "masks": self._seg_selected_masks(),
-                "matte": self.alpha_row.get_active()}
+                "matte": self._edge_quality is not EdgeQuality.OFF}
 
     def _update_seg_preview(self):
         """Debounced worker prerender: the right panel shows the real output —
@@ -2962,7 +3186,8 @@ class Window(Adw.ApplicationWindow):
         The worker stops a matting only between objects, so the decode can
         still wait for the object being matted.
         """
-        if self.alpha_row.get_active() and self._abandon_jobs({Job.SEG_PREVIEW}) is Abandoned.SOME:
+        if (self._edge_quality is not EdgeQuality.OFF
+                and self._abandon_jobs({Job.SEG_PREVIEW}) is Abandoned.SOME):
             self._update_seg_preview()
 
     def _seg_preview_matting(self, msg):
@@ -3127,6 +3352,24 @@ class Window(Adw.ApplicationWindow):
             "Result", empty_icon="emblem-photos-symbolic",
             empty_title="Your cut-out appears here", empty_hint="Press Generate")
         self.res_panel.add_tool(self._output_button())
+        # Compare, then the Edges button first among the tools: add_tool prepends.
+        self.res_compare_button = CompareButton()
+        self.res_compare_button.connect(
+            "held", lambda _b: self.res_panel.view.compare(Compare.BEFORE))
+        self.res_compare_button.connect(
+            "let-go", lambda _b: self.res_panel.view.compare(Compare.NOW))
+        self.res_panel.add_tool(self.res_compare_button)
+        self.res_edges_button = EdgesButton()
+        self.res_edges_button.connect(
+            "chosen", lambda _b, index: self.set_edge_quality(edgequality.at(index)))
+        self.res_edges_button.connect("cancel", lambda *_: self._edge_step_back())
+        self.res_panel.add_tool(self.res_edges_button)
+        # Single's Result has half the window: in a narrow one the button keeps the level.
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(
+            "max-width: %dsp" % _EDGES_NARROW_BELOW_SP))
+        narrow.connect("apply", lambda *_: self.res_edges_button.set_width(Width.NARROW))
+        narrow.connect("unapply", lambda *_: self.res_edges_button.set_width(Width.WIDE))
+        self.add_breakpoint(narrow)
         paned.set_start_child(self.src_panel.box)
         paned.set_end_child(self.res_panel.box)
         paned.set_resize_start_child(True)
@@ -3147,8 +3390,12 @@ class Window(Adw.ApplicationWindow):
     # ---------- the Batch page's link to the window (batchpage.BatchHost) ----------
     def run_batch(self, req):
         self._set_busy(True, spin=Spinner.STILL, cancel=Cancel.OFFERED, holder=Holder.BATCH)
+        self._edge_download_notice(self._edge_quality)
         # Full precision is Model > Advanced's, which the Batch page doesn't own.
-        rid = self._send_job(Job.BATCH, dict(req, precision=self._asked_precision().value))
+        req = dict(req, precision=self._asked_precision().value)
+        if self._batch_on is EdgesDevice.CPU:
+            req["device"] = EdgesDevice.CPU.value  # chosen after the GPU couldn't refine
+        rid = self._send_job(Job.BATCH, req)
         if rid < 0:
             self._set_busy(False, spin=Spinner.STILL)
         return rid
@@ -3171,8 +3418,8 @@ class Window(Adw.ApplicationWindow):
     def batch_model(self):
         return self._bg_model_key()
 
-    def batch_matting(self):
-        return _matting_of(self.alpha_row.get_active())
+    def batch_edge_quality(self):
+        return self._edge_quality
 
     def worker_is_up(self):
         return self._worker_state is WorkerState.UP
@@ -3192,9 +3439,10 @@ class Window(Adw.ApplicationWindow):
     def open_folder(self, path):
         self._open_folder(path)
 
-    def toast(self, text, button="", clicked=None):
-        """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast."""
-        toast = Adw.Toast(title=GLib.markup_escape_text(text), timeout=3)
+    def toast(self, text, button="", clicked=None, timeout=3):
+        """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast.
+        `timeout` in seconds; 0 keeps it until it's dismissed."""
+        toast = Adw.Toast(title=GLib.markup_escape_text(text), timeout=timeout)
         if button and clicked is not None:
             toast.set_button_label(button)
             toast.connect("button-clicked", lambda *_: clicked())
@@ -3204,6 +3452,11 @@ class Window(Adw.ApplicationWindow):
     # ---------- the Segment page's host (segment_page.SegmentHost) ----------
     def send_segment(self, req):
         return self._send_job(Job.SEGMENT_PAGE, req)
+
+    def cancel_segment(self, rid):
+        """Ask the worker to stop the page's request `rid`; its last reply still comes."""
+        if self._requests.get(rid) is not None:
+            self.worker.cancel(rid)
 
     def abandon_segment(self, rids):
         live = [rid for rid in rids if self._requests.get(rid) is not None]
@@ -3245,9 +3498,7 @@ class Window(Adw.ApplicationWindow):
 
     def output_settings(self):
         bg, blur = self._extract_bg()
-        matting = (SegmentMatting.ON if self.alpha_row.get_active()
-                   else SegmentMatting.OFF)
-        return bg, blur, matting
+        return bg, blur, self._edge_quality
 
     def output_button(self):
         return self._output_button()
@@ -3274,9 +3525,6 @@ class Window(Adw.ApplicationWindow):
         self._footer_extra = widget
         if widget is not None:
             self._footer_centre.append(widget)
-
-    def set_matting(self, matting):
-        self.alpha_row.set_active(matting is SegmentMatting.ON)
 
     def progress_motion(self, bar):
         """Segment's edges bar moves as the footer's does."""
@@ -3768,22 +4016,28 @@ class Window(Adw.ApplicationWindow):
         if self._worker_state is WorkerState.DOWN:
             return
         self._stop_recomposite()             # Generate makes a new result anyway
-        model, bg, alpha, blur = self.get_settings()
+        model, bg, edge, blur = self.get_settings()
         if self._source_animated is not None:
-            self._generate_animation(self._source_animated, model, bg, alpha, blur)
+            self._generate_animation(self._source_animated, model, bg, edge, blur)
             return
         out = os.path.join(self.tmpdir, "result.png")
         self._set_busy(True, cancel=Cancel.OFFERED)
         self.src_panel.view.set_scanning(True)      # scan shimmer over the source
         self.status.set_text("Generating…")
+        self._edges_on = EdgesDevice.AUTO           # the GPU first, for a new result
+        self.res_panel.view.forget_previous()
 
-        kept = self._new_kept(bg, blur, _matting_of(alpha))
+        # Refined and Finest come in two steps: the model's own edges show first,
+        # then the refine runs over them as a level change does (_adopt_kept).
+        first = EdgeQuality.OFF if edge.runs_vitmatte else edge
+        kept = self._new_kept(bg, blur, first)
+        self._edge_download_notice(edge)
 
         def send(inp):
             # The input is deleted once the job ends, if we encoded it.
             self._send_job(Job.SINGLE, {
                 "op": "single", "input": inp, "output": out,
-                "model": model, "alpha": alpha, "bg": bg, "blur": blur,
+                "model": model, EDGE_KEY: first.value, "bg": bg, "blur": blur,
                 "precision": self._asked_precision().value,
                 "keep_dir": kept.folder,
                 # The result panel draws its own checkerboard behind a still.
@@ -3800,7 +4054,7 @@ class Window(Adw.ApplicationWindow):
 
         self._prepare_input(Prep.SINGLE, self.src_panel.view, send, failed)
 
-    def _generate_animation(self, fmt, model, bg, alpha, blur):
+    def _generate_animation(self, fmt, model, bg, edge, blur):
         # Same options as a still; the worker processes each frame and reports
         # per-frame progress. Pass the current rotate/flip so it bakes in like a
         # still would; process the original file (all frames) not the preview.
@@ -3816,10 +4070,15 @@ class Window(Adw.ApplicationWindow):
         self.status.set_text("Removing background from %s…" % fmt.name)
         source = {"input": self.source_path, "rot": v.rot, "fh": v.fh, "fv": v.fv,
                   "suffix": fmt.suffix}
-        kept = self._new_kept(bg, blur, _matting_of(alpha), animation=source)
+        if edge.runs_vitmatte:
+            # The worker keeps an animation at Soft (worker._animation_edge).
+            self._toast(edgequality.ANIMATIONS_SOFT + ".")
+            edge = EdgeQuality.SOFT
+        kept = self._new_kept(bg, blur, edge, animation=source)
+        self._edge_download_notice(edge)
         self._send_job(Job.SINGLE, {
             "op": "gif", "input": self.source_path, "output": out,
-            "model": model, "alpha": alpha, "bg": bg, "blur": blur,
+            "model": model, EDGE_KEY: edge.value, "bg": bg, "blur": blur,
             "precision": self._asked_precision().value,
             "rot": v.rot, "fh": v.fh, "fv": v.fv, "keep_dir": kept.folder},
             alpha=_alpha_of(bg), kept=kept)
@@ -3889,6 +4148,13 @@ class Window(Adw.ApplicationWindow):
             self.batch.preview.on_reply(rid, msg)
             return False
         if job is Job.SEGMENT_PAGE:
+            if t == "download":
+                # ViTMatte's first download, for a refined Result: the footer counts it.
+                self._footer_download(msg)
+                self._edge_footer = _EdgeFooter.DOWNLOAD
+            elif t in _JOB_ENDS and self._edge_footer is _EdgeFooter.DOWNLOAD:
+                self._edge_footer = _EdgeFooter.NONE
+                self._hide_footer_progress()
             self.segment.on_reply(rid, msg)
             return False
         if t == "worker_exited":
@@ -3917,6 +4183,11 @@ class Window(Adw.ApplicationWindow):
             self._seg_support = SegSupport.AVAILABLE if seg_available else SegSupport.MISSING
             self._seg_models = msg.get("seg_models") or []
             self._apply_seg_models()
+            vitmatte = msg.get("vitmatte") or {}
+            self._vitmatte_unavailable = vitmatte.get("unavailable")
+            self._vitmatte_downloaded = {EdgeQuality(q) for q in vitmatte.get("downloaded", ())}
+            self._vitmatte_runs = edgequality.Runs.UNKNOWN
+            self._sync_edges_buttons()
             self.seg_page.set_property("visible", seg_available)
             if not msg.get("bgremove", True):
                 # Segmentation-only build: focus the Segment page.
@@ -3937,6 +4208,9 @@ class Window(Adw.ApplicationWindow):
                     "Loading %s… (the first run is slower)" % msg["model"])
         elif t == "engine_started":
             self._on_engine_started(msg)
+            self._sync_edges_buttons()
+        elif t == "edge_device":
+            self._on_edge_device(msg)
         elif t == "precision":
             self._on_half_off(msg)
         elif t == "notice":
@@ -3961,12 +4235,17 @@ class Window(Adw.ApplicationWindow):
             # Save waits for the decode: until then the panel shows the old result.
             self.save_btn.set_sensitive(False)
             output = msg["output"]
+            # A refine after it (Refined, Finest) waits for it on screen: its
+            # Compare and reveal start from this picture.
+            self._result_decode = _Decode.DECODING
 
             def decoded(loaded):
-                if loaded is not Loaded.SHOWN or self.result_output != output:
-                    return            # failed, or a newer result replaced it
-                if self._has_job(Job.OPEN):
-                    return            # a new image is on its way
+                if self.result_output != output:
+                    return            # a newer result replaced it
+                self._result_decode = _Decode.SHOWN
+                self._schedule_recomposite()
+                if loaded is not Loaded.SHOWN or self._has_job(Job.OPEN):
+                    return            # failed, or a new image is on its way
                 self.save_btn.set_sensitive(True)
 
             self.res_panel.view.load_file_async(output, done=decoded)
@@ -4002,7 +4281,32 @@ class Window(Adw.ApplicationWindow):
             self._on_recomposited(req, msg)
         elif t == "canceled" and job is Job.RECOMPOSITE:
             self._recomposite_over()
-            self.status.set_text("Canceled: the result keeps its last background.")
+            self._edge_back_to_shown()
+            self.status.set_text("Canceled: the result keeps its last background and edges.")
+        elif t == "edge_progress" and msg.get("phase") == "band":
+            # Where the refine works: Single's Result shimmers only there.
+            if job is Job.RECOMPOSITE:
+                band = msg["band"]
+                self.res_panel.view.set_scan_band(band["path"], band["box"])
+        elif t == "edge_progress":
+            # ViTMatte's tiles for a still; an animation's frames and a batch's
+            # files count their own progress.
+            # Only the tiles' phase: another phase the worker reports has no tiles to count.
+            still = req is not None and req.kept is not None and req.kept.animation is None
+            tiles = msg.get("phase", "refine") == "refine" and msg.get("total")
+            if job in (Job.SINGLE, Job.RECOMPOSITE) and still and tiles:
+                self._footer_progress(msg["done"], msg["total"])
+                level = req.kept.edge
+                if msg.get("warming"):
+                    # Its first run on the GPU compiles kernels: 10-14 s, once.
+                    self.status.set_text(edgequality.preparing_gpu(level))
+                else:
+                    self.status.set_text(edgequality.refining(level, msg["done"], msg["total"]))
+        elif t == "edge_waiting":
+            text = edgequality.waiting_for(msg.get("for") or "")
+            (self.batch_status if job is Job.BATCH else self.status).set_text(text)
+        elif t == "edge_ask_cpu":
+            self._on_ask_cpu(job, msg)
         elif t == "canceled":
             batch = msg.get("scope") == "batch"
             self._set_busy(False, spin=Spinner.STILL if batch else Spinner.SPINS)
@@ -4023,6 +4327,7 @@ class Window(Adw.ApplicationWindow):
             self.batch.on_file(msg)
         elif t == "done_batch":
             self._set_busy(False, spin=Spinner.STILL)
+            self._batch_on = EdgesDevice.AUTO   # the GPU first again, next run
             self.batch.on_done(msg)
         elif t == "seg_ready":
             self._seg_set_busy(False)
@@ -4175,9 +4480,12 @@ class Window(Adw.ApplicationWindow):
             self._set_busy(False)
         elif job is Job.RECOMPOSITE:
             # The shown result keeps its last background, e.g. when an
-            # animation's source changed on disk since it was generated.
-            self.status.set_text(text)
+            # animation's source changed on disk since it was generated. Its
+            # edge quality too, when ViTMatte's download or run failed: the
+            # level goes back to the one it shows.
             self._recomposite_over()
+            self._edge_back_to_shown()
+            self.status.set_text(text)
         else:                       # a reply to no request we track
             for label in (self.status, self.batch_status, self.seg_status):
                 label.set_text(text)
@@ -4235,6 +4543,32 @@ class Window(Adw.ApplicationWindow):
 
     def _toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+
+    def _on_ask_cpu(self, job, msg):
+        """The GPU couldn't refine (out of memory twice, or a fault): the job
+        stopped. Nothing runs on the CPU until the user says so, in the toast."""
+        quality = EdgeQuality(msg["quality"])
+        text = edgequality.ask_cpu(quality, msg.get("reason") or "")
+        button = edgequality.run_on_cpu(int(msg.get("seconds") or 0))
+        if job is Job.BATCH:
+            self._set_busy(False, spin=Spinner.STILL)
+            self.batch.on_failed()
+            self.batch_status.set_text(text + ".")
+
+            def run_batch_on_cpu():
+                self._batch_on = EdgesDevice.CPU
+                self.batch.run()
+            self.toast(text, button, run_batch_on_cpu, timeout=edgequality.STAYS)
+            return
+        # Single's refine: the result keeps what it shows.
+        self._recomposite_over()
+        self._edge_back_to_shown()
+        self.status.set_text(text + ".")
+
+        def run_on_cpu():
+            self._edges_on = EdgesDevice.CPU
+            self.set_edge_quality(quality)
+        self.toast(text, button, run_on_cpu, timeout=edgequality.STAYS)
 
     def _show_worker_down(self, what):
         """No worker: say so until it's restarted, and stop offering actions."""

@@ -13,7 +13,8 @@ over Source, and narrower still Source and Result become a switcher.
 Model work has one owner per kind:
   - finds and Find all: segment_jobs.SegmentJobs, through the binding
   - Result, Save and a cut's hatch: segment_controller.Renders (seg_render)
-  - alpha matting: segment_matte.LiveMatting, one seg_matte at a time
+  - Edge quality: segment_matte.LiveMatting, one seg_matte at a time on Soft,
+    and on Refined and Finest a refined render after the provisional one
   - Edit shape's decodes: segment_work's requests
 """
 from __future__ import annotations
@@ -23,7 +24,7 @@ import os
 import shutil
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
@@ -33,7 +34,17 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gtk
 import menus
 import offmain
 import segment_paint as paint
+import edgequality
 import segment_words as words
+from edgequality import EdgeQuality, EdgesDevice, Kernels, Phase, Unrefined, at
+from edgesbutton import (
+    COMPARE_KEY,
+    EDGES_TIP,
+    ActionSlot,
+    EdgesButton,
+    Offer,
+    Slot,
+)
 from segment_binding import (
     ApplyAnswer,
     AskApply,
@@ -83,17 +94,22 @@ from segment_hints import (
     STRIP_TEXT,
     Teaching,
 )
-from segment_history import EditRequest, Status
+from segment_history import EditRequest, Outcome, Status
 from segment_jobs import NO_WORKER, draft_request
 from segment_matte import (
+    Canceled,
     Edges,
+    EdgesArtifact,
+    EdgesJob,
+    EdgesKey,
     Failed,
     LiveMatting,
     MatteAsset,
     MatteJob,
     MattePlan,
     MatteWorkerError,
-    Matting,
+    Progress,
+    RefineState,
     ResultRevision,
     SaveReady,
     SaveWaiting,
@@ -116,6 +132,7 @@ from segment_work import (
     edit_request,
     record_of,
 )
+from viewer import Compare, load_texture_async
 
 _log = logging.getLogger("bgbg")
 
@@ -203,7 +220,7 @@ PAUSED_OPACITY = 0.55
 
 # The replies that end one of the page's requests.
 _ENDS = {"seg_mask", "seg_found", "seg_objects", "seg_rendered", "seg_effect", "seg_matte",
-         "seg_snap", "seg_canceled", "error"}
+         "seg_snap", "seg_edges", "edge_ask_cpu", "seg_canceled", "error"}
 
 BLUR_BACKGROUND = "blur"
 """seg_render's "bg" for the photo itself, blurred (background.py)."""
@@ -221,14 +238,21 @@ THINNED_HATCH = 120
 _HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPAQUE}.get(byte, 0)
                      for byte in range(256))
 
-EDGES_BAR_PX = 72
-"""The width of Result's edges progress bar."""
+ESC_STOPS = "Esc stops"
+"""What Esc does while a refine runs, or Soft's edges finish, and nothing comes before it."""
 
-STATE_CHARS = 16
-"""Result's header says its state in at most this many characters' room; the rest ellipsizes."""
+REFINE_SHARE = 0.7
+"""How much of the Edges button's bar a refine's tiles fill; its colors fill the rest.
+
+Measured on hair-woman at Refined (the committee's explorer): tiles 10.8 s,
+colors 4.8 s after them."""
 
 # Waits that Result's header shows already, so Save doesn't say them again.
 _EDGES_WAITS = (Wait.FINISHING_EDGES, Wait.EDGES_PAUSED, Wait.EDGES_FAILED)
+# On Refined and Finest, Save asks about these instead of waiting (_ask_save), as each says.
+_SAVE_WHY = {Wait.FINISHING_EDGES: Unrefined.RUNNING, Wait.EDGES_PAUSED: Unrefined.STOPPED,
+             Wait.EDGES_FAILED: Unrefined.FAILED, Wait.OUT_OF_DATE: Unrefined.OUT_OF_DATE}
+_REFINE_WAITS = tuple(_SAVE_WHY)
 
 BADGE_GAP_PX = 16
 """The badge's distance from the pointer, so it never covers the pixel aimed at."""
@@ -276,8 +300,11 @@ button.seg-eye { min-width: 28px; min-height: 28px; padding: 0; }
 /* Thumbnails: rounded square tiles with a faint frame, so a pale crop keeps its edge. */
 image.seg-thumb { border-radius: 5px; background: alpha(currentColor, 0.06);
                   outline: 1px solid alpha(currentColor, 0.14); outline-offset: -1px; }
-/* Adwaita's trough wants 150 px: Result's header has room for a short bar only. */
-progressbar.seg-edges-bar.horizontal > trough { min-width: 48px; }
+/* A refine's progress: a thin bar along the Edges button's bottom edge, as wide as the
+   button, never wider (Adwaita's trough wants 150 px). */
+progressbar.edges-button-bar.horizontal > trough { min-width: 0; min-height: 3px; }
+progressbar.edges-button-bar.horizontal > trough > progress { min-height: 3px; }
+progressbar.edges-button-bar { margin: 0 2px; }
 .seg-glyph { font-weight: 700; min-width: 16px; }
 """
 
@@ -293,6 +320,9 @@ class SegmentHost(Protocol):
     def abandon_segment(self, rids: Sequence[int]) -> None:
         """Stop these requests; their late replies are dropped."""
 
+    def cancel_segment(self, rid: int) -> None:
+        """Ask the worker to stop request ``rid``; its last reply still comes."""
+
     def ensure_seg_loaded(self, ready: Callable[[], None],
                           failed: Callable[[str], None]) -> None:
         """Load SAM for the open image, then ready(); failed(why) if it can't."""
@@ -303,8 +333,8 @@ class SegmentHost(Protocol):
         None until the window has written it; then it calls input_ready().
         """
 
-    def output_settings(self) -> tuple[str, int, Matting]:
-        """(background, blur strength, alpha matting) for Result and Save."""
+    def output_settings(self) -> tuple[str, int, EdgeQuality]:
+        """(background, blur strength, Edge quality) for Result and Save."""
 
     def output_button(self) -> Gtk.Widget: ...
 
@@ -325,16 +355,25 @@ class SegmentHost(Protocol):
     def remember(self, **values: Any) -> None: ...
 
     def toast(self, text: str, button: str = "",
-              clicked: Callable[[], None] | None = None) -> Any:
-        """Show a toast; with ``button``, clicked() runs on it. Returns the Adw.Toast."""
+              clicked: Callable[[], None] | None = None, timeout: int = 3) -> Any:
+        """Show a toast; with ``button``, clicked() runs on it. Returns the Adw.Toast.
+        ``timeout`` in seconds; 0 keeps it until it's dismissed."""
+
+    def edges_toast(self, level: EdgeQuality, text: str, button: str,
+                    clicked: Callable[[], None], timeout: int) -> Any:
+        """The toast about the refine to ``level``, in place of the one before (its Undo
+        is stale). None when the refine is an Undo's, which gets no toast."""
 
     def open_help(self) -> None: ...
 
     def set_footer_extra(self, widget: Gtk.Widget | None) -> None:
         """Put ``widget`` in the window footer beside the status, or take it out."""
 
-    def set_matting(self, matting: Matting) -> None:
-        """Turn the sidebar's Alpha matting switch on or off."""
+    def set_edge_quality(self, quality: EdgeQuality) -> None:
+        """Set the window's Edge quality to ``quality``: every Edges button follows."""
+
+    def refined_in(self, quality: EdgeQuality, seconds: float) -> None:
+        """A refine at ``quality`` took ``seconds``: its cost line says so from now."""
 
     def seg_cleanup(self) -> Mapping[str, Any]:
         """The fields every find, scan and decode carries for Clean up specks and holes
@@ -416,6 +455,24 @@ class _Kind(Enum):
     HATCH = "hatch"
     MATTE = "matte"
     SNAP = "snap"
+    # Refined and Finest: a refine of Result (seg_edges), on the worker's edges lane.
+    EDGES = "edges"
+    # Compare's picture: Result at Off, when no render shown had it.
+    COMPARE = "compare"
+
+
+class _Bar(Enum):
+    """What the Edges button's bar shows."""
+
+    HIDDEN = "hidden"
+    PULSE = "pulse"  # working, with no count yet
+    FRACTION = "fraction"
+
+
+# Refined's and Finest's states that show the model's edges and offer Refine again,
+# and how the footer says each.
+_UNREFINED = {Edges.PAUSED: Unrefined.STOPPED, Edges.FAILED: Unrefined.FAILED,
+              Edges.OUT_OF_DATE: Unrefined.OUT_OF_DATE}
 
 
 @dataclass(frozen=True)
@@ -501,6 +558,37 @@ class SegmentPage:
         self._renders: Renders | None = None
         self._live: LiveMatting | None = None
         self._plan: MattePlan | None = None
+        # Whether the refined render's first tiles are compiling the GPU's kernels.
+        self._refine_kernels = Kernels.READY
+        # Refined and Finest: where the next refine runs (the CPU for one refine, once
+        # the user chose it), the state the last refine asked for started from (its toast's
+        # Undo puts it back), the footer's words for how edges are going, what a refine
+        # waits for, its phase, and a Save waiting for a refine.
+        self._edges_on = EdgesDevice.AUTO
+        self._refine_from: RefineState | None = None
+        self._edge_stage = ""
+        self._edge_wait = ""
+        self._phase = Phase.PREPARE
+        self._counts = Progress(0, 0)
+        self._bar = _Bar.HIDDEN
+        self._save_when: EdgesKey | None = None
+        # Refines a worker reply made, not shown yet, with the state each started from:
+        # only these get a reveal and a toast (a cache restore, Ctrl+Z or Undo gets none).
+        self._fresh: dict[EdgesArtifact, RefineState | None] = {}
+        # The refine Stop asked the worker to stop, until its reply comes.
+        self._stopping: EdgesJob | None = None
+        # An Undo's level change: it restores state, and never refines.
+        self._restoring: RefineState | None = None
+        # The see-through warning and the refine toast, while they're up.
+        self._warning: Any = None
+        self._edges_toast: Any = None
+        # Compare's picture: Result at Off. Its own renders, when no render shown had
+        # it, and the last Off render seen, as (render key, Gdk.Texture).
+        self._compare_renders: Renders | None = None
+        self._off_seen: tuple[str, Any] | None = None
+        # The Off render key Compare still needs a picture for, sent once nothing
+        # else is out (_ask_compare).
+        self._compare_for: str | None = None
         self._mattes: dict[str, Alpha] = {}
         self._revisions: dict[RenderTicket, ResultRevision] = {}
         self._link = _Link(self)
@@ -882,26 +970,25 @@ class SegmentPage:
         self.paned.set_start_child(self._build_source())
         self.result = self.host.result_view()
         self.result.add_tool(self.host.output_button())
-        # How edges are going, in one place: words that give way first, a bar, and
-        # a compact menu; the view buttons beside them always fit.
+        # How edges are going, in one place and one row: the Edges button (its level,
+        # and a refine's progress along its bottom edge) and the action slot beside it.
+        # Their words go to the footer. Neither changes width with what it says.
         self.result_state = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6,
                                     margin_start=8)
-        # A label asks for its whole text, ellipsized or not: capped, so the header fits.
-        self.result_state_lbl = Gtk.Label(xalign=0, max_width_chars=STATE_CHARS,
-                                          ellipsize=Pango.EllipsizeMode.END)
-        self.result_state_lbl.add_css_class("dim-label")
-        self.result_state.append(self.result_state_lbl)
-        self.edges_bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER, visible=False)
-        self.edges_bar.add_css_class("footer-progress")
-        self.edges_bar.add_css_class("seg-edges-bar")
-        self.edges_bar.set_size_request(EDGES_BAR_PX, -1)
+        self.edges_button = EdgesButton()
+        self.edges_button.connect("chosen", lambda _b, index: self.host.set_edge_quality(
+            at(index)))
+        self.result_state.append(self.edges_button)
+        self.edges_bar = self.edges_button.bar
         self._edges_motion = self.host.progress_motion(self.edges_bar)
-        self.result_state.append(self.edges_bar)
-        # Shown only while edges are unfinished (_sync_result_state).
-        self.edges_menu = Gtk.MenuButton(icon_name="view-more-symbolic", visible=False,
-                                         tooltip_text="Edges")
-        self.edges_menu.add_css_class("flat")
-        self.result_state.append(self.edges_menu)
+        self.slot = ActionSlot()
+        self.slot.connect("held", lambda _s: self._compare(Compare.BEFORE))
+        self.slot.connect("let-go", lambda _s: self._compare(Compare.NOW))
+        self.slot.connect("stop", lambda _s: self.stop_edges())
+        self.slot.connect("refine-again", lambda _s: self.refine_again())
+        self.slot.connect("resume", lambda _s: self._resume_edges())
+        self.slot.connect("retry", lambda _s: self._resume_edges())
+        self.result_state.append(self.slot)
         self.result.add_tool(self.result_state)
         self.paned.set_end_child(self.result.box)
         self.paned.set_resize_start_child(True)
@@ -1025,11 +1112,10 @@ class SegmentPage:
         self._sync()
 
     def settings_rows(self, group: Adw.PreferencesGroup, focus_row: Gtk.Widget,
-                      detail_row: Adw.ComboRow, alpha_row: Adw.ActionRow) -> None:
+                      detail_row: Adw.ComboRow) -> None:
         """Segment's sidebar rows: the old focus speed becomes "Show overlapping objects after"."""
         focus_row.set_visible(False)
         detail_row.set_subtitle("For Find all objects")
-        alpha_row.set_subtitle("Refine edges live, including hair and fur")
         peek = Adw.ComboRow(title="Show overlapping objects after",
                             model=Gtk.StringList.new([d[0] for d in PEEK_DELAYS]))
         peek.set_selected(self._peek_index)
@@ -1167,8 +1253,9 @@ class SegmentPage:
         self._dismiss_image_toasts()
         if self.binding is not None:
             self.binding.close()
-        if self._renders is not None:
-            self._renders.close()
+        for renders in (self._renders, self._compare_renders):
+            if renders is not None:
+                renders.close()
         self._abandon(list(self._jobs))
         self._link = _Link(self)
         self._replies.clear()
@@ -1181,6 +1268,12 @@ class SegmentPage:
         self._mattes.clear()
         self._revisions.clear()
         self._renders = self._store = self._live = self._plan = None
+        # The last image's refines: none of it carries over.
+        self._compare_renders = None
+        self._off_seen = self._compare_for = None
+        self._fresh.clear()
+        self._refine_from = self._stopping = self._save_when = None
+        self.result.view.set_before(None)
         self.canvas.forget_textures()
         self.canvas.hatch = None
         self.result.view.clear()
@@ -1197,8 +1290,8 @@ class SegmentPage:
         crops = os.path.join(self._folder, "crops")
         os.makedirs(crops, exist_ok=True)
         self._store = AssetStore(Path(crops))
-        _bg, _blur, matting = self.host.output_settings()
-        self._live = LiveMatting(object(), matting)
+        _bg, _blur, quality = self.host.output_settings()
+        self._live = LiveMatting(object(), quality)
         self.session = _Session(document, self._prepared)
         self.binding = SegmentBinding(
             self.session, self._link, self, self.teaching,
@@ -1269,15 +1362,26 @@ class SegmentPage:
         self._schedule_render()
 
     def output_changed(self) -> None:
-        """A background setting or alpha matting changed: Result follows."""
-        if self._live is not None:
-            _bg, _blur, matting = self.host.output_settings()
-            if matting is not self._live.matting:
-                job = self._live.switch(matting)
+        """A background setting or the Edge quality changed: Result follows."""
+        live = self._live
+        if live is not None:
+            _bg, _blur, quality = self.host.output_settings()
+            if quality is not live.quality:
+                before = live.snapshot()
+                job = live.switch(quality)
                 if job is not None:
                     self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
-                    self._live.lost()
+                    live.lost()
+                    live.edges_lost()
+                self._stopping = None
+                self._edges_on = EdgesDevice.AUTO
+                self.result.view.forget_previous()
+                if quality.runs_vitmatte and self._restoring is None:
+                    # Picking Refined or Finest is the explicit step: it refines now.
+                    self._refine_from = before
+                    live.refine_now()
         self._schedule_render()
+        self._sync()
 
     # ---------- keys the window hands on ----------
     def find_all(self) -> bool:
@@ -1288,10 +1392,12 @@ class SegmentPage:
         return True
 
     def escape(self) -> bool:
+        """Esc, in the page's order: a draft, an edit, Find all and finds first; then
+        a refine or Soft's edges finishing, which stop and keep the level."""
         if self.binding is None:
             return False
         if self.binding.escape() is Escape.NOTHING:
-            return False
+            return self.stop_edges()
         self._sync()
         return True
 
@@ -1337,6 +1443,10 @@ class SegmentPage:
             return False
         if keyval == Gdk.KEY_space:
             return view.key_pressed(keyval, state)
+        if keyval == COMPARE_KEY:
+            # Held, Result shows the model's own edges (Compare's key).
+            self._compare(Compare.BEFORE)
+            return True
         return self.canvas.key_pressed(keyval, state)
 
     def key_released(self, keyval: int, state: Gdk.ModifierType) -> None:
@@ -1344,6 +1454,13 @@ class SegmentPage:
         left still ends what its press began."""
         self.canvas.key_released(keyval, state)
         self.result.view.key_released(keyval, state)
+        if keyval == COMPARE_KEY:
+            self._compare(Compare.NOW)
+
+    def _compare(self, shown: Compare) -> None:
+        """Compare held (BEFORE) or let go (NOW): only while the slot offers it."""
+        offered = self.slot.slot is Slot.COMPARE and self.slot.offered() is Offer.ENABLED
+        self.result.view.compare(shown if offered else Compare.NOW)
 
     def keep_none(self) -> bool:
         if self.binding is None:
@@ -2140,6 +2257,10 @@ class SegmentPage:
         state = self._save_state()
         if state is None or isinstance(state, SaveReady):
             return "", Said.BESIDE_SAVE
+        _bg, _blur, quality = self.host.output_settings()
+        if quality.runs_vitmatte and state.reason in _REFINE_WAITS:
+            # Save asks: "Save when refined" or "Save as shown" (_ask_save).
+            return "", Said.BESIDE_SAVE
         progress = state.progress
         # Result's header shows how edges are going: beside Save it'd be said twice.
         where = Said.IN_RESULT if state.reason in _EDGES_WAITS else Said.BESIDE_SAVE
@@ -2188,17 +2309,23 @@ class SegmentPage:
             state = "Click adds ＋, Ctrl-click adds −, drag draws a box · Enter applies"
         elif binding.find_draft is not None:
             state = words.draft_status(binding.document, binding.find_draft.base)
+        elif self._edge_stage and binding.scanning() is None:
+            # While Find all runs the footer is its own; the refine shows on the
+            # Edges button's bar and in its tooltip.
+            state = self._edge_stage
         elif hover is not None and hover.badge is not None:
             state = hover.badge.line()
         elif self._notice:
             state = self._notice
         else:
             state = "Click an object to keep it, or drag a box around it"
-        meaning = binding.escape_meaning()
+        meaning = binding.escape_meaning().value
+        if not meaning and self._stoppable():
+            meaning = ESC_STOPS
         if binding.choice() is not None and binding.combine is None:
             # The choice's own group fills the footer: only what Esc does stays beside it.
             state = ""
-        self.status.set_text(" · ".join(part for part in (state, meaning.value) if part))
+        self.status.set_text(" · ".join(part for part in (state, meaning) if part))
 
     def _set_notice(self, text: str) -> None:
         self._notice = text
@@ -2274,11 +2401,16 @@ class SegmentPage:
 
     def _dismiss_image_toasts(self) -> None:
         """Take down the toasts about the image that's going: their buttons act on it."""
-        for toast in (self._outcome_toast, self._off_screen_toast):
-            if toast is not None:
-                toast.dismiss()
-        self._outcome_toast = self._off_screen_toast = None
+        for toast in (self._outcome_toast, self._off_screen_toast, self._warning,
+                      self._edges_toast):
+            self._dismiss(toast)
+        self._outcome_toast = self._off_screen_toast = self._warning = self._edges_toast = None
         self._held_notice = None
+
+    @staticmethod
+    def _dismiss(toast: Any) -> None:
+        if toast is not None:
+            toast.dismiss()
 
     def _show_region(self, box: Bounds) -> None:
         """Show: bring a change into Source and Result, panning and zooming out only as needed."""
@@ -2490,6 +2622,8 @@ class SegmentPage:
         self._sync_draft_note()
 
     def _send(self, request: dict[str, Any], job: _Job) -> int:
+        if job.kind is not _Kind.COMPARE:
+            self._yield_compare()
         rid = self.host.send_segment(request)
         if rid < 0:
             self._fail(job, "The background process isn't running.")
@@ -2517,6 +2651,10 @@ class SegmentPage:
             self._schedule_render()
         elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob):
             binding.snap_failed(job.key, text)
+        elif job.kind is _Kind.COMPARE and self._compare_renders is not None \
+                and isinstance(job.key, RenderTicket):
+            self._compare_renders.finish(job.key, {"type": "error", "message": text})
+            self._compare_for = None
         elif job.kind in (_Kind.RENDER, _Kind.HATCH) and self._renders is not None \
                 and isinstance(job.key, RenderTicket):
             self._renders.finish(job.key, {"type": "error", "message": text})
@@ -2555,10 +2693,16 @@ class SegmentPage:
             self._matted(job.key, reply)
         elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob) and kind in _ENDS:
             binding.snapped(job.key, job.key.answer(reply))
+        elif job.kind is _Kind.EDGES and isinstance(job.key, EdgesJob):
+            self._edges_reply(job.key, rid, reply)
         elif job.kind is _Kind.RENDER and isinstance(job.key, RenderTicket) and kind in _ENDS:
             self._rendered(job.key, reply)
+        elif job.kind is _Kind.COMPARE and isinstance(job.key, RenderTicket) and kind in _ENDS:
+            self._compare_rendered(job.key, reply)
         elif job.kind is _Kind.HATCH and isinstance(job.key, RenderTicket) and kind in _ENDS:
             self._hatched(job.key, reply)
+        if kind in _ENDS:
+            self._ask_compare()              # the last of the page's work may have ended
 
     def _found_reply(self, finding: int, rid: int, reply: Mapping[str, Any]) -> None:
         """A find's or Find all's reply: progress, or its last reply for SegmentJobs."""
@@ -2772,6 +2916,9 @@ class SegmentPage:
             return GLib.SOURCE_REMOVE
         self._plan = plan = live.plan(document, binding.editing_shape())
         self._next_matte(plan)
+        if live.quality.runs_vitmatte:
+            # Before the empty case: Keep none cancels a refine still out.
+            self._refine_edges(document)
         if not document.contributors():
             # Renders and live matting forget what Result showed: keeping the same
             # again renders it again, and a render still out never fills the empty view.
@@ -2790,18 +2937,90 @@ class SegmentPage:
         mattes: dict[int, MatteAsset] = {}
         if wanted.stage is Stage.FINAL:
             mattes = {row: plan.solved[key] for row, key in wanted.mattes if key is not None}
-        change = renders.result(document, self._output(), self._alpha_of(document, mattes))
+        # A refined Result composites its artifact: its files are in the render's key.
+        edges = wanted.edges
+        output = replace(self._output(),
+                         edges=(edges.coverage, edges.colors) if edges is not None else None)
+        change = renders.result(document, output, self._alpha_of(document, mattes))
         self._apply(change, _Kind.RENDER, wanted)
         if change.send is None:
             # The same Result is on screen already: it is this revision's.
             shown = renders.shown(Purpose.RESULT)
             if shown is not None and renders.current(shown):
                 live.rendered(wanted, shown.output)
+        self._ask_compare()                  # waits on whatever this sent
         self._sync()
         return GLib.SOURCE_REMOVE
 
+    def _edges_key(self, document: Document) -> tuple[EdgesKey, Mapping[str, Any]] | None:
+        """Result's refine inputs (segment_matte.EdgesKey), and their recipes as seg_edges
+        takes them: Result's, and Result's without brush strokes when an edit has any."""
+        if self._store is None or not document.contributors():
+            return None
+        recipe = compile_recipe(document, self._store, self._alpha_of(document, {}))
+        fields: dict[str, Any] = {"recipe": recipe.to_json()}
+        base = None
+        if any(replayed_strokes(row) for row in document.rows.values()):
+            unstroked = compile_recipe(document, self._store, self._decoded_alpha)
+            if unstroked.digest != recipe.digest:
+                base = unstroked.digest
+                fields["base"] = unstroked.to_json()
+        _bg, _blur, quality = self.host.output_settings()
+        return EdgesKey(recipe.digest, base, self.host.segment_input(), quality), fields
+
+    def _decoded_alpha(self, row: Row) -> Alpha | None:
+        """A row's soft edge as its decode gave it, before its brush strokes: what
+        a refine reads (the strokes apply again after it, edge_refine.restroke)."""
+        if not replayed_strokes(row) or row.asset is None or row.asset.alpha is None:
+            return row.alpha
+        alpha = self._mattes.get(row.asset.alpha)
+        if alpha is None:
+            with open(row.asset.alpha, "rb") as stream:
+                alpha = Alpha(*row.asset.alpha_box, stream.read())
+            self._mattes[row.asset.alpha] = alpha
+            if self._store is not None:
+                self._store.adopt(alpha, row.asset.alpha)
+        return alpha
+
+    def _refine_edges(self, document: Document) -> None:
+        """Refined and Finest: cancel a refine Result changed under, and send the one asked for."""
+        live, source = self._live, self.host.segment_input()
+        if live is None or source is None:
+            return
+        found = self._edges_key(document)
+        key, fields = found if found is not None else (None, {})
+        stale = live.at(key)
+        if stale is not None:
+            # An edit never waits for, nor reruns, ViTMatte: "Refine again" does.
+            self._abandon([rid for rid, sent in self._jobs.items() if sent.key == stale])
+            live.edges_lost()
+            if self._stopping == stale:
+                self._stopping = None
+        job = live.next_edges()
+        if job is None:
+            return
+        self._files += 1
+        stem = os.path.join(self._folder or self.host.tmpdir, "renders", f"edges-{self._files}")
+        request = {"op": "seg_edges", **fields, "input": source,
+                   "edge": job.key.quality.value, "coverage": stem + ".coverage.png",
+                   "colors": stem + ".colors.png", "band": stem + ".band.png"}
+        if self._edges_on is EdgesDevice.CPU:
+            request["device"] = EdgesDevice.CPU.value
+        # "Run on the CPU" covers this one refine: the next tries the GPU first again.
+        self._edges_on = EdgesDevice.AUTO
+        if self._send(request, _Job(_Kind.EDGES, job)) < 0:
+            live.edges_lost()
+            return
+        # A newer refine supersedes the last one's warning.
+        self._dismiss(self._warning)
+        self._warning = None
+        self._phase = Phase.PREPARE
+        self._edge_wait = ""
+        # Result keeps what it shows; the shimmer plays along the band once it's known.
+        self.result.view.keep_previous()
+
     def _output(self) -> Output:
-        bg, blur, _matting = self.host.output_settings()
+        bg, blur, _quality = self.host.output_settings()
         # The strength matters only for a blurred background; elsewhere it'd re-render for nothing.
         return Output(bg, blur if bg == BLUR_BACKGROUND else None)
 
@@ -2862,22 +3081,128 @@ class SegmentPage:
             return
         outcome = renders.finish(ticket, reply)
         if outcome is Rendered.FAILED:
+            message = str(reply.get("message") or "Couldn't update the result")
             if revision is not None:
-                live.failed(revision)
-            self._set_notice(str(reply.get("message") or "Couldn't update the result"))
+                # A canceled render isn't a failure to tell: only an error stops refining.
+                cause = MatteWorkerError(message) if reply.get("type") == "error" else None
+                live.failed(revision, cause)
+            self._set_notice(message)
         if outcome is not Rendered.SHOWN:
             self._sync()
             return
-        if revision is not None:
-            live.rendered(revision, ticket.output)
 
         def shown(loaded: object) -> None:
             if not renders.current(ticket):
                 return                       # a newer render took its place meanwhile
+            if revision is not None and _shown(loaded):
+                # Only now is it Result's: Save writes what's on screen, never sooner.
+                live.rendered(revision, ticket.output)
+                self._sync_compare(ticket)
+                if revision.edges is not None and revision.edges in self._fresh:
+                    # A refine's first showing; not an undo back onto it, a cache
+                    # restore, nor a new background.
+                    self._refined_shown(revision, self._fresh.pop(revision.edges))
+                if (revision.edges is not None and revision.edges.key == self._save_when):
+                    # "Save when refined": its refine is on screen now.
+                    self._save_when = None
+                    GLib.idle_add(lambda: self.save() and False)
             self._sync()
         self.result.view.load_file_async(ticket.output, transform=_keep_transform(),
                                          done=shown)
         self._sync()
+
+    # ---------- Compare: Result at Off ----------
+    def _off_key(self) -> str | None:
+        """The render key of Result as it is, at Off: the model's own edges, no refine."""
+        renders, document = self._renders, self._render_document()
+        if renders is None or document is None:
+            return None
+        return renders.result_key(document, self._output(), self._alpha_of(document, {}))
+
+    def _sync_compare(self, ticket: RenderTicket) -> None:
+        """Result just showed ``ticket``: find Compare's picture for it.
+
+        A render at Off is its own; the last one seen serves while Result is the
+        same, and else Compare gets one rendered on its own lane (a refine
+        restored from the cache, a background changed since)."""
+        off_key = self._off_key()
+        self._compare_for = None
+        if off_key is None:
+            return
+        if ticket.key == off_key:
+            self._off_seen = (off_key, self.result.view.shown_texture())
+            self.result.view.set_before(None)
+            return
+        if self._off_seen is not None and self._off_seen[0] == off_key:
+            self.result.view.set_before(self._off_seen[1])
+            return
+        self.result.view.set_before(None)
+        self._compare_for = off_key
+        self._ask_compare()
+
+    def _ask_compare(self) -> None:
+        """Send Compare's render, once nothing else of the page's is out or about to go.
+
+        The worker takes requests in order: sent any sooner, Compare's picture
+        would hold up the edit, find or render Result waits for. Anything the
+        page sends after it takes it back out of the queue (_yield_compare)."""
+        off_key = self._compare_for
+        if (off_key is None or self._render_timer or self._jobs or self._link.busy()
+                or self._replies):
+            return
+        document = self._render_document()
+        compare = self._ensure_compare_renders()
+        if document is None or compare is None or self._off_key() != off_key:
+            self._compare_for = None         # Result changed since: its own render asks
+            return
+        change = compare.result(document, self._output(), self._alpha_of(document, {}))
+        self._apply(change, _Kind.COMPARE)
+        shown = compare.shown(Purpose.RESULT)
+        if change.send is None and shown is not None and compare.current(shown):
+            # Rendered already, for a Result shown before this one.
+            self._load_compare(shown)
+
+    def _yield_compare(self) -> None:
+        """The page sends something else: Compare's render out goes back to waiting."""
+        compare = self._compare_renders
+        rids = [rid for rid, job in self._jobs.items() if job.kind is _Kind.COMPARE]
+        for rid in rids:
+            ticket = self._jobs[rid].key
+            if compare is not None and isinstance(ticket, RenderTicket):
+                # Unsent as far as its lane knows: the next ask sends it again.
+                compare.finish(ticket, {"type": "seg_canceled", "id": rid})
+        self._abandon(rids)
+
+    def _ensure_compare_renders(self) -> Renders | None:
+        if self._compare_renders is None and self._renders is not None:
+            self._compare_renders = Renders(self._renders.folder, self._renders.source,
+                                            self._renders.assets)
+        return self._compare_renders
+
+    def _compare_rendered(self, ticket: RenderTicket, reply: Mapping[str, Any]) -> None:
+        compare = self._compare_renders
+        if compare is None or compare.finish(ticket, reply) is Rendered.STALE:
+            return
+        if self._compare_for == ticket.key:
+            # Asked once: a failed one leaves Compare off rather than ask again.
+            self._compare_for = None
+        if compare.current(ticket):
+            self._load_compare(ticket)
+
+    def _load_compare(self, ticket: RenderTicket) -> None:
+        compare = self._compare_renders
+
+        def loaded(texture: Any) -> None:
+            if (compare is None or compare is not self._compare_renders
+                    or isinstance(texture, Exception)):
+                return
+            if not compare.current(ticket):
+                return                       # a newer one took its place meanwhile
+            self._off_seen = (ticket.key, texture)
+            if self._off_key() == ticket.key:
+                self.result.view.set_before(texture)
+                self._sync()
+        load_texture_async(ticket.output, loaded)
 
     def _next_matte(self, plan: MattePlan) -> None:
         """Send the next edge to solve: one at a time, so a decode can go between them."""
@@ -2897,60 +3222,270 @@ class SegmentPage:
         live.answer(job, job.answer(reply))
         self._schedule_render()
 
+    def _edge_status(self) -> tuple[Edges, Progress, EdgeQuality]:
+        """How Result's edges are going (segment_matte.Edges), its count, and the level."""
+        live, plan = self._live, self._plan
+        _bg, _blur, quality = self.host.output_settings()
+        if live is None or plan is None or quality is EdgeQuality.OFF:
+            # With the edges Off there are none to finish, whatever a plan still says.
+            return Edges.OFF, Progress(0, 0), quality
+        status = live.status(plan)
+        return status.edges, status.progress, quality
+
     def _sync_result_state(self) -> None:
-        binding, live, plan = self.binding, self._live, self._plan
-        status = live.status(plan) if live is not None and plan is not None else None
-        _bg, _blur, matting = self.host.output_settings()
-        # With matting off there are no edges to finish, whatever a plan still says.
-        edges = status.edges if status is not None and matting is not Matting.OFF else Edges.OFF
+        binding = self.binding
+        edges, progress, quality = self._edge_status()
+        refines = quality.runs_vitmatte
         if binding is not None and binding.editing is not None:
             text = binding.edit_preview_text()
-        elif status is not None and edges is Edges.FINISHING:
-            text = words.finishing_edges(status.progress.done, status.progress.total)
+        elif self._stopping is not None:
+            text = edgequality.STOPPING
+        elif self._edge_wait and edges is Edges.FINISHING:
+            text = self._edge_wait
+        elif edges is Edges.FINISHING and refines:
+            text = (edgequality.preparing_gpu(quality)
+                    if self._phase is Phase.REFINE and self._refine_kernels is Kernels.COMPILING
+                    else edgequality.refine_stage(quality, self._phase, *self._phase_count()))
+        elif edges is Edges.FINISHING:
+            text = words.finishing_edges(progress.done, progress.total)
+        elif refines and edges in _UNREFINED:
+            text = edgequality.unrefined(quality, _UNREFINED[edges])
         else:
             text = {Edges.PAUSED: "Edges unfinished",
                     Edges.FAILED: "Couldn't finish edges"}.get(edges, "")
-        finishing = status is not None and edges is Edges.FINISHING and status.progress.total
-        # While edges finish the bar says it, with its words as the bar's tooltip.
-        self.result_state_lbl.set_text("" if finishing else text)
-        self.result_state_lbl.set_tooltip_text(text or None)
-        self.edges_bar.set_tooltip_text(text if finishing else None)
-        if finishing and status is not None:
-            self._edges_motion.move_to(status.progress.done / status.progress.total)
-        elif self.edges_bar.get_visible():
-            self._edges_motion.fade_out()
-        unfinished = edges in (Edges.FINISHING, Edges.PAUSED, Edges.FAILED)
-        self.edges_menu.set_visible(unfinished)
-        if unfinished:
-            menu = Gio.Menu()
-            menu.append({Edges.PAUSED: "Resume", Edges.FAILED: "Retry"}.get(
-                edges, "Cancel"), "seg.edges")
-            menu.append("Turn off matting", "seg.matting-off")
-            menus.set_menu(self.edges_menu, menu)
-        # As the old page did: Result shimmers while its edges are matted.
-        self.result.view.set_scanning(edges is Edges.FINISHING)
+        # Every stage goes to the footer; Result's header keeps the Edges button and slot.
+        self._edge_stage = text
+        self.edges_button.set_tooltip_text(
+            text if edges is Edges.FINISHING else EDGES_TIP)
+        self._sync_edges_bar(edges, progress, quality)
+        self.edges_button.show_level(quality)
+        self._sync_slot(edges, quality)
+        # As the old page did: Result shimmers while its edges are matted. On Refined and
+        # Finest, along the band only: it starts once the worker says where (set_scan_band).
+        if not refines or edges is not Edges.FINISHING:
+            self.result.view.set_scanning(edges is Edges.FINISHING)
+        live = self._live
+        if self._save_when is not None and (
+                live is None or live.current != self._save_when
+                or edges not in (Edges.FINISHING, Edges.FINISHED)):
+            # Stopped, failed, edited, another level or image: the pending Save is off.
+            self._save_when = None
         self.result_toggle.set_label("Result • Preview edit" if binding is not None
                                      and binding.editing is not None else "Result")
 
-    def _edges_button(self) -> None:
-        """Finishing edges' Cancel; then Resume, or Retry after a failure."""
+    def _phase_count(self) -> tuple[int, int]:
+        """The refine's count in its phase: tiles while refining, else the phase's own."""
+        live = self._live
+        if self._phase is Phase.REFINE and live is not None:
+            return live.refining.done, live.refining.total
+        return self._counts.done, self._counts.total
+
+    def _sync_edges_bar(self, edges: Edges, progress: Progress, quality: EdgeQuality) -> None:
+        """The Edges button's bar: a pulse from the click, then the tiles and the colors;
+        a pulse again while it stops."""
+        if edges is not Edges.FINISHING and self._stopping is None:
+            if self._bar is not _Bar.HIDDEN:
+                self._edges_motion.fade_out()
+                self._bar = _Bar.HIDDEN
+            return
+        fraction: float | None = None
+        if not quality.runs_vitmatte:
+            if progress.total:
+                fraction = progress.done / progress.total
+        elif self._phase in (Phase.REFINE, Phase.COLORS) and self._stopping is None:
+            done, total = self._phase_count()
+            if total:
+                share = done / total
+                fraction = (REFINE_SHARE * share if self._phase is Phase.REFINE
+                            else REFINE_SHARE + (1 - REFINE_SHARE) * share)
+        if fraction is not None:
+            self._edges_motion.move_to(fraction)
+            self._bar = _Bar.FRACTION
+        elif self._bar is not _Bar.PULSE:
+            self._edges_motion.unknown()
+            self._bar = _Bar.PULSE
+
+    def _sync_slot(self, edges: Edges, quality: EdgeQuality) -> None:
+        """The action slot: whichever of its actions makes sense now (edgesbutton.Slot)."""
+        if quality is EdgeQuality.OFF:
+            self.slot.show_action(Slot.COMPARE, Offer.DISABLED)
+        elif self._stopping is not None:
+            # "Stopping…": nothing to do until the worker answers.
+            self.slot.show_action(Slot.STOP, Offer.DISABLED)
+        elif edges is Edges.FINISHING:
+            self.slot.show_action(Slot.STOP, Offer.ENABLED)
+        elif quality.runs_vitmatte and edges in _UNREFINED:
+            self.slot.show_action(Slot.REFINE_AGAIN, Offer.ENABLED)
+        elif edges is Edges.PAUSED:
+            self.slot.show_action(Slot.RESUME, Offer.ENABLED)
+        elif edges is Edges.FAILED:
+            self.slot.show_action(Slot.RETRY, Offer.ENABLED)
+        else:
+            self.slot.show_action(
+                Slot.COMPARE,
+                Offer.ENABLED if self.result.view.has_before() else Offer.DISABLED)
+
+    def _stoppable(self) -> bool:
+        """Whether Stop (or Esc) has something to stop: a refine, or Soft's edges finishing."""
+        edges, _progress, _quality = self._edge_status()
+        return edges is Edges.FINISHING and self._stopping is None
+
+    def stop_edges(self) -> bool:
+        """Stop, or Esc: the refine out, or Soft's edges finishing, stop; the level stays.
+
+        A refine says "Stopping…" until the worker answers. False when nothing runs.
+        """
+        live = self._live
+        if live is None or not self._stoppable():
+            return False
+        job = live.cancel()
+        if isinstance(job, EdgesJob):
+            rid = next((rid for rid, sent in self._jobs.items() if sent.key == job), None)
+            if rid is not None:
+                self._stopping = job
+                self.host.cancel_segment(rid)
+        elif job is not None:
+            # Soft's matte out: what's solved stays; Resume goes on from there.
+            self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
+            live.lost()
+        self._schedule_render()
+        self._sync()
+        return True
+
+    def _resume_edges(self) -> None:
+        """Soft's Resume, or Retry after a failure."""
         live = self._live
         if live is None:
             return
-        status = live.status(self._plan) if self._plan is not None else None
-        if status is not None and status.edges in (Edges.PAUSED, Edges.FAILED):
-            live.resume()
+        live.resume()
+        self._schedule_render()
+        self._sync()
+
+    def _edges_button(self) -> None:
+        """The seg.edges action: Stop, or Resume or Retry, as the slot offers."""
+        if not self.stop_edges():
+            self._resume_edges()
+
+    def refine_again(self) -> None:
+        """Refine again: refine Result as it is now. Finished tiles come from the cache,
+        and a refine an Undo withdrew shows again at once."""
+        live = self._live
+        if live is None:
+            return
+        self._refine_from = live.snapshot()
+        live.refine_now()
+        self._schedule_render()
+        self._sync()
+
+    def _refined_shown(self, revision: ResultRevision, before: RefineState | None) -> None:
+        """A refine a reply made just reached the screen: the reveal, and the toast."""
+        self.result.view.reveal_from_previous()
+        edges = revision.edges
+        if edges is not None and edges.see_through > edgequality.SEE_THROUGH_WARN:
+            # It stays until the user answers or dismisses it, or a newer refine or image
+            # supersedes it: a broken drawing is easy to miss.
+            self._warning = self.host.edges_toast(
+                revision.level, edgequality.see_through(revision.level),
+                edgequality.BACK_TO_SOFT, lambda: self.host.set_edge_quality(EdgeQuality.SOFT),
+                timeout=edgequality.STAYS)
+            return
+        live = self._live
+        if before is None or live is None:
+            return
+
+        def undo() -> None:
+            self._undo_refine(live, before)
+        self._edges_toast = self.host.edges_toast(
+            revision.level, edgequality.EDGES_REFINED, edgequality.UNDO, undo,
+            timeout=edgequality.REFINED_TOAST_S)
+
+    def _undo_refine(self, live: LiveMatting, before: RefineState) -> None:
+        """The refine toast's Undo: the level and edges as they were before the refine,
+        refining nothing (a refine made stays kept, withdrawn)."""
+        if live is not self._live:
+            return                          # another image is open now
+        self._edges_toast = None
+        self._restoring = before
+        try:
+            self.host.set_edge_quality(before.level)
+        finally:
+            self._restoring = None
+        document = self._render_document()
+        found = self._edges_key(document) if document is not None else None
+        live.restore(before, found[0] if found is not None else None)
+        self._schedule_render()
+        self._sync()
+
+    def _edges_reply(self, job: EdgesJob, rid: int, reply: Mapping[str, Any]) -> None:
+        """A refine's replies: its phases (the band among them), a wait, a question, its end."""
+        live = self._live
+        if live is None:
+            return
+        kind = reply.get("type")
+        if kind == "seg_progress":
+            phase = Phase.of(reply.get("phase"))
+            band = reply.get("band")
+            if phase is Phase.BAND and isinstance(band, Mapping):
+                self.result.view.set_scan_band(band["path"], band["box"])
+            done, total = int(reply.get("done") or 0), int(reply.get("total") or 0)
+            if phase is Phase.REFINE:
+                live.refining = Progress(done, total)
+                self._refine_kernels = Kernels.of_progress(reply)
+            self._phase = phase
+            self._counts = Progress(done, total)
+            self._edge_wait = ""
+            self._sync()
+            return
+        if kind == "edge_waiting":
+            self._edge_wait = edgequality.waiting_for(str(reply.get("for") or ""))
+            self._sync()
+            return
+        if kind == "edge_ask_cpu":
+            self._jobs.pop(rid, None)
+            live.edges_answer(job, Canceled.CANCELED)
+            live.cancel()
+            if self._stopping == job:
+                self._stopping = None
+            seconds = int(reply.get("seconds") or 0)
+            before = self._refine_from
+
+            def run_on_cpu() -> None:
+                self._edges_on = EdgesDevice.CPU
+                self.refine_again()
+                # Its Undo still goes back to before the refine the user first asked for.
+                self._refine_from = before
+            self.host.toast(edgequality.ask_cpu(job.key.quality, str(reply.get("reason") or "")),
+                            edgequality.run_on_cpu(seconds), run_on_cpu, timeout=edgequality.STAYS)
+            self._sync()
+            return
+        if kind not in _ENDS:
+            return
+        self._edge_wait = ""
+        stopped = self._stopping == job
+        if stopped:
+            self._stopping = None
+        answer: EdgesArtifact | Canceled | Failed
+        if kind == "seg_edges":
+            answer = EdgesArtifact(job.key, str(reply["coverage"]), str(reply["colors"]),
+                                   float(reply.get("see_through") or 0.0))
+        elif kind == "seg_canceled" or stopped:
+            # After Stop, a worker that errors on its way out stopped all the same.
+            answer = Canceled.CANCELED
         else:
-            job = live.cancel()
-            if job is not None:
-                self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
-                live.lost()
+            answer = Failed(MatteWorkerError(str(reply.get("message", kind))))
+        if (live.edges_answer(job, answer) is Outcome.APPLIED
+                and isinstance(answer, EdgesArtifact)):
+            # Only a refine a reply made gets the reveal and the toast, once.
+            self._fresh[answer] = self._refine_from
+            seconds = reply.get("seconds")
+            if isinstance(seconds, (int, float)) and seconds > 0:
+                self.host.refined_in(job.key.quality, float(seconds))
         self._schedule_render()
         self._sync()
 
     def _matting_off(self) -> None:
-        """Edges unfinished's Turn off matting: the sidebar switch's own state."""
-        self.host.set_matting(Matting.OFF)
+        """Edges unfinished's Edge quality Off: the window's own level, set to Off."""
+        self.host.set_edge_quality(EdgeQuality.OFF)
 
     def _save_state(self) -> SaveReady | SaveWaiting | None:
         """What Save would write now, or why it waits (segment_matte)."""
@@ -2963,15 +3498,67 @@ class SegmentPage:
                          binding.editing_shape())
 
     def save(self) -> bool:
-        """Save writes exactly what Result shows: the final render on screen."""
+        """Save writes exactly what Result shows: the final render on screen.
+
+        On Refined or Finest while Result shows the model's edges (a refine
+        running, stopped, failed or out of date), it asks first: "Save when
+        refined" saves once the refine is on screen, refining first when none
+        runs; "Save as shown" saves the model's edges on screen. Never old
+        edges, and never a silent wait.
+        """
         state = self._save_state()
+        _bg, _blur, quality = self.host.output_settings()
+        if (quality.runs_vitmatte and isinstance(state, SaveWaiting)
+                and state.reason in _REFINE_WAITS):
+            self._ask_save(quality, _SAVE_WHY[state.reason])
+            return True
         if not isinstance(state, SaveReady) or not self.can_save():
             return False
+        return self._save_artifact(state.artifact)
+
+    def _shown_is_current(self) -> bool:
+        """Whether Result on screen is Result as it is now (with the model's edges)."""
+        binding, live = self.binding, self._live
+        document = self._render_document()
+        if binding is None or live is None or document is None or live.shown is None:
+            return False
+        plan = self._plan or live.plan(document, binding.editing_shape())
+        return live.shown.revision == live.revision(plan, self._scene_key(document, plan))
+
+    def _ask_save(self, quality: EdgeQuality, why: Unrefined) -> None:
+        heading, body = edgequality.save_question(quality, why)
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("shown", edgequality.SAVE_AS_SHOWN)
+        dialog.add_response("refined", edgequality.SAVE_WHEN_REFINED)
+        dialog.set_response_appearance("refined", Adw.ResponseAppearance.SUGGESTED)
+        # Only Result as it is: while a render is still on its way, there's nothing to save.
+        dialog.set_response_enabled("shown", self._shown_is_current())
+        dialog.set_default_response("refined")
+        dialog.set_close_response("cancel")
+        live = self._live
+
+        def answered(_dialog: Adw.AlertDialog, response: str) -> None:
+            if live is None or live is not self._live:
+                return                      # another image is open now
+            if response == "refined":
+                if why is not Unrefined.RUNNING:
+                    self.refine_again()
+                # Bound to this refine: an edit, a stop, another level drops it.
+                self._save_when = live.current
+                self._sync()
+            elif response == "shown" and live.shown is not None and self._shown_is_current():
+                self._save_artifact(live.shown.artifact)
+        dialog.connect("response", answered)
+        dialog.present(self.widget)
+
+    def _save_artifact(self, artifact: str) -> bool:
+        """Offer the render at ``artifact`` in the Save dialog."""
         bg, _blur, _matting = self.host.output_settings()
         # A copy: a newer render may delete the shown file while the Save dialog is open.
         self._files += 1
         copy = os.path.join(self.host.tmpdir, f"segment-save-{self._files}.png")
-        shutil.copyfile(state.artifact, copy)
+        shutil.copyfile(artifact, copy)
         self.host.save_segment(copy, bg)
         return True
 
@@ -3054,6 +3641,10 @@ class _Link:
             return NO_WORKER
         return ident
 
+    def busy(self) -> bool:
+        """Whether a find or Find all is out, or waits for SAM to go."""
+        return bool(self._waiting or self._sent)
+
     def cancel(self, ident: int) -> None:
         if self._waiting.pop(ident, None) is not None:
             return
@@ -3065,6 +3656,8 @@ class _Link:
     def flush(self) -> None:
         """The model is loaded: send what waited for it."""
         waiting, self._waiting = self._waiting, {}
+        if waiting:
+            self._page._yield_compare()
         for ident, req in waiting.items():
             rid = self._page.host.send_segment(req)
             if rid < 0:
@@ -3108,6 +3701,13 @@ def _source_alpha(pixbuf: GdkPixbuf.Pixbuf) -> Alpha | None:
     if alpha.count(255) == len(alpha):
         return None
     return Alpha(0, 0, width, height, alpha)
+
+
+def _shown(loaded: object) -> bool:
+    """Whether a load ended on screen (viewer.Loaded.SHOWN)."""
+    from viewer import Loaded
+
+    return loaded is Loaded.SHOWN
 
 
 def _keep_transform() -> Any:

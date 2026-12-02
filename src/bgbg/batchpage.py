@@ -25,6 +25,7 @@ import batchnames
 import formats
 import offmain
 from batchformat import BatchFormat
+from edgequality import EDGE_KEY, SEE_THROUGH_WARN, STOPS, EdgeQuality, at
 from gallery import Conversion, Editing, Gallery, Selection, Thumbnails, TileState, WorkerQueue
 from widgets import AspectBin, action_bar, pill_button, primary_button
 
@@ -73,8 +74,11 @@ class BatchHost(Protocol):
     def batch_model(self) -> str:
         """The background-removal model the sidebar picks."""
 
-    def batch_matting(self) -> "Matting":
-        """The sidebar's Alpha matting switch, which Single uses too."""
+    def batch_edge_quality(self) -> EdgeQuality:
+        """The window's Edge quality, which Single and Segment use too."""
+
+    def set_edge_quality(self, quality: EdgeQuality) -> None:
+        """Change the window's Edge quality, as the Output card's Edges row did."""
 
     def worker_is_up(self) -> bool: ...
 
@@ -103,14 +107,6 @@ class Background(enum.Enum):
     COLOUR = "colour"  # one flat colour
 
 
-class Matting(enum.Enum):
-    """Alpha matting: cleaner edges, a little slower. It changes the cut,
-    so it's the sidebar's, next to the model, not the Output card's."""
-
-    ON = "on"
-    OFF = "off"
-
-
 class Run(enum.Enum):
     IDLE = "idle"
     RUNNING = "running"
@@ -121,6 +117,14 @@ class Cancel(enum.Enum):
 
     OFFERED = "offered"
     NOT_OFFERED = "not_offered"
+
+
+class _RowChange(enum.Enum):
+    """Who changes the Edges row: the user picking a level, which the window takes,
+    or the window showing its own, which mustn't echo back to it."""
+
+    PICKED = "picked"
+    SHOWN = "shown"
 
 
 _ORIGINAL_TOOLTIP = (
@@ -436,6 +440,10 @@ class BatchPage:
         self._last_outdir = None  # where the last run wrote
         # Each finished file's (source format, batchformat.Reason), this run.
         self._run_reasons = []
+        # This run's files a refine made partly see-through, and animations kept at Soft.
+        self._run_see_through = []
+        self._run_kept_soft = []
+        self._edges_change = _RowChange.PICKED  # SHOWN while show_edge_quality sets it
         self._thumb_jobs = {}  # request id -> done(ok)
         self._cancel = Cancel.NOT_OFFERED
         self._out = DEFAULT_OUTPUT
@@ -639,6 +647,13 @@ class BatchPage:
             self.format_toggle.add(toggle)
         self.format_row.add_suffix(self.format_toggle)
         rows.append(self.format_row)
+
+        # Edge quality, for every still of the run: the window's one setting.
+        self.edges_row = Adw.ComboRow(
+            title="Edges", model=Gtk.StringList.new([q.label for q in STOPS])
+        )
+        self.edges_row.connect("notify::selected", lambda *_: self._on_edges_picked())
+        rows.append(self.edges_row)
         card.append(rows)
 
         self.format_hint = Gtk.Label(xalign=0, wrap=True)
@@ -996,7 +1011,7 @@ class BatchPage:
             "output_dir": self.output,
             "files": [item.path for item in selected],
             "model": self._host.batch_model(),
-            "alpha": self._host.batch_matting() is Matting.ON,
+            EDGE_KEY: self._host.batch_edge_quality().value,
             "bg": out.bg,
             "blur": out.blur,
             "format": out.format.value,
@@ -1004,6 +1019,8 @@ class BatchPage:
             "thumbs": os.path.join(self._host.tmpdir, "batch-run-%d" % self._runs),
         }
         self._run_reasons = []
+        self._run_see_through = []
+        self._run_kept_soft = []
         for item in self.gallery.items:
             item.state = TileState.QUEUED if item.selection is Selection.KEPT else TileState.IDLE
             item.message = item.output = item.result_thumb = None
@@ -1034,6 +1051,10 @@ class BatchPage:
         if item.state is TileState.DONE:
             item.output = msg.get("output")
             item.result_thumb = msg.get("thumb")
+            if msg.get("see_through", 0.0) > SEE_THROUGH_WARN:
+                self._run_see_through.append(msg.get("name") or os.path.basename(item.path))
+            if msg.get("edge") == EdgeQuality.SOFT.value:
+                self._run_kept_soft.append(msg.get("name") or os.path.basename(item.path))
             reason = next((r for r in batchformat.Reason if r.value == msg.get("reason")), None)
             if reason is not None:
                 self._run_reasons.append((formats.format_of(item.path), reason))
@@ -1100,11 +1121,27 @@ class BatchPage:
             status += " · " + changed
             toast += ". " + changed
         self.status.set_text(status)
+        notes = self._edges_notes()
+        if not failed and notes:
+            dlg = Adw.AlertDialog(
+                heading="Batch finished: " + summary,
+                body="\n".join(([changed, ""] if changed else []) + notes),
+            )
+            dlg.add_response("close", "Close")
+            dlg.add_response("open", "Open folder")
+            dlg.set_default_response("close")
+            outdir = msg["outdir"]
+            dlg.connect(
+                "response", lambda d, r: self._host.open_folder(outdir) if r == "open" else None
+            )
+            dlg.present(self.widget)
+            return
         if not failed:
             outdir = msg["outdir"]
             self._host.toast(toast, "Open folder", lambda: self._host.open_folder(outdir))
             return
         lines = [changed, ""] if changed else []
+        lines += self._edges_notes()
         lines.append("Failed:")
         lines += ["%s: %s" % (e["name"], e["message"]) for e in failed[:_MAX_LISTED]]
         if len(failed) > _MAX_LISTED:
@@ -1117,6 +1154,35 @@ class BatchPage:
             "response", lambda d, r: self._host.open_folder(msg["outdir"]) if r == "open" else None
         )
         dlg.present(self.widget)
+
+    def _edges_notes(self) -> list[str]:
+        """What the summary says about edges: files a refine made partly see-through,
+        kept refined, and animations kept at Soft. Each list ends with a blank line."""
+        lines: list[str] = []
+        level = self._host.batch_edge_quality().label
+        if self._run_see_through:
+            lines.append(
+                f"{level} made parts see-through in these (kept {level}; compare them on Single):"
+            )
+            lines += self._run_see_through[:_MAX_LISTED]
+            lines.append("")
+        if self._run_kept_soft:
+            lines.append(
+                f"Animations keep Soft edges at most: {len(self._run_kept_soft)} kept Soft."
+            )
+            lines.append("")
+        return lines
+
+    def show_edge_quality(self, quality: EdgeQuality, costs: dict[EdgeQuality, str]) -> None:
+        """The window's Edge quality changed, or what it costs: the Edges row follows."""
+        self._edges_change = _RowChange.SHOWN
+        self.edges_row.set_selected(quality.index)
+        self.edges_row.set_subtitle(costs.get(quality, ""))
+        self._edges_change = _RowChange.PICKED
+
+    def _on_edges_picked(self) -> None:
+        if self._edges_change is _RowChange.PICKED:
+            self._host.set_edge_quality(at(self.edges_row.get_selected()))
 
     # ---------- the worker ----------
     def _convert_for_thumbnail(self, path, out_png, side, done):

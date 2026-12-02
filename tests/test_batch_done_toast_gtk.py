@@ -25,7 +25,8 @@ if not Gtk.init_check() or Gdk.Display.get_default() is None:
     pytest.skip("no display to build GTK widgets on", allow_module_level=True)
 Adw.init()
 
-from batchpage import BatchPage, Matting  # noqa: E402
+from batchpage import BatchPage  # noqa: E402
+from edgequality import EdgeQuality  # noqa: E402
 
 DEADLINE_S = 10.0
 
@@ -39,6 +40,7 @@ class Host:
         self.tmpdir = tmpdir
         self.toasts: list[Adw.Toast] = []
         self.opened: list[str] = []
+        self.edge_quality = EdgeQuality.OFF
 
     def run_batch(self, req: dict) -> int:
         return self.NOT_SENT
@@ -55,8 +57,11 @@ class Host:
     def batch_model(self) -> str:
         return "u2net"
 
-    def batch_matting(self) -> Matting:
-        return Matting.OFF
+    def batch_edge_quality(self) -> EdgeQuality:
+        return self.edge_quality
+
+    def set_edge_quality(self, quality: EdgeQuality) -> None:
+        self.edge_quality = quality
 
     def setting(self, key: str) -> Any:
         return None
@@ -76,7 +81,13 @@ class Host:
     def open_folder(self, path: str) -> None:
         self.opened.append(path)
 
-    def toast(self, text: str, button: str = "", clicked: Callable[[], None] | None = None) -> Any:
+    def toast(
+        self,
+        text: str,
+        button: str = "",
+        clicked: Callable[[], None] | None = None,
+        timeout: int = 3,
+    ) -> Any:
         toast = Adw.Toast(title=text)
         if button and clicked is not None:
             toast.set_button_label(button)
