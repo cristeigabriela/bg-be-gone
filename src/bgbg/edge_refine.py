@@ -61,6 +61,9 @@ BAND_MIN = 4
 """...and at least this many px."""
 NARROW_DIVISOR = 4
 """BandShape.NARROW_SOFT's narrow band is an object's band over this, at least BAND_MIN."""
+THIN_PAST_NARROW = 2
+"""A part is thin under this many px past the narrow band in radius: the contour's px on
+its side, and the first radius the narrow bands no longer cover."""
 
 
 class BandShape(enum.Enum):
@@ -288,6 +291,12 @@ def narrow_px(own: int) -> int:
     return max(BAND_MIN, round(own / NARROW_DIVISOR))
 
 
+def thin_px(own: int) -> int:
+    """The radius under which a solid part is thin, for BandShape.NARROW_SOFT's band of
+    ``own``: a part that thin can lie wholly in the narrow bands of its own two edges."""
+    return narrow_px(own) + THIN_PAST_NARROW
+
+
 def _whole_band(hard: np.ndarray, unsure: np.ndarray, own: int) -> np.ndarray:
     """BandShape.WHOLE over a region: within ``own`` of the hard edge or an unsure pixel."""
     count = window_count(hard, own)
@@ -361,7 +370,45 @@ def _bands(
     return undecided
 
 
-def _hole_rule(tri: np.ndarray, soft: np.ndarray, reach: int) -> None:
+def _thin_parts_alone(
+    inside: np.ndarray,
+    depth: np.ndarray,
+    deepest: np.ndarray,
+    thin_radius: int,
+    hard: np.ndarray,
+) -> None:
+    """``deepest`` (float HxW) lowered, in place, to a thin part's own deepest point within
+    ``thin_radius``, at the part's pixels: a thin part is measured by itself, not by a thick
+    neighbor. ``depth`` is ``inside``'s distance transform; ``hard`` the mask's hard pixels.
+
+    TRICK: the thick places are the pixels at least ``thin_radius`` deep, and a square
+    around each, as wide as the disk that fits there, covers the rest of the thick part.
+    Square filters are separable: four passes (0.8 s on a 22 MP photo, beside the clear
+    side's work), where an exact disk per radius costs a distance transform apiece (60 s).
+    """
+    from scipy import ndimage
+
+    window = 2 * thin_radius + 1
+    ys, xs = np.nonzero(inside & (depth < thin_radius))
+    if not len(ys):
+        return
+    # Only a shallow pixel can be thin: work in their box, grown by a window.
+    height, width = depth.shape
+    top, bottom = max(0, int(ys.min()) - window), min(height, int(ys.max()) + window + 1)
+    left, right = max(0, int(xs.min()) - window), min(width, int(xs.max()) + window + 1)
+    box = slice(top, bottom), slice(left, right)
+    near = depth[box]
+    alone = inside[box] & ~ndimage.maximum_filter(near >= thin_radius, size=window)
+    # Thin in the hard mask too (outside its square opening). Where the model's coverage
+    # only hovers about UNSURE_HIGH on a hard ramp, the solid side is thin but no part is:
+    # keeping its middle there keeps specks of the background on a photo's hair.
+    opened = ndimage.maximum_filter(ndimage.minimum_filter(hard[box], size=window), size=window)
+    alone &= ~opened
+    own = ndimage.maximum_filter(np.where(alone, near, 0.0), size=window)
+    np.minimum(deepest[box], own, out=deepest[box], where=alone)
+
+
+def _hole_rule(tri: np.ndarray, soft: np.ndarray, reach: int, thin: int | None = None) -> None:
     """Thin parts keep their middle, on both sides of the edge: the band reaches at most
     half the local thickness in, and a tiny hole stays cut whole. Changes ``tri`` in place.
 
@@ -371,6 +418,12 @@ def _hole_rule(tri: np.ndarray, soft: np.ndarray, reach: int) -> None:
     point within ``reach`` (the widest band) of it, so a thin part keeps its
     middle even where it joins a thick one, and a thick part's band is as
     before.
+
+    ``thin``, when given (Single's band, ``thin_px``), is the radius under
+    which a solid part is thin. A thin part's thickness is its own deepest
+    point within ``thin``, not a thick neighbor's within reach. Otherwise a
+    strand of white hair 10 px thick, a few px from a far thicker mass of
+    hair, keeps none of its middle, and ViTMatte erases a third of it.
 
     Clear is what the mask leaves out for sure (UNSURE_LOW or less), solid
     what it keeps for sure (UNSURE_HIGH or more). The gaps between strands of
@@ -382,14 +435,18 @@ def _hole_rule(tri: np.ndarray, soft: np.ndarray, reach: int) -> None:
     soft = np.asarray(soft)
     size = 2 * reach + 1
 
-    def deep(inside: np.ndarray) -> np.ndarray:
-        """``inside``'s pixels deeper than half the deepest point within reach of them."""
+    def deep(inside: np.ndarray, thin_radius: int | None = None) -> np.ndarray:
+        """``inside``'s pixels deeper than half the deepest point within reach of them; in
+        a part thinner than ``thin_radius``, within ``thin_radius`` of them."""
         depth = ndimage.distance_transform_edt(inside)
-        return inside & (depth > ndimage.maximum_filter(depth, size=size) / 2.0)
+        deepest = ndimage.maximum_filter(depth, size=size)
+        if thin_radius is not None:
+            _thin_parts_alone(inside, depth, deepest, thin_radius, soft >= HARD)
+        return inside & (depth > deepest / 2.0)
 
     # The solid side's on a thread of its own, beside the clear side's: the two sides are
     # apart, so neither decides a pixel the other reads.
-    solid = Beside("hole-rule", lambda _halt: deep(soft >= UNSURE_HIGH), None)
+    solid = Beside("hole-rule", lambda _halt: deep(soft >= UNSURE_HIGH, thin), None)
     try:
         clear = soft <= UNSURE_LOW
         labels, _count = ndimage.label(clear, structure=np.ones((3, 3), bool))
@@ -534,7 +591,8 @@ def trimap(
             undecided = _whole_band(hard, unsure, band)
         out[undecided] = UNKNOWN
         _check(cancel)
-        _hole_rule(out, soft, reach)
+        narrow_band = band is None and shape is BandShape.NARROW_SOFT
+        _hole_rule(out, soft, reach, thin_px(reach) if narrow_band else None)
         _check(cancel)
     except BaseException:
         opening.stop()

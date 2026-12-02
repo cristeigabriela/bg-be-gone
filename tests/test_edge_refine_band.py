@@ -173,6 +173,42 @@ def test_single_s_band_leaves_a_nearly_sure_speck_deep_inside_a_solid_part_alone
     )
 
 
+def test_single_s_band_keeps_the_middle_of_a_thin_strand_beside_a_thick_part():
+    # A strand of solid hair 10 px thick, 6 px below a mass 200 px thick: the mass lies
+    # within the band of the strand's middle, but the strand is thin by itself.
+    soft = np.zeros((400, 2000), np.uint8)
+    soft[100:300, 200:1800] = 255
+    soft[306:316, 400:1400] = 255
+    tri = edge_refine.trimap(soft, shape=BandShape.NARROW_SOFT)
+    middle = tri[310:312, 600:1200]
+    kept = int((middle == KEPT).sum())
+    assert kept == middle.size, (
+        f"{middle.size - kept} of the strand's {middle.size} middle px are left to ViTMatte: "
+        "a part that thin keeps its middle, whatever lies beside it"
+    )
+    # Its sides and the mass's own edge stay ViTMatte's, as before.
+    assert tri[306, 900] == UNKNOWN, "the strand's edge stays in the band"
+    assert tri[298, 900] == UNKNOWN, "the thick mass's edge beside it stays in the band"
+
+
+def test_single_s_band_leaves_a_thin_tongue_of_coverage_inside_a_thick_hard_part_to_vitmatte():
+    # The model's coverage ramps down past a mass, staying hard (240) for 40 px, and only a
+    # tongue 10 px wide crosses UNSURE_HIGH (251) for 14 px: the solid side is thin there,
+    # but no part is. The hard part around it is thick, so the tongue is measured by the
+    # mass within the band's reach (24 px), as before.
+    soft = np.zeros((400, 2000), np.uint8)
+    soft[100:300, 200:1800] = 255
+    soft[300:340, 200:1800] = 240
+    soft[300:314, 900:910] = 251
+    tri = edge_refine.trimap(soft, shape=BandShape.NARROW_SOFT)
+    tongue = tri[304:314, 904:906]
+    kept = int((tongue == KEPT).sum())
+    assert kept == 0, (
+        f"{kept} of the tongue's {tongue.size} middle px are kept: a sliver of coverage "
+        "inside a thick hard part is not a thin part of its own"
+    )
+
+
 class Ring(Enum):
     """An unsure ring along the right edge, 20 px deep: past the narrow band."""
 
