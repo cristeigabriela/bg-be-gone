@@ -64,6 +64,7 @@ from segment_history import (
 )
 from segment_recipe import (
     AssetStore,
+    Recipe,
     compile_recipe,
     own_alpha,
 )
@@ -694,10 +695,15 @@ class Rendered(Enum):
 
 @dataclass(frozen=True)
 class Output:
-    """How Result is composited: ``background`` as seg_render's "bg", and its blur strength."""
+    """How Result is composited: ``background`` as seg_render's "bg", and its blur strength.
+
+    ``edges`` is a refined Result's artifact to composite, as (coverage, colors)
+    paths: seg_render's "edges" (segment_matte.EdgesArtifact). None for none.
+    """
 
     background: str = "transparent"
     blur: int | None = None
+    edges: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -781,14 +787,30 @@ class Renders:
     def result(self, document: Document, output: Output = Output(),
                alpha_of: Callable[[Row], Alpha | None] = own_alpha) -> RenderChange:
         """Ask for Result as ``document`` now shows it. ``alpha_of`` as compile_recipe's."""
+        recipe, settings = self._result_inputs(document, output, alpha_of)
+        request = {"op": "seg_render", "recipe": recipe.to_json(), "input": self.source,
+                   **settings}
+        return self._ask(Purpose.RESULT, _key(recipe.digest, sorted(settings.items())),
+                         ".png", request)
+
+    def result_key(self, document: Document, output: Output = Output(),
+                   alpha_of: Callable[[Row], Alpha | None] = own_alpha) -> str:
+        """The key ``result`` would give the same arguments: whether a render already
+        shown is that one, without asking for it."""
+        recipe, settings = self._result_inputs(document, output, alpha_of)
+        return _key(recipe.digest, sorted(settings.items()))
+
+    def _result_inputs(self, document: Document, output: Output,
+                       alpha_of: Callable[[Row], Alpha | None]
+                       ) -> tuple[Recipe, dict[str, Any]]:
         recipe = compile_recipe(document, self.assets, alpha_of)
         settings: dict[str, Any] = {"bg": output.background, "png": PREVIEW_PNG}
         if output.blur is not None:
             settings["blur"] = output.blur
-        key = _key(recipe.digest, sorted(settings.items()))
-        request = {"op": "seg_render", "recipe": recipe.to_json(), "input": self.source,
-                   **settings}
-        return self._ask(Purpose.RESULT, key, ".png", request)
+        if output.edges is not None:
+            coverage, colors = output.edges
+            settings["edges"] = {"coverage": coverage, "colors": colors}
+        return recipe, settings
 
     def hatch(self, document: Document, after: Document,
               box: tuple[int, int, int, int] | None = None) -> RenderChange:
