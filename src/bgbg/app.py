@@ -70,7 +70,7 @@ import setupcli  # noqa: E402
 from batchpage import BatchPage, Cancel  # noqa: E402
 import edgequality  # noqa: E402
 from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
-from edgesbutton import COMPARE_KEY, CompareButton, EdgesButton, EdgesState, Width  # noqa: E402
+from edgesbutton import COMPARE_KEY, CompareButton, EdgesButton, EdgesState, GpuLink, Width  # noqa: E402
 from segment_page import Fold, OutputLabel, SegmentPage, Visibility  # noqa: E402
 from options import (  # noqa: E402
     BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, subject_model,
@@ -1821,10 +1821,14 @@ class Window(Adw.ApplicationWindow):
         segment = getattr(self, "segment", None)
         if segment is not None:
             buttons.append(segment.edges_button)
+        # "Needs PyTorch" leads to where it's added, where the window can add it.
+        link = (GpuLink.SHOWN if self._vitmatte_unavailable is not None
+                and self._gpu_backend is not None else GpuLink.HIDDEN)
         for button in buttons:
             if button is not None:
                 button.set_costs(costs)
                 button.set_reachable(highest)
+                button.offer_gpu_support(link)
                 button.show_level(quality)
         if getattr(self, "res_edges_button", None) is not None:
             self.res_edges_button.show_state(self._single_edges_state())
