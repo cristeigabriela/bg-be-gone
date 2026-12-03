@@ -12,15 +12,15 @@ from __future__ import annotations
 from drive import TESTDATA, Page
 
 RACCOONS = TESTDATA / "ui-raccoons.png"
-# A belly pixel of each raccoon, in image pixels, top to bottom. The bottom one's is
-# below its belly's middle: after the first click, the suggested rest mark sits at the
-# deepest point of what's left, about there on MobileSAM, and a click on it removes it.
-TOP, MIDDLE, BOTTOM = [280, 330], [270, 800], [300, 1250]
+# A belly pixel of each raccoon, in image pixels, top to bottom. After the first click,
+# the suggested rest mark can sit on the bottom one's (MobileSAM puts it there): a click
+# on it accepts it.
+TOP, MIDDLE, BOTTOM = [280, 330], [270, 800], [300, 1205]
 KEY_TIMEOUT_S = 10.0
 # A Split answer, or a find, once the model is loaded, on a busy machine.
 SPLIT_TIMEOUT_S = 180.0
-# The badge over the suggested rest mark (segment_words.split_badge).
-ON_REST_MARK = "Remove the suggested mark"
+# The badge over a click's mark (segment_words.split_badge): a click there removes it.
+ON_MARK = "Remove this mark"
 
 
 def kept_raccoons(app):
@@ -54,8 +54,8 @@ def test_split_shows_the_apart_raccoon_at_once_and_a_click_on_each_splits_the_re
         revision = seg.segment()["split"]["revision"]
         seg.session.hover([{"image": belly}], ms=100)
         seg.quiet()
-        assert ON_REST_MARK not in seg.segment()["status"], (
-            f"a click at {belly} would land on the suggested mark, and take it away"
+        assert ON_MARK not in seg.segment()["status"], (
+            f"a click at {belly} would land on a click's mark, and take it away"
         )
         seg.session.click({"image": belly})
         seg.wait_for(
