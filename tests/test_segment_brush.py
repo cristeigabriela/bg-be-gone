@@ -9,10 +9,10 @@ import segment_paint as paint
 from segbinding import Clock, at, bind
 from segment_binding import Tool
 from segment_brush import Failed, Snapped, SnapWorkerError
-from segment_document import Alpha
+from segment_document import Alpha, Document, Eye, Row
 from segment_history import Outcome
 from segment_paint import Edge, PaintSign, Stroke, stroke_mask
-from segscene import SHIRT, person_scene
+from segscene import SHIRT, block, person_scene, soft_block
 
 # Shirt covers x = 3 to 17 of the 32 x 1 person scene. A stroke at x = 20, radius 3,
 # covers 17 to 23 as a whole disc.
@@ -126,6 +126,33 @@ def test_a_reedit_paints_only_its_new_strokes_onto_a_shape_that_holds_the_old_on
 
     assert once == 127, "the first Apply took half the pixel"
     assert again == once, "the second Edit painted the first stroke again: 127 -> 63"
+
+
+LEFT, RIGHT, BOTH = 1, 2, 9
+# Left's hard mask is x 3-8 and Right's 9-14, each with SAM's feather outside it.
+LEFT_FEATHER = (0, 7, 59, 255, 255, 255, 255, 255, 255, 196, 59, 7)
+RIGHT_FEATHER = (7, 59, 196, 255, 255, 255, 255, 255, 255, 59, 7, 0)
+
+
+def test_a_stroke_inside_a_group_keeps_its_soft_outline():
+    """Edit starts a group from its soft coverage, so Apply changes only what it painted."""
+    document = Document(20, 1)
+    document.add(Row(LEFT, "Left", block(3, 0, 6, 1), Eye.ON,
+                     alpha=soft_block(0, 0, LEFT_FEATHER, 1)))
+    document.add(Row(RIGHT, "Right", block(9, 0, 6, 1), Eye.ON,
+                     alpha=soft_block(6, 0, RIGHT_FEATHER, 1)))
+    document.combine(BOTH, "Both", (LEFT, RIGHT))
+    binding, _ = bind(document)
+    before = [binding.document.result(x, 0) for x in range(20)]
+
+    binding.begin_edit(BOTH)
+    stroke_at(binding, Tool.PAINT_OUT, 11, Edge.EXACT)
+    assert binding.apply_edit() is Outcome.APPLIED
+    after = [binding.document.result(x, 0) for x in range(20)]
+
+    assert after[:3] == before[:3] == [0, 7, 59], "the feather far from the stroke stays"
+    assert after[11] == 0, "the stroke took its pixel"
+    assert [x for x in range(20) if after[x] != before[x]] == [11], "and only that one"
 
 
 # ---------- a stroke snapped while it's dragged ----------

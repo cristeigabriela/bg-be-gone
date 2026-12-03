@@ -459,6 +459,10 @@ class Edit:
         self.history = history
         document = history.document
         self.start = replace(document.row(target), mask=document.hard(target))
+        if target in document.groups:
+            # A compound has no soft edge of its own: it starts from its parts', as
+            # Document.replace compares, or Apply would harden its whole outline.
+            self.start = replace(self.start, alpha=document.coverage(target))
         self._token = object()
         self._drafts = [self.start.draft]
         self._at = 0
