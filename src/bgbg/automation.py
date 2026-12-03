@@ -1843,6 +1843,9 @@ def _segment_state(page: Any) -> dict[str, Any]:
     if live is not None:
         scope = live.asked_scope()
         out["refine"] = {
+            # How Result's edges are going (segment_matte.Edges): FAILED for a refine that
+            # couldn't run.
+            "edges": page._edge_status()[0].name,
             "scope": list(scope) if scope is not None else None,
             "out": live.edges_in_flight is not None,
             "stale": sorted(live.stale),

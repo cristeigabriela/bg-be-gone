@@ -563,8 +563,11 @@ PAINT_IN = ([1123, 857], [1156, 858], [1194, 860])
 PAINT_OUT = ([571, 747], [577, 796], [584, 850])
 # How close Source zooms in to click a refined fringe pixel (fit is 1).
 FRINGE_ZOOM = 4.0
-# A refine of the sweater, ViTMatte's first load included; minutes on a CPU.
-REFINE_TIMEOUT_S = 900.0
+# A refine of the sweater, ViTMatte's first load included. Each sweater test takes under
+# 40 s on a GPU here; ViTMatte's CPU timing (edgequality: 86 s for a whole 1600 px photo)
+# suggests a minute or two on a CPU. A refine that fails says so in the state at once;
+# this bounds one that never answers.
+REFINE_TIMEOUT_S = 300.0
 # More rows than an object's menu has: Down past them all means the item isn't there.
 MENU_ROWS_MAX = 20
 
@@ -597,6 +600,8 @@ def refined_while(seg, done, what: str) -> list[str]:
     def landed():
         state = seg.segment()
         footers.append(state["status"])
+        # A failed refine never lands: fail now, with what the footer says, not at the end.
+        assert state["refine"]["edges"] != "FAILED", f"the refine failed: {state['status']}"
         return done(state)
 
     seg.wait_for(landed, REFINE_TIMEOUT_S, what)
