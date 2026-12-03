@@ -32,7 +32,7 @@ class RestMark(Enum):
     """Whether a mark alone on its island may bring a rest mark (segment_split)."""
 
     SUGGESTED = "suggested"
-    # The rest mark was clicked away: the mark takes its whole island.
+    # The rest mark was accepted, then that mark removed: the mark takes its whole island.
     DECLINED = "declined"
 
 
@@ -54,13 +54,18 @@ class OnAnswer(Enum):
 
 @dataclass(frozen=True)
 class SplitMark:
-    """A click, in source pixels. ``ident`` names its part; ``shape`` is "Other shape"'s."""
+    """A click, in source pixels. ``ident`` names its part; ``shape`` is "Other shape"'s.
+
+    ``suggested_by`` is the mark whose suggested rest mark this one accepted: removing
+    it declines the suggestion, so that mark takes its whole island again.
+    """
 
     ident: str
     x: int
     y: int
     shape: int | None = None
     rest: RestMark = RestMark.SUGGESTED
+    suggested_by: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         found: dict[str, Any] = {"id": self.ident, "x": self.x, "y": self.y,
@@ -225,9 +230,15 @@ class Splitting:
         return min(near, key=lambda entry: entry[0])[1] if near else None
 
     def click(self, source: tuple[float, float], scale: float) -> SplitRequest | None:
-        """A click: on a mark it takes the mark away (the rest mark is declined); elsewhere on
-        the object it makes a mark."""
+        """A click: on the suggested rest mark it accepts it; on a mark it takes the mark
+        away; elsewhere on the object it makes a mark.
+
+        The rest mark sits at the deepest point of what's left, where "Click each one"
+        sends the next click: accepting it there keeps the part that click asked for.
+        """
         marked = self.mark_at(source, scale)
+        if marked is not None and marked.kind is PartKind.REST:
+            return self._accept(marked)
         if marked is not None:
             return self._remove(marked)
         x, y = int(source[0]), int(source[1])
@@ -238,15 +249,25 @@ class Splitting:
         # A second mark on an island replaces its rest mark (segment_split).
         return self._change(replace(self.gestures, marks=(*self.gestures.marks, mark)))
 
+    def _accept(self, part: SplitPart) -> SplitRequest:
+        """The suggested rest mark becomes a real mark on its spot. It decodes as the rest
+        mark did, so the part stays the same and draws solid; its repaint drags follow it."""
+        assert part.mark is not None
+        gestures = self.gestures
+        self._marks += 1
+        mark = SplitMark(f"m{self._marks}", part.mark[0], part.mark[1],
+                         suggested_by=part.ident.partition(":")[2])
+        drags = tuple(replace(drag, part=mark.ident) if drag.part == part.ident else drag
+                      for drag in gestures.drags)
+        return self._change(SplitGestures((*gestures.marks, mark), drags))
+
     def _remove(self, part: SplitPart) -> SplitRequest:
         gestures = self.gestures
-        if part.kind is PartKind.REST:
-            # The rest mark goes: the click it came with takes its whole island again.
-            owner = part.ident.partition(":")[2]
-            marks = tuple(replace(mark, rest=RestMark.DECLINED) if mark.ident == owner else mark
-                          for mark in gestures.marks)
-            return self._change(replace(gestures, marks=marks))
-        marks = tuple(mark for mark in gestures.marks if mark.ident != part.ident)
+        removed = next((mark for mark in gestures.marks if mark.ident == part.ident), None)
+        # An accepted suggestion goes as declined: its click takes the whole island again.
+        declined = removed.suggested_by if removed is not None else None
+        marks = tuple(replace(mark, rest=RestMark.DECLINED) if mark.ident == declined else mark
+                      for mark in gestures.marks if mark.ident != part.ident)
         drags = tuple(drag for drag in gestures.drags if drag.part != part.ident)
         return self._change(SplitGestures(marks, drags))
 

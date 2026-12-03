@@ -120,6 +120,16 @@ def test_territories_share_every_pixel_once():
     assert ((answer.territory == answer.labels) | (answer.labels == 0)).all()
 
 
+def test_an_accepted_rest_mark_keeps_its_part():
+    suggested = split(PAIR, [Mark("a", 32, 20)], [], Shapes(), PHOTO)
+    rest = suggested.parts[1]
+    assert rest.kind is PartKind.REST and rest.mark is not None
+    accepted = split(PAIR, [Mark("a", 32, 20), Mark("b", *rest.mark)], [], Shapes(), PHOTO)
+    assert [part.kind for part in accepted.parts] == [PartKind.CLICK, PartKind.CLICK]
+    assert (parts_of(accepted)["b"] == parts_of(suggested)[rest.ident]).all(), (
+        "a real mark on the rest mark's spot takes the same part")
+
+
 def test_a_declined_rest_mark_leaves_the_click_its_whole_island():
     answer = split(PAIR, [Mark("a", 32, 20, rest=RestMark.DECLINED)], [], Shapes(), PHOTO)
     assert [part.ident for part in answer.parts] == ["a"]

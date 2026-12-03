@@ -1368,7 +1368,7 @@ class SegmentBinding:
     def split_brush(self, source: Source | None) -> float | None:
         """The repaint brush's radius (source pixels) while a drag from ``source``, or the
         drag being made, repaints a part. None where a drag would cut or do nothing, and on
-        a mark, where a click takes the mark away."""
+        a mark, where a click takes the mark away or accepts the suggested one."""
         splitting = self.splitting
         if splitting is None:
             return None

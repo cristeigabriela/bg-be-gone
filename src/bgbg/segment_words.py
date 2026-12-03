@@ -512,7 +512,7 @@ def split_badge(place: SplitPlace, part: int = 0, shapes: int = 0) -> Badge | No
         return Badge(SPLIT_MARK, "Remove this mark",
                      "right-click for another shape" if shapes > 1 else "")
     if place is SplitPlace.REST_MARK:
-        return Badge(SPLIT_REST, "Remove the suggested mark")
+        return Badge(SPLIT_REST, "Keep this part")
     if place is SplitPlace.SPECK:
         return Badge(SPLIT_MARK, "Make this its own part")
     if place is SplitPlace.PART:

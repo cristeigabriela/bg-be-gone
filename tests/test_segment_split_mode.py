@@ -123,24 +123,44 @@ def test_esc_leaves_split_with_nothing_changed():
     assert binding.document is before and binding.session.history.slots == []
 
 
-class MarkKind(Enum):
-    CLICK = "a click's mark: it goes"
-    REST = "the suggested rest mark: declined, its click takes the whole island"
-
-
-@pytest.mark.parametrize("kind", list(MarkKind), ids=[k.name.lower() for k in MarkKind])
-def test_a_click_on_a_mark_takes_it_away(kind: MarkKind):
+def test_a_click_on_a_mark_takes_it_away():
     binding, work = splitting()
     answer(binding, work, halves(0))
     press(binding, (5.5, 5.5))
-    marks = ((5, 5), (30, 5) if kind is MarkKind.REST else None)
-    answer(binding, work, halves(1, marks, Rest.SUGGESTED if kind is MarkKind.REST else Rest.NONE))
-    press(binding, (30.5, 5.5) if kind is MarkKind.REST else (5.5, 5.5))
+    answer(binding, work, halves(1, ((5, 5), None)))
+    press(binding, (5.5, 5.5))
+    assert work.splits[-1].gestures.marks == ()
+
+
+class Then(Enum):
+    NOTHING = "nothing more: the suggestion is a real mark"
+    REMOVE = "a click on the accepted mark: the suggestion is declined"
+    UNDO = "Ctrl+Z: the suggestion is back"
+
+
+@pytest.mark.parametrize("then", list(Then), ids=[t.name.lower() for t in Then])
+def test_a_click_on_the_suggested_mark_accepts_it(then: Then):
+    binding, work = splitting()
+    answer(binding, work, halves(0))
+    press(binding, (5.5, 5.5))
+    answer(binding, work, halves(1, ((5, 5), (30, 5)), Rest.SUGGESTED))
+    press(binding, (30.5, 5.5))
     sent = work.splits[-1].gestures.marks
-    if kind is MarkKind.REST:
-        assert [(mark.ident, mark.rest) for mark in sent] == [("m1", RestMark.DECLINED)]
-    else:
-        assert sent == ()
+    assert [(mark.ident, mark.x, mark.y, mark.rest) for mark in sent] == [
+        ("m1", 5, 5, RestMark.SUGGESTED), ("m2", 30, 5, RestMark.SUGGESTED)], (
+        "a real mark on the suggestion's spot, which decodes as the rest mark did")
+    if then is Then.REMOVE:
+        left, right = block(0, WIDTH // 2), block(WIDTH // 2, WIDTH)
+        parts = (SplitPart("m1", (5, 5), 2, 0, PartKind.CLICK, left, left),
+                 SplitPart("m2", (30, 5), 2, 0, PartKind.CLICK, right, right))
+        answer(binding, work, SplitAnswer(2, BOX, parts, None))
+        press(binding, (30.5, 5.5))
+        sent = work.splits[-1].gestures.marks
+        assert [(mark.ident, mark.rest) for mark in sent] == [("m1", RestMark.DECLINED)], (
+            "accept, then remove: the first click takes its whole island")
+    elif then is Then.UNDO:
+        binding.undo()
+        assert [mark.ident for mark in work.splits[-1].gestures.marks] == ["m1"]
 
 
 class DragFrom(Enum):
@@ -174,7 +194,7 @@ def test_a_drag_repaints_or_cuts_by_where_it_starts(start: DragFrom):
 class Pointer(Enum):
     ON_PART = "over a part: a drag from here repaints"
     OUTSIDE = "outside the object: a drag from here cuts, or does nothing"
-    ON_MARK = "on a mark: a click takes it away"
+    ON_MARK = "on a mark: a click takes it away, or accepts the suggested one"
     REPAINTING = "outside, in a drag that started on a part"
     CUTTING = "on a part, in a drag that started outside"
 
