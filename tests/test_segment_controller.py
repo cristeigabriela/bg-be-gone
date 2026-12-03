@@ -1,6 +1,7 @@
 """What a Segment press does: decided at the pointer, and kept through release."""
 
 from dataclasses import replace
+from enum import Enum
 
 import pytest
 
@@ -52,6 +53,7 @@ from segscene import (
     person_scene,
     piece,
     samples,
+    strip,
 )
 
 # The Dog scene: a kept Dog, a near-duplicate of it, and its Collar.
@@ -325,3 +327,41 @@ def test_a_ctrl_find_that_finds_its_base_again_is_no_separate_shape(person):
     person.set_eye(PERSON, Eye.ON)
     again = found(person, Find((1, 0), PERSON), piece(8, 0, 24), relation=9)
     assert again == Blocked(Refusal.NO_SEPARATE_SHAPE), "the base is never its own cut"
+
+
+class Shapes(Enum):
+    """Which pixels a click hits Shirt on."""
+
+    # The document's hard mask: x 3-17.
+    HARD = "hard"
+    # Its refined edge at HALF (Controller.hit_shapes): x 5-20, a fringe past the mask.
+    REFINED = "refined"
+
+
+@pytest.mark.parametrize(("x", "shapes", "expected"), [
+    # A strand past Shirt's hard mask: only its refined edge reaches it.
+    (19, Shapes.HARD, SetEye(PERSON, Eye.ON)),
+    (19, Shapes.REFINED, SetEye(SHIRT, Eye.OFF)),
+    # A pixel of the hard mask the refine left under HALF: Shirt isn't there any more.
+    (3, Shapes.HARD, SetEye(SHIRT, Eye.OFF)),
+    (3, Shapes.REFINED, SetEye(PERSON, Eye.ON)),
+    # Inside both, the same either way.
+    (10, Shapes.REFINED, SetEye(SHIRT, Eye.OFF)),
+], ids=["fringe-hard", "fringe-refined", "under-half-hard", "under-half-refined", "inside"])
+def test_a_click_hits_a_refined_object_where_its_edge_is_at_least_half(person, x, shapes,
+                                                                       expected):
+    person.set_eye(SHIRT, Eye.ON)
+    pointer = Controller(person)
+    if shapes is Shapes.REFINED:
+        pointer.hit_shapes = person, {SHIRT: strip(5, 16)}
+    at = (x, 0)
+    assert pointer.target(at, at) == expected
+    pointer.begin(at, at)
+    assert pointer.release(at, at) == expected, "the release keeps what the press promised"
+
+
+def test_hit_shapes_for_another_document_are_ignored(person):
+    person.set_eye(SHIRT, Eye.ON)
+    pointer = Controller(person)
+    pointer.hit_shapes = person_scene(), {SHIRT: strip(5, 16)}
+    assert pointer.target((19, 0), (19, 0)) == SetEye(PERSON, Eye.ON)

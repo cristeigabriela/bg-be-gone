@@ -30,10 +30,11 @@ Adw.init()
 from app import SegSupport, seg_settings_visible  # noqa: E402
 from segment_binding import Mark, Tool  # noqa: E402
 from segment_brush import SNAP_VERSION, coverage_reply  # noqa: E402
-from segment_controller import Keys  # noqa: E402
+from segment_controller import Find, Keys, SetEye  # noqa: E402
 from segment_document import WHOLE_PHOTO, Alpha, Eye  # noqa: E402
 from segment_hints import CHANGED_TOAST  # noqa: E402
 import segment_edges  # noqa: E402
+import segment_motion as motion  # noqa: E402
 from edgequality import (  # noqa: E402
     BACK_TO_SOFT,
     SAVE_WHEN_REFINED,
@@ -1388,6 +1389,59 @@ def found_with_other_shapes(page, host, tmp_path):
     return ident
 
 
+class Reached(Enum):
+    """A refine Source draws on an object other than the one refined."""
+
+    # Person and Shirt combined, the group refined: it draws as its refined parts make it.
+    GROUP = "group"
+    # Shirt cut from Person, Shirt refined: its rim bites Person's fill, and the cut's
+    # outline follows it.
+    CUTTER = "cutter"
+
+
+@pytest.mark.parametrize("reached", list(Reached), ids=[reached.value for reached in Reached])
+def test_source_draws_a_refine_that_reaches_a_group_or_a_cuts_base(page, tmp_path, reached):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    binding = page.binding
+    binding.set_eye(person, Eye.ON)
+    spin(lambda: results(host))
+    rendered(page, *results(host)[-1])
+    if reached is Reached.GROUP:
+        binding.set_eye(shirt, Eye.ON)
+        binding.start_combine()
+        binding.toggle_operand(person)
+        binding.toggle_operand(shirt)
+        binding.finish_combine()
+        (refined,) = binding.document.groups
+        shown = refined
+        # The part refined across x 0-39 faint, under HALF; the one across x 10-19 solid.
+        order = binding.document.order
+        widths = {ident: SPANS.get(order.index(ident), SPANS[0])[1] for ident in (person, shirt)}
+        pixels = {ident: bytes([255 if width == 10 else 60]) * width
+                  for ident, width in widths.items()}
+    else:
+        binding.cut_from(person, shirt)
+        refined, shown = shirt, person
+        # Shirt's left half solid, its right half under HALF: only the left half cuts.
+        pixels = {shirt: bytes([255]) * 5 + bytes([100]) * 5}
+    page.refine_edge(refined)
+    spin(lambda: refines(host))
+    rid, refine = refines(host)[-1]
+    render_after(page, host, lambda: edges_answer(page, rid, refine, pixels=pixels))
+    canvas = page.canvas
+    spin(lambda: dict(canvas.scene.shapes).get(shown) is not None)
+    outline = dict(canvas.scene.shapes)[shown]
+    if reached is Reached.GROUP:
+        assert (outline.x, outline.width, outline.area) == (10, 10, 10), (
+            "the group at HALF: its solid part, not its parts' hard union (x 0-39)")
+    else:
+        assert (outline.x, outline.width, outline.area) == (0, 40, 35), (
+            "Person less the cutter's solid half (x 10-14); its faint half bites under HALF")
+        (cut,) = canvas.scene.cuts
+        assert (cut.x, cut.width, cut.area) == (10, 5, 5), "the cut's outline follows the rim"
+
+
 def test_a_rows_menu_with_other_shapes_shows_all_of_itself(page, tmp_path):
     """Its "Other shapes SAM found" title is wider than its rows: it was cut off."""
     page, host = page
@@ -1463,6 +1517,96 @@ def test_every_canvas_state_draws_without_error(page, tmp_path):
     canvas._keys = Keys.PLAIN
     assert binding.editing.draft.box is not None and binding.editing.draft.prompts
     canvas.do_snapshot(Gtk.Snapshot())
+
+
+def test_source_draws_a_refined_edge_its_fill_soft_and_its_outline_at_half(page, tmp_path):
+    """Source pairs with Result: the fill follows the refined edge, and the outline and ants
+    its pixels of at least HALF. The shimmer plays along the band, the reveal as it lands."""
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    person = page.binding.document.order[0]
+    canvas = page.canvas
+    band = tmp_path / "band.png"
+    strip = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 40, 1)
+    assert strip is not None, "GdkPixbuf returns None only when out of memory"
+    strip.fill(0xFFFFFFFF)
+    strip.savev(str(band), "png", [], [])
+    page.on_reply(rid, {"type": "seg_progress", "phase": "band",
+                        "band": {"path": str(band), "box": [0, 0, 40, 1]}, "id": rid})
+    spin(lambda: canvas._band is not None)
+    canvas.do_snapshot(Gtk.Snapshot())          # the shimmer, along the band only
+    # Strands at the left, opaque enough; a faint feather at the right, under HALF.
+    edge = bytes([200]) * 20 + bytes([60]) * 20
+    refined = render_after(page, host,
+                           lambda: edges_answer(page, rid, refine, pixels={person: edge}))
+    spin(lambda: canvas.scene.kept_soft)
+    (soft,), (kept,) = canvas.scene.kept_soft, canvas.scene.kept
+    assert soft.pixels == edge, "the fill follows the refined edge, faint where it's faint"
+    assert (kept.x, kept.width, kept.area) == (0, 20, 20), "the outline, at HALF"
+    assert dict(canvas.scene.shapes) == {person: kept}, "the ants follow it too"
+    assert canvas._edge_reveal_t0 is not None or not motion.animations_on(), (
+        "Source reveals the new edge")
+    canvas.do_snapshot(Gtk.Snapshot())          # mid-reveal
+    rendered(page, *refined)
+    assert canvas._band is None, "the shimmer stops once the refine is in"
+    host.set_edge_quality(EdgeQuality.OFF)
+    assert canvas.scene.kept_soft == () and canvas.scene.kept[0].width == 40, (
+        "at Off, Source draws SAM's edge again")
+
+
+def test_a_click_on_source_hits_a_refined_object_where_its_edge_is_at_least_half(
+        page, tmp_path):
+    """Source's click target pairs with its outline: a refined object's pixels of at least
+    HALF. The document keeps its hard masks."""
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    person = page.binding.document.order[0]
+    edge = bytes([200]) * 20 + bytes([60]) * 20     # strands, then a faint feather
+    refined = render_after(page, host,
+                           lambda: edges_answer(page, rid, refine, pixels={person: edge}))
+    rendered(page, *refined)
+    spin(lambda: page.canvas.scene.kept_soft)
+    binding = page.binding
+
+    def target(x):
+        at = (x, 0.5)
+        return binding.pointer.target(page.canvas.image_to_widget(*at), at)
+    assert target(5.5) == SetEye(person, Eye.OFF), "the strands are Person's"
+    assert target(30.5) == Find((30, 0)), "the faint feather isn't Person's to click"
+    assert binding.document.hard(person).width == 40, "the document keeps its hard mask"
+    host.set_edge_quality(EdgeQuality.OFF)
+    assert target(30.5) == SetEye(person, Eye.OFF), "at Off, SAM's edge is the target again"
+
+
+class Level(Enum):
+    """The Edge quality an Edit shape opens at."""
+
+    # SAM's soft edge: the tint is the decode's own.
+    OFF = "off"
+    # A refine shows: the tint is the refined edge, the outline that at HALF.
+    REFINED = "refined"
+
+
+@pytest.mark.parametrize("level", list(Level), ids=[level.value for level in Level])
+def test_edit_tints_the_soft_edge_being_painted_on(page, tmp_path, level):
+    page, host = page
+    if level is Level.REFINED:
+        rid, refine = refining(page, host, tmp_path)
+        person = page.binding.document.order[0]
+        edge = bytes([200]) * 20 + bytes([60]) * 20
+        refined = render_after(page, host,
+                               lambda: edges_answer(page, rid, refine, pixels={person: edge}))
+        rendered(page, *refined)
+    else:
+        person, _shirt = found_all(page, host, tmp_path)
+        page.binding.set_eye(person, Eye.ON)
+        edge = bytes([255]) * 40                 # strip_record's decode
+    page.edit(person)
+    scene = page.canvas.scene
+    assert scene.edit_soft is not None and scene.edit_soft.pixels == edge, (
+        "the tint is the soft edge the strokes paint on")
+    assert scene.edit.width == (20 if level is Level.REFINED else 40), "the outline at HALF"
+    page.canvas.do_snapshot(Gtk.Snapshot())
 
 
 def test_resting_the_pointer_shows_the_peek_after_its_delay(page, tmp_path):

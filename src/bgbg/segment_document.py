@@ -558,6 +558,15 @@ class Document:
         other._guards = self._guards.copy()
         return other
 
+    def with_soft_edges(self, alphas: Mapping[int, Alpha]) -> Document:
+        """A copy whose leaves in ``alphas`` read those soft edges, their hard masks as
+        they are: the document as its refines show, for ``coverage``."""
+        other = self.clone()
+        for ident, alpha in alphas.items():
+            other.rows[ident] = replace(other.rows[ident], alpha=alpha)
+        other._coverage = {}
+        return other
+
     def adopt(self, staged: Document) -> None:
         """Become ``staged``, a clone that a multi-step change succeeded on."""
         self.__dict__.update(staged.__dict__)

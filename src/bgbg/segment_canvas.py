@@ -43,11 +43,13 @@ import segment_paint as paint
 from segment_binding import Hover, Mark, Marker, Outline, Peek, SegmentBinding, Tool
 from segment_brush import DragShown
 from segment_controller import Keys
-from segment_document import WHOLE_PHOTO, PointSign, Shape
+from segment_document import WHOLE_PHOTO, Alpha, PointSign, Shape
 from segment_geometry import HitMask
 from segment_history import Status
 from segment_words import COMPACT_REST_MS, DraftPlace, brush_badge
+import offmain
 from viewer import ImageView, KeyRoute
+from viewer import _ScanBand as ScanBand  # Result's band mask: Source shimmers on the same
 
 _log = logging.getLogger("bgbg")
 
@@ -142,6 +144,7 @@ class _Slot(Enum):
 
     PHOTO = "photo"          # Cairo only: the GPU scales the photo itself for free
     OVERLAY = "overlay"      # the dim, and every still outline
+    REVEAL_FROM = "reveal from"   # the overlay before a refine landed, while it fades out
     GLOW = "glow"            # the target's halo, at full strength; its pulse is an opacity
 
 
@@ -172,6 +175,8 @@ _PRESS_GLOW_RELEASED = 0.40       # just released, fading with the ripple
 _RIPPLE_REACH = 0.6
 """The ripple's waves reach this share of the target's larger side."""
 _KEPT_FILL = 0.18
+_SOFT_TEXTURES_KEPT = 16
+"""Refined edges' fill textures kept: one per kept object, for the few kept at once."""
 _DIM_ALPHA = 0.55
 # The old Click to select box: its line, its under-stroke, and its dashes.
 _BOX_DASH_PX = (7.0, 5.0)
@@ -234,6 +239,15 @@ class Scene:
     suggestions: tuple[HitMask, ...] = ()
     choice: HitMask | None = None
     edit: HitMask | None = None
+    # The soft edge Edit's strokes paint on, which its tint shows: SAM's, or a refine's at
+    # Refined and Finest (``edit`` is then its pixels of at least HALF). None: ``edit``'s.
+    edit_soft: Alpha | None = None
+    # Refined and Finest: each kept object's soft edge, as ``kept`` lists them (None: its
+    # hard pixels), which its fill follows. ``kept`` is then its pixels of at least HALF.
+    kept_soft: tuple[Alpha | None, ...] = ()
+    # The objects whose shape on Source isn't their hard mask, as (id, shape): their ants
+    # and glow follow it.
+    shapes: tuple[tuple[int, HitMask], ...] = ()
 
 
 Region = tuple[int, int, int, int]
@@ -375,6 +389,15 @@ class SegmentCanvas(ImageView):
         self.peek_ms = 1600.0
         # Mask textures by (mask, level, ring width or 0 for the mask itself), and their bytes.
         self._textures: OrderedDict[tuple[HitMask, int, int], motion.MaskLayer] = OrderedDict()
+        self._soft_textures: OrderedDict[tuple[str, Alpha], motion.MaskLayer] = OrderedDict()
+        # Refined and Finest: the refine's band, where Source's shimmer plays while it runs
+        # (set_scan_band), and when its edge landed (reveal_edges).
+        self._band: Any = None
+        self._band_gen = 0
+        self._edge_reveal_t0: int | None = None
+        self._reveal_from = Scene()
+        # A reveal asked for before its scene came: it starts once the scene leaves this one.
+        self._reveal_after: Scene | None = None
         self._texture_bytes = 0
         self._outlines: OrderedDict[tuple[HitMask, int], _Outline] = OrderedDict()
         self._layers: dict[_Slot, _Cached] = {}
@@ -427,6 +450,9 @@ class SegmentCanvas(ImageView):
         self.set_scanning(slot is not None and slot.status is Status.PENDING)
         if scene == old or not motion.animations_on():
             return
+        if self._reveal_after is not None:
+            self._reveal_after = None
+            self._edge_reveal_t0 = self._now()
         known = set(old.suggestions) | set(old.kept)
         if any(mask not in known for mask in scene.suggestions):
             self._reveal_t0 = self._now()
@@ -776,6 +802,42 @@ class SegmentCanvas(ImageView):
         self._kick()
         self.queue_draw()
 
+    def set_scan_band(self, path: str, box: tuple[int, int, int, int]) -> None:
+        """A refine runs: the shimmer plays on Source along its band, as on Result. The PNG
+        at ``path`` (255 where it plays) lies at ``box``; it's read off the GTK thread."""
+        self._band_gen += 1
+        gen = self._band_gen
+        x, y, w, h = box
+
+        def shown(band: object) -> None:
+            if gen != self._band_gen or isinstance(band, Exception):
+                return
+            self._band = band
+            self._kick()
+            self.queue_draw()
+        offmain.run(lambda: ScanBand.read(path, Graphene.Rect().init(x, y, w, h)), shown)
+
+    def stop_band(self) -> None:
+        """The refine ended: its shimmer stops (a band still loading never starts it)."""
+        self._band_gen += 1
+        if self._band is not None:
+            self._band = None
+            self.queue_draw()
+
+    def reveal_edges(self, before: Scene) -> None:
+        """A refine's edge landed: the kept objects' fill and lines fade over from
+        ``before``'s, with Result's reveal."""
+        if not motion.animations_on():
+            return
+        self._reveal_from = before
+        if before == self._scene:
+            # The pointer's geometry is worked out off the thread: it starts with the scene.
+            self._reveal_after = before
+            return
+        self._edge_reveal_t0 = self._now()
+        self._kick()
+        self.queue_draw()
+
     def set_box_decode(self, state: BoxDecode) -> None:
         """Whether a box's object is being found: its dashes march meanwhile."""
         if state is self._box_decode:
@@ -799,6 +861,7 @@ class SegmentCanvas(ImageView):
         draft = binding.find_draft if binding is not None else None
         return bool(self._targets() or self._morph is not None or self._pops
                     or self._reveal_t0 is not None or self._scanning or self._box_marching()
+                    or self._band is not None or self._edge_reveal_t0 is not None
                     or self._press is not None or (draft is not None and draft.outline))
 
     def _kick(self) -> None:
@@ -829,7 +892,8 @@ class SegmentCanvas(ImageView):
         if not self._animating():
             return Movement.STILL
         if self._morph is not None or self._pops or self._reveal_t0 is not None \
-                or self._box_marching() or self._press is not None:
+                or self._edge_reveal_t0 is not None or self._box_marching() \
+                or self._press is not None:
             return Movement.CHANGING
         return Movement.STEADY
 
@@ -854,6 +918,10 @@ class SegmentCanvas(ImageView):
         if self._reveal_t0 is not None and \
                 motion.reveal_level((now - self._reveal_t0) / 1000.0) >= 1.0:
             self._reveal_t0 = None
+            ended = True
+        if self._edge_reveal_t0 is not None and \
+                motion.reveal_level((now - self._edge_reveal_t0) / 1000.0) >= 1.0:
+            self._edge_reveal_t0 = None
             ended = True
         for mask in [m for m, t0 in self._pops.items() if (now - t0) / 1000.0 >= motion.POP_MS]:
             del self._pops[mask]
@@ -958,6 +1026,10 @@ class SegmentCanvas(ImageView):
 
     def forget_textures(self) -> None:
         self._textures.clear()
+        self._soft_textures.clear()
+        self.stop_band()
+        self._edge_reveal_t0 = None
+        self._reveal_after = None
         self._texture_bytes = 0
         self._outlines.clear()
         self._layers.clear()
@@ -1110,12 +1182,39 @@ class SegmentCanvas(ImageView):
             if self._scanning and motion.animations_on():
                 self._in_image(snapshot, view, lambda s: motion.append_shimmer(
                     s, rect, motion.scan_phase(self._elapsed_s())))
+            elif self._band is not None and motion.animations_on():
+                self._in_image(snapshot, view, lambda s: self._band_shimmer(s, view, rect))
             if targets:
                 self._glow(snapshot, view, targets[0])
             self._in_image(snapshot, view, lambda s: self._snapshot_live(s, view, targets))
             self._snapshot_tag(snapshot, w, h)
         if self.on_paint:
             self.on_paint(int(round(view.scale * 100)))
+
+    def _band_shimmer(self, snapshot: Gtk.Snapshot, view: _View, rect: Graphene.Rect) -> None:
+        """The shimmer, only where the refine's band lies: from its mask at the zoom's own
+        level, as Result draws it, so a large band costs no frame rate."""
+        band = self._band
+        level = ScanBand.level_of(view.scale * view.device)
+        texture = band.levels.get(level)
+        if texture is None and level not in band.making:
+            band.making.add(level)
+            gen = self._band_gen
+
+            def made(scaled: object) -> None:
+                band.making.discard(level)
+                if isinstance(scaled, Exception):
+                    return
+                band.levels[level] = scaled
+                if gen == self._band_gen:
+                    self.queue_draw()
+            offmain.run(lambda: band.scaled(level), made)
+        snapshot.push_mask(Gsk.MaskMode.LUMINANCE)
+        snapshot.append_texture(texture or band.nearest(level), band.rect)
+        snapshot.pop()
+        motion.append_shimmer(snapshot, rect, motion.scan_phase(self._elapsed_s()),
+                              bounds=band.rect)
+        snapshot.pop()
 
     def _photo_at(self, level: int) -> Gdk.Texture:
         """The photo halved ``level`` times, each halving made once from the one before."""
@@ -1167,6 +1266,23 @@ class SegmentCanvas(ImageView):
             return
         cached = self._layer(_Slot.OVERLAY, (scene, mode, popping), view,
                              self._image_extent(view), build)
+        if self._reveal_t0 is None and self._edge_reveal_t0 is not None:
+            # A refine's edge landed: the overlay before cross-fades into the new one, as
+            # Result's picture does. A cross-fade mixes the two, so their dims never stack
+            # into a flash, darker or lighter.
+            before = self._reveal_from
+
+            def build_before(s: Gtk.Snapshot) -> None:
+                self._draw_still(s, before, view, level, mode, popping)
+            reveal = motion.reveal_level((self._now() - self._edge_reveal_t0) / 1000.0)
+            snapshot.push_cross_fade(min(1.0, max(0.0, reveal)))
+            self._append_layer(snapshot, view, self._layer(
+                _Slot.REVEAL_FROM, (before, mode, popping), view, self._image_extent(view),
+                build_before), build_before)
+            snapshot.pop()
+            self._append_layer(snapshot, view, cached, build)
+            snapshot.pop()
+            return
         if self._reveal_t0 is None:
             self._append_layer(snapshot, view, cached, build)
             return
@@ -1198,19 +1314,39 @@ class SegmentCanvas(ImageView):
                 motion.append_tint(snapshot, layer, motion.object_colour(*paint.centre(mask)),
                                    _SUGGESTION_FILL)
             self._ring(snapshot, mask, view.scale, level, Line.HAIRLINE, _FAINT)
-        for mask in scene.kept:
+        soft = scene.kept_soft or (None,) * len(scene.kept)
+        for mask, edge in zip(scene.kept, soft, strict=True):
             if mask not in popping:
-                self._draw_kept(snapshot, mask, view.scale, level)
+                self._draw_kept(snapshot, mask, view.scale, level, edge)
         for mask in scene.cuts:
             self._ring(snapshot, mask, view.scale, level, Line.DOTS)
 
-    def _draw_kept(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, level: int) -> None:
-        """A kept object, as the old Click to select drew one: a soft fill and a still line."""
-        layer = self._mask_layer(mask, level)
+    def _draw_kept(self, snapshot: Gtk.Snapshot, mask: HitMask, scale: float, level: int,
+                   soft: Alpha | None = None) -> None:
+        """A kept object, as the old Click to select drew one: a soft fill and a still line.
+        With a refined edge, the fill follows it, so faint strands read faint."""
+        layer = self._soft_layer(soft) if soft is not None else self._mask_layer(mask, level)
+        if layer is not None:
+            motion.append_tint(snapshot, layer, _BLUE, _KEPT_FILL)
+        if mask.area:
+            self._ring(snapshot, mask, scale, level, Line.KEPT, _BLUE)
+
+    def _soft_layer(self, alpha: Alpha) -> motion.MaskLayer | None:
+        """A soft edge's A8 texture at full size, and its rect in source pixels: made once
+        and kept while it's drawn, as _mask_layer's are."""
+        key = ("soft", alpha)
+        layer = self._soft_textures.pop(key, None)
         if layer is None:
-            return
-        motion.append_tint(snapshot, layer, _BLUE, _KEPT_FILL)
-        self._ring(snapshot, mask, scale, level, Line.KEPT, _BLUE)
+            if not alpha.width or not alpha.height:
+                return None
+            texture = Gdk.MemoryTexture.new(alpha.width, alpha.height, Gdk.MemoryFormat.A8,
+                                            GLib.Bytes.new(alpha.pixels), alpha.width)
+            layer = motion.MaskLayer(texture, Graphene.Rect().init(
+                alpha.x, alpha.y, alpha.width, alpha.height))
+        self._soft_textures[key] = layer
+        while len(self._soft_textures) > _SOFT_TEXTURES_KEPT:
+            self._soft_textures.popitem(last=False)
+        return layer
 
     def _targets(self) -> list[HitMask]:
         """What a click acts on, the primary target first: these get the ants."""
@@ -1223,10 +1359,14 @@ class SegmentCanvas(ImageView):
         out: list[HitMask] = []
         hover = self.hover_state
         document = binding.document
+        # A refined object's ants follow its refined edge (Scene.shapes).
+        shapes = dict(scene.shapes)
         if hover is not None:
             for ident in hover.target:
                 if ident != WHOLE_PHOTO and ident in document.rows:
-                    out.append(document.hard(ident, Shape.AFTER_CUTS))
+                    shape = shapes.get(ident)
+                    out.append(shape if shape is not None
+                               else document.hard(ident, Shape.AFTER_CUTS))
         out.extend(self.highlight)
         if scene.choice is not None:
             out.append(scene.choice)
@@ -1376,7 +1516,9 @@ class SegmentCanvas(ImageView):
             return
         scene = self.scene
         if scene.edit is not None:
-            layer = self._mask_layer(scene.edit, view.level)
+            # The soft edge being painted on, so a faint strand reads faint here too.
+            layer = (self._soft_layer(scene.edit_soft) if scene.edit_soft is not None
+                     else self._mask_layer(scene.edit, view.level))
             if layer is not None:
                 motion.append_tint(snapshot, layer, _EDIT_TINT, 1.0)
         self._snapshot_targets(snapshot, view, targets)

@@ -50,6 +50,7 @@ from segment_document import (
     Touched,
     shared_pixels,
 )
+from segment_geometry import HitMask
 from segment_history import (
     Command,
     Empty,
@@ -230,6 +231,10 @@ class Controller:
         self.armed = Armed.NOTHING
         self.walked: Walk | None = None
         self.press: Press | None = None
+        # The canvas's own shapes for a click, with the document they're for: a refined
+        # object's pixels of at least HALF, as Source outlines it. The document keeps its
+        # hard masks; these count only while ``doc`` is that document.
+        self.hit_shapes: tuple[Document, Mapping[int, HitMask]] | None = None
 
     def leave(self) -> None:
         self.walked = None
@@ -239,9 +244,21 @@ class Controller:
         self.press = None
         self.leave()
 
+    def stack_at(self, point: Pixel) -> tuple[int, ...]:
+        """The canvas objects at a pixel, largest first: a refined one where its edge is at
+        least HALF (hit_shapes), the rest by their hard masks."""
+        ids: tuple[int, ...] = self.doc.geometry.stack(*point)
+        known = self.hit_shapes
+        if known is None or known[0] is not self.doc or not known[1]:
+            return ids
+        shapes = known[1]
+        x, y = point
+        return tuple(ident for ident in self.doc.geometry.order
+                     if (shapes[ident].covers(x, y) if ident in shapes else ident in ids))
+
     def _stack(self, widget: Widget, point: Pixel) -> tuple[int, ...]:
         """The canvas objects at a pixel, largest first; drops a walk that no longer holds."""
-        ids: tuple[int, ...] = self.doc.geometry.stack(*point)
+        ids = self.stack_at(point)
         if self.walked is not None:
             moved = dist(widget, self.walked.anchor) > WALK_RADIUS_PX
             if moved or self.walked.row not in ids:
@@ -323,7 +340,7 @@ class Controller:
         x, y = source
         if 0 <= x < self.doc.width and 0 <= y < self.doc.height:
             point = floor(x), floor(y)
-            base = self._base(self.doc.geometry.stack(*point)) if keys is Keys.CTRL else None
+            base = self._base(self.stack_at(point)) if keys is Keys.CTRL else None
             self.press = Press(widget, point, action, keys, base)
             if isinstance(action, SetEye):
                 self.press.links = self.doc.eye_links(action.row, action.eye)
@@ -355,7 +372,7 @@ class Controller:
             return False
         if base == WHOLE_PHOTO:
             return self.doc.photo is Eye.ON
-        return base in self.doc.geometry.stack(*point) and self.doc.eye(base) is Eye.ON
+        return base in self.stack_at(point) and self.doc.eye(base) is Eye.ON
 
     def release(self, widget: Widget, source: Source) -> Action | None:
         """The press's action, if what it promised still holds; never a different target."""
@@ -366,7 +383,7 @@ class Controller:
         if press is None or action is None:
             return None
         point = press.point
-        stack = self.doc.geometry.stack(*point)
+        stack = self.stack_at(point)
         if isinstance(action, SetEye):
             same_links = self.doc.eye_links(action.row, action.eye) == press.links
             if action.row in stack and self.doc.eye(action.row) != action.eye and same_links:

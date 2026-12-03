@@ -572,6 +572,17 @@ class _Reads(Enum):
 
 
 @dataclass(frozen=True)
+class _SourceEdge:
+    """A refined object as Source shows it: its fill (the refined edge after its cuts), its
+    outline and ants (that at HALF), and where a click hits it (its edge at HALF before its
+    cuts: a cut's pixels stay the base's to click, as the document's hard masks say)."""
+
+    fill: Alpha
+    outline: HitMask
+    hit: HitMask
+
+
+@dataclass(frozen=True)
 class _Fresh:
     """A refine a worker reply just gave the document, not shown yet: the level it started
     from (its toast's Undo), and the renders already out then, which don't show it."""
@@ -687,6 +698,11 @@ class SegmentPage:
         # seg_colors answers so far (Output.colors), and the request out, if one is.
         self._colors_round = 0
         self._colors_out: int | None = None
+        # The last _refined_source (shapes and cutter rims), with the document it was for.
+        self._source_cache: tuple[Document, dict[int, _SourceEdge],
+                                  dict[int, HitMask]] | None = None
+        # The last _edit_source: the edit's preview and revision it was for, and its answer.
+        self._edit_cache: tuple[object, int, _SourceEdge | None] | None = None
         # The last segment_edges.shown, under the document state it drew.
         self._shown_cache: tuple[object, tuple[Document, Callable[[Row], Alpha | None]]] | None \
             = None
@@ -2526,28 +2542,136 @@ class SegmentPage:
         if binding is None:
             return Scene()
         document = binding.pointer.doc
-        kept = []
+        refined = self._refined_shapes(document)
+        # Clicks on Source hit what it outlines: the canvas's own shapes, never the document's.
+        binding.pointer.hit_shapes = document, {ident: shown.hit
+                                                for ident, shown in refined.items()}
+        kept: list[HitMask] = []
+        soft: list[Alpha | None] = []
         for ident in document.contributors():
             if ident != WHOLE_PHOTO and ident in document.rows:
-                kept.append(document.hard(ident, Shape.AFTER_CUTS))
+                shown = refined.get(ident)
+                kept.append(shown.outline if shown is not None
+                            else document.hard(ident, Shape.AFTER_CUTS))
+                soft.append(shown.fill if shown is not None else None)
         union = None
         if kept and document.photo is not Eye.ON:
             union = paint.union(kept)
         shown_cuts = [cut for cut in document.cuts.values()
                       if document.eye(cut.base) is Eye.ON and cut.cutter in document.rows]
-        cuts = tuple(paint.intersect(document.hard(cut.cutter, Shape.AFTER_CUTS),
+        rims = self._refined_rims(document)
+
+        def cutter(ident: int) -> HitMask:
+            """A cutter as its cut's outline follows it: its refined rim, or its hard mask."""
+            rim = rims.get(ident)
+            return rim if rim is not None else document.hard(ident, Shape.AFTER_CUTS)
+        cuts = tuple(paint.intersect(cutter(cut.cutter),
                                      document.hard(cut.base) if cut.base != WHOLE_PHOTO
-                                     else document.hard(cut.cutter, Shape.AFTER_CUTS))
+                                     else cutter(cut.cutter))
                      for cut in shown_cuts)
         cut_tags = tuple(words.cut_tag(document, cut.cutter) for cut in shown_cuts)
         suggestions = tuple(document.hard(ident) for ident in document.geometry.order
                             if document.eye(ident) is Eye.OFF)
         choice = binding.choice()
         editing = binding.editing
+        edit, edit_soft = None, None
+        if editing is not None and editing.preview is not None:
+            refined_edit = self._edit_source(binding)
+            edit, edit_soft = ((refined_edit.outline, refined_edit.fill)
+                               if refined_edit is not None else editing.preview)
         return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, cut_tags=cut_tags,
                      suggestions=suggestions,
                      choice=choice[1].separate.row.mask if choice else None,
-                     edit=editing.preview[0] if editing and editing.preview else None)
+                     edit=edit, edit_soft=edit_soft,
+                     kept_soft=tuple(soft) if refined else (),
+                     shapes=tuple((ident, shown.outline) for ident, shown in refined.items()))
+
+    def _edit_source(self, binding: SegmentBinding) -> _SourceEdge | None:
+        """Refined and Finest: the edited object's refine as Edit draws it, while one shows
+        on the edit (its own, or one made in Edit), with the strokes since on top."""
+        editing, live = binding.editing, self._live
+        if (editing is None or editing.preview is None or live is None
+                or not live.quality.runs_vitmatte or self._store is None):
+            return None
+        known = self._edit_cache
+        if known is not None and known[0] is editing.preview and known[1] == editing.edit.revision:
+            return known[2]
+        document = binding.previewed()
+        target, found = editing.target, None
+        row = document.rows.get(target)
+        if (row is not None and target not in document.groups
+                and segment_edges.shown_edge(document, target) is not None):
+            _shown_document, alpha_of = self._as_shown(document, {})
+            edge = alpha_of(row)
+            if edge is not None:
+                hit = paint.over_half(edge)
+                found = _SourceEdge(edge, hit, hit)
+        self._edit_cache = editing.preview, editing.edit.revision, found
+        return found
+
+    def _refined_shapes(self, document: Document) -> dict[int, _SourceEdge]:
+        """Refined and Finest: each kept object a refine shows on, as Source draws it: its
+        soft edge after cuts, and its pixels of at least HALF there (its outline, ants and
+        glow). A group draws as its refined parts make it, and a refined cutter's rim
+        takes its soft bite out of the base, as in Result."""
+        return self._refined_source(document)[0]
+
+    def _refined_rims(self, document: Document) -> dict[int, HitMask]:
+        """Each refined cutter's pixels of at least HALF: the cut outlines Source draws."""
+        return self._refined_source(document)[1]
+
+    def _refined_source(self, document: Document
+                        ) -> tuple[dict[int, _SourceEdge], dict[int, HitMask]]:
+        live = self._live
+        if live is None or not live.quality.runs_vitmatte or self._store is None:
+            return {}, {}
+        known = self._source_cache
+        if known is not None and known[0] is document:
+            return known[1], known[2]
+        shown_document, alpha_of = self._as_shown(document, {})
+        refined = {ident for ident in document.rows
+                   if segment_edges.shown_edge(document, ident) is not None}
+        soft: Document | None = None
+
+        def softened() -> Document:
+            """The document with each refined object's edge as its soft edge: built once,
+            for the groups and cuts a refine reaches."""
+            nonlocal soft
+            if soft is None:
+                edges = {ident: edge for ident in refined if ident not in document.groups
+                         and (edge := alpha_of(document.rows[ident])) is not None}
+                soft = shown_document.with_soft_edges(edges)
+            return soft
+
+        def reaches(ident: int) -> bool:
+            return any(document.depends(ident, other) for other in refined)
+
+        found: dict[int, _SourceEdge] = {}
+        for ident in document.contributors():
+            row = document.rows.get(ident)
+            if row is None or not reaches(ident):
+                continue
+            own_cuts = [cut.cutter for cut in document.cuts.values() if cut.base == ident]
+            if ident in document.groups or any(reaches(cutter) for cutter in own_cuts):
+                # A group, or a refined cutter's bite: Result's coverage, after the cuts.
+                before = softened().coverage(ident)
+                after = softened().coverage(ident, Shape.AFTER_CUTS) if own_cuts else before
+                found[ident] = _SourceEdge(after, paint.over_half(after),
+                                           paint.over_half(before))
+                continue
+            edge = alpha_of(row)
+            if edge is None:
+                continue
+            hit = paint.over_half(edge)
+            holes = paint.subtract(document.hard(ident), document.hard(ident, Shape.AFTER_CUTS))
+            if holes.area:
+                edge = _cleared(edge, holes, document.width, document.height)
+            found[ident] = _SourceEdge(edge, paint.over_half(edge) if holes.area else hit, hit)
+        rims = {cut.cutter: paint.over_half(softened().coverage(cut.cutter, Shape.AFTER_CUTS))
+                for cut in document.cuts.values()
+                if cut.cutter in document.rows and reaches(cut.cutter)}
+        self._source_cache = document, found, rims
+        return found, rims
 
     def _sync_status(self) -> None:
         """The footer: what the pointer would do, or the page's state, then what Esc does."""
@@ -3698,6 +3822,7 @@ class SegmentPage:
         # Finest, along the band only: it starts once the worker says where (set_scan_band).
         if not refines or edges is not Edges.FINISHING:
             self.result.view.set_scanning(edges is Edges.FINISHING)
+            self.canvas.stop_band()
         live = self._live
         if self._save_when is _SaveWhen.SHOWN:
             self._save_once_ready()
@@ -3922,6 +4047,7 @@ class SegmentPage:
             band = reply.get("band")
             if phase is Phase.BAND and isinstance(band, Mapping):
                 self.result.view.set_scan_band(band["path"], band["box"])
+                self.canvas.set_scan_band(band["path"], tuple(band["box"]))
             done, total = int(reply.get("done") or 0), int(reply.get("total") or 0)
             if phase is Phase.REFINE:
                 live.refining = Progress(done, total)
@@ -3976,7 +4102,10 @@ class SegmentPage:
             # Only a refine a reply made gets the reveal and the toast, once. Set first:
             # the step it records syncs the page, and a "Save when refined" waits for it.
             self._fresh = _Fresh(answer, self._refine_from, frozenset(self._revisions))
+            before = self.canvas.scene
             if self._accept(answer):
+                # Source shows the new edge now: its overlay fades over from the one before.
+                self.canvas.reveal_edges(before)
                 seconds = reply.get("seconds")
                 if isinstance(seconds, (int, float)) and seconds > 0:
                     self.host.refined_in(job.key.quality, float(seconds))
@@ -4264,6 +4393,14 @@ def _source_alpha(pixbuf: GdkPixbuf.Pixbuf) -> Alpha | None:
     if alpha.count(255) == len(alpha):
         return None
     return Alpha(0, 0, width, height, alpha)
+
+
+def _cleared(edge: Alpha, holes: HitMask, width: int, height: int) -> Alpha:
+    """``edge`` with every pixel of ``holes`` at 0: a cut, hard-edged, as Result draws it."""
+    whole = paint.clear(paint.full_alpha(holes, edge, width, height), width, holes)
+    rows = (whole[(edge.y + row) * width + edge.x:(edge.y + row) * width + edge.x + edge.width]
+            for row in range(edge.height))
+    return Alpha(edge.x, edge.y, edge.width, edge.height, b"".join(rows))
 
 
 def _shown(loaded: object) -> bool:

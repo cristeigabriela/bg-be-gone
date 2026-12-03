@@ -618,7 +618,7 @@ class SegmentBinding:
         x, y = source
         inside = 0 <= x < document.width and 0 <= y < document.height
         point = (floor(x), floor(y))
-        stack = _stack(document, *point) if inside else ()
+        stack = self.pointer.stack_at(point) if inside else ()
         if self.combine is not None:
             row = self._combine_row(stack)
             if row is None:
@@ -1206,7 +1206,9 @@ class SegmentBinding:
         document = self.document
         if not (0 <= x < document.width and 0 <= y < document.height):
             return
-        row = self._combine_row(_stack(document, floor(x), floor(y)))
+        point = floor(x), floor(y)
+        row = self._combine_row(self.pointer.stack_at(point) if document is self.pointer.doc
+                                else _stack(document, *point))
         if row is not None:
             self.toggle_operand(row)
 
