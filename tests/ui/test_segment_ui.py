@@ -568,6 +568,9 @@ FRINGE_ZOOM = 4.0
 # suggests a minute or two on a CPU. A refine that fails says so in the state at once;
 # this bounds one that never answers.
 REFINE_TIMEOUT_S = 300.0
+# The worker's kill switch for PyTorch (torch_birefnet.NO_TORCH): a worker with PyTorch
+# runs as one without, as CI's does.
+NO_TORCH = {"BGBG_NO_TORCH": "1"}
 # More rows than an object's menu has: Down past them all means the item isn't there.
 MENU_ROWS_MAX = 20
 
@@ -608,8 +611,8 @@ def refined_while(seg, done, what: str) -> list[str]:
     return footers
 
 
-def refine_the_sweater(seg) -> str:
-    """Keep the sweater on HAIR, then pick Refine edge from its menu. Returns its name."""
+def keep_the_sweater(seg) -> str:
+    """Keep the sweater on HAIR. Returns its name."""
     seg.open_on(Page.SEGMENT, HAIR)
     for pixel in SWEATER:
         seg.session.click({"image": pixel})
@@ -621,13 +624,48 @@ def refine_the_sweater(seg) -> str:
     seg.keep()
     seg.wait_rows(1)
     seg.settle()
-    name = sweater_row(seg)["name"]
+    return sweater_row(seg)["name"]
+
+
+def refine_the_sweater(seg) -> str:
+    """Keep the sweater on HAIR, then pick Refine edge from its menu. Returns its name."""
+    name = keep_the_sweater(seg)
     seg.session.click({"image": SWEATER[0]}, button="right")
     seg.wait_for(lambda: seg.session.find({"text": "Refine edge"}), KEY_TIMEOUT_S, "the menu")
     pick_from_the_menu(seg, "Refine edge")
     return name
 
 
+def test_refine_edge_without_pytorch_is_grayed_out_saying_why(app):
+    """A worker without PyTorch, as CI's: the Edges button grays out Refined, saying why,
+    and Refine edge follows it. The menu item and the Edit bar's button are grayed out with
+    that reason; R in Edit shape says it, and nothing refines."""
+    seg = app(size=(1460, 845), env=NO_TORCH)
+    keep_the_sweater(seg)
+    seg.session.click({"image": SWEATER[0]}, button="right")
+    refine = {"type": "GtkModelButton", "contains": "Refine edge"}
+    (item,) = seg.wait_for(lambda: seg.session.find(refine), KEY_TIMEOUT_S, "the menu")
+    assert item["text"].startswith("Refine edge · Needs PyTorch: "), item["text"]
+    assert item["sensitive"] is False, "grayed out"
+    pick_from_the_menu(seg, "Edit shape")
+    seg.wait_for(lambda: seg.segment()["editing"], KEY_TIMEOUT_S, "Edit shape opening")
+    seg.settle()
+    button = seg.widget(type="GtkButton", text="Refine edge")
+    assert button["tooltip_text"].startswith("Needs PyTorch: "), button
+    assert button["sensitive"] is False, "grayed out"
+    seg.session.key("r")
+    seg.wait_for(
+        lambda: seg.session.find({"contains": button["tooltip_text"], "type": "GtkLabel"}),
+        KEY_TIMEOUT_S,
+        "R's toast saying why",
+    )
+    seg.settle()
+    state = seg.segment()
+    assert (state["refine"]["out"], state["refine"]["scope"]) == (False, None), "nothing refines"
+    assert state["refine"]["edges"] == "OFF", "Edges stays off"
+
+
+@pytest.mark.vitmatte
 def test_save_when_refined_waits_for_the_refines_colors_then_saves(app):
     """Ctrl+S while the sweater refines, then "Save when refined": the refine's first
     render owes its colors (the worker estimates them on a lane of their own), and Save
@@ -661,6 +699,7 @@ def test_save_when_refined_waits_for_the_refines_colors_then_saves(app):
     assert len(saves()) == 1, "one Save"
 
 
+@pytest.mark.vitmatte
 @pytest.mark.parametrize("size", [(1460, 845), (1920, 1032)], ids=["1460", "1920"])
 def test_refine_edge_on_the_sweater_shows_on_source_and_strokes_paint_on_top(app, size):
     """The design's flow: Refine edge from the object's menu sets Refined and refines the
