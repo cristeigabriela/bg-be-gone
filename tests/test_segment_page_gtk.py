@@ -54,6 +54,7 @@ from segment_page import (  # noqa: E402
 )
 from segment_paint import Edge  # noqa: E402
 from segment_rows import EdgeState, Kind  # noqa: E402
+from segment_words import SAVE_DROPPED  # noqa: E402
 from test_menus_gtk import assert_shows_all, settle  # noqa: E402
 from viewer import ImageView  # noqa: E402
 
@@ -1174,6 +1175,39 @@ def test_save_when_refined_is_dropped_by_a_stop(page, tmp_path, monkeypatch):
     rendered(page, *render_after(page, host, lambda: edges_answer(page, rid, again)))
     settle_ms(3 * RENDER_DELAY_MS)
     assert host.saved == [], "Stop dropped the Save that waited for it"
+
+
+class Fails(Enum):
+    """When the refine fails, against Save's question."""
+
+    # After "Save when refined": the Save waiting for it is dropped.
+    AFTER_THE_ANSWER = "after the answer"
+    # While the question is open: the answer comes after the refine failed.
+    WHILE_ASKING = "while asking"
+
+
+@pytest.mark.parametrize("fails", list(Fails), ids=[fails.value for fails in Fails])
+def test_save_when_refined_is_dropped_by_a_failed_refine_saying_so(page, tmp_path,
+                                                                  monkeypatch, fails):
+    """The refine "Save when refined" waits for fails: that Save is off, and a toast says
+    so beside the slot's Refine again. A later refine saves nothing."""
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    dialog = asked_to_save(page, monkeypatch)
+    if fails is Fails.AFTER_THE_ANSWER:
+        dialog.emit("response", "refined")
+    page.on_reply(rid, {"type": "error", "message": "No module named 'torch'", "id": rid})
+    if fails is Fails.WHILE_ASKING:
+        dialog.emit("response", "refined")
+    assert host.shown[-1].title == SAVE_DROPPED
+    assert (page.slot.slot, page.slot.offered()) == (Slot.REFINE_AGAIN, Offer.ENABLED)
+    assert page.save_btn.get_sensitive(), "Save asks again, rather than wait in silence"
+    page.refine_again()
+    spin(lambda: len(refines(host)) == 2)
+    rid, again = refines(host)[-1]
+    rendered(page, *render_after(page, host, lambda: edges_answer(page, rid, again)))
+    settle_ms(3 * RENDER_DELAY_MS)
+    assert host.saved == [], "the failure dropped the Save that waited for it"
 
 
 def test_picking_finest_after_refined_refines_again_from_sams_edges(page, tmp_path):

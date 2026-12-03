@@ -3853,6 +3853,9 @@ class SegmentPage:
                 live is None or live.asked != self._save_when
                 or edges not in (Edges.FINISHING, Edges.FINISHED)):
             # Stopped, failed, edited, another level or image: the pending Save is off.
+            if edges is Edges.FAILED:
+                # Only the failure is news: the user did the rest themselves.
+                self.host.toast(words.SAVE_DROPPED)
             self._save_when = None
         self.result_toggle.set_label("Result • Preview edit" if binding is not None
                                      and binding.editing is not None else "Result")

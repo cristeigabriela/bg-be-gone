@@ -299,6 +299,9 @@ def delete_step(document: Document, ident: int) -> str:
 
 REFINE_EDGE = "Refine edge"
 
+SAVE_DROPPED = "Couldn't refine, so nothing was saved"
+"""The refine a "Save when refined" waited for failed: that Save is off."""
+
 
 def refine_unavailable(unavailable: str) -> str:
     """Why Refine edge can't run here: the reason the Edges button gives Refined, "Needs
