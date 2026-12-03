@@ -89,7 +89,7 @@ Requests (one JSON object per line on stdin):
       # mask already solved for this image is reused. A cancel stops it
       # between objects.
   {"op":"seg_render","recipe":R,"input":P,"output":P,"bg":BG,"blur":S,"png":"fast"?,
-   "edges":{"coverage":P,"colors":P}?,"id":N}      # needs no model
+   "edges":{"coverage":P,"colors":P}?,"colors":true?,"id":N}      # needs no model
       # Segment's Result from a segment_recipe recipe R (its to_json), as a
       # PNG. Runs on a render lane of its own, so it answers while a Find all
       # or a model load holds every other request; its cancel stops only it,
@@ -97,6 +97,14 @@ Requests (one JSON object per line on stdin):
       # edges: a refined Result, seg_edges's artifact for this recipe. Its
       # coverage is drawn with the photo's own alpha multiplied in once, and its
       # colors stand in for the photo's.
+      # colors: a refined Result whose rows hold their refined edges: the
+      # subject's colors under its soft pixels, from seg_colors's cache only.
+      # A tile not estimated yet shows its last colors, or the photo's own,
+      # and seg_rendered says how many with "colors_pending".
+  {"op":"seg_colors","recipe":R,"input":P,"id":N}      # needs no model
+      # the colors "colors" renders read, estimated for every tile of R's
+      # soft pixels not cached yet (pymatting, CPU), on a colors lane of its
+      # own: renders never wait for it. Answers seg_colors.
   {"op":"seg_edges","recipe":R,"base":R?,"intent":[I]?,"input":P,"edge":E,
    "scope":[id]?,"rows":P?,"check":true?,"coverage":P?,"colors":P?,"band":P,
    "device":"cpu"?,"id":N}
@@ -261,8 +269,11 @@ Responses (one JSON object per line on stdout):
       # version: segment_brush.SNAP_VERSION; coverage: one alpha byte a pixel
       # over the stroke's box, zlib-compressed, then base64 (segment_brush)
   {"type":"seg_extracted","output":P,"seconds":f,"id":N}
-  {"type":"seg_rendered","output":P,"digest":str,"seconds":f,"id":N}
+  {"type":"seg_rendered","output":P,"digest":str,"colors_pending":n?,"seconds":f,"id":N}
       # digest: the recipe's (Recipe.digest), the Result this file shows
+      # colors_pending: with "colors", the tiles whose colors seg_colors owes
+  {"type":"seg_colors","solved":n,"seconds":f,"id":N}
+      # solved: the tiles it estimated; the rest were cached
   {"type":"seg_effect","output":P,"box":[x,y,w,h],"removed":n,"thinned":n,
    "kept_by":[k,...],"seconds":f,"id":N}
       # kept_by: rows still keeping pixels the action takes from another
@@ -3356,14 +3367,126 @@ def handle_seg_render(req, cancel):
     out({**reply, "output": req["output"], "seconds": round(time.time() - t, 2), "id": rid})
 
 
+# A refined Result's colors, tile by tile (edge_refine.colors_key): seg_colors estimates
+# them on its own lane, and seg_render only ever reads them, so a render never waits for
+# pymatting. The lock keeps the two lanes' reads and writes whole.
+COLORS_CACHE_BYTES = 128 * 1024 * 1024
+_colors_cache = edge_refine.TileCache(COLORS_CACHE_BYTES)
+_colors_lock = threading.Lock()
+# The colors each tile last showed, under (image key, tile): a tile whose coverage changed
+# shows them until its new ones land.
+_colors_shown = {}
+
+
+class ColorsFrom(enum.Enum):
+    """What a refined Result's colors may do for a tile not estimated yet."""
+
+    CACHE = "cache"  # seg_render: show the tile's last colors, and say it's pending
+    ESTIMATE = "estimate"  # seg_colors: estimate it now
+
+
+def _soft_colors(picture, alpha, image_key, source, cancel=None):
+    """The photo with the subject's colors under ``alpha``'s soft pixels, and the tiles
+    still pending (ColorsFrom.CACHE leaves them; ESTIMATE solves them, so none).
+
+    A pending tile shows the colors it last showed where it has them, and the photo's
+    own otherwise.
+    """
+    image = np.asarray(picture)
+    colors = np.array(image, np.uint8)
+    pending = solved = 0
+    with _colors_lock:
+        # Another photo's last colors are never shown here again.
+        for old in [old for old in _colors_shown if old[0] != image_key]:
+            del _colors_shown[old]
+    for rect in edge_refine.soft_tiles(alpha):
+        _stop_if(cancel)
+        key = edge_refine.colors_key(image_key, rect, alpha, edge_refine.OVERLAP)
+        with _colors_lock:
+            known = _colors_cache.get(key)
+        if known is None and source is ColorsFrom.ESTIMATE:
+            known = edge_refine.estimate_colors(image, alpha, rect, edge_refine.OVERLAP,
+                                                _estimate_foreground)
+            solved += 1
+            with _colors_lock:
+                _colors_cache.put(key, known)
+        if known is None:
+            pending += 1
+            with _colors_lock:
+                known = _colors_shown.get((image_key, rect))
+            if known is None:
+                continue
+        else:
+            with _colors_lock:
+                _colors_shown[(image_key, rect)] = known
+        left, top, right, bottom = rect
+        window = (slice(top, bottom), slice(left, right))
+        here = (alpha[window] > 0) & (alpha[window] < edge_refine.KEPT)
+        colors[window][here] = known.data[here]
+    return colors, pending, solved
+
+
+def handle_seg_colors(req, cancel):
+    """A refined Result's colors, estimated for every tile not cached yet (CPU), on the
+    colors lane: the render after it shows them, and Save waits for it."""
+    rid = req.get("id")
+    t = time.time()
+    global _colors_crops
+    if _colors_crops is None:
+        _colors_crops = segment_render.Crops()
+    recipe = segment_recipe.Recipe.from_json(req["recipe"])
+    picture = _colors_source(req["input"])
+    if picture.size != (recipe.width, recipe.height):
+        raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
+    try:
+        alpha = segment_render.render_alpha(recipe, _colors_crops, cancel)
+    except segment_render.RenderCanceled:
+        out({"type": "seg_canceled", "id": rid})
+        return
+    _, _, solved = _soft_colors(picture, alpha, _image_key(req["input"]), ColorsFrom.ESTIMATE,
+                                cancel)
+    out({"type": "seg_colors", "solved": solved, "seconds": round(time.time() - t, 2),
+         "id": rid})
+
+
+# The colors lane's own decoded crops and source (Crops isn't shared across threads).
+_colors_crops = None
+_colors_sources = {}
+
+
+def _colors_source(path):
+    key = (path, _stamp_or_none(path))
+    picture = _colors_sources.get(key)
+    if picture is None:
+        _colors_sources.clear()
+        picture = _colors_sources[key] = _seg_rgb(path)
+    return picture
+
+
+def _image_key(path):
+    """Names a source's pixels for the caches: its path and its stamp."""
+    return f"{os.path.abspath(path)}\0{_stamp_or_none(path)}"
+
+
 def _render_result(req, recipe, cancel):
-    """Result composited on its background, as a PNG: the preview, and what Save writes."""
+    """Result composited on its background, as a PNG: the preview, and what Save writes.
+
+    "colors" (a refined Result's) puts the subject's colors under the soft edge, from
+    the colors seg_colors estimated: a render never estimates them itself, and says
+    how many tiles are still pending.
+    """
     picture = _render_source(req["input"])
     if picture.size != (recipe.width, recipe.height):
         raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
     edges = req.get("edges")
     foreground = None
-    if edges is None:
+    pending = None
+    if req.get("colors"):
+        alpha = segment_render.render_alpha(recipe, _render_crops, cancel)
+        colors, pending, _ = _soft_colors(picture, alpha, _image_key(req["input"]),
+                                          ColorsFrom.CACHE, cancel)
+        foreground = Image.fromarray(colors, "RGB")
+    elif edges is None:
         # Result's alpha already holds the photo's own (the recipe's source_alpha), once.
         alpha = segment_render.render_alpha(recipe, _render_crops, cancel)
     else:
@@ -3380,7 +3503,10 @@ def _render_result(req, recipe, cancel):
     bg = req.get("bg", "transparent")
     _write_new(req["output"], lambda stream: seg.composite_extract(
         picture, alpha, bg, stream, blur=blur, png_options=options, foreground=foreground))
-    return {"type": "seg_rendered", "digest": recipe.digest}
+    reply = {"type": "seg_rendered", "digest": recipe.digest}
+    if pending is not None:
+        reply["colors_pending"] = pending
+    return reply
 
 
 # The edges lane's one decoded source, as the render lane's: {(path, its stamp): RGB},
@@ -3831,7 +3957,8 @@ _HANDLERS = {
     "engine_status": handle_engine_status,
 }
 _SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
-            "seg_matte", "seg_extract", "seg_render", "seg_snap", "seg_edges"}
+            "seg_matte", "seg_extract", "seg_render", "seg_snap", "seg_edges",
+            "seg_colors"}
 # The requests the render lane runs, never the worker thread (see _lane_loop).
 # Each handler takes its request's own cancel event too.
 _RENDER_HANDLERS = {
@@ -3847,6 +3974,11 @@ _BRUSH_HANDLERS = {
 # its tiles take turns on the GPU with them (GpuQueue).
 _EDGES_HANDLERS = {
     "seg_edges": handle_seg_edges,
+}
+# The colors lane's: a refined Result's colors take seconds on the CPU, so they never
+# hold up a render (which shows the last ones meanwhile) nor wait behind a refine.
+_COLORS_HANDLERS = {
+    "seg_colors": handle_seg_colors,
 }
 _BG_OPS = {"single", "batch", "gif"}
 
@@ -4085,6 +4217,10 @@ def main():
     edges_thread = threading.Thread(target=_lane_loop, args=(edges_q, _EDGES_HANDLERS),
                                     name="edges", daemon=True)
     edges_thread.start()
+    colors_q = queue.Queue()
+    colors_thread = threading.Thread(target=_lane_loop, args=(colors_q, _COLORS_HANDLERS),
+                                     name="colors", daemon=True)
+    colors_thread.start()
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -4110,10 +4246,11 @@ def main():
             continue
         _cancels.queue(req.get("id"))
         lane = (render_q if op in _RENDER_HANDLERS else brush_q if op in _BRUSH_HANDLERS
-                else edges_q if op in _EDGES_HANDLERS else q)
+                else edges_q if op in _EDGES_HANDLERS
+                else colors_q if op in _COLORS_HANDLERS else q)
         lane.put(req)
     _exit_cleanly(q, worker_thread, ((render_q, render_thread), (brush_q, brush_thread),
-                                     (edges_q, edges_thread)))
+                                     (edges_q, edges_thread), (colors_q, colors_thread)))
 
 
 # How long an exit gives the worker thread to end its request once no write is

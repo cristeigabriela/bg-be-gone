@@ -1385,31 +1385,18 @@ def _colors(
     Raises:
         RefineCanceled: ``cancel`` was set between two tiles.
     """
-    height, width = coverage.shape
     colors = np.array(image, np.uint8)
     if progress is not None:
         progress(0, len(tiles))
-    for done, (left, top, right, bottom) in enumerate(tiles, start=1):
+    for done, rect in enumerate(tiles, start=1):
         _check(cancel)
-        g_left, g_top = max(0, left - margin), max(0, top - margin)
-        g_right, g_bottom = min(width, right + margin), min(height, bottom + margin)
-        grown = slice(g_top, g_bottom), slice(g_left, g_right)
-        key = _key(
-            "colors",
-            image_key,
-            (left, top, right, bottom),
-            (g_left, g_top),
-            np.ascontiguousarray(coverage[grown]).tobytes(),
-        )
+        key = colors_key(image_key, rect, coverage, margin)
         known = cache.get(key) if cache is not None else None
         if known is None:
-            alpha = coverage[grown].astype(np.float64) / 255.0
-            estimated = estimate(image[grown].astype(np.float64) / 255.0, alpha)
-            rgb = np.clip(np.round(np.asarray(estimated) * 255.0), 0, 255).astype(np.uint8)
-            inner = rgb[top - g_top : bottom - g_top, left - g_left : right - g_left]
-            known = Solved(np.ascontiguousarray(inner))
+            known = estimate_colors(image, coverage, rect, margin, estimate)
             if cache is not None:
                 cache.put(key, known)
+        left, top, right, bottom = rect
         window = (slice(top, bottom), slice(left, right))
         # A fully kept pixel shows the subject alone: the photo's own color is its color.
         # The estimate smooths it toward its neighbors' (by up to 45 of 255 beside 0.5).
@@ -1418,6 +1405,58 @@ def _colors(
         if progress is not None:
             progress(done, len(tiles))
     return colors
+
+
+def _grown(rect: Rect, shape: tuple[int, ...], margin: int) -> tuple[slice, slice]:
+    """``rect`` grown by ``margin``, within a picture of ``shape``: what its colors read."""
+    left, top, right, bottom = rect
+    height, width = shape[:2]
+    return (
+        slice(max(0, top - margin), min(height, bottom + margin)),
+        slice(max(0, left - margin), min(width, right + margin)),
+    )
+
+
+def colors_key(image_key: str, rect: Rect, coverage: np.ndarray, margin: int) -> str:
+    """What a tile's colors read: the picture, and the coverage over the tile grown by
+    ``margin``. A tile whose neighborhood didn't change keeps its colors."""
+    grown = _grown(rect, coverage.shape, margin)
+    return _key(
+        "colors",
+        image_key,
+        rect,
+        (grown[1].start, grown[0].start),
+        np.ascontiguousarray(coverage[grown]).tobytes(),
+    )
+
+
+def estimate_colors(
+    image: np.ndarray, coverage: np.ndarray, rect: Rect, margin: int, estimate: Estimate
+) -> Solved:
+    """The foreground's colors over one tile (uint8 RGB, the tile's size), estimated over
+    the tile grown by ``margin`` so they agree across its edge."""
+    grown = _grown(rect, coverage.shape, margin)
+    alpha = coverage[grown].astype(np.float64) / 255.0
+    estimated = estimate(image[grown].astype(np.float64) / 255.0, alpha)
+    rgb = np.clip(np.round(np.asarray(estimated) * 255.0), 0, 255).astype(np.uint8)
+    left, top, right, bottom = rect
+    inner = rgb[
+        top - grown[0].start : bottom - grown[0].start,
+        left - grown[1].start : right - grown[1].start,
+    ]
+    return Solved(np.ascontiguousarray(inner))
+
+
+def soft_tiles(coverage: np.ndarray, tile: int = TILE, overlap: int = OVERLAP) -> list[Rect]:
+    """The grid's tiles that hold a soft pixel of ``coverage`` (neither 0 nor 255): the
+    tiles whose colors a refined Result shows."""
+    height, width = coverage.shape
+    soft = (coverage > CUT) & (coverage < KEPT)
+    return [
+        rect
+        for rect in grid(height, width, tile, overlap)
+        if soft[rect[1] : rect[3], rect[0] : rect[2]].any()
+    ]
 
 
 # ---------------------------------------------------------------- after the refine

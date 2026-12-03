@@ -22,7 +22,7 @@ from segment_document import Alpha, Document, Draft, Eye, Row
 from segment_geometry import HitMask
 from segment_paint import Edge, PaintSign, Stroke, paint
 from segment_recipe import AssetStore, compile_intent, compile_recipe
-from segscene import block
+from segscene import block, soft_block
 from workerpipe import TESTDATA, WORKER
 
 LAUNCHER = TESTDATA / "vitmatte_worker.py"
@@ -461,6 +461,80 @@ def test_a_check_answers_the_key_a_refine_would(start, tmp_path, change, key):
     assert probe(w)["runs"]["cuda"] == 1, "a check runs no tile"
     same = by_id(checked)[NEAR]["key"] == by_id(refined)[NEAR]["key"]
     assert (Key.SAME if same else Key.CHANGED) is key
+
+
+def soft_two_apart(change: Change = Change.NONE) -> Document:
+    """two_apart's objects with a soft right edge each: a refined Result's colors go there."""
+    document = Document(WIDE, TALL)
+    feather = (255,) * 196 + (200, 128, 60, 10)
+    grown = (255,) * 198 + (200, 128, 60, 10)
+    near = grown if change is Change.ITS_SHAPE else feather
+    document.add(
+        Row(
+            NEAR,
+            "Near",
+            block(40, 100, len(near) - 2, 200),
+            Eye.ON,
+            alpha=soft_block(40, 100, near, 200),
+        )
+    )
+    document.add(
+        Row(
+            FAR,
+            "Far",
+            block(1960, 100, 198, 200),
+            Eye.ON,
+            alpha=soft_block(1960, 100, feather, 200),
+        )
+    )
+    return document
+
+
+def render_colors(w, document, folder, name, rid):
+    """seg_render of `document` with a refined Result's colors; the reply."""
+    reply, _ = w.ask(
+        {
+            "op": "seg_render",
+            "recipe": compile_recipe(document, AssetStore(folder)).to_json(),
+            "input": str(wide_photo(folder)),
+            "output": str(folder / f"{name}.png"),
+            "bg": "transparent",
+            "colors": True,
+            "id": rid,
+        },
+        until={"seg_rendered", "error"},
+    )
+    assert reply["type"] == "seg_rendered", reply.get("message")
+    return reply
+
+
+def estimate_colors(w, document, folder, rid):
+    """seg_colors for `document`; the reply."""
+    reply, _ = w.ask(
+        {
+            "op": "seg_colors",
+            "recipe": compile_recipe(document, AssetStore(folder)).to_json(),
+            "input": str(wide_photo(folder)),
+            "id": rid,
+        },
+        until={"seg_colors", "error"},
+    )
+    assert reply["type"] == "seg_colors", reply.get("message")
+    return reply
+
+
+def test_colors_run_on_their_own_and_only_where_the_coverage_changed(start, tmp_path):
+    """A render shows only colors already estimated, and says what's pending; seg_colors
+    estimates those, and after an edit, only the tiles it reached."""
+    w = start()
+    first = render_colors(w, soft_two_apart(), tmp_path, "first", 1)
+    assert first["colors_pending"] == 2, "two tiles hold soft pixels; the render estimated none"
+    assert estimate_colors(w, soft_two_apart(), tmp_path, 2)["solved"] == 2
+    assert render_colors(w, soft_two_apart(), tmp_path, "then", 3)["colors_pending"] == 0
+    grown = soft_two_apart(Change.ITS_SHAPE)
+    edited = render_colors(w, grown, tmp_path, "edited", 4)
+    assert edited["colors_pending"] == 1, "NEAR's tile changed; FAR's kept its colors"
+    assert estimate_colors(w, grown, tmp_path, 5)["solved"] == 1
 
 
 def test_segment_keeps_the_photo_s_own_transparency(start, tmp_path):
