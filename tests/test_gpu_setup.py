@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 import download
+import gpubackend
 import gpuruntime
 import gpusetup
 from gpuruntime import Component
@@ -591,6 +592,20 @@ def test_two_setups_never_run_at_once(tmp_path, index, setup):
             gpusetup.install(torch_offer(tmp_path, server, wheel), amd("gfx1201"), setup)
 
 
+# ---------------------------------------------------------------------------
+# Windows: PyTorch added to the directml worker (gpubackend.WindowsWorker)
+# ---------------------------------------------------------------------------
+WINDOWS = TESTDATA / "windows"
+
+
+class Mode(enum.Enum):
+    """How the stand-in Enable-PyTorch.ps1 -Stage ends (windows/standin_enable.py)."""
+
+    PASS = "pass"
+    FAIL = "fail"
+    HANG = "hang"
+
+
 @pytest.mark.parametrize(
     ("platform", "wheel"),
     [
@@ -608,3 +623,145 @@ def test_each_platform_gets_its_own_wheel(platform, wheel):
     }
     (found,) = gpusetup.find_files(lock, pages.__getitem__, platform)
     assert found.filename == wheel
+
+
+@pytest.mark.parametrize(
+    ("case", "state"),
+    [
+        ("no-pytorch", State.MISSING),
+        ("pytorch", State.INSTALLED),
+        # versions.json names another torch than the lock: a release moved it on.
+        ("older-pytorch", State.OUTDATED),
+    ],
+    ids=["missing", "installed", "outdated"],
+)
+def test_windows_offers_pytorch_against_what_the_worker_has(case, state):
+    answer = gpubackend.read_gpu_check(str(WINDOWS / case / "gpu-check.txt"))
+    scan = gpubackend.scan_from(answer, str(WINDOWS / "locks"), str(WINDOWS / case / "worker"))
+    assert scan.gpu.label == "AMD Radeon RX 9070 XT (gfx1201)"
+    assert scan.offers.torch.title == "PyTorch (gfx1201)"
+    assert scan.offers.torch.state is state
+    assert scan.offers.onnx.state is State.BUILT_IN, "DirectML runs the ONNX models already"
+
+
+def test_windows_says_why_a_gpu_gets_no_pytorch_in_the_gpu_checks_words():
+    answer = gpubackend.read_gpu_check(str(WINDOWS / "gtx-1080" / "gpu-check.txt"))
+    scan = gpubackend.scan_from(
+        answer, str(WINDOWS / "locks"), str(WINDOWS / "no-pytorch" / "worker")
+    )
+    assert not scan.offers.torch.available
+    assert scan.offers.torch.why_not == (
+        "PyTorch's CUDA build needs an RTX 20 series or newer (compute capability 7.5); "
+        "this GPU is 6.1"
+    )
+
+
+def test_a_gpu_check_that_wrote_nothing_offers_nothing():
+    answer = gpubackend.read_gpu_check(str(WINDOWS / "nothing-here.txt"))
+    scan = gpubackend.scan_from(
+        answer, str(WINDOWS / "locks"), str(WINDOWS / "no-pytorch" / "worker")
+    )
+    assert scan.offers.torch.why_not == "the GPU check didn't run"
+
+
+def run_standin(tmp_path, mode: Mode, cancel_at: Step | None = None):
+    """Follow the stand-in script as the window follows Enable-PyTorch.ps1 -Stage."""
+    staged = tmp_path / "worker.new-1234abcd"
+    argv = [sys.executable, str(WINDOWS / "standin_enable.py"), mode.value, str(staged)]
+    cancel = threading.Event()
+    steps = []
+
+    def report(progress):
+        steps.append(progress.step)
+        if progress.step is cancel_at:
+            cancel.set()
+
+    device = gpubackend.follow_script(
+        argv, str(staged), report, cancel, str(tmp_path / "setup.log")
+    )
+    return device, steps, staged
+
+
+def test_windows_follows_the_scripts_steps_to_the_staged_worker(tmp_path):
+    device, steps, staged = run_standin(tmp_path, Mode.PASS)
+    assert device == "Stand-in GPU"
+    assert staged.is_dir()
+    assert steps == [Step.TESTING], "Installing is the window's to say; Testing the script's"
+    assert "==> PyTorch runs on Stand-in GPU" in (tmp_path / "setup.log").read_text("utf-8")
+
+
+def test_windows_says_why_the_script_failed_in_its_own_words(tmp_path):
+    with pytest.raises(gpubackend.ScriptFailedError) as failed:
+        run_standin(tmp_path, Mode.FAIL)
+    assert str(failed.value) == "PyTorch can't run BiRefNet on this GPU: no HIP device"
+    assert failed.value.step is Step.TESTING
+
+
+def test_a_cancel_while_the_script_tests_removes_the_worker_it_built(tmp_path):
+    with pytest.raises(gpusetup.CanceledError):
+        run_standin(tmp_path, Mode.HANG, cancel_at=Step.TESTING)
+    assert not (tmp_path / "worker.new-1234abcd").exists()
+
+
+@pytest.fixture
+def staged_worker(tmp_path, monkeypatch):
+    """A worker, a tested one staged beside it, and the background clean-up recorded."""
+    worker = tmp_path / "worker"
+    worker.mkdir()
+    (worker / "which.txt").write_text("old", encoding="utf-8")
+    staged = tmp_path / "worker.new-1234abcd"
+    staged.mkdir()
+    (staged / "which.txt").write_text("new", encoding="utf-8")
+    started = []
+    monkeypatch.setattr(gpubackend.subprocess, "Popen", lambda argv, **kw: started.append(argv))
+    backend = gpubackend.WindowsWorker(str(tmp_path / "tools"), str(worker), str(tmp_path / "data"))
+    (tmp_path / "data").mkdir()
+    backend.staged = str(staged)
+    return backend, worker, started
+
+
+def test_putting_the_staged_worker_in_place_swaps_it_and_removes_the_old_one_after(staged_worker):
+    backend, worker, started = staged_worker
+    backend.put_in_place()
+    assert (worker / "which.txt").read_text("utf-8") == "new"
+    assert not backend.waiting()
+    (argv,) = started
+    old = argv[argv.index("-RemoveOld") + 1]
+    assert Path(old, "which.txt").read_text("utf-8") == "old", "removed by the script, later"
+
+
+def test_a_staged_worker_that_cant_move_in_leaves_the_old_one_in_place(staged_worker):
+    backend, worker, started = staged_worker
+    backend.staged = str(worker.parent / "worker.new-gone")
+    with pytest.raises(OSError):
+        backend.put_in_place()
+    assert (worker / "which.txt").read_text("utf-8") == "old"
+    assert started == [], "nothing to remove"
+
+
+RTX_3060 = Gpu(Vendor.NVIDIA, "NVIDIA GeForce RTX 3060", cap=(8, 6), driver="580.65")
+
+
+def test_an_rtx_without_pytorch_is_offered_the_onnx_runtime_that_brings_its_own_libraries(
+    tmp_path, monkeypatch
+):
+    """CUDA 13's runs on PyTorch's CUDA libraries: without PyTorch it can only fail."""
+    monkeypatch.setattr(gpusetup, "detect", lambda: RTX_3060)
+    backend = gpubackend.AppImageRuntimes(str(tmp_path / "runtimes"), sys.executable)
+    onnx = backend.scan().offers.onnx
+    assert onnx.lock is not None
+    assert onnx.lock.name == "linux-ort-cuda12.txt"
+
+
+def test_the_window_puts_an_update_in_place_once_its_worker_is_closed(tmp_path, index, setup):
+    root = Path(setup.root)
+    marker = old_torch(root)
+    wheel = make_wheel(PACKAGES / "torch", "torch", "2.15.0")
+    gpusetup.install(
+        torch_offer(tmp_path, index({wheel[0]: wheel[1]}), wheel), amd("gfx1201"), setup
+    )
+    backend = gpubackend.AppImageRuntimes(str(root), sys.executable)
+    assert backend.waiting(), "the window closes its worker first"
+    backend.put_in_place()
+    assert not marker.exists()
+    assert not backend.waiting()

@@ -8,4 +8,7 @@ param(
     [Parameter(Mandatory)][string]$OutFile,
     [string]$LockDir
 )
-Set-Content -LiteralPath $OutFile -Encoding ASCII -Value @('status=Supported', 'name=Stand-in GPU', 'bytes=1073741824', 'reason=')
+Set-Content -LiteralPath $OutFile -Encoding ASCII -Value @(
+    'status=Supported', 'name=Stand-in GPU', 'bytes=1073741824', 'reason=',
+    'vendor=amd', 'gfx=gfx1031', 'lock=windows-torch-rocm-gfx1031.txt'
+)

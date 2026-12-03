@@ -1,0 +1,5 @@
+# A stand-in for packaging\locks\windows-torch-rocm-gfx1201.txt: its header and torch's pin.
+# Index-Url: https://index.example/rocm/whl-next/
+# Download-Bytes: 1619922776
+torch==2.15.0+rocm10.2.0 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

@@ -547,6 +547,7 @@ class State(enum.Enum):
     INSTALLED = "installed"  # from this very lock
     OUTDATED = "outdated"  # from another lock: an update
     STAGED = "staged"  # this lock, tested, waiting for no worker to run on the old one
+    BUILT_IN = "built in"  # part of this build, with nothing to add: Windows' DirectML
 
 
 NAMES = {Component.TORCH: "PyTorch", Component.ONNXRUNTIME: "GPU ONNX Runtime"}
@@ -577,7 +578,7 @@ class Offer:
         name = NAMES[self.component]
         if not self.lock:
             return name
-        flavor = self.lock.name.removeprefix("linux-").removesuffix(".txt")
+        flavor = re.sub(r"^(linux|windows)-", "", self.lock.name).removesuffix(".txt")
         detail = {
             "torch-cuda": "CUDA 13",
             "ort-cuda13": "CUDA 13",
