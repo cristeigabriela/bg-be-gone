@@ -40,12 +40,18 @@ $PythonVersion = '3.12'
 $Ort = '1.24.4'
 $Codecs = @('pi-heif')
 $Common = @('rembg==2.0.76', 'numba', 'llvmlite') + $Codecs
+# The cuda build is for NVIDIA cards PyTorch's build doesn't run on, so its
+# cuDNN must run on them too. 9.10 is the last with device code for Maxwell
+# and Pascal (sm_50, sm_60, sm_61) in every library, beside Turing up to
+# Blackwell (sm_75 to sm_120); from 9.11, cudnn_ops and cudnn_cnn start at
+# sm_75. ONNX Runtime asks for any cuDNN 9 (nvidia-cudnn-cu12~=9.0).
+$Cudnn = 'nvidia-cudnn-cu12==9.10.2.21'
 $Variants = [ordered]@{
     cpu      = $Common + @("onnxruntime==$Ort")
     directml = $Common + @("onnxruntime-directml==$Ort")
     cuda     = $Common + @("onnxruntime-gpu==$Ort",
                            'nvidia-cuda-runtime-cu12', 'nvidia-cublas-cu12', 'nvidia-cufft-cu12',
-                           'nvidia-curand-cu12', 'nvidia-cudnn-cu12')
+                           'nvidia-curand-cu12', $Cudnn)
     seg      = @("onnxruntime==$Ort", 'numpy', 'pillow', 'pymatting') + $Codecs
 }
 

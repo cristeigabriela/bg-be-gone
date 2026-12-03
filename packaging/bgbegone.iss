@@ -1,6 +1,8 @@
 ; Inno Setup script for bg-be-gone (Windows).
 ; Compiled by packaging/package-windows.ps1, which passes these defines:
 ;   AppVer, Variant, Bundle (dist\BgBeGone), Icon (.ico), OutDir, OutName
+; Variant is directml (the release for every PC, with the PyTorch add-on) or
+; cuda (for NVIDIA cards PyTorch's build doesn't run on).
 ;
 ; Per-user install by default (no admin). The release lives in {app}\runtime:
 ; Setup extracts each one into a new folder beside it, and
@@ -69,9 +71,7 @@ SetupLogging=yes
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
-#if Variant != "seg"
 Name: "model"; Description: "Download the default background-removal model now (BiRefNet General, about 1 GB). Otherwise the app downloads it on first use."; GroupDescription: "Models:"
-#endif
 #if Variant == "directml"
 ; Shown, and ticked, when bg-be-gone has a PyTorch build for this PC's GPU
 ; (tools\Find-PyTorchGpu.ps1). Setup always installs a new worker, so PyTorch
@@ -381,10 +381,7 @@ end;
 
 function WantsOnnxModel: Boolean;
 begin
-  Result := False;
-#if Variant != "seg"
   Result := WizardIsTaskSelected('model');
-#endif
 #if Variant == "directml"
   Result := Result and not WizardIsTaskSelected('pytorch');
 #endif

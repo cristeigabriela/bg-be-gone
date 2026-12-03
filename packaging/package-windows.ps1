@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-  Package the assembled dist\BgBeGone bundle into a portable zip and an Inno
-  Setup installer. Used by the release job.
+  Package the assembled dist\BgBeGone bundle into an Inno Setup installer.
+  Used by the release job.
 
 .DESCRIPTION
   Before packing, the bundle gets what makes it a release:
@@ -14,14 +14,18 @@
   - bytecode for the app from the worker's Python too;
   - last, its inventory, so Setup and uninstall know every file it holds.
 
-  Both outputs are required: the script fails if either is missing, empty,
-  or 2 GiB or more (GitHub's limit for one release asset).
+  The script fails if the installer is missing, empty, or 2 GiB or more
+  (GitHub's limit for one release asset).
+
+  The directml build is the one for every PC, so its name carries no
+  variant: bg-be-gone-<version>-win64-setup.exe. The cuda build's is
+  bg-be-gone-<version>-cuda-win64-setup.exe.
 
 .PARAMETER Version
   Version string for artifact names (e.g. 1.1.0).
 
 .PARAMETER Variant
-  cpu | directml | cuda | seg. Must match the worker in the bundle.
+  directml | cuda. Must match the worker in the bundle.
 
 .PARAMETER Msys2Root
   The MSYS2 the GTK half was collected from, to record its versions.
@@ -36,7 +40,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Version,
-    [Parameter(Mandatory = $true)][ValidateSet('cpu', 'directml', 'cuda', 'seg')][string]$Variant,
+    [Parameter(Mandatory = $true)][ValidateSet('directml', 'cuda')][string]$Variant,
     [Parameter(Mandatory = $true)][string]$Msys2Root,
     [string]$Iscc,
     [ValidatePattern('^[A-Za-z0-9]+$')][string]$TestName
@@ -51,7 +55,7 @@ Import-Module (Join-Path $Here 'BgBeGone.Windows.psm1') -Force -ErrorAction Stop
 
 $Bundle = Join-Path $Root 'dist\BgBeGone'
 $OutDir = Join-Path $Root 'dist-out'
-$Name = "bg-be-gone-$Version-$Variant-win64"
+$Name = if ($Variant -eq 'directml') { "bg-be-gone-$Version-win64" } else { "bg-be-gone-$Version-$Variant-win64" }
 $MaxAssetBytes = 2GB   # GitHub rejects release assets of 2 GiB and up
 
 $workerDir = Join-Path $Bundle 'worker'
@@ -110,27 +114,6 @@ Write-Inventory $Bundle
 # it past Windows' 260-character limit.
 $longest = (Read-Inventory $Bundle | Measure-Object -Property Length -Maximum).Maximum
 
-# --- Portable zip -----------------------------------------------------------------
-# Entry by entry, named with "/" as the zip format requires: on Windows
-# PowerShell 5.1, .NET's CreateFromDirectory writes "\", which unzip tools
-# outside Windows keep as part of the file name. ZipArchive switches to Zip64
-# when needed; Compress-Archive is slow and fails on large archives.
-$Zip = Join-Path $OutDir "$Name.zip"
-if (Test-Path -LiteralPath $Zip) { Remove-Item -LiteralPath $Zip -Force -ErrorAction Stop }
-Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-$bundleParent = Split-Path -Parent $Bundle
-$archive = [IO.Compression.ZipFile]::Open($Zip, [IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($file in Get-ChildItem -LiteralPath $Bundle -Recurse -File -Force) {
-        $entryName = $file.FullName.Substring($bundleParent.Length + 1).Replace('\', '/')
-        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $archive, $file.FullName, $entryName, [IO.Compression.CompressionLevel]::Optimal)
-    }
-} finally {
-    $archive.Dispose()
-}
-Write-Host "==> $Zip"
-
 # --- Installer --------------------------------------------------------------------
 if (-not $Iscc) { $Iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | ForEach-Object Source }
 if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc)) {
@@ -145,9 +128,7 @@ $Setup = Join-Path $OutDir "$Name-setup.exe"
 Write-Host "==> $Setup"
 
 # --- Size check -------------------------------------------------------------------
-foreach ($asset in $Zip, $Setup) {
-    $size = (Get-Item -LiteralPath $asset -ErrorAction Stop).Length
-    Write-Host ("{0}: {1:N0} MiB" -f (Split-Path -Leaf $asset), ($size / 1MB))
-    if ($size -eq 0) { throw "$asset is empty" }
-    if ($size -ge $MaxAssetBytes) { throw "$asset is $size bytes; GitHub's limit is under 2 GiB" }
-}
+$size = (Get-Item -LiteralPath $Setup -ErrorAction Stop).Length
+Write-Host ("{0}: {1:N0} MiB" -f (Split-Path -Leaf $Setup), ($size / 1MB))
+if ($size -eq 0) { throw "$Setup is empty" }
+if ($size -ge $MaxAssetBytes) { throw "$Setup is $size bytes; GitHub's limit is under 2 GiB" }

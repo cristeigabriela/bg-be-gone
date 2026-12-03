@@ -1,0 +1,12 @@
+#!/bin/sh
+# get.sh's tests put this first on PATH: GitHub's URLs go to the stand-in
+# release at $GET_SH_TEST_ORIGIN (tests/releaseserver.py), and the real curl,
+# $GET_SH_TEST_CURL, does the rest as asked.
+for arg in "$@"; do
+    case "$arg" in
+        https://github.com/*) arg="$GET_SH_TEST_ORIGIN/${arg#https://github.com/}" ;;
+    esac
+    set -- "$@" "$arg"
+    shift
+done
+exec "$GET_SH_TEST_CURL" "$@"
