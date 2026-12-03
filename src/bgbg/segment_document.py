@@ -293,6 +293,26 @@ def preload(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class AcceptedEdge:
+    """The refine an object shows at Refined and Finest: its refined edge, and what it read.
+
+    ``alpha`` is a leaf's coverage before its cuts, or a group's edit layer
+    over its first ``strokes`` edits' regions. ``strokes`` (k) counts the
+    brush strokes (a leaf's) or edits (a group's) the refine read: later ones
+    paint on top of it. ``basis`` names the object's own shape then
+    (segment_edges.own_basis): the edge shows only while it holds. ``key``
+    names everything the edge read (the worker's row key); ``level`` is the
+    Edge quality's value it was refined at.
+    """
+
+    alpha: Alpha
+    strokes: int
+    basis: str
+    key: str
+    level: str
+
+
+@dataclass(frozen=True)
 class Row:
     """One object in the Objects list.
 
@@ -303,6 +323,8 @@ class Row:
     ``asset`` is the decode its shape came from, before brush strokes, or
     None for a shape no decode made. Alpha matting solves the asset, and the
     strokes in ``draft`` replay on the matte, so a stroke never solves again.
+
+    ``edge`` is the refine it shows at Refined and Finest, or None for SAM's.
     """
 
     id: int
@@ -314,6 +336,7 @@ class Row:
     draft: Draft = Draft()
     original: HitMask | None = None
     asset: MaskAsset | None = None
+    edge: AcceptedEdge | None = None
 
     @classmethod
     def from_record(cls, row_id: int, name: str, record: Mapping[str, Any]) -> Row:
@@ -706,6 +729,19 @@ class Document:
 
     def remember_draft(self, ident: int, draft: Draft) -> None:
         self._touch(ident, draft=draft)
+
+    def restack(self, ident: int, edits: tuple[Override, ...]) -> None:
+        """A compound's edits, all of them: a view of it with some taken off or laid in
+        (segment_edges), never an edit of its own."""
+        self._check_box(*(crop for edit in edits for crop in (edit.region, edit.mask, edit.alpha)))
+        self.groups[ident] = replace(self.groups[ident], edits=edits)
+        self._invalidate()
+
+    def accept_edges(self, edges: Mapping[int, AcceptedEdge]) -> None:
+        """Rows show these refines from now on. A row since deleted takes none."""
+        for ident, edge in edges.items():
+            if ident in self.rows:
+                self.rows[ident] = replace(self.rows[ident], edge=edge)
 
     def rename(self, ident: int, name: str) -> None:
         self._touch(ident, name=name)

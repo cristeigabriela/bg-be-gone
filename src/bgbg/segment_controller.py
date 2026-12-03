@@ -35,6 +35,7 @@ from uuid import uuid4
 
 from segment_document import (
     WHOLE_PHOTO,
+    AcceptedEdge,
     Alpha,
     Chosen,
     CutRefusedError,
@@ -116,6 +117,16 @@ class SetEye:
 
     def apply(self, document: Document) -> None:
         document.set_eye(self.row, self.eye)
+
+
+@dataclass(frozen=True)
+class AcceptEdges:
+    """Rows take a refine's edges (segment_document.AcceptedEdge): one Undo step."""
+
+    edges: tuple[tuple[int, AcceptedEdge], ...]
+
+    def apply(self, document: Document) -> None:
+        document.accept_edges(dict(self.edges))
 
 
 @dataclass(frozen=True)
