@@ -74,6 +74,7 @@ class App:
         session: Path,
         size: tuple[int, int],
         settings: dict[str, Any],
+        env: dict[str, str],
     ) -> App:
         if scratch.exists():
             shutil.rmtree(scratch)
@@ -85,6 +86,7 @@ class App:
             models=Path(models) if models else None,
             scratch=scratch,
             settings=settings,
+            env=env,
         )
         instance = uidrive.launch(config)
         client = uidrive.Client(instance.port)

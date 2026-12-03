@@ -55,7 +55,7 @@ def _why_not(config) -> str | None:
 
 @pytest.fixture
 def app(request, tmp_path):
-    """Start an instance: ``app(size=(w, h), settings={...})`` -> a drive.App.
+    """Start an instance: ``app(size=(w, h), settings={...}, env={...})`` -> a drive.App.
 
     Each runs on a hidden desktop with posted input and Cairo drawing, and is
     closed after the test. Its session folder (screenshots, state dumps) is in
@@ -68,7 +68,11 @@ def app(request, tmp_path):
     started: list[drive.App] = []
     scratch = Path(config.getoption("--ui-scratch") or tmp_path / "instances")
 
-    def start(size: tuple[int, int] = drive.SIZE, settings: dict | None = None) -> drive.App:
+    def start(
+        size: tuple[int, int] = drive.SIZE,
+        settings: dict | None = None,
+        env: dict[str, str] | None = None,
+    ) -> drive.App:
         name = f"{request.node.name[:40]}-{len(started)}"
         instance = drive.App.start(
             worker_python=Path(config.getoption("--ui-worker-python")),
@@ -77,6 +81,7 @@ def app(request, tmp_path):
             session=tmp_path / name,
             size=size,
             settings=settings or {},
+            env=env or {},
         )
         started.append(instance)
         return instance

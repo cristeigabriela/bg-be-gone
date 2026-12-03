@@ -58,6 +58,9 @@ from engines.describe import (  # noqa: E402  (standard library only)
     engine_row_subtitle,
 )
 import automation  # noqa: E402
+import gpubackend  # noqa: E402
+import gpupanel  # noqa: E402
+import gpusetup  # noqa: E402
 import menus  # noqa: E402
 import offmain  # noqa: E402
 import saving  # noqa: E402
@@ -776,12 +779,18 @@ class Window(Adw.ApplicationWindow):
         self.seg_result_output = None
         self._seg_rows = {}            # object id -> layer-list row widgets
         self._settings_path = None     # the worker's settings.json, from its "ready"
-        self._engine_switch = None     # an Engine label waiting for a new worker, or None
-        self._start_worker()
+        # What a new worker waits to say, once no job is in flight: an Engine
+        # change, or a GPU runtime just installed. None when nothing waits.
+        self._engine_switch = None
+        self._gpu_dialog = None        # GPU support's dialog, kept while an install runs
+        self._gpu_backend = gpubackend.backend(os.environ, VENV_PY)
+        gpu_problem = self._start_first_worker()
         self._worker_state = WorkerState.UP if self.worker.ok else WorkerState.DOWN
 
         self.toasts = Adw.ToastOverlay()
         self.set_content(self.toasts)
+        if gpu_problem:
+            self._toast(gpu_problem)
         tv = Adw.ToolbarView()
         self.toasts.set_child(tv)
 
@@ -804,6 +813,14 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append_section(None, colorscheme.menu_section())
         menu.append("How to use…", "app.help")
+        if self._gpu_backend is not None:
+            # Copies of the worker a closed session left: gigabytes, on a thread.
+            threading.Thread(target=self._gpu_backend.clear_leftovers, name="gpu-leftovers",
+                             daemon=True).start()
+            menu.append("GPU support…", "win.gpu-support")
+            gpu_support = Gio.SimpleAction.new("gpu-support", None)
+            gpu_support.connect("activate", self._on_gpu_support)
+            self.add_action(gpu_support)
         menu.append("Open log", "win.open-log")
         menu.append("About bg-be-gone", "app.about")
         open_log = Gio.SimpleAction.new("open-log", None)
@@ -1314,6 +1331,18 @@ class Window(Adw.ApplicationWindow):
         self.worker = worker
         self._forget_seg_model()           # a new worker holds no Segment model
 
+    def _start_first_worker(self):
+        """Start the window's first worker, on a GPU runtime the last session left waiting.
+
+        That session's close couldn't put it in place (on Windows, a file the
+        worker held open). Before any worker runs, nothing holds the old one.
+
+        Returns None when it went well; else what to say.
+        """
+        problem = self._put_waiting_gpu_runtime_in_place()
+        self._start_worker()
+        return problem
+
     def _offer_engines(self, on_offer, settings_path):
         """Show Model > Advanced > Engine when the worker can run PyTorch,
         set to what the worker's own settings file says."""
@@ -1342,7 +1371,7 @@ class Window(Adw.ApplicationWindow):
         self._engine_saved = self.engine_row.get_selected()
         # A new worker reads the setting at start-up, so nothing of the old
         # engine (a PyTorch start-up in flight, its GPU context) carries over.
-        self._engine_switch = label
+        self._engine_switch = "Engine: %s." % label
         if self._job_in_flight():
             self._toast("Engine: %s, once the current job is done." % label)
         self._replace_worker_when_idle()
@@ -1363,21 +1392,61 @@ class Window(Adw.ApplicationWindow):
             return
         if self._worker_state is WorkerState.DOWN:
             return          # Restart starts the new worker, and that applies the change
-        label, self._engine_switch = self._engine_switch, None
+        toast, self._engine_switch = self._engine_switch, None
         old = self.worker
         self.seg_loaded_for = None     # the new worker holds no encoded image
         # The old worker's abandoned requests will never answer now.
         for req in self._requests.drop_abandoned():
             self._remove_temp_input(req.input)
             self._drop_kept(req.kept)
+        backend = self._gpu_backend
+        if backend is not None and backend.waiting():
+            # What waits replaces files this worker runs on. So it goes first.
+            old.shutdown()
+            toast = self._put_waiting_gpu_runtime_in_place() or toast
+            self._rescan_gpu_dialog()
+        else:
+            threading.Thread(target=old.shutdown, daemon=True).start()
         self._start_worker(first_id=old.next_id)
-        threading.Thread(target=old.shutdown, daemon=True).start()
         if not self.worker.ok:
             # As a failed first start or Restart: every action would wait on nothing.
             self._show_worker_down("Could not start the background process (%s)."
                                    % self.worker.error)
             return
-        self._toast("Engine: %s." % label)
+        self._toast(toast)
+
+    def _put_waiting_gpu_runtime_in_place(self):
+        """With the worker shut down: swap in a GPU runtime that passed its test while it ran.
+
+        Windows renames the tested worker over this one's folder; beside an
+        AppImage, an update takes the old runtime's place. None when it went
+        well (or nothing waited); else what to say. What waits then still
+        waits, for the next Restart or the window's close.
+        """
+        backend = self._gpu_backend
+        if backend is None or not backend.waiting():
+            return None
+        try:
+            backend.put_in_place()
+        except OSError as err:
+            return ("Couldn't put GPU support in place (%s). It's tried again when "
+                    "bg-be-gone restarts." % err)
+        return None
+
+    def _rescan_gpu_dialog(self):
+        """GPU support's rows say what's in place now."""
+        if self._gpu_dialog is not None:
+            self._gpu_dialog.rescan()
+
+    def _on_gpu_installed(self, component):
+        """A GPU runtime passed its test: a new worker loads it, once no job is running."""
+        self._engine_switch = "%s is in place." % gpusetup.NAMES[component]
+        self._replace_worker_when_idle()
+
+    def _on_gpu_support(self, *_):
+        if self._gpu_dialog is None or not self._gpu_dialog.running():
+            self._gpu_dialog = gpupanel.GpuDialog(self._gpu_backend, self._on_gpu_installed)
+        self._gpu_dialog.present(self)
 
     def _on_subject_changed(self, *_):
         # The exact-model picker only appears for the "Custom model…" entry.
@@ -4740,6 +4809,9 @@ class Window(Adw.ApplicationWindow):
 
     def _restart_worker(self):
         self.worker.shutdown()
+        problem = self._put_waiting_gpu_runtime_in_place()
+        if problem:
+            self._toast(problem)
         # Before the new worker exists, so none of the old requests waits on it.
         self._end_requests_in_flight()
         # The new worker reads the saved Engine setting at start-up: a change
@@ -4846,6 +4918,10 @@ class Window(Adw.ApplicationWindow):
         self.batch.shutdown()
         self._settings_writer.close()      # the changes still waiting, written now
         self.worker.shutdown()
+        # A GPU runtime still waiting for a job to end: the next start runs on it.
+        # A failure goes unsaid, with no window left to say it in: what waits
+        # still waits, and the next start puts it in place (_start_first_worker).
+        self._put_waiting_gpu_runtime_in_place()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
 

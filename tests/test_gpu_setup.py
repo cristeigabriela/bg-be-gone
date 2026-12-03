@@ -12,6 +12,7 @@ from __future__ import annotations
 import enum
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -737,6 +738,111 @@ def test_a_staged_worker_that_cant_move_in_leaves_the_old_one_in_place(staged_wo
         backend.put_in_place()
     assert (worker / "which.txt").read_text("utf-8") == "old"
     assert started == [], "nothing to remove"
+
+
+WINDOWS_ONLY = pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows PowerShell runs the directml build's scripts"
+)
+
+
+@pytest.fixture
+def directml(tmp_path, index):
+    """A directml worker in a profile folder named outside the console's code page.
+
+    Its scripts are the stand-ins the UI tests run (windows/tools), under the
+    real Windows PowerShell; the download, hash check and renames are real.
+    """
+    worker = tmp_path / "João Gonçalves" / "AppData" / "worker"
+    worker.mkdir(parents=True)
+    (worker / "which.txt").write_text("old", encoding="utf-8")
+    tools = tmp_path / "tools"
+    shutil.copytree(WINDOWS / "tools", tools)
+    (tools / "locks").mkdir()
+    wheel = make_wheel(PACKAGES / "torch", "torch", "2.15.0")
+    lock = write_lock(
+        tools / "locks" / "windows-torch-rocm-gfx1201.txt",
+        index({wheel[0]: wheel[1]}).url,
+        {"torch==2.15.0": wheel},
+    )
+    offer = gpusetup.Offer(Component.TORCH, gpusetup.read_lock(str(lock)), Default.ON)
+    backend = gpubackend.WindowsWorker(str(tools), str(worker), str(tmp_path / "data"))
+    return backend, worker, offer
+
+
+def staged_folders(worker: Path) -> list[str]:
+    return sorted(p.name for p in worker.parent.glob(f"{worker.name}.new-*"))
+
+
+@WINDOWS_ONLY
+def test_windows_puts_the_worker_in_place_whatever_letters_the_profile_has(directml, monkeypatch):
+    backend, worker, offer = directml
+    device = backend.install(offer, amd("gfx1201"), lambda progress: None, threading.Event())
+    assert device == "Stand-in GPU"
+    monkeypatch.setattr(gpubackend.subprocess, "Popen", lambda argv, **kw: None)  # -RemoveOld
+    backend.put_in_place()
+    assert (worker / "installed.txt").read_text("utf-8").startswith("torch-2.15.0"), (
+        "the tested worker is the one in place"
+    )
+    assert staged_folders(worker) == [], "no copy of the worker is left behind"
+
+
+@WINDOWS_ONLY
+def test_a_tested_worker_waiting_for_the_window_is_never_offered_again(directml):
+    backend, worker, offer = directml
+    backend.install(offer, amd("gfx1201"), lambda progress: None, threading.Event())
+    scan = backend.scan()
+    assert scan.offers.torch.state is State.STAGED, "no Add: one install waits already"
+
+
+@WINDOWS_ONLY
+def test_a_tested_worker_that_cant_move_in_yet_waits_for_the_next_try(directml, monkeypatch):
+    backend, worker, offer = directml
+    backend.install(offer, amd("gfx1201"), lambda progress: None, threading.Event())
+    monkeypatch.setattr(gpubackend.subprocess, "Popen", lambda argv, **kw: None)  # -RemoveOld
+    # A file open in the worker (a scanner reading it) keeps Windows from renaming its folder.
+    with open(worker / "which.txt", encoding="utf-8"), pytest.raises(OSError):
+        backend.put_in_place()
+    assert backend.waiting(), "the tested worker is still there for the next restart"
+    assert (worker / "which.txt").read_text("utf-8") == "old"
+    backend.put_in_place()
+    assert (worker / "installed.txt").is_file()
+
+
+@WINDOWS_ONLY
+def test_the_window_clears_worker_copies_a_closed_session_left(directml, tmp_path):
+    backend, worker, offer = directml
+    # A session closed while its copy was still being built: it never passed its test.
+    unfinished = worker.parent / "worker.new-0badc0de"
+    unfinished.mkdir()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "worker-copies.txt").write_text(f"{unfinished}\n", encoding="utf-8")
+    # Setup's own run ("Add PyTorch to bg-be-gone") builds its copy here too.
+    setups = worker.parent / "worker.new-5678ef90"
+    setups.mkdir()
+    next_session = gpubackend.WindowsWorker(backend.tools, str(worker), str(tmp_path / "data"))
+    next_session.clear_leftovers()
+    assert staged_folders(worker) == [setups.name], "only the window's own copies go"
+    assert (worker / "which.txt").read_text("utf-8") == "old"
+
+
+@WINDOWS_ONLY
+def test_a_tested_worker_a_closed_session_couldnt_move_in_moves_in_at_the_next_start(
+    directml, tmp_path, monkeypatch
+):
+    """As the toast promised: "It's tried again when bg-be-gone restarts"."""
+    backend, worker, offer = directml
+    backend.install(offer, amd("gfx1201"), lambda progress: None, threading.Event())
+    monkeypatch.setattr(gpubackend.subprocess, "Popen", lambda argv, **kw: None)  # -RemoveOld
+    with open(worker / "which.txt", encoding="utf-8"), pytest.raises(OSError):
+        backend.put_in_place()  # the window's close, with a file in the worker open
+    next_session = gpubackend.WindowsWorker(backend.tools, str(worker), str(tmp_path / "data"))
+    next_session.clear_leftovers()
+    assert next_session.waiting(), "the tested copy stays, for this start to put in place"
+    next_session.put_in_place()
+    assert (worker / "installed.txt").is_file()
+    assert staged_folders(worker) == []
+    third_session = gpubackend.WindowsWorker(backend.tools, str(worker), str(tmp_path / "data"))
+    assert not third_session.waiting(), "in place: nothing waits any more"
 
 
 RTX_3060 = Gpu(Vendor.NVIDIA, "NVIDIA GeForce RTX 3060", cap=(8, 6), driver="580.65")
