@@ -25,6 +25,8 @@ import uidrive  # noqa: E402
 TESTDATA = Path(__file__).resolve().parents[1] / "testdata"
 SHAPES = TESTDATA / "ui-shapes.png"
 SUBJECT = TESTDATA / "subject.png"
+# A real photo with hair and a sweater, 2935x1957 (NOTICE: "Test photo").
+HAIR = TESTDATA / "hair-woman.jpg"
 SIZE = (1460, 845)
 LOAD_TIMEOUT_MS = 180_000  # a find, once the model is loaded, on a busy CPU
 # Loading Segment's model: seconds for a CPU worker's MobileSAM, but minutes for a

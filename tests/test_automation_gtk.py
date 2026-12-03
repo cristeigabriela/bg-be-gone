@@ -503,6 +503,28 @@ def test_idle_gives_up_naming_what_is_busy(server, target):
     assert reply["busy"] == ["a job runs"]
 
 
+def test_a_result_render_still_scheduled_keeps_the_window_busy():
+    """A reply that asks for a render (seg_colors) leaves nothing out until it's sent: idle
+    there would let a UI test read Result before it changes."""
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    page = SimpleNamespace(_jobs={}, _load=None, binding=None, _render_timer=7)
+    win = SimpleNamespace(
+        worker=SimpleNamespace(_queued=None, ok=True),
+        _requests=None,
+        busy=False,
+        seg_busy=False,
+        segment=page,
+    )
+    # A stand-in with only what busy() reads: no worker, no Segment jobs.
+    target = automation.WindowTarget(cast(Any, win))
+
+    assert target.busy() == ["Segment's Result render is scheduled"]
+    page._render_timer = 0
+    assert target.busy() == []
+
+
 class PageTarget(Target):
     """Segment's page with no worker (test_segment_page_gtk.Host), in a window of its own."""
 

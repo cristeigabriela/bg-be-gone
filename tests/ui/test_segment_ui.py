@@ -17,6 +17,7 @@ from drive import (
     BLUE,
     BLUE_BOX,
     GREEN,
+    HAIR,
     PURPLE,
     RED,
     YELLOW,
@@ -550,3 +551,184 @@ def test_a_rows_actions_open_from_the_row_itself(app, opens):
         seg.session.key("F10", mods=["shift"])
     seg.wait_for(lambda: seg.session.find({"text": "Edit shape"}), KEY_TIMEOUT_S, "the row's menu")
     seg.session.key("Escape")
+
+
+# The sweater on HAIR, in image pixels: two clicks on it, then Ctrl-clicks on the face
+# and the hair, which its first find takes in.
+SWEATER = ([1118, 899], [382, 981])
+NOT_SWEATER = ([818, 382], [545, 600])
+# Brush strokes after the refine: Paint in along the shoulder hole with brush 2, Paint out
+# down the undershirt with brush 3, two sizes bigger.
+PAINT_IN = ([1123, 857], [1156, 858], [1194, 860])
+PAINT_OUT = ([571, 747], [577, 796], [584, 850])
+# How close Source zooms in to click a refined fringe pixel (fit is 1).
+FRINGE_ZOOM = 4.0
+# A refine of the sweater, ViTMatte's first load included; minutes on a CPU.
+REFINE_TIMEOUT_S = 900.0
+# More rows than an object's menu has: Down past them all means the item isn't there.
+MENU_ROWS_MAX = 20
+
+
+def pick_from_the_menu(seg, item: str) -> None:
+    """Pick ``item`` in the open menu with the keyboard, as a person can.
+
+    A posted click can't pick a menu item: a popover is a window of its own, and the
+    click lands on the main window under it, which closes the menu.
+    """
+    focused = {"type": "GtkModelButton", "text": item, "has-focus": True}
+    for _ in range(MENU_ROWS_MAX):
+        seg.session.key("Down")
+        if seg.session.find(focused):
+            seg.session.key("Return")
+            return
+    raise AssertionError(f"{item} never got the keyboard focus in the menu")
+
+
+def sweater_row(seg):
+    """The sweater's row as the app reports it: its edge state and the strokes it read."""
+    (row,) = seg.segment()["rows"]
+    return row
+
+
+def refined_while(seg, done, what: str) -> list[str]:
+    """Wait for ``done(segment state)``, a refine's end; returns each footer seen meanwhile."""
+    footers: list[str] = []
+
+    def landed():
+        state = seg.segment()
+        footers.append(state["status"])
+        return done(state)
+
+    seg.wait_for(landed, REFINE_TIMEOUT_S, what)
+    return footers
+
+
+def refine_the_sweater(seg) -> str:
+    """Keep the sweater on HAIR, then pick Refine edge from its menu. Returns its name."""
+    seg.open_on(Page.SEGMENT, HAIR)
+    for pixel in SWEATER:
+        seg.session.click({"image": pixel})
+        seg.settle()
+    for pixel in NOT_SWEATER:
+        seg.session.click({"image": pixel}, mods=["ctrl"])
+        seg.settle()
+    seg.wait_for(lambda: decoded(seg), DECODE_TIMEOUT_S, "the sweater's draft")
+    seg.keep()
+    seg.wait_rows(1)
+    seg.settle()
+    name = sweater_row(seg)["name"]
+    seg.session.click({"image": SWEATER[0]}, button="right")
+    seg.wait_for(lambda: seg.session.find({"text": "Refine edge"}), KEY_TIMEOUT_S, "the menu")
+    pick_from_the_menu(seg, "Refine edge")
+    return name
+
+
+def test_save_when_refined_waits_for_the_refines_colors_then_saves(app):
+    """Ctrl+S while the sweater refines, then "Save when refined": the refine's first
+    render owes its colors (the worker estimates them on a lane of their own), and Save
+    goes once they're in, not before and not never."""
+    seg = app(size=(1460, 845))
+    refine_the_sweater(seg)
+    seg.wait_for(lambda: seg.segment()["refine"]["out"], KEY_TIMEOUT_S, "the refine out")
+    seg.session.key("s", mods=["ctrl"])
+    seg.wait_for(
+        lambda: seg.session.find({"text": "Save when refined"}), KEY_TIMEOUT_S, "Save's question"
+    )
+    seg.session.key("Return")  # its default answer
+
+    def saves():
+        return sorted(seg.instance.scratch.rglob("segment-save-*.png"))
+
+    refined_while(
+        seg,
+        lambda state: (
+            state["rows"][0]["edge"] == "REFINED"
+            and not state["refine"]["out"]
+            and state["refine"]["colors_pending"] == 0
+        ),
+        "the sweater refined, its colors in",
+    )
+    assert seg.segment()["refine"]["colors_round"] >= 1, (
+        "the refine's render owed colors: the case this test is about"
+    )
+    seg.wait_for(saves, KEY_TIMEOUT_S, "Save, once the colors are in")
+    seg.settle()
+    assert len(saves()) == 1, "one Save"
+
+
+@pytest.mark.parametrize("size", [(1460, 845), (1920, 1032)], ids=["1460", "1920"])
+def test_refine_edge_on_the_sweater_shows_on_source_and_strokes_paint_on_top(app, size):
+    """The design's flow: Refine edge from the object's menu sets Refined and refines the
+    sweater alone, the footer naming it; Source fills from its edge, and a click on its
+    refined fringe hits it; strokes after it paint on top, with no refine again and nothing
+    out of date; R in Edit shape then folds them in, and Apply keeps that."""
+    seg = app(size=size)
+    name = refine_the_sweater(seg)
+    footers = refined_while(
+        seg, lambda state: state["rows"][0]["edge"] == "REFINED", "the sweater refined"
+    )
+    assert any(f.startswith(f"Refining {name} · ") for f in footers), (
+        f"the footer names the object while it refines: {sorted(set(footers))}"
+    )
+    seg.settle()
+    state = seg.segment()["refine"]
+    assert state["source_soft"] == 1, "Source fills the sweater from its refined edge"
+    assert sweater_row(seg)["edge_strokes"] == 0
+    # A click on a strand the refine took in, past SAM's hard mask, hits the sweater.
+    fringe = state["fringe"]
+    assert fringe is not None, "the refine reaches past SAM's mask somewhere at HALF"
+    seg.session.zoom(FRINGE_ZOOM, at=fringe)
+    seg.settle()
+    seg.session.click({"image": [fringe[0] + 0.5, fringe[1] + 0.5]})
+    seg.settle()
+    assert sweater_row(seg)["eye"] == "OFF", "the click on its fringe took the sweater out"
+    seg.session.key("z", mods=["ctrl"])
+    seg.wait_for(lambda: sweater_row(seg)["eye"] == "ON", KEY_TIMEOUT_S, "Undo")
+    seg.session.zoom(1.0)
+    seg.settle()
+    # The menu again, not E: E after the menu opened no Edit shape in this run (where the
+    # keyboard focus goes once a menu closes is the canvas's own story).
+    seg.session.click({"image": SWEATER[0]}, button="right")
+    seg.wait_for(lambda: seg.session.find({"text": "Edit shape"}), KEY_TIMEOUT_S, "the menu")
+    pick_from_the_menu(seg, "Edit shape")
+    seg.wait_for(lambda: seg.segment()["editing"], KEY_TIMEOUT_S, "Edit shape opening")
+    seg.settle()
+    seg.session.key("2")
+    seg.session.drag([{"image": pixel} for pixel in PAINT_IN], ms=800)
+    seg.settle()
+    seg.session.key("3")
+    for _ in range(2):
+        seg.session.click({"widget": {"text": "Bigger brush · ]"}})
+    seg.session.drag([{"image": pixel} for pixel in PAINT_OUT], ms=800)
+    seg.settle()
+    seg.session.key("Return")
+    seg.settle()
+    seg.wait_for(lambda: seg.segment()["refine"]["stale"] == [], KEY_TIMEOUT_S, "the check")
+    row, state = sweater_row(seg), seg.segment()["refine"]
+    assert row["edge"] == "REFINED", "the strokes paint on top: the refine still shows"
+    assert (row["edge_strokes"], state["out"], state["scope"]) == (0, False, None), (
+        "no refine again: the strokes paint on top of the one it has"
+    )
+    assert state["source_soft"] == 1
+    # R inside Edit shape folds the strokes in: an edit step, which Apply keeps.
+    seg.session.click({"image": SWEATER[0]}, button="right")
+    seg.wait_for(lambda: seg.session.find({"text": "Edit shape"}), KEY_TIMEOUT_S, "the menu")
+    pick_from_the_menu(seg, "Edit shape")
+    seg.wait_for(lambda: seg.segment()["editing"], KEY_TIMEOUT_S, "Edit shape opening")
+    seg.settle()
+    seg.session.key("r")
+    footers = refined_while(
+        seg, lambda state: (state["editing"] or {}).get("refined"), "the refine in Edit"
+    )
+    assert any(f.startswith(f"Refining {name} · ") for f in footers), (
+        f"the footer names the object in Edit too: {sorted(set(footers))}"
+    )
+    assert sweater_row(seg)["edge_strokes"] == 0, "the row's own until Apply"
+    seg.session.key("Return")
+    seg.wait_for(lambda: not seg.segment()["editing"], KEY_TIMEOUT_S, "Apply")
+    seg.settle()
+    row, state = sweater_row(seg), seg.segment()["refine"]
+    assert (row["edge"], row["edge_strokes"]) == ("REFINED", 2), (
+        "Apply keeps the refine made in Edit, with both strokes read into it"
+    )
+    assert state["source_soft"] == 1
