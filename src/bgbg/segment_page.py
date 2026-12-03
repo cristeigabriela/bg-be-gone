@@ -4224,6 +4224,8 @@ class SegmentPage:
         def answered(_dialog: Adw.AlertDialog, response: str) -> None:
             if live is None or live is not self._live:
                 return                      # another image is open now
+            if response == "refined" and self._landed_meanwhile():
+                return
             if response == "refined":
                 # Bound to this refine: an edit, a stop, another level drops it.
                 if why is Unrefined.RUNNING:
@@ -4243,6 +4245,22 @@ class SegmentPage:
                 self._save_artifact(live.shown.artifact)
         dialog.connect("response", answered)
         dialog.present(self.widget)
+
+    def _landed_meanwhile(self) -> bool:
+        """"Save when refined" answered once its refine landed (while the question was
+        open): Save goes through now, or once the colors are in. False while no refine
+        has landed, and the question's answer waits for one as asked."""
+        state = self._save_state()
+        if isinstance(state, SaveReady) and self.can_save():
+            self._save_artifact(state.artifact)
+            return True
+        live = self._live
+        if (live is not None and live.asked is None and isinstance(state, SaveWaiting)
+                and state.reason in _SAVE_ON_THE_WAY):
+            self._save_when = _SaveWhen.SHOWN
+            self._sync()
+            return True
+        return False
 
     def _save_artifact(self, artifact: str) -> bool:
         """Offer the render at ``artifact`` in the Save dialog."""

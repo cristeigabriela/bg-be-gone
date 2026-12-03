@@ -1089,6 +1089,37 @@ def test_save_when_refined_waits_for_the_refines_colors(page, tmp_path, monkeypa
     assert len(host.saved) == 1
 
 
+class Landed(Enum):
+    """What the refine left out when it landed under an open Save question."""
+
+    # Its render is on screen with its colors: Save goes at once.
+    READY = "ready"
+    # Its render still owes colors: Save goes once they're in.
+    COLORS = "colors pending"
+
+
+@pytest.mark.parametrize("landed", list(Landed), ids=[landed.value for landed in Landed])
+def test_save_when_refined_answered_after_the_refine_landed_saves(page, tmp_path,
+                                                                  monkeypatch, landed):
+    page, host = page
+    rid, refine = refining(page, host, tmp_path)
+    dialog = asked_to_save(page, monkeypatch)
+    answered = {rid, *(ident for ident, _render in results(host))}
+    edges_answer(page, rid, refine)
+    pending = 2 if landed is Landed.COLORS else 0
+    refined_until_quiet(page, host, answered, colors_pending=pending)
+    assert host.saved == [], "the question is still open"
+    dialog.emit("response", "refined")
+    if landed is Landed.COLORS:
+        assert host.saved == [], "the colors are still on their way"
+        (colors_rid, _colors), = host.requests("seg_colors")
+        page.on_reply(colors_rid, {"type": "seg_colors", "solved": 2, "id": colors_rid})
+        refined_until_quiet(page, host, answered)
+    spin(lambda: host.saved)
+    assert len(host.saved) == 1
+    assert len(refines(host)) == 1, "nothing refines again"
+
+
 def test_save_when_refined_is_dropped_by_a_stop(page, tmp_path, monkeypatch):
     """Stop, then Refine again of the same objects: the Save was for the refine the user
     stopped."""
