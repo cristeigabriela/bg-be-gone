@@ -242,6 +242,31 @@ class _Download:
         self.total = int(response.headers.get("Content-Length") or 0)
 
 
+@dataclass(frozen=True)
+class Page:
+    """A small document, such as a package index's page, and where it ended up."""
+
+    body: bytes
+    url: str  # after redirects: the base its relative links resolve against
+
+
+def read_page(url: str, pace: DownloadPace | None = None) -> Page:
+    """Read a small document whole, following redirects.
+
+    AMD's package index redirects each project's page to another folder, and
+    the page's links are relative to that one, so the caller needs the URL
+    it ended at. A page is small, so it gets one connection, with fetch()'s
+    stall timeout.
+
+    Raises:
+        urllib.error.URLError: the server can't be reached, or answered
+            with an HTTP error (HTTPError).
+        TimeoutError: it went silent.
+    """
+    with urllib.request.urlopen(url, timeout=(pace or PACE).stall_s) as response:
+        return Page(response.read(), response.geturl())
+
+
 def _timed_out(err: OSError) -> bool:
     """True for a silent connection: a read's timeout, or urlopen's (inside a URLError)."""
     return isinstance(err, TimeoutError) or isinstance(getattr(err, "reason", None), TimeoutError)

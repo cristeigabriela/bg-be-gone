@@ -1,0 +1,5 @@
+# Stand-in lock for tests/test_gpu_setup.py; the hashes are placeholders.
+# Index-Url: https://stable.repo.amd.com/rocm/whl-next/
+# Download-Bytes: 1620207291
+torch==2.15.0+rocm10.2.0 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

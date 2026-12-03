@@ -1,0 +1,7 @@
+# Stand-in lock for tests/test_gpu_setup.py; the hashes are placeholders.
+# Index-Url: https://pypi.org/simple/
+# Download-Bytes: 22242826
+# Gfx-Targets: gfx1031
+# Needs-Libs: libamdhip64.so.7 libMIOpen.so.1
+onnxruntime-rocm==1.22.2 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000
