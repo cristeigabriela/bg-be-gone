@@ -71,6 +71,15 @@ Requests (one JSON object per line on stdin):
       # optional "purpose":"find": a find for the Objects list. Answers
       #   seg_found with every mask the model gave, not seg_mask with its
       #   best; a draft still answers seg_mask.
+  {"op":"seg_split","hit":{...},"alpha":{...}?,"marks":[{"id":s,"x":x,"y":y,
+   "shape":k?,"rest":"suggested|declined"?},...],"drags":[{"points":[[x,y],...],"radius":r,"part":s?},...],"id":N}
+      # Split mode's parts of one object (segment_split), from its hard mask and
+      # soft edge as seg_mask's hit and alpha name them. Marks decode with SAM;
+      # a drag with "part" repaints to it, one without cuts along its line.
+      # Answers seg_split: the map "box" [l,t,r,b], and each part's "id",
+      # "label", "mark", "shapes", "shape", "kind" (piece|click|rest), and its "hit" and
+      # "territory" as hit crops (the territory over the whole box), and the
+      # "specks" joined to them as one hit crop, or null.
   {"op":"seg_set_objects","objects":[{"id":k,"masks":[P,...]},...],"id":N}
       # the objects after an edit, in order: one PNG each, or several to
       # merge into one. Answers seg_objects with new lookup maps.
@@ -375,9 +384,11 @@ try:
     import segment_recipe
     import segment_render
     import segment_snap
+    import segment_split
     from segment_brush import SNAP_VERSION, coverage_reply
     from segment_document import Loss
     from segment_paint import Stroke
+    from segment_splitting import RestMark
     _HAVE_SEG = True
 except Exception:  # noqa: BLE001
     _HAVE_SEG = False
@@ -989,6 +1000,7 @@ _GPU_OPS = {
     "seg_load": "Segment's model",
     "seg_everything": "Find all",
     "seg_refine": "a find",
+    "seg_split": "Split",
 }
 
 
@@ -2992,6 +3004,109 @@ def _clamped_box(box, size):
     return x0, y0, x1, y1
 
 
+# Split's decodes for the loaded picture, under (points, labels): a drag or "Other shape"
+# asks again with the same marks, and only a new mark needs SAM.
+_split_decodes = {}
+_SPLIT_DECODES_KEPT = 64
+
+
+def handle_seg_split(req):
+    """Split mode's parts of one object (segment_split): each part's hard pixels and
+    territory, as crops the window reads without NumPy."""
+    rid = req.get("id")
+    if not _require_seg(rid):
+        return
+    t = time.time()
+    width, height = _seg["size"]
+    hit = req["hit"]
+    x, y, w, h = hit["box"]
+    boxes = [(x, y, x + w, y + h)]
+    alpha = req.get("alpha")
+    if alpha and alpha.get("path"):
+        ax, ay, aw, ah = alpha["box"]
+        boxes.append((ax, ay, ax + aw, ay + ah))
+    # The map reaches past the soft edge by the matte's band: a matte or a refine
+    # reaches no further. Past it, each pixel goes with the box's edge (Territory).
+    band = max(2, round(seg.MATTE_BAND * max(w, h)))
+    left = max(0, min(b[0] for b in boxes) - band)
+    top = max(0, min(b[1] for b in boxes) - band)
+    right = min(width, max(b[2] for b in boxes) + band)
+    bottom = min(height, max(b[3] for b in boxes) + band)
+    hard = seg.read_hit(hit, (width, height))[top:bottom, left:right]
+    marks = [segment_split.Mark(str(m["id"]), int(m["x"]) - left, int(m["y"]) - top,
+                                m.get("shape"), RestMark(m.get("rest", RestMark.SUGGESTED.value)))
+             for m in req.get("marks") or ()]
+    drags = [segment_split.Drag(tuple((float(px) - left, float(py) - top)
+                                      for px, py in d["points"]),
+                                float(d["radius"]), d.get("part"))
+             for d in req.get("drags") or ()]
+    key = (_seg["input"], left, top, right, bottom)
+
+    def decode(point, others):
+        points = [(point[0] + left + 0.5, point[1] + top + 0.5)]
+        points += [(ox + left + 0.5, oy + top + 0.5) for ox, oy in others]
+        labels = [1] + [0] * len(others)
+        found = _split_decodes.get((key, tuple(points), tuple(labels)))
+        if found is None:
+            candidates = _on_sam(rid, lambda model: model.decode_candidates(
+                points, labels, clean=_cleanup_of(req), smooth=_smoothing_of(req)))
+            session = _seg["session"]
+            found = []
+            for candidate in candidates:
+                crop = session._crop(candidate.low[0, 0])
+                full = np.asarray(Image.fromarray(crop, mode="F").resize(
+                    (width, height), Image.BILINEAR))
+                found.append((candidate.score, np.ascontiguousarray(
+                    full[top:bottom, left:right])))
+            while len(_split_decodes) >= _SPLIT_DECODES_KEPT:
+                del _split_decodes[next(iter(_split_decodes))]
+            _split_decodes[(key, tuple(points), tuple(labels))] = found
+        if _cancel.is_set():
+            raise _Canceled()
+        return found
+
+    try:
+        answer = segment_split.split(hard, marks, drags, decode, width * height)
+    except _Canceled:
+        out({"type": "seg_canceled", "id": rid})
+        return
+    stem = os.path.join(_seg["maskdir"], f"split-{uuid.uuid4().hex}")
+    parts = []
+    for part in answer.parts:
+        mark = None
+        if part.mark is not None:
+            mark = [part.mark[0] + left, part.mark[1] + top]
+        parts.append({
+            "id": part.ident, "label": part.label, "mark": mark, "shapes": part.shapes,
+            "shape": part.shape, "kind": part.kind.value,
+            "hit": _split_crop(answer.labels == part.label, left, top,
+                               f"{stem}.{part.label}.bits"),
+            "territory": _split_crop(answer.territory == part.label, left, top,
+                                     f"{stem}.{part.label}.land.bits", whole=True)})
+    specks = None
+    if answer.specks.any():
+        specks = _split_crop(answer.specks, left, top, f"{stem}.specks.bits")
+    out({"type": "seg_split", "box": [left, top, right, bottom], "parts": parts,
+         "specks": specks, "floor": answer.speck_floor,
+         "seconds": round(time.time() - t, 3), "id": rid})
+
+
+def _split_crop(mask, left, top, path, whole=False):
+    """A bool mask over Split's map box as a hit crop (seg_mask's), cropped to its pixels
+    unless ``whole``."""
+    if not whole:
+        rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+        if rows.size:
+            y0, y1, x0, x1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+            mask, left, top = mask[y0:y1, x0:x1], left + x0, top + y0
+    packed = np.packbits(mask, axis=1, bitorder="little")
+    with open(path, "xb") as stream:
+        stream.write(packed.tobytes())
+    height, width = mask.shape
+    return {"path": path, "box": [left, top, width, height], "stride": packed.shape[1],
+            "area": int(mask.sum())}
+
+
 def handle_seg_refine(req):
     """One decode from clicks, a box and a starting mask, in any mix.
 
@@ -3952,13 +4067,14 @@ _HANDLERS = {
     "seg_load": handle_seg_load,
     "seg_everything": handle_seg_everything,
     "seg_refine": handle_seg_refine,
+    "seg_split": handle_seg_split,
     "seg_set_objects": handle_seg_set_objects,
     "seg_matte": handle_seg_matte,
     "seg_extract": handle_seg_extract,
     "unload": handle_unload,
     "engine_status": handle_engine_status,
 }
-_SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_set_objects",
+_SEG_OPS = {"seg_load", "seg_everything", "seg_refine", "seg_split", "seg_set_objects",
             "seg_matte", "seg_extract", "seg_render", "seg_snap", "seg_edges",
             "seg_colors"}
 # The requests the render lane runs, never the worker thread (see _lane_loop).
