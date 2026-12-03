@@ -18,6 +18,7 @@ from typing import Any, Protocol
 from segment_brush import SnapJob
 from segment_document import PointSign, Prompt
 from segment_history import EditRequest
+from segment_splitting import SplitRequest
 
 # A worker request or reply: one line of JSON.
 Message = Mapping[str, Any]
@@ -43,6 +44,13 @@ class Work(Protocol):
 
     def cancel(self, job: object) -> None:
         """Stop an edit decode (by its EditRequest); its reply is dropped."""
+
+    def request_split(self, request: SplitRequest) -> None:
+        """Work out Split mode's parts (seg_split) once SAM is loaded; answer with
+        SegmentBinding.split_answered, or split_failed. One still out is dropped."""
+
+    def cancel_split(self) -> None:
+        """Drop Split mode's request still out, if one is."""
 
     def request_snap(self, job: SnapJob) -> None:
         """Work out a brush stroke's coverage (seg_snap); answer with SegmentBinding.snapped.
