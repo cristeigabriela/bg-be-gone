@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import io
+import json
 import re
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import gpusetup
+import settings
 import setupcli
 from indexserver import IndexServer, make_wheel, write_lock
 
@@ -301,6 +303,16 @@ def test_a_flag_asking_for_what_this_gpu_cant_have_fails_and_says_why(monkeypatc
     assert "PyTorch isn't available: PyTorch's CUDA build needs an RTX 20 series" in said
     assert "All set" not in said
     assert "Retry:" not in said, "running it again can't help"
+
+
+def test_setup_from_a_terminal_counts_as_the_first_runs_setup(rx9070, monkeypatch, tmp_path):
+    """The window's first start offers what --setup already did: never twice."""
+    system, environ, log = rx9070
+    path = tmp_path / "config" / "settings.json"
+    monkeypatch.setattr(settings, "default_path", lambda: str(path))
+    code, out = run_setup(system, environ, monkeypatch)
+    assert code == 0, out
+    assert json.loads(path.read_text(encoding="utf-8")).get("first_run_setup")
 
 
 def test_plain_output_says_a_slow_step_is_still_going_only_now_and_then(monkeypatch):

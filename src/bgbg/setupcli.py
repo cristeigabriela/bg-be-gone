@@ -32,6 +32,7 @@ from typing import TypeVar
 import download
 import gpuruntime
 import gpusetup
+import settings
 from gpuruntime import Component
 from gpusetup import Default, FileDetail, Offer, Progress, SetupError, State, Step
 
@@ -40,6 +41,9 @@ APP_ID = "io.github.cristeigabriela.BgBeGone"
 TTY = "/dev/tty"
 DEFAULT_MODEL = "birefnet-general"
 MODEL_NAME = "BiRefNet General"
+# settings.json's key for "these choices were offered": by --setup, or by the
+# window's first-run dialog, which then never shows.
+FIRST_RUN_KEY = "first_run_setup"
 
 T = TypeVar("T")
 
@@ -643,12 +647,14 @@ def _main(flags, screen: Screen, environ, system: System) -> int:
     with keyboard(screen) as read:
         if read is not None and not flags.yes:
             chosen = ask(screen, items, gpu, root, system, read, environ)
+            _remember_offered()
             if chosen is None:
                 screen.line("Nothing was changed.")
                 return 0
             items = chosen
         else:
             show_items(screen, items)
+            _remember_offered()
             screen.line()
             screen.line(
                 "Starting with these choices (no terminal to ask in; --help lists the flags)."
@@ -657,6 +663,13 @@ def _main(flags, screen: Screen, environ, system: System) -> int:
     offers = system.offers(gpu, root, torch_wanted=wanted)
     refused = _refused(items, flags)
     return run_items(screen, items, offers, gpu, system.context(root), environ, refused)
+
+
+def _remember_offered() -> None:
+    """Record that the setup's choices were offered, so the window doesn't offer them again."""
+    # Tolerated: at worst the window's first start offers them once more.
+    with contextlib.suppress(settings.SettingsError):
+        settings.update(**{FIRST_RUN_KEY: "offered"})
 
 
 def run_items(

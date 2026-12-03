@@ -66,6 +66,7 @@ import offmain  # noqa: E402
 import saving  # noqa: E402
 import selftest  # noqa: E402
 import settings  # noqa: E402
+import setupcli  # noqa: E402
 from batchpage import BatchPage, Cancel  # noqa: E402
 import edgequality  # noqa: E402
 from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
@@ -81,6 +82,10 @@ from widgets import (  # noqa: E402
 from worker_client import Launch, Requests, Worker, exit_code_text, reason_text  # noqa: E402
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
+# settings.json's key for the GPU ONNX Runtime's automatic install: started
+# once, it never starts by itself again. (setupcli.FIRST_RUN_KEY is the
+# first-run dialog's.)
+ONNX_AUTO_KEY = "gpu_onnx_auto"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.environ.get("BGBG_VENV_PYTHON") or plat.default_worker_python()
 WORKER = os.environ.get("BGBG_WORKER", os.path.join(APP_DIR, "worker.py"))
@@ -783,6 +788,7 @@ class Window(Adw.ApplicationWindow):
         # change, or a GPU runtime just installed. None when nothing waits.
         self._engine_switch = None
         self._gpu_dialog = None        # GPU support's dialog, kept while an install runs
+        self._onnx_auto_checked = False  # this session looked for the GPU ONNX Runtime already
         self._gpu_backend = gpubackend.backend(os.environ, VENV_PY)
         gpu_problem = self._start_first_worker()
         self._worker_state = WorkerState.UP if self.worker.ok else WorkerState.DOWN
@@ -1202,6 +1208,9 @@ class Window(Adw.ApplicationWindow):
         self.device_lbl.add_css_class("dim-label")
         dev.append(self.device_dot)
         dev.append(self.device_lbl)
+        # GPU support installing on its own: the first run's, or the GPU ONNX Runtime's.
+        self.gpu_task = gpupanel.FooterTask()
+        dev.append(self.gpu_task)
         bar.set_start_widget(dev)
 
         centre = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -1442,6 +1451,108 @@ class Window(Adw.ApplicationWindow):
         """A GPU runtime passed its test: a new worker loads it, once no job is running."""
         self._engine_switch = "%s is in place." % gpusetup.NAMES[component]
         self._replace_worker_when_idle()
+
+    def offer_first_run(self):
+        """An AppImage's first start: the same choices as --setup, in a dialog, once."""
+        if not isinstance(self._gpu_backend, gpubackend.AppImageRuntimes):
+            return
+        if self._settings.get(setupcli.FIRST_RUN_KEY):
+            return
+        dialog = gpupanel.FirstRunDialog(self._gpu_backend, os.environ, self._on_first_run)
+        dialog.present(self)
+
+    def _on_first_run(self, picked):
+        self._remember(**{setupcli.FIRST_RUN_KEY: "offered"})
+        if setupcli.Choice.MENU in picked:
+            try:
+                setupcli.install_menu_entry(setupcli.appimage_path())
+            except OSError as err:
+                self._toast("Couldn't add the menu entry: %s" % err)
+        runtimes = tuple(setupcli.COMPONENT[c] for c in picked if c in setupcli.COMPONENT)
+        fetch_model = setupcli.Choice.MODEL in picked
+        then = self._fetch_first_model if fetch_model else (lambda: None)
+        if not runtimes:
+            then()
+            return
+        self._gpu_dialog = gpupanel.GpuDialog(
+            self._gpu_backend, self._on_gpu_installed, queue=runtimes, on_queue_done=then)
+        self._gpu_dialog.present(self)
+
+    def _fetch_first_model(self):
+        root = self._gpu_backend.root
+        engine = setupcli.model_engine(root)
+
+        def job_for(task):
+            def work(report, cancel):
+                return setupcli.fetch_model(engine, report, cancel)
+
+            def end(_path, error):
+                if error is None:
+                    task.succeeded("%s is downloaded" % setupcli.MODEL_NAME)
+                else:
+                    task.failed(gpupanel.failure_text(error, "The first cutout downloads it."))
+            return gpupanel.Job(work, task.progress, end)
+
+        self.gpu_task.start("Downloading %s" % setupcli.MODEL_NAME, job_for)
+
+    def _maybe_add_onnx_gpu(self, msg):
+        """An ONNX-only model just ran on the CPU: get the GPU ONNX Runtime, once.
+
+        Only beside an AppImage, only when the GPU could run it and it isn't
+        there, and only the first install: after a cancel or a failure, GPU
+        support's Add button is the way. A GPU that can't run it yet is
+        looked at again next session (ROCm 7 may be installed by then).
+        """
+        if msg.get("provider") != "CPUExecutionProvider" or "gpu_failed" in msg:
+            return  # a GPU fault's move to the CPU: the GPU is there, and failed
+        info = modelinfo.BG_MODELS.get(msg.get("model"))
+        if info is None or selection.Engine.TORCH in info.download:
+            # Segment's, or one PyTorch runs: GPU support's PyTorch row is its way to the GPU.
+            return
+        backend = self._gpu_backend
+        if not isinstance(backend, gpubackend.AppImageRuntimes):
+            return
+        if self._settings.get(ONNX_AUTO_KEY) or self._onnx_auto_checked:
+            return
+        if self._gpu_dialog is not None and self._gpu_dialog.running():
+            return  # one setup at a time: the next CPU run looks again
+        self._onnx_auto_checked = True  # one look a session; a GPU without it may get it later
+        name = info.short
+
+        def scanned(scan):
+            offer = scan.offers.onnx
+            if not offer.available or offer.state is not gpusetup.State.MISSING:
+                return GLib.SOURCE_REMOVE
+            if self._gpu_dialog is not None and self._gpu_dialog.running():
+                self._onnx_auto_checked = False
+                return GLib.SOURCE_REMOVE
+            self._remember(**{ONNX_AUTO_KEY: "tried"})
+
+            def job_for(task):
+                def work(report, cancel):
+                    return backend.install(offer, scan.gpu, report, cancel)
+
+                def end(_device, error):
+                    if error is None:
+                        task.succeeded("GPU support for %s is in place" % name)
+                        self._on_gpu_installed(offer.component)
+                        self._rescan_gpu_dialog()  # open meanwhile, it offered Add
+                    else:
+                        task.failed(gpupanel.failure_text(
+                            error, "Nothing changed; GPU support… adds it."))
+                return gpupanel.Job(work, task.progress, end)
+
+            self.gpu_task.start("Getting GPU support for %s" % name, job_for)
+            return GLib.SOURCE_REMOVE
+
+        def look():
+            try:
+                scan = backend.scan()
+            except (OSError, gpusetup.SetupError):
+                return  # no GPU to read: nothing to offer, nothing to say
+            GLib.idle_add(scanned, scan)
+
+        threading.Thread(target=look, name="gpu-scan", daemon=True).start()
 
     def _on_gpu_support(self, *_):
         if self._gpu_dialog is None or not self._gpu_dialog.running():
@@ -4423,6 +4534,7 @@ class Window(Adw.ApplicationWindow):
         elif t == "device":
             if msg.get("gpu_failed"):
                 self._on_gpu_failed(msg)
+            self._maybe_add_onnx_gpu(msg)
             if msg.get("model") in modelinfo.BG_MODELS and msg.get("engine"):
                 # No precision on ONNX Runtime's: it runs fp32.
                 self._note_engine_used(msg["model"], selection.Engine(msg["engine"]),
@@ -4917,6 +5029,11 @@ class Window(Adw.ApplicationWindow):
                            window_height=self.get_height())
         self.batch.shutdown()
         self._settings_writer.close()      # the changes still waiting, written now
+        # A GPU runtime still installing stops, with the pip or GPU test it started.
+        jobs = self.gpu_task.stop()
+        if self._gpu_dialog is not None:
+            jobs += self._gpu_dialog.stop()
+        gpupanel.stop_jobs(jobs)
         self.worker.shutdown()
         # A GPU runtime still waiting for a job to end: the next start runs on it.
         # A failure goes unsaid, with no window left to say it in: what waits
@@ -4977,6 +5094,7 @@ class App(Adw.Application):
             win._load_source(self._pending_open)
             self._pending_open = None
         win.present()
+        win.offer_first_run()
         plat.frontend_window(win)
         if self._automation_port is not None:
             automation.serve(win, self._automation_port)

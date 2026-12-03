@@ -17,7 +17,10 @@ PANEL = Path(__file__).resolve().parents[1] / "src" / "bgbg" / "gpupanel.py"
 ELSEWHERE = Path(__file__).parent / "testdata" / "greyed_out_elsewhere.py"
 
 # Places in gpupanel.py where greying out is right, by the function they're in.
-ALLOWED: dict[str, str] = {}
+ALLOWED: dict[str, str] = {
+    "_show_item": "a first-run switch for what this PC can't have says so greyed out; "
+    "only PyTorch's switch, where the pointer is then, changes it",
+}
 
 
 class What(Enum):
