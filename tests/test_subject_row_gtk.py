@@ -50,8 +50,13 @@ class Window:
     _refresh_bg_subtitles = app.Window._refresh_bg_subtitles
     _on_subject_changed = app.Window._on_subject_changed
     _on_bg_model_changed = app.Window._on_bg_model_changed
+    _add_subject_gpu_link = app.Window._add_subject_gpu_link
+    subject_gpu_button: Gtk.Button
+    subject_gpu_row: Adw.ActionRow
 
-    def __init__(self) -> None:
+    def __init__(self, gpu_backend: object | None = None) -> None:
+        # Not None where the window can add PyTorch (gpubackend.backend).
+        self._gpu_backend = gpu_backend
         self._bg_engine = Engine.ORT
         self._engine_used: dict[str, Engine] = {}
         self._precision_used: dict[str, Precision] = {}
@@ -69,6 +74,7 @@ class Window:
             self._describe_bg_model,
         )
         self.subject_row.connect("notify::selected", self._on_subject_changed)
+        self._add_subject_gpu_link()
 
     def _mark_stale(self) -> None:
         pass
@@ -85,6 +91,13 @@ class Window:
     def anime_entry(self) -> str:
         """The anime Subject's line in the open list."""
         return self._describe_subject(ANIME_SUBJECT)[2]
+
+    def pick_custom(self) -> None:
+        self.subject_row.set_selected(len(SUBJECTS))
+
+    def gpu_link(self) -> Gtk.Button | None:
+        """The "GPU support…" button under the Subject row, when its row shows."""
+        return self.subject_gpu_button if self.subject_gpu_row.get_visible() else None
 
 
 def width(text: str) -> int:
@@ -157,3 +170,52 @@ def test_the_custom_model_row_offers_no_toonout():
     keys = [item.get_string() for item in items if isinstance(item, Gtk.StringObject)]
     assert modelinfo.TOONOUT not in keys, "only the Subject picks it, where PyTorch runs it"
     assert modelinfo.ISNET_ANIME in keys, "the rest of the list is still there"
+
+
+# What gpubackend.backend returns where the window can add PyTorch: the
+# button only checks that there is one.
+CAN_ADD_PYTORCH = object()
+
+
+def test_where_toonout_needs_pytorch_the_subject_row_leads_to_gpu_support():
+    """As Edges' "Needs PyTorch" does: the same remedy, so the same link."""
+    window = Window(gpu_backend=CAN_ADD_PYTORCH)
+    window.pick_anime()
+    window._set_bg_engine(Engine.ORT)
+    link = window.gpu_link()
+    assert link is not None, "the row offers GPU support"
+    assert window.subject_gpu_row.get_title() == "ToonOut needs PyTorch", "and says why"
+    assert link.get_label() == "GPU support…", link.get_label()
+    assert link.get_action_name() == "win.gpu-support", "it opens the GPU support dialog"
+
+
+def test_an_install_that_cant_add_pytorch_offers_no_link():
+    window = Window(gpu_backend=None)
+    window.pick_anime()
+    window._set_bg_engine(Engine.ORT)
+    assert window.gpu_link() is None, "nothing in this window would add it"
+
+
+def test_where_toonout_runs_the_link_is_gone():
+    window = Window(gpu_backend=CAN_ADD_PYTORCH)
+    window.pick_anime()
+    window._set_bg_engine(Engine.ORT)
+    window._set_bg_engine(Engine.TORCH)  # a new worker with PyTorch
+    assert window.gpu_link() is None, "ToonOut runs: nothing to add"
+
+
+def test_toonout_that_failed_on_pytorch_offers_no_link():
+    """PyTorch is there already; adding it again wouldn't help."""
+    window = Window(gpu_backend=CAN_ADD_PYTORCH)
+    window.pick_anime()
+    window._set_bg_engine(Engine.TORCH)
+    window._note_engine_used(modelinfo.TOONOUT, Engine.ORT, Precision.FULL)
+    assert window.gpu_link() is None, window.tooltip()
+
+
+def test_other_subjects_offer_no_link():
+    window = Window(gpu_backend=CAN_ADD_PYTORCH)
+    window.pick_anime()
+    window._set_bg_engine(Engine.ORT)
+    window.pick_custom()
+    assert window.gpu_link() is None, "only the anime Subject needs PyTorch"
