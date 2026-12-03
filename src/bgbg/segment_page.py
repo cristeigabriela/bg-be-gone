@@ -40,8 +40,10 @@ from edgequality import EdgeQuality, EdgesDevice, Kernels, Phase, Unrefined, at
 from edgesbutton import (
     COMPARE_KEY,
     EDGES_TIP,
+    GPU_SUPPORT,
     ActionSlot,
     EdgesButton,
+    GpuLink,
     Offer,
     Slot,
     SlotText,
@@ -399,6 +401,12 @@ class SegmentHost(Protocol):
 
     def vitmatte_unavailable(self) -> str | None:
         """Why ViTMatte can't run in this worker (no PyTorch), or None when it can."""
+
+    def gpu_support(self) -> GpuLink:
+        """Whether "Needs PyTorch" leads to GPU support, as the Edges popover's does."""
+
+    def open_gpu_support(self) -> None:
+        """Show GPU support, where PyTorch is added (win.gpu-support)."""
 
     def remember(self, **values: Any) -> None: ...
 
@@ -1882,6 +1890,9 @@ class SegmentPage:
             first.append_item(self._menu_item(
                 words.refine_edge_item(self.host.vitmatte_unavailable()), "seg.refine-edge",
                 "r", value))
+            if self.host.gpu_support() is GpuLink.SHOWN:
+                # Where PyTorch is added, as the Edges popover's "Needs PyTorch" leads.
+                first.append_item(self._menu_item(GPU_SUPPORT, "win.gpu-support"))
             first.append_item(self._menu_item("Rename…", "seg.rename", "", value))
             if ident in document.groups:
                 first.append_item(self._menu_item("Separate", "seg.separate", "", value))
@@ -3985,7 +3996,11 @@ class SegmentPage:
         unavailable = self.host.vitmatte_unavailable()
         if unavailable is not None:
             # R, as the grayed-out menu item and button say: a refine here can't run.
-            self.host.toast(words.refine_unavailable(unavailable))
+            if self.host.gpu_support() is GpuLink.SHOWN:
+                self.host.toast(words.refine_unavailable(unavailable), GPU_SUPPORT,
+                                self.host.open_gpu_support)
+            else:
+                self.host.toast(words.refine_unavailable(unavailable))
             return
         editing = binding.editing
         if editing is not None:

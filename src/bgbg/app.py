@@ -1824,9 +1824,7 @@ class Window(Adw.ApplicationWindow):
             buttons.append(segment.edges_button)
             # Refine edge follows what Refined offers.
             segment.sync_refine_edge()
-        # "Needs PyTorch" leads to where it's added, where the window can add it.
-        link = (GpuLink.SHOWN if self._vitmatte_unavailable is not None
-                and self._gpu_backend is not None else GpuLink.HIDDEN)
+        link = self.gpu_support()
         for button in buttons:
             if button is not None:
                 button.set_costs(costs)
@@ -3751,6 +3749,16 @@ class Window(Adw.ApplicationWindow):
     def vitmatte_unavailable(self):
         """Why ViTMatte can't run in this worker, as its hello said, or None."""
         return self._vitmatte_unavailable
+
+    def gpu_support(self):
+        """Whether "Needs PyTorch" leads to GPU support: where it's missing, and the
+        window can add it (gpupanel.py)."""
+        if self._vitmatte_unavailable is not None and self._gpu_backend is not None:
+            return GpuLink.SHOWN
+        return GpuLink.HIDDEN
+
+    def open_gpu_support(self):
+        self._on_gpu_support()
 
     def remembered_folder(self, key):
         return self._remembered_folder(key)

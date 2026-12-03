@@ -42,7 +42,7 @@ from edgequality import (  # noqa: E402
     UNDO,
     EdgeQuality,
 )
-from edgesbutton import Offer, Slot  # noqa: E402
+from edgesbutton import GPU_SUPPORT, GpuLink, Offer, Slot  # noqa: E402
 from segment_matte import MATTE_VERSION  # noqa: E402
 from segment_page import (  # noqa: E402
     EDGE_PX,
@@ -226,6 +226,16 @@ class Host:
 
     def vitmatte_unavailable(self):
         return self.unavailable
+
+    # Whether "Needs PyTorch" leads to GPU support, and each time it was opened.
+    gpu_link: GpuLink = GpuLink.HIDDEN
+    gpu_opened: int = 0
+
+    def gpu_support(self):
+        return self.gpu_link
+
+    def open_gpu_support(self):
+        self.gpu_opened += 1
 
     def remember(self, **values):
         self.settings.update(values)
@@ -835,6 +845,34 @@ def test_refine_edge_without_pytorch_is_grayed_out_saying_why_and_never_runs(pag
     settle_ms(3 * RENDER_DELAY_MS)
     assert refines(host) == [], "nothing sent that can't run"
     assert host.matting is EdgeQuality.OFF, "the level stays"
+
+
+@pytest.mark.parametrize("link", list(GpuLink), ids=[link.value for link in GpuLink])
+def test_refine_edge_without_pytorch_leads_to_gpu_support_as_edges_does(page, tmp_path, link):
+    """Where the window can add PyTorch (SHOWN), Refine edge's "Needs PyTorch" leads to
+    GPU support, as the Edges popover's does: a menu item below it, and R's toast's button.
+    Where it can't (HIDDEN), neither shows."""
+    page, host = page
+    host.unavailable, host.gpu_link = NO_PYTORCH, link
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: results(host))
+    rendered(page, *results(host)[-1])
+    menu = page._object_menu(person)
+    actions = [section.get_item_attribute_value(i, "action").unpack()
+               for index in range(menu.get_n_items())
+               if (section := menu.get_item_link(index, Gio.MENU_LINK_SECTION)) is not None
+               for i in range(section.get_n_items())]
+    shown = link is GpuLink.SHOWN
+    assert ("win.gpu-support" in actions) is shown, "the menu's GPU support item"
+    page.canvas._pointer = page.canvas.image_to_widget(5.5, 0.5)    # Person only
+    assert page._on_canvas_key(Gdk.KEY_r, Gdk.ModifierType(0)) is True
+    toast = host.shown[-1]
+    assert toast.button == (GPU_SUPPORT if shown else ""), "R's toast's button"
+    if shown:
+        toast.clicked()
+        assert host.gpu_opened == 1
+    assert refines(host) == []
 
 
 def test_ctrl_z_after_refine_edge_at_soft_goes_back_to_soft_as_its_toast_does(page,
