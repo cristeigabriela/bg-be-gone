@@ -1,4 +1,4 @@
-"""Split, driven in the real window on drawn raccoons.
+"""Split and live renaming, driven in the real window on drawn raccoons.
 
 ui-raccoons.png (tests/testdata/make_split_fixture.py) is three cartoon
 raccoons in a stack: the top one stands apart, the bottom two touch. Kept as
@@ -80,3 +80,24 @@ def test_cancel_leaves_split_with_nothing_changed(app):
     seg.session.click({"widget": {"type": "GtkButton", "text": "Cancel"}})
     seg.wait_for(lambda: seg.segment()["split"] is None, KEY_TIMEOUT_S, "Cancel leaving Split")
     assert [r["id"] for r in seg.segment()["rows"]] == [row["id"]]
+
+
+def test_a_name_being_typed_shows_at_once_and_enter_records_it(app):
+    seg = kept_raccoons(app)
+    (row,) = seg.segment()["rows"]
+    seg.session.action("seg.rename", args=row["id"], type="x")
+    seg.session.key("a", mods=["ctrl"])
+    for letter in "stack":  # key by key: uidrive's text step typed nothing here
+        seg.session.key(letter)
+    seg.wait_for(
+        lambda: seg.segment()["naming"] == [row["id"], "stack"], KEY_TIMEOUT_S, "the typed name"
+    )
+    typing = seg.segment()
+    seg.session.screenshot("naming")
+    seg.session.key("Return")
+    seg.wait_for(lambda: seg.segment()["naming"] is None, KEY_TIMEOUT_S, "Enter ending it")
+    after = seg.segment()
+
+    assert typing["undo"] is None, "page Undo waits while the name is typed"
+    assert [r["name"] for r in after["rows"]] == ["stack"]
+    assert after["undo"] == f"Rename {row['name']}"

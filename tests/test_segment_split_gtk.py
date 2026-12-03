@@ -1,8 +1,9 @@
-"""Split on the Segment page's GTK side: the menu, the bar, the canvas's parts, and the
-worker's seg_split.
+"""Split and live renaming on the Segment page's GTK side: the menu, the bar, the canvas's
+parts, the worker's seg_split, and the list's name as it's typed.
 
 These need GTK 4, libadwaita and a display; without them they skip. The
-mode itself is tested without GTK in test_segment_split_mode.py.
+mode itself is tested without GTK in test_segment_split_mode.py, and names
+in test_segment_live_rename.py.
 """
 from __future__ import annotations
 
@@ -201,3 +202,51 @@ def test_split_isnt_offered_inside_a_group(page, tmp_path, member: Member):
     ident = group if member is Member.GROUP else person
     assert "Split…" not in labels(page._object_menu(ident))
     assert "Rename…" in labels(page._object_menu(ident))
+
+
+def name_label(page, ident) -> Gtk.EditableLabel:
+    widget = page._row_widgets[("object", ident)]
+    stack = [widget]
+    while stack:
+        found = stack.pop()
+        if isinstance(found, Gtk.EditableLabel):
+            return found
+        child = found.get_first_child()
+        while child is not None:
+            stack.append(child)
+            child = child.get_next_sibling()
+    raise AssertionError("the row has no name label")
+
+
+class Finish(Enum):
+    COMMIT = "Enter, or a click away"
+    ESC = "Esc"
+
+
+@pytest.mark.parametrize("finish", list(Finish), ids=[f.name.lower() for f in Finish])
+def test_a_name_being_typed_shows_everywhere_until_it_ends(page, tmp_path, finish: Finish):
+    page, host = page
+    person, shirt = found_all(page, host, tmp_path)
+    binding = page.binding
+    binding.set_eye(person, Eye.ON)
+    binding.cut_from(person, shirt)
+    spin(lambda: page.canvas.scene.cut_tags)
+    steps = len(binding.session.history.slots)
+    old = binding.document.rows[shirt].name
+    page._rename(shirt)
+    label = name_label(page, shirt)
+    for text in ("L", "Le", "Leash"):
+        label.set_text(text)
+    assert binding.typing == (shirt, "Leash")
+    assert label.get_text() == "Leash", "the list's refresh leaves the name being typed alone"
+    assert page.canvas.scene.cut_tags == ("− Leash cut out",), "the canvas follows"
+    assert not page.undo_btn.get_sensitive(), "page Undo waits while the name is typed"
+    assert page.undo() is False
+    label.stop_editing(finish is Finish.COMMIT)
+    assert binding.typing is None
+    shown = "Leash" if finish is Finish.COMMIT else old
+    assert binding.document.rows[shirt].name == shown
+    spin(lambda: page.canvas.scene.cut_tags == (f"− {shown} cut out",))
+    assert len(binding.session.history.slots) == steps + (finish is Finish.COMMIT)
+    if finish is Finish.COMMIT:
+        assert binding.undo_label() == f"Rename {old}"

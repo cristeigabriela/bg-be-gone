@@ -465,6 +465,10 @@ class SegmentBinding:
         # its slot's seq -> (that pixel, why).
         self._notes: dict[int, tuple[tuple[int, int], str]] = {}
         self.combine: list[int] | None = None
+        # A name being typed in the list, as (row, text): every place the name shows
+        # follows it, outside history, until Enter or Esc (type_name).
+        self.typing: tuple[int, str] | None = None
+        self._named_view: tuple[Document, tuple[int, str], Document] | None = None
         # Split mode, while it's open: one object's marks, drags and parts.
         self.splitting: Splitting | None = None
         self._split_press: tuple[Source, Source] | None = None    # (widget, source) at press
@@ -491,13 +495,44 @@ class SegmentBinding:
     # ---------- what the page reads ----------
     @property
     def document(self) -> Document:
-        return self.session.history.document
+        """History's document, with the name being typed in place (named)."""
+        return self.named(self.session.history.document)
+
+    def named(self, document: Document) -> Document:
+        """``document`` with the name being typed in place, or itself when none is.
+
+        An empty name shows the old one: there's nothing yet to call it.
+        """
+        typing = self.typing
+        if typing is None or typing[0] not in document.rows or not typing[1].strip():
+            return document
+        known = self._named_view
+        if known is not None and known[0] is document and known[1] == typing:
+            return known[2]
+        ident, text = typing
+        view = document.clone()
+        view.rows[ident] = replace(view.rows[ident], name=text.strip())
+        self._named_view = (document, typing, view)
+        return view
+
+    def type_name(self, row: int, text: str) -> None:
+        """A name typed in the list, letter by letter: shown everywhere, recorded nowhere."""
+        self.typing = (row, text)
+
+    def finish_typing(self, row: int, text: str) -> Slot | None:
+        """Enter or a click away: one Rename step, if the name changed. Esc gives back the old
+        name as ``text``, which records nothing."""
+        self.typing = None
+        self._named_view = None
+        return self.rename(row, text)
 
     @property
     def pointer(self) -> Controller:
         return self.session.pointer
 
     def undo_label(self) -> str | None:
+        if self.typing is not None:
+            return None                   # Ctrl+Z is the name's own while it's typed
         if self.splitting is not None:
             return words.SPLIT_STEP if self.splitting.can_undo else None
         if self.editing is not None and self.editing.edit.dirty:
@@ -516,7 +551,7 @@ class SegmentBinding:
         return self._undone[-1]
 
     def redo_label(self) -> str | None:
-        if self.editing is not None or self.splitting is not None:
+        if self.editing is not None or self.splitting is not None or self.typing is not None:
             return None
         if self.find_draft is not None:
             return words.DRAFT_STEP if self._draft_forward else None
@@ -624,7 +659,7 @@ class SegmentBinding:
         It reads the document the pointer holds: its geometry is worked out
         already, away from the GTK thread.
         """
-        document = self.pointer.doc
+        document = self.named(self.pointer.doc)
         if self.editing is not None:
             return Hover(None, None)
         draft = self.find_draft

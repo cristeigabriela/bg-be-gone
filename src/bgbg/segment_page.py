@@ -1662,8 +1662,8 @@ class SegmentPage:
 
     def undo(self) -> bool:
         binding = self.binding
-        if binding is None:
-            return False
+        if binding is None or binding.typing is not None:
+            return False                          # the name's own Ctrl+Z, while it's typed
         slots = binding.session.history.slots
         page_step = binding.editing is None and binding.find_draft is None and \
             binding.splitting is None and bool(slots)
@@ -2088,6 +2088,8 @@ class SegmentPage:
             "leave", lambda *_: self._row_hover(None))))
         handlers.append((parts["name"], parts["name"].connect(
             "notify::editing", lambda label, _: self._renamed(item.row, label))))
+        handlers.append((parts["name"], parts["name"].connect(
+            "changed", lambda label: self._typed(item.row, label))))
         handlers.append((parts["press"], parts["press"].connect(
             "pressed", lambda _g, _n, x, y: self._row_pressed(cell, item.row, x, y))))
         self._row_widgets[item.row.key] = cell.get_child()
@@ -2123,7 +2125,8 @@ class SegmentPage:
                  Look.RETURNS: f"Off · {row.tooltip}"}.get(row.look, "")
         eye.set_tooltip_text(state)
         eye.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.name}: {state}"])
-        parts["name"].set_text(row.name)
+        if not parts["name"].get_editing():
+            parts["name"].set_text(row.name)     # never under the name being typed
         # A cut sub-row is that object cut out of its parent, not a second one: dimmed.
         (parts["name"].add_css_class if cut else parts["name"].remove_css_class)("dim-label")
         detail = self._row_detail(row)
@@ -2428,11 +2431,25 @@ class SegmentPage:
             label.set_can_target(True)
             label.start_editing()
 
+    def _typed(self, row: ListRow, label: Gtk.EditableLabel) -> None:
+        """A letter typed in a name: every place the name shows follows it."""
+        binding = self.binding
+        if binding is None or not label.get_editing() or row.ident not in binding.document.rows:
+            return
+        binding.type_name(row.ident, label.get_text())
+        self._sync()
+
     def _renamed(self, row: ListRow, label: Gtk.EditableLabel) -> None:
+        """Typing ended: Enter or a click away renames, as one step; Esc gave the old name
+        back, which records nothing."""
         if label.get_editing():
             return
         label.set_can_target(False)
-        self._bound(lambda b: b.rename(row.ident, label.get_text()))
+        binding = self.binding
+        if binding is None:
+            return
+        if binding.finish_typing(row.ident, label.get_text()) is None:
+            self._sync()                          # nothing recorded: the old name shows again
 
     def _edge_states(self) -> dict[int, EdgeState]:
         """Each row's refine as its subtitle says it, at Refined and Finest: the rows of the
@@ -2670,7 +2687,8 @@ class SegmentPage:
                                      document.hard(cut.base) if cut.base != WHOLE_PHOTO
                                      else cutter(cut.cutter))
                      for cut in shown_cuts)
-        cut_tags = tuple(words.cut_tag(document, cut.cutter) for cut in shown_cuts)
+        cut_tags = tuple(words.cut_tag(binding.named(document), cut.cutter)
+                         for cut in shown_cuts)
         suggestions = tuple(document.hard(ident) for ident in document.geometry.order
                             if document.eye(ident) is Eye.OFF)
         choice = binding.choice()

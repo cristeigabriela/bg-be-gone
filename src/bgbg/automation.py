@@ -1898,6 +1898,7 @@ def _segment_state(page: Any) -> dict[str, Any]:
             "scanning": binding.scanning() is not None,
             "combine": list(binding.combine) if binding.combine is not None else None,
             "split": _split_state(binding.splitting),
+            "naming": list(binding.typing) if binding.typing is not None else None,
             "editing": None
             if binding.editing is None
             else {
