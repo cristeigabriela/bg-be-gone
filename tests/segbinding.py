@@ -23,6 +23,8 @@ class FakeWork:
     edits: list = field(default_factory=list)       # (EditRequest, start PNG, after PNG)
     canceled: list = field(default_factory=list)    # edit decodes canceled
     snaps: list = field(default_factory=list)       # brush strokes' SnapJobs, as asked
+    splits: list = field(default_factory=list)      # Split's SplitRequests, as asked
+    split_cancels: int = 0
     _next: int = 1
 
     def send(self, req):
@@ -38,6 +40,12 @@ class FakeWork:
 
     def request_snap(self, job):
         self.snaps.append(job)
+
+    def request_split(self, request):
+        self.splits.append(request)
+
+    def cancel_split(self):
+        self.split_cancels += 1
 
     def requests(self, op):
         """(request id, request) of every request with this op, in the order sent."""

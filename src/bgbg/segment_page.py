@@ -67,7 +67,7 @@ from segment_binding import (
     strokes_on,
 )
 from segment_brush import SnapJob, Snaps
-from segment_canvas import BoxDecode, Hand, Scene, SegmentCanvas
+from segment_canvas import BoxDecode, Hand, PartTag, Scene, SegmentCanvas, SplitWork
 from segment_controller import (
     CutTarget,
     Output,
@@ -92,6 +92,7 @@ from segment_document import (
     preload,
 )
 from segment_geometry import HitMask
+from segment_partition import through_partition
 from segment_hints import (
     CHANGED_BUTTON,
     CHANGED_TOAST,
@@ -125,6 +126,7 @@ from segment_matte import (
     Wait,
 )
 from segment_recipe import AssetStore, compile_intent, compile_recipe
+from segment_splitting import OnAnswer, SplitAnswer, SplitRequest, read_answer
 from segment_rows import (
     CutState,
     EdgeState,
@@ -245,7 +247,7 @@ PAUSED_OPACITY = 0.55
 # The replies that end one of the page's requests.
 _ENDS = {"seg_mask", "seg_found", "seg_objects", "seg_rendered", "seg_effect", "seg_matte",
          "seg_snap", "seg_edges", "seg_edges_check", "seg_colors", "edge_ask_cpu",
-         "seg_canceled", "error"}
+         "seg_split", "seg_canceled", "error"}
 
 BLUR_BACKGROUND = "blur"
 """seg_render's "bg" for the photo itself, blurred (background.py)."""
@@ -547,6 +549,8 @@ class _Kind(Enum):
     COLORS = "colors"
     # Compare's picture: Result at Off, when no render shown had it.
     COMPARE = "compare"
+    # Split mode's parts (seg_split): one revision of its marks and drags.
+    SPLIT = "split"
 
 
 class _Bar(Enum):
@@ -736,6 +740,8 @@ class SegmentPage:
         self._compare_for: str | None = None
         self._tier = Tier.FULL
         self._mattes: dict[str, Alpha] = {}
+        # A Split piece's decode, clipped (_decoded_alpha), under (its file, its partition).
+        self._clipped: dict[tuple[str, str], Alpha | None] = {}
         self._revisions: dict[RenderTicket, ResultRevision] = {}
         # Each Result render's recipe, which its colors pass reads too.
         self._recipes: dict[RenderTicket, object] = {}
@@ -802,6 +808,7 @@ class SegmentPage:
         self.bars.add_named(self._build_pick_bar(), "pick")
         self.bars.add_named(self._build_edit_bar(), "edit")
         self.bars.add_named(self._build_combine_bar(), "combine")
+        self.bars.add_named(self._build_split_bar(), "split")
         self.bars.add_named(self._build_draft_bar(), "draft")
         self.bars.set_margin_start(PAGE_MARGIN_PX)
         self.bars.set_margin_end(PAGE_MARGIN_PX)
@@ -872,6 +879,7 @@ class SegmentPage:
         add("keep-wholes", lambda _: self._bound(lambda b: b.keep_all_wholes()))
         add("keep-none", lambda _: self._bound(lambda b: b.keep_none()))
         add("combine", lambda _: self._bound(lambda b: b.start_combine()))
+        add("split", lambda ident: self._bound(lambda b: b.start_split(ident)), int_type)
         add("edges", lambda _: self._edges_button())
         add("matting-off", lambda _: self._matting_off())
         add("expand-all", lambda _: self._expand_all(_Branch.EXPANDED))
@@ -1019,6 +1027,36 @@ class SegmentPage:
         self.combine_btn.connect("clicked", lambda *_: self._bound(lambda b: b.finish_combine()))
         bar.append(cancel)
         bar.append(self.combine_btn)
+        return bar
+
+    def _build_split_bar(self) -> Gtk.Widget:
+        """Split mode: "Split Raccoons into 3", what a click and a drag do, Other shape,
+        Cancel and Split."""
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.add_css_class("action-bar")
+        self.split_lbl = Gtk.Label()
+        self.split_lbl.add_css_class("heading")
+        bar.append(self.split_lbl)
+        # The hint gives way first, so the buttons always fit.
+        self.split_hint = Gtk.Label(label=words.SPLIT_HINT, tooltip_text=words.SPLIT_HINT,
+                                    xalign=0, hexpand=True, ellipsize=3, width_chars=6)
+        self.split_hint.add_css_class("dim-label")
+        bar.append(self.split_hint)
+        self.split_shape_btn = Gtk.Button(tooltip_text="SAM's next shape for the newest click "
+                                                       "· right-click a mark for its own")
+        self.split_shape_btn.add_css_class("pill")
+        self.split_shape_btn.connect("clicked",
+                                     lambda *_: self._bound(lambda b: b.split_other_shape()))
+        cancel = Gtk.Button(label="Cancel", tooltip_text="Leave Split · Esc")
+        cancel.add_css_class("pill")
+        cancel.connect("clicked", lambda *_: self._bound(lambda b: b.cancel_split()))
+        self.split_btn = Gtk.Button(label="Split", tooltip_text="Split · Enter")
+        self.split_btn.add_css_class("pill")
+        self.split_btn.add_css_class("suggested-action")
+        self.split_btn.connect("clicked", lambda *_: self._bound(lambda b: b.finish_split()))
+        bar.append(self.split_shape_btn)
+        bar.append(cancel)
+        bar.append(self.split_btn)
         return bar
 
     def _build_draft_bar(self) -> Gtk.Widget:
@@ -1464,6 +1502,7 @@ class SegmentPage:
         self._thumbs.clear()
         self._collapsed.clear()
         self._mattes.clear()
+        self._clipped.clear()
         self._revisions.clear()
         self._recipes.clear()
         self._renders = self._store = self._live = self._plan = None
@@ -1616,14 +1655,18 @@ class SegmentPage:
         if binding.find_draft is not None:
             binding.keep_draft()
             return True
+        if binding.splitting is not None:
+            binding.finish_split()
+            return True
         return False
 
     def undo(self) -> bool:
         binding = self.binding
-        if binding is None:
-            return False
+        if binding is None or binding.typing is not None:
+            return False                          # the name's own Ctrl+Z, while it's typed
         slots = binding.session.history.slots
-        page_step = binding.editing is None and binding.find_draft is None and bool(slots)
+        page_step = binding.editing is None and binding.find_draft is None and \
+            binding.splitting is None and bool(slots)
         levels = self._step_levels.get(slots[-1].seq) if page_step else None
         edges = self._edit_edges()
         binding.undo()
@@ -1779,6 +1822,12 @@ class SegmentPage:
             # NOTE: with the canvas focused, Enter never reached the window's Enter shortcut
             # in real-app runs (Esc did), so the draft stayed open; the canvas takes it here.
             return self.confirm()
+        if binding.splitting is not None:
+            steps = {Gdk.KEY_bracketleft: -1, Gdk.KEY_bracketright: 1}
+            if keyval in steps:
+                binding.brush(steps[keyval])
+                return True
+            return False
         if binding.editing is not None:
             tools = {Gdk.KEY_1: Tool.POINTS, Gdk.KEY_2: Tool.PAINT_IN, Gdk.KEY_3: Tool.PAINT_OUT}
             if keyval in tools:
@@ -1829,6 +1878,10 @@ class SegmentPage:
         if binding is None:
             return
         self._menu_source = source
+        if binding.splitting is not None:
+            # In Split, a right-click on a mark is its Other shape; there's no menu.
+            binding.split_other_shape(source)
+            return
         document = binding.document
         hover = binding.hover((x, y), source)
         menu = Gio.Menu()
@@ -1894,6 +1947,8 @@ class SegmentPage:
                 # Where PyTorch is added, as the Edges popover's "Needs PyTorch" leads.
                 first.append_item(self._menu_item(GPU_SUPPORT, "win.gpu-support"))
             first.append_item(self._menu_item("Rename…", "seg.rename", "", value))
+            if binding.splittable(ident):
+                first.append_item(self._menu_item("Split…", "seg.split", "", value))
             if ident in document.groups:
                 first.append_item(self._menu_item("Separate", "seg.separate", "", value))
         menu.append_section(None, first)
@@ -2033,6 +2088,8 @@ class SegmentPage:
             "leave", lambda *_: self._row_hover(None))))
         handlers.append((parts["name"], parts["name"].connect(
             "notify::editing", lambda label, _: self._renamed(item.row, label))))
+        handlers.append((parts["name"], parts["name"].connect(
+            "changed", lambda label: self._typed(item.row, label))))
         handlers.append((parts["press"], parts["press"].connect(
             "pressed", lambda _g, _n, x, y: self._row_pressed(cell, item.row, x, y))))
         self._row_widgets[item.row.key] = cell.get_child()
@@ -2068,7 +2125,8 @@ class SegmentPage:
                  Look.RETURNS: f"Off · {row.tooltip}"}.get(row.look, "")
         eye.set_tooltip_text(state)
         eye.update_property([Gtk.AccessibleProperty.LABEL], [f"{row.name}: {state}"])
-        parts["name"].set_text(row.name)
+        if not parts["name"].get_editing():
+            parts["name"].set_text(row.name)     # never under the name being typed
         # A cut sub-row is that object cut out of its parent, not a second one: dimmed.
         (parts["name"].add_css_class if cut else parts["name"].remove_css_class)("dim-label")
         detail = self._row_detail(row)
@@ -2373,11 +2431,25 @@ class SegmentPage:
             label.set_can_target(True)
             label.start_editing()
 
+    def _typed(self, row: ListRow, label: Gtk.EditableLabel) -> None:
+        """A letter typed in a name: every place the name shows follows it."""
+        binding = self.binding
+        if binding is None or not label.get_editing() or row.ident not in binding.document.rows:
+            return
+        binding.type_name(row.ident, label.get_text())
+        self._sync()
+
     def _renamed(self, row: ListRow, label: Gtk.EditableLabel) -> None:
+        """Typing ended: Enter or a click away renames, as one step; Esc gave the old name
+        back, which records nothing."""
         if label.get_editing():
             return
         label.set_can_target(False)
-        self._bound(lambda b: b.rename(row.ident, label.get_text()))
+        binding = self.binding
+        if binding is None:
+            return
+        if binding.finish_typing(row.ident, label.get_text()) is None:
+            self._sync()                          # nothing recorded: the old name shows again
 
     def _edge_states(self) -> dict[int, EdgeState]:
         """Each row's refine as its subtitle says it, at Refined and Finest: the rows of the
@@ -2475,7 +2547,8 @@ class SegmentPage:
         scanning = binding.scanning() is not None
         self.find_all_btn.add_css_class("suggested-action")
         self._end_footer(binding)
-        self.find_all_btn.set_sensitive(not scanning and editing is None)
+        self.find_all_btn.set_sensitive(not scanning and editing is None
+                                        and binding.splitting is None)
         self.find_all_content.set_label(words.finding(*self._scan_progress) if scanning
                                         else "Find all objects")
         self.find_cancel_btn.set_visible(scanning)
@@ -2496,6 +2569,19 @@ class SegmentPage:
             count = len(binding.combine or ())
             self.combine_lbl.set_text(words.combine_bar(count))
             self.combine_btn.set_sensitive(count >= 2)
+        splitting = binding.splitting
+        if splitting is not None:
+            count = splitting.part_count()
+            name = words.name(binding.document, splitting.parent)
+            self.split_lbl.set_text(words.split_bar(name, count) if count
+                                    else words.SPLIT_WAITING)
+            self.split_btn.set_sensitive(count >= 2 or splitting.waiting)
+            self.split_btn.set_label("Splitting…" if splitting.on_answer is OnAnswer.SPLIT
+                                     else "Split")
+            choice = splitting.shape_choice()
+            self.split_shape_btn.set_visible(choice is not None)
+            if choice is not None:
+                self.split_shape_btn.set_label(words.other_shape(*choice))
         self.canvas.scene = self._scene()
         self.canvas.markers = binding.markers()
         self.canvas.queue_draw()
@@ -2521,6 +2607,8 @@ class SegmentPage:
             name = "edit"
         elif binding is not None and binding.combine is not None:
             name = "combine"
+        elif binding is not None and binding.splitting is not None:
+            name = "split"
         elif binding is not None and binding.find_draft is not None:
             name = "draft"
             base = binding.find_draft.base
@@ -2599,7 +2687,8 @@ class SegmentPage:
                                      document.hard(cut.base) if cut.base != WHOLE_PHOTO
                                      else cutter(cut.cutter))
                      for cut in shown_cuts)
-        cut_tags = tuple(words.cut_tag(document, cut.cutter) for cut in shown_cuts)
+        cut_tags = tuple(words.cut_tag(binding.named(document), cut.cutter)
+                         for cut in shown_cuts)
         suggestions = tuple(document.hard(ident) for ident in document.geometry.order
                             if document.eye(ident) is Eye.OFF)
         choice = binding.choice()
@@ -2609,12 +2698,31 @@ class SegmentPage:
             refined_edit = self._edit_source(binding)
             edit, edit_soft = ((refined_edit.outline, refined_edit.fill)
                                if refined_edit is not None else editing.preview)
+        parts, tags, work = self._split_scene(binding)
         return Scene(kept=tuple(kept), kept_union=union, cuts=cuts, cut_tags=cut_tags,
                      suggestions=suggestions,
                      choice=choice[1].separate.row.mask if choice else None,
                      edit=edit, edit_soft=edit_soft,
                      kept_soft=tuple(soft) if refined else (),
-                     shapes=tuple((ident, shown.outline) for ident, shown in refined.items()))
+                     shapes=tuple((ident, shown.outline) for ident, shown in refined.items()),
+                     parts=parts, part_tags=tags, split_work=work)
+
+    @staticmethod
+    def _split_scene(binding: SegmentBinding) -> tuple[tuple[HitMask, ...],
+                                                       tuple[PartTag, ...], SplitWork]:
+        """Split mode's parts, their numbers, and whether newer ones are being worked out."""
+        splitting = binding.splitting
+        if splitting is None:
+            return (), (), SplitWork.IDLE
+        work = (SplitWork.WORKING if splitting.waiting and splitting.failed is None
+                else SplitWork.IDLE)
+        answer = splitting.answer
+        if answer is None:
+            return (), (), work
+        tags = tuple(PartTag(number, paint.centre(part.hit) if part.mark is None
+                             else (part.mark[0] + 0.5, part.mark[1] + 0.5), part.kind)
+                     for number, part in enumerate(answer.parts, 1))
+        return tuple(part.hit for part in answer.parts), tags, work
 
     def _edit_source(self, binding: SegmentBinding) -> _SourceEdge | None:
         """Refined and Finest: the edited object's refine as Edit draws it, while one shows
@@ -2887,8 +2995,8 @@ class SegmentPage:
         separate.connect("clicked", lambda *_: self._bound(lambda b: b.choose(new)))
         buttons.append(separate)
         box.append(buttons)
-        # Combine is the mode on screen: the choice waits until it's left.
-        box.set_sensitive(binding.combine is None)
+        # Combine or Split is the mode on screen: the choice waits until it's left.
+        box.set_sensitive(binding.combine is None and binding.splitting is None)
         self.host.set_footer_extra(box)
 
     def _ask_switch(self, question: Question) -> None:
@@ -2998,6 +3106,48 @@ class SegmentPage:
         self._queue = [(key, run) for key, run in self._queue if key != job]
         self._abandon([rid for rid, sent in self._jobs.items() if sent.key == job])
 
+    def request_split(self, request: SplitRequest) -> None:
+        """segment_work.Work: Split mode's parts for one revision, once SAM is loaded, in place
+        of an earlier revision's still out."""
+        binding = self.binding
+        self.cancel_split()
+        if binding is None or self._store is None or request.parent not in binding.document.rows:
+            return
+        row = binding.document.row(request.parent)
+        hit = self._store.asset(row.mask)
+        fields = {**self.host.seg_cleanup(), **request.fields(),
+                  "hit": {**hit.to_json(), "stride": row.mask.stride}}
+        if row.alpha is not None:
+            fields["alpha"] = self._store.asset(row.alpha).to_json()
+
+        def go() -> None:
+            current = self.binding.splitting if self.binding is not None else None
+            if current is not None and current.revision == request.revision:
+                self._send(fields, _Job(_Kind.SPLIT, request))
+        self._when_loaded(request, go)
+
+    def cancel_split(self) -> None:
+        """segment_work.Work: drop Split's request still out, if one is."""
+        self._queue = [(key, run) for key, run in self._queue
+                       if not isinstance(key, SplitRequest)]
+        self._abandon([rid for rid, sent in self._jobs.items() if sent.kind is _Kind.SPLIT])
+
+    def _split_reply(self, request: SplitRequest, reply: Mapping[str, Any]) -> None:
+        """seg_split's parts: their crops are read off the GTK thread."""
+        binding = self.binding
+
+        def read() -> SplitAnswer:
+            return read_answer(request.revision, reply)
+
+        def done(answer: object) -> None:
+            if self.binding is not binding or binding is None:
+                return                       # another image opened meanwhile
+            if isinstance(answer, SplitAnswer):
+                binding.split_answered(request, answer)
+            else:
+                binding.split_failed(request, str(answer))
+        offmain.run(read, done)
+
     def _size(self) -> tuple[int, int]:
         binding = self.binding
         return (binding.document.width, binding.document.height) if binding else (0, 0)
@@ -3031,6 +3181,8 @@ class SegmentPage:
                 self.binding.edit_failed(key, text)
             elif isinstance(key, _DraftDecode):
                 self._draft_decoded(key.revision, {"type": "error", "message": text})
+            elif isinstance(key, SplitRequest) and self.binding is not None:
+                self.binding.split_failed(key, text)
         self._sync_draft_note()
 
     def _send(self, request: dict[str, Any], job: _Job) -> int:
@@ -3063,6 +3215,8 @@ class SegmentPage:
             self._schedule_render()
         elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob):
             binding.snap_failed(job.key, text)
+        elif job.kind is _Kind.SPLIT and isinstance(job.key, SplitRequest):
+            binding.split_failed(job.key, text)
         elif job.kind is _Kind.COMPARE and self._compare_renders is not None \
                 and isinstance(job.key, RenderTicket):
             self._compare_renders.finish(job.key, {"type": "error", "message": text})
@@ -3105,6 +3259,11 @@ class SegmentPage:
             self._matted(job.key, reply)
         elif job.kind is _Kind.SNAP and isinstance(job.key, SnapJob) and kind in _ENDS:
             binding.snapped(job.key, job.key.answer(reply))
+        elif job.kind is _Kind.SPLIT and isinstance(job.key, SplitRequest):
+            if kind == "seg_split":
+                self._split_reply(job.key, reply)
+            elif kind == "error":
+                binding.split_failed(job.key, str(reply.get("message", "")))
         elif job.kind is _Kind.EDGES and isinstance(job.key, EdgesJob):
             self._edges_reply(job.key, rid, reply)
         elif job.kind is _Kind.CHECK and isinstance(job.key, EdgesKey) and kind in _ENDS:
@@ -3413,7 +3572,8 @@ class SegmentPage:
 
     def _decoded_alpha(self, row: Row) -> Alpha | None:
         """A row's soft edge as its decode gave it, before its brush strokes: what a
-        refine compares against to find the pixels the strokes raised."""
+        refine compares against to find the pixels the strokes raised. A piece of a
+        Split's is its parent's decode, clipped (segment_partition)."""
         if not replayed_strokes(row) or row.asset is None or row.asset.alpha is None:
             return row.alpha
         alpha = self._mattes.get(row.asset.alpha)
@@ -3423,7 +3583,17 @@ class SegmentPage:
             self._mattes[row.asset.alpha] = alpha
             if self._store is not None:
                 self._store.adopt(alpha, row.asset.alpha)
-        return alpha
+        if row.partition is None:
+            return alpha
+        key = row.asset.alpha, row.partition.digest
+        clipped = self._clipped.get(key)
+        if clipped is None:
+            width, height = self._size()
+            coverage = self.binding.snaps.coverage if self.binding is not None else \
+                Snaps().coverage
+            clipped = through_partition(row, row.mask, alpha, width, height, coverage)[1]
+            self._clipped[key] = clipped
+        return clipped
 
     def _refine_edges(self, document: Document) -> None:
         """Refined and Finest: cancel a refine its rows changed under, and send the one asked

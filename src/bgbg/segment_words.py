@@ -473,6 +473,53 @@ def combine_bar(count: int) -> str:
     return f"Combine {count} {noun}"
 
 
+def split_bar(name: str, count: int) -> str:
+    """Split mode's bar, and its Undo step: "Split Raccoons into 3"."""
+    return f"Split {name} into {count}"
+
+
+SPLIT_HINT = "Click each one · drag from a part to repaint it, across the object to cut"
+SPLIT_WAITING = "Finding the parts…"
+SPLIT_STEP = "split step"
+SPLIT_MARK = "●"
+SPLIT_REST = "○"
+
+
+def other_shape(shape: int, shapes: int) -> str:
+    """The bar's button: "Other shape · 2 of 3"."""
+    return f"Other shape · {shape} of {shapes}"
+
+
+class SplitPlace(Enum):
+    """Where the pointer is in Split mode: what a click or a drag from there does."""
+
+    MARK = "mark"
+    REST_MARK = "rest mark"
+    SPECK = "speck"
+    PART = "part"
+    OUTSIDE = "outside"
+
+
+def split_failed(cause: str) -> str:
+    """Why Split's parts didn't come: the worker's own words."""
+    return f"{WARNING} Couldn't work out the parts: {cause}"
+
+
+def split_badge(place: SplitPlace, part: int = 0, shapes: int = 0) -> Badge | None:
+    """Split mode's badge: what a click here does, and a drag from here. ``shapes`` is
+    how many shapes SAM offered a mark: with more than one, a right-click switches."""
+    if place is SplitPlace.MARK:
+        return Badge(SPLIT_MARK, "Remove this mark",
+                     "right-click for another shape" if shapes > 1 else "")
+    if place is SplitPlace.REST_MARK:
+        return Badge(SPLIT_REST, "Keep this part")
+    if place is SplitPlace.SPECK:
+        return Badge(SPLIT_MARK, "Make this its own part")
+    if place is SplitPlace.PART:
+        return Badge(SPLIT_MARK, "Split here", f"drag to give to part {part}")
+    return Badge(CUT, "Drag across the object to cut it")
+
+
 def find_failed(cause: str) -> str:
     return f"{WARNING} {cause}"
 

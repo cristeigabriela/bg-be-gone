@@ -1808,6 +1808,35 @@ def _fringe_in(document: Any, shapes: Any) -> list[int] | None:
     return None
 
 
+def _split_state(splitting: Any) -> dict[str, Any] | None:
+    """Split mode: its parent, gestures, and the parts shown (in number order)."""
+    if splitting is None:
+        return None
+    answer = splitting.answer
+    parts = []
+    for part in answer.parts if answer is not None else ():
+        x, y = part.hit.x, part.hit.y
+        parts.append(
+            {
+                "id": part.ident,
+                "mark": list(part.mark) if part.mark is not None else None,
+                "kind": part.kind.name,
+                "shape": [part.shape + 1, part.shapes],
+                "area": part.hit.area,
+                "box": [x, y, x + part.hit.width, y + part.hit.height],
+            }
+        )
+    return {
+        "parent": splitting.parent,
+        "revision": splitting.revision,
+        "waiting": splitting.waiting,
+        "failed": splitting.failed,
+        "marks": [[m.ident, m.x, m.y, m.rest.name] for m in splitting.gestures.marks],
+        "drags": len(splitting.gestures.drags),
+        "parts": parts,
+    }
+
+
 def _segment_state(page: Any) -> dict[str, Any]:
     binding = page.binding
     out: dict[str, Any] = {
@@ -1868,6 +1897,8 @@ def _segment_state(page: Any) -> dict[str, Any]:
             ],
             "scanning": binding.scanning() is not None,
             "combine": list(binding.combine) if binding.combine is not None else None,
+            "split": _split_state(binding.splitting),
+            "naming": list(binding.typing) if binding.typing is not None else None,
             "editing": None
             if binding.editing is None
             else {

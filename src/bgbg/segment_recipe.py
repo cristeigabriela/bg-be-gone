@@ -14,9 +14,10 @@ Plain Python, like segment_document: the window writes recipes, the worker reads
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -100,12 +101,15 @@ def _read_optional(data: Any) -> Asset | None:
 class Leaf:
     """A row's own shape: its hard mask, and its soft edge, or None to use the hard mask.
 
-    ``cuts`` are the shapes cut out of it, in the order they apply.
+    ``cuts`` are the shapes cut out of it, in the order they apply. ``family``
+    names a Split's pieces, which fill seams as one (Document.family); None
+    for a row on its own.
     """
 
     hit: Asset
     alpha: Asset | None
     cuts: tuple[int, ...] = ()
+    family: int | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +144,8 @@ def _shape_json(ident: int, shape: Shape) -> dict[str, Any]:
     entry: dict[str, Any] = {"id": ident, "cuts": list(shape.cuts)}
     if isinstance(shape, Leaf):
         entry["leaf"] = {"hit": shape.hit.to_json(), "alpha": _optional(shape.alpha)}
+        if shape.family is not None:
+            entry["leaf"]["family"] = shape.family      # only then: other recipes keep digests
     elif isinstance(shape, Compound):
         entry["compound"] = {
             "parts": list(shape.parts),
@@ -157,7 +163,9 @@ def _read_shape(entry: Any) -> tuple[int, Shape]:
         cuts = tuple(int(cutter) for cutter in entry.get("cuts", ()))
         if "leaf" in entry:
             leaf = entry["leaf"]
-            return ident, Leaf(Asset.from_json(leaf["hit"]), _read_optional(leaf["alpha"]), cuts)
+            family = leaf.get("family")
+            return ident, Leaf(Asset.from_json(leaf["hit"]), _read_optional(leaf["alpha"]), cuts,
+                               int(family) if family is not None else None)
         if "compound" in entry:
             compound = entry["compound"]
             edits = tuple(Patch(Asset.from_json(edit["region"]), Asset.from_json(edit["mask"]),
@@ -216,6 +224,20 @@ class Recipe:
             return self._by_id[ident]
         except KeyError as error:
             raise UnknownShapeError(ident) from error
+
+    def family(self, ident: int) -> int | None:
+        """The family a shape fills seams with (Leaf.family), or None on its own."""
+        shape = self.shape(ident)
+        return shape.family if isinstance(shape, Leaf) else None
+
+    def alone(self, idents: Iterable[int]) -> Recipe:
+        """This recipe with ``idents`` out of their families: as they fill seams once each
+        shows a refine of its own (segment_edges.shown)."""
+        idents = frozenset(idents)
+        shapes = tuple((ident, dataclasses.replace(shape, family=None)
+                        if ident in idents and isinstance(shape, Leaf) else shape)
+                       for ident, shape in self.shapes)
+        return Recipe(self.width, self.height, shapes, self.result, self.source_alpha)
 
     def to_json(self) -> dict[str, Any]:
         return {"size": [self.width, self.height], "result": list(self.result),
@@ -371,7 +393,8 @@ def compile_recipe(document: Document, assets: AssetStore,
             row = document.row(ident)
             alpha = alpha_of(row)
             shape = Leaf(assets.asset(row.mask),
-                         assets.asset(alpha) if alpha is not None else None, cuts)
+                         assets.asset(alpha) if alpha is not None else None, cuts,
+                         document.family(ident))
         shapes[ident] = shape
     source = document.source_alpha
     return Recipe(document.width, document.height, tuple(sorted(shapes.items())),

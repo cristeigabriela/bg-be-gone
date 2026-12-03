@@ -10,10 +10,11 @@ segment_controller resolves the pointer against it.
 """
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, Union
 
@@ -179,6 +180,14 @@ class CombineError(SegmentDocumentError):
         self.members = members
 
 
+class SplitError(SegmentDocumentError):
+    def __init__(self, ident: int, pieces: tuple[int, ...]) -> None:
+        super().__init__(f"split needs a leaf outside any group and two or more new ids, "
+                         f"got {ident} into {pieces}")
+        self.ident = ident
+        self.pieces = pieces
+
+
 class UnknownCutError(SegmentDocumentError):
     def __init__(self, base: int, relation: int) -> None:
         super().__init__(f"cut {relation} no longer belongs to object {base}")
@@ -303,6 +312,10 @@ class AcceptedEdge:
     (segment_edges.own_basis): the edge shows only while it holds. ``key``
     names everything the edge read (the worker's row key); ``level`` is the
     Edge quality's value it was refined at.
+
+    ``clipped_from`` names the row whose refine this is, clipped to a piece
+    by Split; None for the object's own refine. A piece showing a clipped
+    edge fills seams with its family, as that row did (Document.family).
     """
 
     alpha: Alpha
@@ -310,6 +323,65 @@ class AcceptedEdge:
     basis: str
     key: str
     level: str
+    clipped_from: int | None = None
+
+
+@dataclass(frozen=True)
+class Territory:
+    """The pixels one piece of a Split keeps of its parent's soft edge: those nearest
+    its hard pixels.
+
+    ``mask`` holds them inside ``box`` (left, top, right, bottom), the map
+    the split was worked out over. Past the box, each pixel goes with the
+    nearest one on its edge, so a piece's territory and its siblings' share
+    every pixel of the photo, each exactly once.
+    """
+
+    box: Bounds
+    mask: HitMask
+
+    def line(self, y: int, limit: int) -> int:
+        """Row ``y`` as _line gives it, bits up to x = ``limit`` - 1."""
+        left, top, right, bottom = self.box
+        bits = _line(self.mask, min(max(y, top), bottom - 1))
+        if bits >> left & 1:
+            bits |= (1 << left) - 1
+        if right < limit and bits >> (right - 1) & 1:
+            bits |= ((1 << limit) - 1) & ~((1 << right) - 1)
+        return bits & ((1 << limit) - 1)
+
+
+@dataclass(frozen=True)
+class Partition:
+    """How a piece of a Split is made from its parent's decode (Row.asset).
+
+    The parents' brush strokes (``strokes``, as Draft holds them) replay on
+    the decode first, then each of ``territories`` clips it: a piece split
+    again keeps its first territory and adds the next. The piece's own
+    strokes go on top. ``family`` is the first parent's id, retired: its
+    pieces fill seams as the one object they were (Document.family).
+    """
+
+    family: int
+    territories: tuple[Territory, ...]
+    strokes: tuple[object, ...] = ()
+
+    def line(self, y: int, limit: int) -> int:
+        """The pixels of row ``y`` every territory keeps, as Territory.line gives them."""
+        bits = (1 << limit) - 1
+        for territory in self.territories:
+            bits &= territory.line(y, limit)
+        return bits
+
+    @cached_property
+    def digest(self) -> str:
+        """Names the partition, for a basis (segment_edges): its territories hold megabytes."""
+        named = hashlib.sha256(f"{self.family}\0{self.strokes!r}".encode())
+        for territory in self.territories:
+            mask = territory.mask
+            named.update(repr((territory.box, mask.x, mask.y, mask.width, mask.height)).encode())
+            named.update(mask.bits)
+        return named.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -325,6 +397,10 @@ class Row:
     strokes in ``draft`` replay on the matte, so a stroke never solves again.
 
     ``edge`` is the refine it shows at Refined and Finest, or None for SAM's.
+
+    ``partition`` says how a piece of a Split is cut from its parent's
+    decode, which ``asset`` still names; None for any other object. A new
+    decode makes the object whole again: it drops the partition.
     """
 
     id: int
@@ -337,6 +413,7 @@ class Row:
     original: HitMask | None = None
     asset: MaskAsset | None = None
     edge: AcceptedEdge | None = None
+    partition: Partition | None = None
 
     @classmethod
     def from_record(cls, row_id: int, name: str, record: Mapping[str, Any]) -> Row:
@@ -467,6 +544,34 @@ def _union(masks: Iterable[HitMask]) -> HitMask:
     return _packed((y, line(y)) for y in range(top, bottom))
 
 
+# Each alpha byte as "1" when it isn't 0, else "0".
+_SOME_DIGITS = bytes.maketrans(bytes(range(256)), b"0" + b"1" * OPAQUE)
+
+
+def _nonzero(alpha: Alpha | None) -> HitMask:
+    """The pixels a soft edge covers at all."""
+    if alpha is None or not alpha.width:
+        return EMPTY
+
+    def line(row: int) -> int:
+        start = row * alpha.width
+        digits = alpha.pixels[start:start + alpha.width].translate(_SOME_DIGITS)
+        return int(digits[::-1], 2) << alpha.x
+
+    return _packed((alpha.y + row, line(row)) for row in range(alpha.height))
+
+
+def seam_inputs(pieces: Sequence[int],
+               family: Callable[[int], int | None]) -> list[tuple[int, ...]]:
+    """A union's pieces as the seam fill reads them: each family's together, in the order
+    its first piece comes, and every other piece on its own."""
+    found: dict[object, list[int]] = {}
+    for ident in pieces:
+        kin = family(ident)
+        found.setdefault(("family", kin) if kin is not None else ("row", ident), []).append(ident)
+    return [tuple(members) for members in found.values()]
+
+
 def shared_pixels(a: HitMask, b: HitMask) -> int:
     """How many pixels two masks have in common, wherever their boxes are."""
     shared: int = Geometry({1: a, 2: b}).overlap(1, 2)
@@ -542,6 +647,8 @@ class Document:
         self.cuts: dict[int, Cut] = {}
         # Compound ids -> definitions. A separated compound stays while a cut uses it.
         self.groups: dict[int, Group] = {}
+        # Pieces whose seams count otherwise than their partition says (regroup).
+        self._families: dict[int, int | None] = {}
         self._invalidate()
 
     def clone(self) -> Document:
@@ -552,6 +659,7 @@ class Document:
         other.cuts = self.cuts.copy()
         other.groups = self.groups.copy()
         other.photo = self.photo
+        other._families = self._families.copy()
         other._geometry = self._geometry
         other._hard = self._hard.copy()
         other._coverage = self._coverage.copy()
@@ -599,6 +707,26 @@ class Document:
             return self.rows[ident]
         except KeyError as error:
             raise UnknownObjectError(ident) from error
+
+    def family(self, ident: int) -> int | None:
+        """The family a row fills seams with (Partition.family), or None on its own.
+
+        Pieces of one Split fill seams as the one object they were, so
+        splitting changes no pixel of Result. A piece that shows its own
+        refine instead counts alone (regroup): that edge was solved for it.
+        """
+        if ident in self._families:
+            return self._families[ident]
+        row = self.rows.get(ident)
+        if row is None or row.partition is None or ident in self.groups:
+            return None
+        return row.partition.family
+
+    def regroup(self, families: Mapping[int, int | None]) -> None:
+        """Rows fill seams with these families instead (None: alone), in this view of the
+        document only: segment_edges.shown, for the edges each piece shows."""
+        self._families.update(families)
+        self._coverage = {}
 
     def _compound_of(self) -> dict[int, int]:
         """Each part of a live compound -> that compound."""
@@ -759,14 +887,17 @@ class Document:
                 asset: MaskAsset | None = None) -> None:
         """Give a row a new shape, decoded as ``asset`` (Row.asset).
 
-        A compound keeps following its parts outside the change.
+        A compound keeps following its parts outside the change. A piece of a
+        Split decoded anew is whole from then on: it leaves its partition.
         """
         self._check_box(mask, alpha)
         if ident in self.groups:
             before = self.coverage(ident)
             self.override(ident, Override.between(self.hard(ident), before, mask, alpha))
             return
-        self._touch(ident, mask=mask, alpha=alpha, asset=asset)
+        row = self.row(ident)
+        partition = row.partition if asset == row.asset else None
+        self._touch(ident, mask=mask, alpha=alpha, asset=asset, partition=partition)
         self._invalidate()
 
     def coverage(self, ident: int, shape: Shape = Shape.AS_DRAWN) -> Alpha:
@@ -923,6 +1054,72 @@ class Document:
         for part in members:
             self._touch(part)
         self._invalidate()
+
+    def splittable(self, ident: int) -> bool:
+        """Whether Split can take a row apart: a leaf, in no group."""
+        return (ident in self.rows and ident not in self.groups
+                and ident not in self._compound_of())
+
+    def split(self, parent: int, pieces: Sequence[Row], cut_ids: Sequence[int]) -> None:
+        """Put ``pieces`` in ``parent``'s place in the list: Split's one step.
+
+        segment_pieces builds the pieces from the parent; this carries the
+        rest over, so Result keeps every pixel:
+        - each piece takes the parent's eye, and its "returns with" link;
+        - a row returning with the parent returns with the piece it overlaps most;
+        - a cutter of the parent cuts every piece it reaches;
+        - where the parent cuts a row, each piece that reaches it cuts it, with a
+          Put back of its own.
+        ``cut_ids`` are fresh ids, taken in order for the cuts this makes.
+        """
+        idents = tuple(row.id for row in pieces)
+        if (not self.splittable(parent) or len(idents) < 2 or len(set(idents)) != len(idents)
+                or any(i <= WHOLE_PHOTO or i in self.rows or i in self.groups for i in idents)):
+            raise SplitError(parent, idents)
+        self._check_box(*(crop for row in pieces for crop in (row.mask, row.alpha)))
+        old = self.row(parent)
+        reach = {row.id: _union((row.mask, _nonzero(row.alpha))) for row in pieces}
+        fresh = iter(cut_ids)
+        cuts: dict[int, Cut] = {}
+        for relation, cut in self.cuts.items():
+            if parent not in (cut.base, cut.cutter):
+                cuts[relation] = cut
+                continue
+            other = cut.cutter if cut.base == parent else cut.base
+            reached = self._support(other)
+            for row in pieces:
+                if reached is None or shared_pixels(reached, reach[row.id]):
+                    new = Cut(row.id, other) if cut.base == parent else Cut(other, row.id)
+                    cuts[next(fresh)] = new
+        returns = {}
+        for child, owner in self.returns.items():
+            if child == parent:
+                for row in pieces:
+                    returns[row.id] = owner
+            elif owner == parent:
+                hard = self.hard(child)
+                returns[child] = max(pieces, key=lambda row: shared_pixels(hard, row.mask)).id
+            else:
+                returns[child] = owner
+        place = self.order.index(parent)
+        del self.rows[parent]
+        for row in pieces:
+            original = row.mask if row.original is None else row.original
+            self.rows[row.id] = replace(row, eye=old.eye, touched=Touched.WORKED_ON,
+                                        original=original)
+        self.order[place:place + 1] = idents
+        self.cuts, self.returns = cuts, returns
+        self._families = {ident: kin for ident, kin in self._families.items() if ident != parent}
+        self._drop_unused_definitions()
+
+    def _support(self, ident: int) -> HitMask | None:
+        """Every pixel a row covers at all, hard or soft; None for Whole photo's every one."""
+        if ident == WHOLE_PHOTO:
+            return None
+        if ident in self.groups:
+            return _union((self.hard(ident), _nonzero(self.coverage(ident))))
+        row = self.row(ident)
+        return _union((row.mask, _nonzero(row.alpha)))
 
     def _drop_row(self, ident: int) -> None:
         if ident in self.rows:
@@ -1082,24 +1279,29 @@ class Document:
                     and box.y - SEAM_REACH <= y < box.y + box.height + SEAM_REACH)
 
         def fill(pieces: Sequence[int], value: Callable[[int], float]) -> float:
-            nearby = [ident for ident in pieces if near(ident)]
+            # A family is one input: its pieces' hard pixels together, its value their
+            # largest. So a split adds no seam where its pieces meet.
+            inputs = seam_inputs(pieces, self.family)
+            nearby = [members for members in inputs if any(near(i) for i in members)]
             if len(nearby) < 2:
                 return 0.
-            union, sums = 0, dict.fromkeys(nearby, 0)
+            union, sums = 0, [0] * len(nearby)
             # Past the photo's edge, the edge pixel repeats, as in the blur that
             # feathered each piece: an object cut off by the frame stays opaque up to it.
             for dy, weight_y in enumerate(SEAM_WEIGHTS, -SEAM_REACH):
                 py = min(max(y + dy, 0), self.height - 1)
                 for dx, weight_x in enumerate(SEAM_WEIGHTS, -SEAM_REACH):
                     px = min(max(x + dx, 0), self.width - 1)
-                    covering = [ident for ident in nearby if hard(ident, px, py)]
+                    covering = [index for index, members in enumerate(nearby)
+                                if any(hard(i, px, py) for i in members if near(i))]
                     if covering:
                         union += weight_x * weight_y
-                        for ident in covering:
-                            sums[ident] += weight_x * weight_y
-            if union <= max(sums.values()):
+                        for index in covering:
+                            sums[index] += weight_x * weight_y
+            if union <= max(sums):
                 return 0.
-            return min(sum(value(ident) for ident in pieces), union / SEAM_TOTAL)
+            added = sum(max(value(ident) for ident in members) for members in inputs)
+            return min(added, union / SEAM_TOTAL)
         return fill
 
     def _contributors(self) -> Iterator[int]:

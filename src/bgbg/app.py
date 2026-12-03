@@ -149,14 +149,14 @@ _JOB_REPLIES = {
     "seg_progress", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "download", "recomposited", "batch_file", "seg_matte", "seg_found", "seg_rendered",
     "seg_effect", "seg_snap", "edge_progress", "edge_waiting", "edge_ask_cpu", "seg_edges",
-    "seg_edges_check", "seg_colors",
+    "seg_edges_check", "seg_colors", "seg_split",
 }
 # Reply types that end their request.
 _JOB_ENDS = {
     "done_single", "gif_done", "canceled", "done_batch", "converted", "frames",
     "seg_ready", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "recomposited", "seg_matte", "seg_found", "seg_rendered", "seg_effect", "seg_snap",
-    "edge_ask_cpu", "seg_edges", "seg_edges_check", "seg_colors",
+    "edge_ask_cpu", "seg_edges", "seg_edges_check", "seg_colors", "seg_split",
 }
 # Below this window width, Single's Edges button says "Refined", not "Edges: Refined".
 _EDGES_NARROW_BELOW_SP = 1600
