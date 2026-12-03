@@ -92,6 +92,7 @@ from segment_document import (
     preload,
 )
 from segment_geometry import HitMask
+from segment_partition import through_partition
 from segment_hints import (
     CHANGED_BUTTON,
     CHANGED_TOAST,
@@ -736,6 +737,8 @@ class SegmentPage:
         self._compare_for: str | None = None
         self._tier = Tier.FULL
         self._mattes: dict[str, Alpha] = {}
+        # A Split piece's decode, clipped (_decoded_alpha), under (its file, its partition).
+        self._clipped: dict[tuple[str, str], Alpha | None] = {}
         self._revisions: dict[RenderTicket, ResultRevision] = {}
         # Each Result render's recipe, which its colors pass reads too.
         self._recipes: dict[RenderTicket, object] = {}
@@ -1464,6 +1467,7 @@ class SegmentPage:
         self._thumbs.clear()
         self._collapsed.clear()
         self._mattes.clear()
+        self._clipped.clear()
         self._revisions.clear()
         self._recipes.clear()
         self._renders = self._store = self._live = self._plan = None
@@ -3413,7 +3417,8 @@ class SegmentPage:
 
     def _decoded_alpha(self, row: Row) -> Alpha | None:
         """A row's soft edge as its decode gave it, before its brush strokes: what a
-        refine compares against to find the pixels the strokes raised."""
+        refine compares against to find the pixels the strokes raised. A piece of a
+        Split's is its parent's decode, clipped (segment_partition)."""
         if not replayed_strokes(row) or row.asset is None or row.asset.alpha is None:
             return row.alpha
         alpha = self._mattes.get(row.asset.alpha)
@@ -3423,7 +3428,17 @@ class SegmentPage:
             self._mattes[row.asset.alpha] = alpha
             if self._store is not None:
                 self._store.adopt(alpha, row.asset.alpha)
-        return alpha
+        if row.partition is None:
+            return alpha
+        key = row.asset.alpha, row.partition.digest
+        clipped = self._clipped.get(key)
+        if clipped is None:
+            width, height = self._size()
+            coverage = self.binding.snaps.coverage if self.binding is not None else \
+                Snaps().coverage
+            clipped = through_partition(row, row.mask, alpha, width, height, coverage)[1]
+            self._clipped[key] = clipped
+        return clipped
 
     def _refine_edges(self, document: Document) -> None:
         """Refined and Finest: cancel a refine its rows changed under, and send the one asked

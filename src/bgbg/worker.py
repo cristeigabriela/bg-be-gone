@@ -3703,8 +3703,10 @@ def handle_seg_edges(req, cancel):
         tiles = [(left, top, right, bottom) for left, top, right, bottom in planned.tiles]
         region = (min(r[0] for r in tiles), min(r[1] for r in tiles),
                   max(r[2] for r in tiles), max(r[3] for r in tiles)) if tiles else (0, 0, 1, 1)
-        shares = segment_handback.hand_back(recipe, crops, region, coverage, unknown,
-                                            found.reach)
+        # Once refined, these rows show their own edges, alone (segment_edges.shown): their
+        # shares are handed back as Result will fill them then.
+        shares = segment_handback.hand_back(recipe.alone(scope), crops, region, coverage,
+                                            unknown, found.reach)
         edges = segment_handback.edges_of(recipe, crops, shares, scope, exactly)
         _stop_if(cancel)
         for ident in scope:

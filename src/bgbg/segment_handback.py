@@ -15,6 +15,9 @@ The walk, from Result down (the committee's rules, in this order):
 - Siblings in a union (Result's rows, a compound's parts) each take V where
   their own input covers, and on their zone where no other's does. On a
   seam-fill pixel the one with the larger input takes it, the others 0.
+  Pieces of a Split's family are one input to the seam test, as Result
+  fills it; the rows refined leave theirs first (Recipe.alone), as their
+  own edges show alone.
 - Cutters go last, in cut order, each against the others' updated values:
   cutter = 1 - min(S / that, 1), where ``that`` is what the cut leaves.
 
@@ -30,7 +33,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from edge_refine import Plan, window_count
-from segment_document import OPAQUE
+from segment_document import OPAQUE, seam_inputs
 from segment_recipe import Compound, Leaf, Photo, Recipe, UnknownShapeError
 from segment_render import Crops, Region, _Band, _sums
 
@@ -111,9 +114,14 @@ class _Walk:
             other = np.maximum.reduce(others) if others else np.zeros_like(own)
             takes = ((own > 0) | (self.zone(hard) & ~(other > 0))) & where
             shares.append(np.where(takes, target, own))
-        if len(idents) > 1:
-            seam = (_sums(np.logical_or.reduce(hards))
-                    > np.maximum.reduce([_sums(hard) for hard in hards])) & where
+        # A family is one input to the seam test, as Result fills it (seam_inputs).
+        families = seam_inputs(idents, self.recipe.family)
+        if len(families) > 1:
+            joined = [np.logical_or.reduce([hards[idents.index(ident)] for ident in members])
+                      for members in families]
+            seam = (_sums(np.logical_or.reduce(joined))
+                    > np.maximum.reduce([_sums(hard) for hard in joined])) & where
+            # The largest input wins: a family's value is its largest piece's, so that piece.
             winner = np.argmax(np.stack(inputs), axis=0)     # the first of equals
             for index in range(len(shares)):
                 shares[index] = np.where(seam, np.where(winner == index, target, 0.0),

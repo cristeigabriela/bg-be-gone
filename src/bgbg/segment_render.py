@@ -36,6 +36,7 @@ from segment_document import (
     SEAM_TOTAL,
     SEAM_WEIGHTS,
     Loss,
+    seam_inputs,
 )
 from segment_recipe import (
     Asset,
@@ -286,14 +287,21 @@ class _Band:
         only worked out where two pieces' boxes, grown by the reach, meet.
         Each such rectangle reads its own neighbours: the same integers as
         over the whole band, at a fraction of the cost.
+
+        A family is one input (seam_inputs): its pieces' hard pixels together,
+        its value their largest. Pieces of one family never meet.
         """
         fill = np.zeros(self.size, np.float64)
+        inputs = seam_inputs(pieces, self.recipe.family)
+        input_of = {ident: index for index, members in enumerate(inputs) for ident in members}
         reach = {ident: self._grown(self._drawn_box(ident)) for ident in pieces}
         nearby = [ident for ident in pieces
                   if reach[ident][0] < reach[ident][2] and reach[ident][1] < reach[ident][3]]
         meetings = []
         for i, first in enumerate(nearby):
             for second in nearby[i + 1:]:
+                if input_of[first] == input_of[second]:
+                    continue
                 a, b = reach[first], reach[second]
                 meet = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
                 if meet[0] < meet[2] and meet[1] < meet[3]:
@@ -306,12 +314,14 @@ class _Band:
         for meet in meetings:
             left, top, right, bottom = self._grown(meet)
             window = slice(top, bottom), slice(left, right)
-            hards = [self.hard(ident)[window] for ident in nearby]
+            hards = [np.logical_or.reduce([self.hard(ident)[window] for ident in members])
+                     for members in inputs if any(ident in nearby for ident in members)]
             union_sums = _sums(np.logical_or.reduce(hards))
             best = np.maximum.reduce([_sums(hard) for hard in hards])
             added = np.zeros(union_sums.shape, np.float64)
-            for ident in pieces:
-                added = added + self.value(ident)[window]
+            for members in inputs:
+                added = added + np.maximum.reduce([self.value(ident)[window]
+                                                   for ident in members])
             seam = np.where(union_sums > best, np.minimum(added, union_sums / SEAM_TOTAL), 0.)
             inner = (slice(meet[1] - top, meet[3] - top), slice(meet[0] - left, meet[2] - left))
             fill[meet[1]:meet[3], meet[0]:meet[2]] = seam[inner]

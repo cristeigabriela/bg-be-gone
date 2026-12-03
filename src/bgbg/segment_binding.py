@@ -86,6 +86,7 @@ from segment_history import (
 from segment_jobs import Candidate, Link, SegmentJobs
 from segment_matte import EditingShape
 from segment_paint import Coverage, Edge, PaintSign, Stroke
+from segment_partition import through_partition
 from segment_unseen import OffScreen, off_screen, result_changes
 from segment_work import Work
 
@@ -1908,8 +1909,12 @@ def strokes_on(row: Row, alpha: Alpha | None, width: int, height: int,
 
     A matte is solved from the decode, before the strokes, so they replay on
     it, each with its coverage (SegmentBinding.snaps): Result and Save both
-    read this, and a stroke never solves again.
+    read this, and a stroke never solves again. A piece of a Split takes its
+    parent's matte, clipped (segment_partition), and its own strokes on top.
     """
+    if alpha is None:
+        return None
+    alpha = through_partition(row, row.mask, alpha, width, height, coverage)[1]
     strokes = replayed_strokes(row)
     if not strokes or alpha is None:
         return alpha
