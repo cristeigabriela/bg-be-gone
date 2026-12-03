@@ -48,6 +48,14 @@ cp -a "$SITE_SRC/." "$SITE_DST/"
 
 # --- app source ----------------------------------------------------------
 cp -r "$ROOT/src" "$APPDIR/usr/lib/bg-be-gone/src"
+# GPU setup (--setup) installs from the locks, and writes the menu entry from
+# data/; both sit beside src/ as in a checkout, where gpusetup.py looks.
+mkdir -p "$APPDIR/usr/lib/bg-be-gone/packaging/locks" "$APPDIR/usr/lib/bg-be-gone/data"
+cp "$ROOT"/packaging/locks/linux-*.txt "$APPDIR/usr/lib/bg-be-gone/packaging/locks/"
+cp "$ROOT/data/$ID.desktop" "$ROOT/data/$ID.png" "$APPDIR/usr/lib/bg-be-gone/data/"
+# Setup installs the GPU runtimes with the bundled Python's own pip.
+"$APPDIR/usr/bin/python3" -m pip --version >/dev/null 2>&1 \
+  || { echo "!! the bundled Python has no pip; --setup can't install GPU support" >&2; exit 1; }
 
 # --- desktop / icon / metadata -------------------------------------------
 install -Dm644 "$ROOT/data/$ID.png" "$APPDIR/usr/share/icons/hicolor/512x512/apps/$ID.png"
@@ -63,6 +71,13 @@ HERE="$(dirname "$(readlink -f "$0")")"
 export PYTHONHOME="$HERE/usr"
 export BGBG_VENV_PYTHON="$HERE/usr/bin/python3"
 export BGBG_WORKER="$HERE/usr/lib/bg-be-gone/src/bgbg/worker.py"
+# The GPU runtimes --setup adds (src/bgbg/gpuruntime.py); a source install's
+# worker never sets this, so it never loads them.
+export BGBG_RUNTIMES="${XDG_DATA_HOME:-$HOME/.local/share}/bg-be-gone/runtimes"
+if [ "${1:-}" = --setup ]; then
+  shift
+  exec "$HERE/usr/bin/python3" "$HERE/usr/lib/bg-be-gone/src/bgbg/setupcli.py" "$@"
+fi
 for hook in "$HERE"/apprun-hooks/*.sh; do [ -f "$hook" ] && . "$hook"; done
 # The gtk hook forces GTK_THEME="" which flattens libadwaita styling; drop it so
 # libadwaita applies its stylesheet and reads the host colour scheme/accent.

@@ -109,3 +109,59 @@ def test_both_systems_pin_the_same_torch():
         assert torch is not None, f"{lock.name} pins no torch"
         versions.setdefault(torch.split("+")[0], []).append(lock.name)
     assert len(versions) == 1, f"every lock pins one torch release: {versions}"
+
+
+# The GPU ONNX Runtime locks Linux setup adds beside an AppImage (lock-linux-ort.py).
+ORT_LOCKS = sorted(LOCKS.glob("linux-ort-*.txt"))
+ORT_PIN = re.compile(r"^([A-Za-z0-9_.-]+)(?:==\S+| @ \S+)")
+
+
+def ort_entries(lock):
+    """{name: [sha256, ...]}, for pins by version and by URL alike."""
+    pins, name = {}, None
+    for line in lock.read_text(encoding="ascii").splitlines():
+        if m := ORT_PIN.match(line):
+            name = m.group(1)
+            pins[name] = []
+        elif name and (m := HASH.search(line)):
+            pins[name].append(m.group(1))
+    return pins
+
+
+def test_there_are_onnx_runtime_locks():
+    assert ORT_LOCKS, "packaging/locks holds no GPU ONNX Runtime lock"
+
+
+@pytest.mark.parametrize("lock", ORT_LOCKS, ids=lambda p: p.name)
+def test_an_onnx_runtime_lock_pins_onnx_runtime_with_hashes_and_its_size(lock):
+    pins = ort_entries(lock)
+    assert {"onnxruntime-gpu", "onnxruntime-rocm"} & set(pins), "it installs an ONNX Runtime"
+    for name, hashes in pins.items():
+        assert hashes and all(len(h) == 64 for h in hashes), f"{name} needs a sha256 hash"
+    assert (header(lock, "Index-Url") or "").startswith("https://"), "setup finds each pin there"
+    assert int(header(lock, "Download-Bytes") or 0) > 10 * 2**20, "the prompts quote its size"
+
+
+@pytest.mark.parametrize("lock", [p for p in ORT_LOCKS if "-rocm" in p.name], ids=lambda p: p.name)
+def test_a_rocm_lock_says_which_gpus_and_libraries_it_needs(lock):
+    """Setup offers it only for a target it has code for, on a system with these libraries."""
+    assert re.fullmatch(r"(gfx[0-9a-f]+ ?)+", header_line(lock, "Gfx-Targets") or ""), (
+        "Gfx-Targets lists the targets it has device code for"
+    )
+    assert "libamdhip64.so.7" in (header_line(lock, "Needs-Libs") or ""), "it links ROCm 7's HIP"
+
+
+def header_line(lock, key):
+    m = re.search(rf"^# {key}: (.+)$", lock.read_text(encoding="ascii"), re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def test_the_cuda_13_lock_adds_only_what_pytorchs_lock_lacks():
+    """It runs on PyTorch's CUDA libraries: pinning another version of one would load two."""
+    lock = LOCKS / "linux-ort-cuda13.txt"
+    requires = header(lock, "Requires")
+    assert requires, "it names the lock it runs on"
+    required = LOCKS / requires
+    assert required.is_file(), "it names the lock it runs on"
+    overlap = set(ort_entries(lock)) & set(entries(required))
+    assert not overlap, f"pinned in both: {sorted(overlap)}"

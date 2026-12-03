@@ -11,8 +11,12 @@ import sys
 import glob
 import subprocess
 
+import gpuruntime
+
 
 _rocm_unsafe = False  # provider has no code for this card — skip ROCm
+# The GPU runtimes prepare_process put on sys.path (an AppImage's; none otherwise).
+_runtimes = gpuruntime.Loaded()
 
 
 # Where amdkfd lists its nodes: CPUs and GPUs, one folder each.
@@ -80,24 +84,18 @@ def _gfx_arch(nodes=KFD_NODES, environ=os.environ):
 
 
 def _rocm_ep_path():
-    """Path to the installed ROCm execution provider, or None.
+    """Path to the ROCm execution provider the worker will import, or None.
 
     Located on disk rather than through ``ort.get_available_providers()``,
-    because this has to run before onnxruntime is imported.
+    because this has to run before onnxruntime is imported. The first
+    onnxruntime on sys.path is the one imported: a GPU runtime setup added
+    (gpuruntime.py) comes before the AppImage's own.
     """
-    venv = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
-    found = glob.glob(
-        os.path.join(
-            venv,
-            "lib",
-            "python*",
-            "site-packages",
-            "onnxruntime",
-            "capi",
-            "libonnxruntime_providers_rocm.so",
-        )
-    )
-    return found[0] if found else None
+    for entry in sys.path:
+        path = os.path.join(entry or ".", "onnxruntime", "capi", "libonnxruntime_providers_rocm.so")
+        if os.path.isfile(path):
+            return path
+    return None
 
 
 def _have_rocm_ep():
@@ -207,15 +205,17 @@ def _load_gpu_env():
 
 
 def _ensure_gpu_libs():
-    """Put any venv-bundled NVIDIA CUDA/cuDNN libs on LD_LIBRARY_PATH.
+    """Put the NVIDIA CUDA/cuDNN libs the wheels ship on LD_LIBRARY_PATH.
 
-    onnxruntime-gpu links libcudart.so.* which ship inside the pip wheels; the
-    dynamic loader needs them on the path before import, so we set the env and
+    onnxruntime-gpu links libcudart.so.* which ship inside the pip wheels: in
+    the venv, or in a runtime setup added beside an AppImage. The dynamic
+    loader needs them on the path before import, so we set the env and
     re-exec once if necessary. AMD/ROCm libs come from the system loader path,
     so nothing to do there.
     """
     venv = os.path.dirname(os.path.dirname(os.path.abspath(sys.executable)))
     libdirs = glob.glob(os.path.join(venv, "lib", "python*", "site-packages", "nvidia", "*", "lib"))
+    libdirs += _runtimes.library_dirs()
     if not libdirs:
         return
     cur = os.environ.get("LD_LIBRARY_PATH", "")
@@ -229,12 +229,18 @@ def _ensure_gpu_libs():
 def prepare_process():
     """Get the GPU stack ready; must run before onnxruntime is imported.
 
-    The order matters. ``gpu.env`` can set ``BGBG_NO_ROCM``, so it is read
+    The order matters. The runtimes setup added go on sys.path first, so the
+    device-code check and the loader path see the onnxruntime the worker
+    will import. ``gpu.env`` can set ``BGBG_NO_ROCM``, so it is read
     before the device-code check. The loader re-exec comes last, because it
     replaces the process and the new one runs all of them again. A gfx
     override goes after gpu.env, so neither the session nor that file can
     set one.
     """
+    global _runtimes
+    _runtimes = gpuruntime.activate()
+    for problem in _runtimes.problems:
+        sys.stderr.write(f"skipping the {problem.component.value} runtime: {problem.reason}\n")
     _load_gpu_env()
     for name in _drop_gfx_overrides():
         sys.stderr.write(f"ignoring {name}: bg-be-gone runs the GPU as the target it is\n")
