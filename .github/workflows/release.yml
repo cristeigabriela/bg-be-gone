@@ -85,6 +85,22 @@ jobs:
           name: linux
           path: dist/*.AppImage
 
+  # get.sh end to end, on Ubuntu (dash as sh), with the AppImage just built
+  # served as a stand-in release: with no terminal, and in one.
+  get-sh:
+    needs: appimage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: linux
+          path: dist
+
+      - name: get.sh against a stand-in release
+        run: bash packaging/test-get-sh.sh dist/*.AppImage
+
   windows:
     needs: version
     runs-on: windows-latest
@@ -278,8 +294,11 @@ jobs:
           path: release/*
 
   release:
-    needs: [version, assets]
-    if: always() && needs.version.outputs.publish == 'true' && needs.assets.result == 'success'
+    needs: [version, assets, get-sh]
+    # get.sh installs the release this publishes, so it must work on it first.
+    if: >-
+      always() && needs.version.outputs.publish == 'true' && needs.assets.result == 'success'
+      && needs.get-sh.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -47,6 +47,7 @@ jobs:
         run: >-
           shellcheck install.sh uninstall.sh bin/bg-be-gone packaging/build-appimage.sh packaging/lock-windows-gtk.sh
           packaging/torch-linux.sh packaging/test-torch-linux.sh packaging/test-appimage-setup.sh
+          get.sh packaging/test-get-sh.sh tests/testdata/get-sh/curl
 
       # Which PyTorch install.sh picks, on stand-in GPUs: no runner has one.
       - name: PyTorch detection (Linux)
