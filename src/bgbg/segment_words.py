@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 
-from edgequality import Kernels, Phase
+from edgequality import Download, EdgeQuality, Kernels, Phase, Runs, cost
 from modelinfo import size_text
 from segment_controller import (
     Action,
@@ -295,6 +295,22 @@ def delete_step(document: Document, ident: int) -> str:
     if bases:
         return f"Delete {name(document, ident)} (also cut from {names(document, bases)})"
     return f"Delete {name(document, ident)}"
+
+
+REFINE_EDGE = "Refine edge"
+
+
+def refine_unavailable(unavailable: str) -> str:
+    """Why Refine edge can't run here: the reason the Edges button gives Refined, "Needs
+    PyTorch: this install has no PyTorch"."""
+    return cost(EdgeQuality.REFINED, Runs.UNKNOWN, Download.DONE, unavailable)
+
+
+def refine_edge_item(unavailable: str | None) -> str:
+    """The object menu's Refine edge; where ViTMatte can't run, grayed out with its reason."""
+    if unavailable is None:
+        return REFINE_EDGE
+    return f"{REFINE_EDGE} · {refine_unavailable(unavailable)}"
 
 
 def refine_hidden(document: Document, ident: int) -> str:

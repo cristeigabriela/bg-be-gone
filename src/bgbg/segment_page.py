@@ -264,6 +264,9 @@ _HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPA
 ESC_STOPS = "Esc stops"
 """What Esc does while a refine runs, or Soft's edges finish, and nothing comes before it."""
 
+REFINE_TIP = "Refine its edge with ViTMatte · R"
+"""The Edit bar's Refine edge, where ViTMatte can run."""
+
 REFINE_SHARE = 0.7
 """How much of the Edges button's bar a refine's tiles fill; its colors fill the rest.
 
@@ -393,6 +396,9 @@ class SegmentHost(Protocol):
         """Find all's points per side, or None for the worker's default."""
 
     def setting(self, key: str) -> Any: ...
+
+    def vitmatte_unavailable(self) -> str | None:
+        """Why ViTMatte can't run in this worker (no PyTorch), or None when it can."""
 
     def remember(self, **values: Any) -> None: ...
 
@@ -967,8 +973,7 @@ class SegmentPage:
         self.edit_tools_menu.set_tooltip_text("Tools")
         bar.append(self.edit_tools_menu)
         # Refine edge inside Edit: an edit step, which Undo and Discard take back.
-        self.edit_refine_btn = Gtk.Button(label="Refine edge",
-                                          tooltip_text="Refine its edge with ViTMatte · R")
+        self.edit_refine_btn = Gtk.Button(label=words.REFINE_EDGE, tooltip_text=REFINE_TIP)
         self.edit_refine_btn.add_css_class("flat")
         self.edit_refine_btn.connect("clicked", lambda *_: self._bound(
             lambda b: self.refine_edge(b.editing.target) if b.editing is not None else None))
@@ -1874,7 +1879,9 @@ class SegmentPage:
                                                     value))
                 first.append_submenu("Cut from", cut)
             first.append_item(self._menu_item("Edit shape", "seg.edit", "e", value))
-            first.append_item(self._menu_item("Refine edge", "seg.refine-edge", "r", value))
+            first.append_item(self._menu_item(
+                words.refine_edge_item(self.host.vitmatte_unavailable()), "seg.refine-edge",
+                "r", value))
             first.append_item(self._menu_item("Rename…", "seg.rename", "", value))
             if ident in document.groups:
                 first.append_item(self._menu_item("Separate", "seg.separate", "", value))
@@ -2439,6 +2446,7 @@ class SegmentPage:
         editing = binding.editing if binding is not None else None
         combining = binding is not None and binding.combine is not None
         self._sync_bar()
+        self.sync_refine_edge()
         if binding is None:
             for widget in (self.find_all_btn, self.undo_btn, self.redo_btn, self.save_btn):
                 widget.set_sensitive(False)
@@ -2507,6 +2515,17 @@ class SegmentPage:
             base = binding.find_draft.base
             self.draft_keep_btn.set_label(words.draft_keep(binding.document, base))
         self.bars.set_visible_child_name(name)
+
+    def sync_refine_edge(self) -> None:
+        """Refine edge where ViTMatte can't run (no PyTorch): shown, grayed out with the
+        reason, as the Edges button shows Refined and Finest then."""
+        unavailable = self.host.vitmatte_unavailable()
+        action = self._actions.lookup_action("refine-edge")
+        if isinstance(action, Gio.SimpleAction):
+            action.set_enabled(unavailable is None)
+        self.edit_refine_btn.set_sensitive(unavailable is None)
+        self.edit_refine_btn.set_tooltip_text(
+            REFINE_TIP if unavailable is None else words.refine_unavailable(unavailable))
 
     def _sync_save(self) -> None:
         """Save, and why it waits: beside it, or only in its tooltip when Result says it."""
@@ -3959,6 +3978,11 @@ class SegmentPage:
         Refined first; the other objects keep SAM's edges until "Refine again"."""
         live, binding = self._live, self.binding
         if live is None or binding is None or ident not in binding.document.rows:
+            return
+        unavailable = self.host.vitmatte_unavailable()
+        if unavailable is not None:
+            # R, as the grayed-out menu item and button say: a refine here can't run.
+            self.host.toast(words.refine_unavailable(unavailable))
             return
         editing = binding.editing
         if editing is not None:

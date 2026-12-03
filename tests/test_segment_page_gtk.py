@@ -220,6 +220,12 @@ class Host:
     def setting(self, key):
         return self.settings.get(key)
 
+    # Why ViTMatte can't run in the worker, as its hello said; None where it can.
+    unavailable: str | None = None
+
+    def vitmatte_unavailable(self):
+        return self.unavailable
+
     def remember(self, **values):
         self.settings.update(values)
 
@@ -795,6 +801,39 @@ def test_refine_edge_on_an_object_result_doesnt_show_changes_nothing_and_says_wh
     assert refines(host) == [], "nothing to refine"
     name = page.binding.document.rows[person].name
     assert host.shown[-1].title == f"Show {name} first: Refine edge refines what Result shows"
+
+
+NO_PYTORCH = "this install has no PyTorch"
+"""A worker's hello without PyTorch (torch_vitmatte.unavailable)."""
+
+
+def test_refine_edge_without_pytorch_is_grayed_out_saying_why_and_never_runs(page, tmp_path):
+    """No PyTorch in the worker: Edges grays out Refined, saying why, and Refine edge
+    follows it in the menu, on R and on the Edit bar. No refine goes out that can't run."""
+    page, host = page
+    host.unavailable = NO_PYTORCH
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: results(host))
+    rendered(page, *results(host)[-1])
+    page.sync_refine_edge()                     # as the window does at the worker's hello
+    why = "Needs PyTorch: this install has no PyTorch"
+    menu = page._object_menu(person)
+    items = [label for index in range(menu.get_n_items())
+             for label in labels(menu.get_item_link(index, Gio.MENU_LINK_SECTION))]
+    assert f"Refine edge · {why}" in items, "the menu item says why"
+    assert page._actions.get_action_enabled("refine-edge") is False, "grayed out"
+    page._actions.activate_action("refine-edge", GLib.Variant("x", person))
+    page.canvas._pointer = page.canvas.image_to_widget(5.5, 0.5)    # Person only
+    assert page._on_canvas_key(Gdk.KEY_r, Gdk.ModifierType(0)) is True
+    assert host.shown[-1].title == why, "R says why"
+    page.edit(person)
+    assert page.edit_refine_btn.get_sensitive() is False
+    assert page.edit_refine_btn.get_tooltip_text() == why
+    page.edit_refine_btn.emit("clicked")
+    settle_ms(3 * RENDER_DELAY_MS)
+    assert refines(host) == [], "nothing sent that can't run"
+    assert host.matting is EdgeQuality.OFF, "the level stays"
 
 
 def test_ctrl_z_after_refine_edge_at_soft_goes_back_to_soft_as_its_toast_does(page,

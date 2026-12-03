@@ -1642,6 +1642,8 @@ class Window(Adw.ApplicationWindow):
         segment = getattr(self, "segment", None)
         if segment is not None:
             buttons.append(segment.edges_button)
+            # Refine edge follows what Refined offers.
+            segment.sync_refine_edge()
         for button in buttons:
             if button is not None:
                 button.set_costs(costs)
@@ -3561,6 +3563,10 @@ class Window(Adw.ApplicationWindow):
 
     def setting(self, key):
         return self._settings.get(key)
+
+    def vitmatte_unavailable(self):
+        """Why ViTMatte can't run in this worker, as its hello said, or None."""
+        return self._vitmatte_unavailable
 
     def remembered_folder(self, key):
         return self._remembered_folder(key)
