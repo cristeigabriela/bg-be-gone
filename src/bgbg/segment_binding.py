@@ -314,12 +314,17 @@ class Question:
 
 @dataclass(frozen=True)
 class Decoded:
-    """One decode of an edit's prompts: its mask, soft edge, mask PNG and asset."""
+    """One decode of an edit's prompts: its mask, soft edge, mask PNG and asset.
+
+    ``baked`` is how many of the draft's strokes the shape already holds: the
+    row as applied holds its own. Only the strokes after them are painted on it.
+    """
 
     mask: HitMask
     alpha: Alpha | None
     png: str | None
     asset: MaskAsset | None
+    baked: int = 0
 
 
 @dataclass
@@ -1378,8 +1383,8 @@ class SegmentBinding:
         start = edit.start
         start_png = self._start_png(start.mask, start.alpha)
         self.editing = Editing(edit, row, radius, asset=start.asset, shown_png=start_png)
-        self.editing.decoded[(start.draft.prompts, start.draft.box)] = \
-            Decoded(start.mask, start.alpha, start_png, start.asset)
+        self.editing.decoded[(start.draft.prompts, start.draft.box)] = _start_decoded(
+            start, start_png)
         self.editing.preview = (start.mask, start.alpha)
         self._on_change()
         return None
@@ -1651,8 +1656,7 @@ class SegmentBinding:
             return
         if not request.draft.prompts and request.draft.box is None:
             # Nothing left to decode: back to the starting mask, with the strokes.
-            start = editing.edit.start
-            self._edit_full(request, Decoded(start.mask, start.alpha, None, start.asset))
+            self._edit_full(request, _start_decoded(editing.edit.start))
             return
         if self.held is Held.PAUSED:
             editing.held = Held.PAUSED
@@ -1694,7 +1698,7 @@ class SegmentBinding:
         strokes = _strokes(request.draft)
         # While a stroke waits, it paints what has landed and its disc elsewhere, as it showed
         # while it was dragged; Apply waits for the rest below.
-        shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(strokes),
+        shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(strokes[decoded.baked:]),
                                    document.width, document.height,
                                    lambda stroke: self.snaps.coverage_so_far(
                                        stroke, document.width, document.height))
@@ -1759,8 +1763,7 @@ class SegmentBinding:
             draft = request.draft
             known = editing.decoded.get((draft.prompts, draft.box))
             if known is None and not draft.prompts and draft.box is None:
-                start = editing.edit.start
-                known = Decoded(start.mask, start.alpha, None, start.asset)
+                known = _start_decoded(editing.edit.start)
             if known is not None:
                 self._edit_full(request, known)
         self._on_change()
@@ -1880,4 +1883,9 @@ def replayed_strokes(row: Row) -> tuple[Stroke, ...]:
 
 def _strokes(draft: Draft) -> tuple[Stroke, ...]:
     return tuple(stroke for stroke in draft.strokes if isinstance(stroke, Stroke))
+
+
+def _start_decoded(start: Row, png: str | None = None) -> Decoded:
+    """An Edit's starting shape as a decode: the row as applied, its strokes already in."""
+    return Decoded(start.mask, start.alpha, png, start.asset, baked=len(_strokes(start.draft)))
 

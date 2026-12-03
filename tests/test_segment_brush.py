@@ -96,6 +96,38 @@ def test_an_undone_and_redone_stroke_paints_its_coverage_without_asking_again():
     assert covered(binding) == list(range(3, FOLLOWED.stop))
 
 
+HALF_OUT_AT = 10
+"""A shirt pixel a Paint out stroke's coverage takes half of: 255 becomes 127."""
+HALF_OUT = Alpha(HALF_OUT_AT, 0, 1, 1, bytes([128]))
+
+
+def stroke_at(binding, tool: Tool, x: int, edge: Edge) -> None:
+    binding.set_tool(tool)
+    binding.editing.radius = 0.5
+    binding.set_brush_edge(edge)
+    binding.press(at(x), at(x))
+    binding.release(at(x), at(x))
+
+
+def test_a_reedit_paints_only_its_new_strokes_onto_a_shape_that_holds_the_old_ones():
+    """An Edit starts from the row as applied, its strokes already in: they paint once."""
+    binding, work = bind(person_scene())
+    binding.begin_edit(SHIRT)
+    stroke_at(binding, Tool.PAINT_OUT, HALF_OUT_AT, Edge.FOLLOW)
+    (job,) = work.snaps
+    binding.snapped(job, Snapped(HALF_OUT))
+    binding.apply_edit()
+    once = binding.document.rows[SHIRT].alpha.at(HALF_OUT_AT, 0)
+
+    binding.begin_edit(SHIRT)
+    stroke_at(binding, Tool.PAINT_IN, 28, Edge.EXACT)   # far from the first stroke
+    assert binding.apply_edit() is Outcome.APPLIED
+    again = binding.document.rows[SHIRT].alpha.at(HALF_OUT_AT, 0)
+
+    assert once == 127, "the first Apply took half the pixel"
+    assert again == once, "the second Edit painted the first stroke again: 127 -> 63"
+
+
 # ---------- a stroke snapped while it's dragged ----------
 
 # A drag from x = 2 to x = 28, a point every 2 pixels. At radius 3 a stretch is 12 pixels of
