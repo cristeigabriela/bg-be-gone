@@ -343,7 +343,7 @@ jobs:
 
   # The UI suite (tests/ui, AGENTS.md): each test starts the app on a hidden
   # desktop and drives it with posted input, on the pinned GTK runtime and a
-  # CPU worker. A failed run uploads every test's session folder.
+  # CPU worker. A failed or cancelled run uploads every test's session folder.
   windows-ui:
     runs-on: windows-latest
     timeout-minutes: 45
@@ -421,15 +421,21 @@ jobs:
 
       # Every instance links the models in from one drive: the pytest folder
       # stays beside them, in the runner's temp folder. The suite takes about
-      # 5 minutes on a desktop CPU; --timeout ends it at 40, under the job's 45.
+      # 11 minutes here. A hang leaves evidence before the job's 45 minutes run
+      # out, with time left for the upload below:
+      # - a test past 20 minutes dumps every thread's stack into ui.log
+      #   (pytest's faulthandler_timeout);
+      # - uidrive's --timeout ends the suite at 30 minutes;
+      # - the step's own limit, 35 minutes, ends it if uidrive can't.
       - name: UI suite
+        timeout-minutes: 35
         shell: pwsh
         run: |
           $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
           $run = "$env:RUNNER_TEMP\ui-run"
           New-Item -ItemType Directory -Force $run | Out-Null
-          & $py -X utf8 tools/uidrive.py hidden --log "$run\ui.log" --timeout 2400 -- `
-            $py -X utf8 -m pytest tests/ui --ui -q -rfE `
+          & $py -X utf8 tools/uidrive.py hidden --log "$run\ui.log" --timeout 1800 -- `
+            $py -X utf8 -m pytest tests/ui --ui -q -rfE -o faulthandler_timeout=1200 `
             --ui-worker-python "$env:RUNNER_TEMP\worker\python.exe" `
             --ui-models "$env:RUNNER_TEMP\ui-models\bg-be-gone\models" `
             --basetemp "$run\pytest"
@@ -438,9 +444,10 @@ jobs:
       # Each test's session folder (screenshots, state dumps, recordings,
       # protocol), its instance's app.out and worker log, and ui.log. Not the
       # models linked into each instance, nor pytest's "<test>current" links,
-      # which would upload each test's folder twice.
+      # which would upload each test's folder twice. A cancelled or timed-out
+      # suite uploads too: that's when they're needed most.
       - name: Upload the UI sessions
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ui-sessions
