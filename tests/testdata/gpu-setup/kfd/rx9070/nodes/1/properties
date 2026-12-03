@@ -1,0 +1,6 @@
+cpu_cores_count 0
+simd_count 128
+gfx_target_version 120001
+location_id 768
+domain 0
+unique_id 1234567890

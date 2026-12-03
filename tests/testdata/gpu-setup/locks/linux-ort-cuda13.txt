@@ -1,0 +1,6 @@
+# Stand-in lock for tests/test_gpu_setup.py; the hashes are placeholders.
+# Index-Url: https://pypi.org/simple/
+# Download-Bytes: 262144000
+# Requires: linux-torch-cuda.txt
+onnxruntime-gpu==1.32.0 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

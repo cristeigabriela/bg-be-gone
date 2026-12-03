@@ -1,0 +1,5 @@
+# Stand-in lock for tests/test_gpu_setup.py; the hashes are placeholders.
+# Index-Url: https://download.pytorch.org/whl/cu132/
+# Download-Bytes: 3026313803
+torch==2.15.0+cu132 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

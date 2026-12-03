@@ -1,0 +1,7 @@
+# Stand-in lock for tests/test_gpu_setup.py; the hashes are placeholders.
+# Index-Url: https://pypi.org/simple/
+# Download-Bytes: 1288490188
+# Min-Compute-Capability: 6.0
+# Min-Driver: 525
+onnxruntime-gpu==1.24.4 \
+    --hash=sha256:0000000000000000000000000000000000000000000000000000000000000000

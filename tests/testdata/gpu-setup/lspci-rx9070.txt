@@ -1,0 +1,1 @@
+03:00.0 "VGA compatible controller" "Advanced Micro Devices, Inc. [AMD/ATI]" "Navi 48 [Radeon RX 9070/9070 XT/9070 GRE]" -rc0 "Sapphire Technology Limited" "Device e490"
