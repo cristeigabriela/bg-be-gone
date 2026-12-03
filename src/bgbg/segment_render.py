@@ -26,6 +26,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from enum import Enum
 
 import numpy as np
 
@@ -43,6 +44,7 @@ from segment_recipe import (
     Recipe,
     RecipeError,
     RecipeFormatError,
+    RowIntent,
 )
 
 BAND_ROWS = 256
@@ -390,6 +392,71 @@ def _cutters_of(recipe: Recipe) -> set[int]:
         if isinstance(shape, Compound):
             pending.extend(shape.parts)
     return found
+
+
+class Role(Enum):
+    """How a shape bears on Result: its pixels add to it, or take from it."""
+
+    KEEPS = "keeps"     # Result, a compound's part, or what a cut is taken from
+    CUTS = "cuts"       # cut out of a shape that keeps, or a part of such a cutter
+
+
+def roles(recipe: Recipe) -> dict[int, set[Role]]:
+    """Each shape Result reads, and how: a part shares its compound's role, a cutter takes
+    the other one. A shape read both ways has both."""
+    found: dict[int, set[Role]] = {}
+    pending = [(ident, Role.KEEPS) for ident in recipe.result]
+    while pending:
+        ident, role = pending.pop()
+        known = found.setdefault(ident, set())
+        if role in known:
+            continue
+        known.add(role)
+        shape = recipe.shape(ident)
+        other = Role.CUTS if role is Role.KEEPS else Role.KEEPS
+        pending.extend((cutter, other) for cutter in shape.cuts)
+        if isinstance(shape, Compound):
+            pending.extend((part, role) for part in shape.parts)
+    return found
+
+
+@dataclass(frozen=True)
+class ResultIntent:
+    """The rows' brush intent as Result sees it, over the whole photo (bool HxW, or None
+    where no stroke said anything): edge_refine.intent_constraints and Specks read it."""
+
+    inside: np.ndarray | None
+    outside: np.ndarray | None
+    footprint: np.ndarray | None
+
+
+def result_intent(recipe: Recipe, crops: Crops, intents: Sequence[RowIntent]) -> ResultIntent:
+    """What the rows' strokes (segment_recipe.RowIntent) decided about Result's pixels.
+
+    A paint-in on a shape that keeps is Result's paint-in, and so is its disc;
+    a paint-in on a cutter is Result's paint-out. Painting a cutter out
+    decides nothing: what's under it may still be cut by another.
+    """
+    shape = recipe.height, recipe.width
+    found: dict[str, np.ndarray] = {}
+
+    def add(name: str, asset: Asset | None) -> None:
+        if asset is None:
+            return
+        mask = found.setdefault(name, np.zeros(shape, bool))
+        x, y, width, height = asset.box
+        mask[y:y + height, x:x + width] |= crops.hit(asset)
+
+    bearing = roles(recipe)
+    for intent in intents:
+        for role in bearing.get(intent.ident, ()):
+            if role is Role.KEEPS:
+                add("inside", intent.inside)
+                add("outside", intent.outside)
+                add("footprint", intent.footprint)
+            else:
+                add("outside", intent.inside)
+    return ResultIntent(found.get("inside"), found.get("outside"), found.get("footprint"))
 
 
 def render_layers(recipe: Recipe, crops: Crops, cancel: threading.Event | None = None,

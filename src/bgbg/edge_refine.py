@@ -270,6 +270,71 @@ def stroke_constraints(before: np.ndarray, after: np.ndarray) -> Constraints:
     return Constraints(kept=(after == KEPT) & (after > before), cut=(after == CUT) & (before > CUT))
 
 
+def intent_constraints(
+    after: np.ndarray, inside: np.ndarray | None, outside: np.ndarray | None
+) -> Constraints:
+    """What brush strokes decided, where Result agrees: kept where a paint-in left a pixel
+    opaque and Result is, cut where a paint-out left it clear and Result is.
+
+    ``inside`` and ``outside`` are Result's side of each row's strokes (segment_paint.Intent):
+    a cutter's paint-in is Result's paint-out. Where two rows disagree, Result has the
+    last word.
+    """
+    after = np.asarray(after)
+    return Constraints(
+        kept=(after == KEPT) & inside if inside is not None else None,
+        cut=(after == CUT) & outside if outside is not None else None,
+    )
+
+
+SPECK_REACH = 5
+"""A gap a paint-in left clear is the brush's leftover, not a hole, when all of it lies
+this close (px) to pixels the strokes raised."""
+
+
+@dataclass(frozen=True)
+class Specks:
+    """What the specks rule reads: every paint-in's disc, and the pixels strokes raised."""
+
+    footprint: np.ndarray  # bool HxW
+    raised: np.ndarray  # bool HxW
+
+
+def released_specks(
+    tri: np.ndarray, soft: np.ndarray, specks: Specks, cut: np.ndarray | None
+) -> np.ndarray:
+    """The pixels of ``tri`` to give back to ViTMatte (bool HxW): the brush's leftovers.
+
+    An edge-following paint-in leaves specks under its disc that its coverage
+    didn't reach. The trimap cuts them, and they'd stay holes. A cut component
+    inside a paint-in's disc goes back to ViTMatte only when all of it lies
+    within SPECK_REACH of raised pixels: a real hole's core lies farther.
+    """
+    from scipy import ndimage
+
+    candidates = (tri == CUT) & (np.asarray(soft) < HARD) & specks.footprint
+    if cut is not None:
+        candidates &= ~cut
+    out = np.zeros(candidates.shape, bool)
+    if not candidates.any():
+        return out
+    ys, xs = np.nonzero(candidates)
+    # Grown past the reach, so a distance up to it is exact inside the crop.
+    grow = SPECK_REACH + 1
+    top, left = max(0, ys.min() - grow), max(0, xs.min() - grow)
+    bottom = min(tri.shape[0], ys.max() + 1 + grow)
+    right = min(tri.shape[1], xs.max() + 1 + grow)
+    raised = specks.raised[top:bottom, left:right]
+    if not raised.any():
+        return out
+    far = ndimage.distance_transform_edt(~raised)
+    labels, count = ndimage.label(candidates[top:bottom, left:right])
+    farthest = np.asarray(ndimage.maximum(far, labels, np.arange(1, count + 1)))
+    near = np.flatnonzero(farthest <= SPECK_REACH) + 1
+    out[top:bottom, left:right] = np.isin(labels, near)
+    return out
+
+
 def merged(*constraints: Constraints) -> Constraints:
     """Several constraints at once: kept where any keeps, cut where any cuts (cut wins)."""
 
@@ -747,10 +812,12 @@ def plan(
     overlap: int = OVERLAP,
     shape: BandShape = BandShape.WHOLE,
     cancel: threading.Event | None = None,
+    specks: Specks | None = None,
 ) -> Plan:
     """The trimap, and the tiles a refine of ``soft`` runs: those holding band pixels.
 
     Needs no model: the worker plans, and shows the band, before it loads ViTMatte.
+    ``specks``, when given, hands the brush's leftovers back to ViTMatte (released_specks).
 
     Raises:
         RefineCanceled: ``cancel`` was set while the trimap was made.
@@ -758,6 +825,8 @@ def plan(
     tri = trimap(
         soft, share=share, pieces=pieces, constraints=constraints, shape=shape, cancel=cancel
     )
+    if specks is not None:
+        tri[released_specks(tri, soft, specks, constraints.cut)] = UNKNOWN
     unknown = tri == UNKNOWN
     tiles, keys, todo = [], [], []
     height, width = tri.shape

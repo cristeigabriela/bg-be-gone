@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Union
 
+import segment_paint as paint
 from segment_document import (
     WHOLE_PHOTO,
     Alpha,
@@ -31,6 +32,7 @@ from segment_document import (
     SegmentDocumentError,
 )
 from segment_geometry import HitMask
+from segment_paint import Coverage, Stroke
 
 # A crop's place in the photo, as (x, y, width, height).
 Box = tuple[int, int, int, int]
@@ -276,6 +278,51 @@ class AssetStore:
 
 def _box(crop: Crop) -> Box:
     return crop.x, crop.y, crop.width, crop.height
+
+
+@dataclass(frozen=True)
+class RowIntent:
+    """One row's brush intent (segment_paint.Intent) as crop files: hard masks, or None
+    for none."""
+
+    ident: int
+    inside: Asset | None
+    outside: Asset | None
+    footprint: Asset | None
+
+    def to_json(self) -> dict[str, Any]:
+        return {"id": self.ident, "inside": _optional(self.inside),
+                "outside": _optional(self.outside), "footprint": _optional(self.footprint)}
+
+    @classmethod
+    def from_json(cls, data: Any) -> RowIntent:
+        try:
+            return cls(int(data["id"]), _read_optional(data["inside"]),
+                       _read_optional(data["outside"]), _read_optional(data["footprint"]))
+        except (KeyError, TypeError, ValueError) as error:
+            raise RecipeFormatError(f"bad intent {data!r}") from error
+
+
+def compile_intent(recipe: Recipe, document: Document, assets: AssetStore,
+                   strokes_of: Callable[[Row], Sequence[Stroke]],
+                   coverage: Coverage) -> tuple[RowIntent, ...]:
+    """The brush intent of every row ``recipe`` reads that has strokes, leaf or compound.
+
+    A compound's own strokes are in its edits, as pixels: this is how they
+    still reach a refine as strokes.
+    """
+    found = []
+    for ident, _shape in recipe.shapes:
+        if ident == WHOLE_PHOTO or ident not in document.rows:
+            continue
+        strokes = strokes_of(document.row(ident))
+        if not strokes:
+            continue
+        decided = paint.intent(strokes, document.width, document.height, coverage)
+        found.append(RowIntent(ident, *(assets.asset(mask) if mask.area else None
+                                        for mask in (decided.inside, decided.outside,
+                                                     decided.footprint))))
+    return tuple(found)
 
 
 def own_alpha(row: Row) -> Alpha | None:

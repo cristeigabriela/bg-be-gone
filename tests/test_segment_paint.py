@@ -144,3 +144,23 @@ def test_an_exact_stroke_paints_its_disc_whatever_coverage_there_is():
 def test_a_stroke_waiting_for_its_coverage_paints_its_disc():
     hard, _ = paint.paint(paint.EMPTY, None, [FOLLOWING], 10, 1)
     assert hard == paint.stroke_mask(FOLLOWING, 10, 1)
+
+
+def pixels(mask: HitMask) -> list[int]:
+    return [x for x in range(10) if mask.covers(x, 0)]
+
+
+def test_a_following_stroke_decides_only_what_its_coverage_takes_whole():
+    decided = paint.intent([FOLLOWING], 10, 1, coverage_of({FOLLOWING: FOLLOWING_COVERAGE}))
+    assert pixels(decided.inside) == [2, 3, 4], "only the coverage's 255s: the rest blends"
+    assert pixels(decided.footprint) == pixels(paint.stroke_mask(FOLLOWING, 10, 1)), (
+        "the footprint is the whole disc")
+    assert decided.outside == paint.EMPTY
+
+
+def test_a_later_stroke_decides_over_an_earlier_one():
+    first_in = paint.Stroke(paint.PaintSign.IN, 2.0, ((3.5, 0.5),), paint.Edge.EXACT)
+    then_out = paint.Stroke(paint.PaintSign.OUT, 0.5, ((3.5, 0.5),), paint.Edge.EXACT)
+    decided = paint.intent([first_in, then_out], 10, 1)
+    assert pixels(decided.outside) == [3], "the paint-out came last there"
+    assert pixels(decided.inside) == [1, 2, 4, 5], "the paint-in keeps the rest of its disc"

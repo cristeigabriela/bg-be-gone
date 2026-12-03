@@ -426,6 +426,55 @@ def over_half(coverage: Alpha) -> HitMask:
     return _packed((coverage.y + row, line(row)) for row in range(coverage.height))
 
 
+# Each coverage byte as "1" when it is OPAQUE, else "0".
+_FULL_DIGITS = bytes.maketrans(bytes(range(256)), b"0" * OPAQUE + b"1")
+
+
+def full(coverage: Alpha) -> HitMask:
+    """The pixels a stroke's coverage takes all of: a paint-in leaves them opaque, a
+    paint-out clear, whatever was there before."""
+
+    def line(row: int) -> int:
+        start = row * coverage.width
+        digits = coverage.pixels[start:start + coverage.width].translate(_FULL_DIGITS)
+        return int(digits[::-1], 2) << coverage.x if coverage.width else 0
+
+    return _packed((coverage.y + row, line(row)) for row in range(coverage.height))
+
+
+@dataclass(frozen=True)
+class Intent:
+    """What a row's brush strokes decided, the later stroke winning where they overlap.
+
+    ``inside`` holds the pixels a paint-in left opaque, ``outside`` those a
+    paint-out left clear, and ``footprint`` every paint-in's disc. A refine
+    never lets ViTMatte undo the first two.
+    """
+
+    inside: HitMask
+    outside: HitMask
+    footprint: HitMask
+
+
+def intent(strokes: Sequence[Stroke], width: int, height: int,
+           coverage: Coverage = _no_coverage) -> Intent:
+    """The intent of ``strokes``, in order. A stroke without coverage decides its whole disc,
+    as paint paints it."""
+    inside = outside = footprint = EMPTY
+    for stroke in strokes:
+        disc = stroke_mask(stroke, width, height)
+        soft = coverage(stroke) if stroke.edge is Edge.FOLLOW else None
+        decided = disc if soft is None else intersect(full(soft), disc)
+        if stroke.sign is PaintSign.IN:
+            inside = union((inside, decided))
+            outside = subtract(outside, decided)
+            footprint = union((footprint, disc))
+        else:
+            outside = union((outside, decided))
+            inside = subtract(inside, decided)
+    return Intent(inside, outside, footprint)
+
+
 @dataclass(frozen=True)
 class _Painted:
     """One stroke as paint applies it: its pixels, and its coverage when it has one."""
