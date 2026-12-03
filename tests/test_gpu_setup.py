@@ -589,3 +589,22 @@ def test_two_setups_never_run_at_once(tmp_path, index, setup):
         fcntl.flock(held, fcntl.LOCK_EX)
         with pytest.raises(gpusetup.BusyError):
             gpusetup.install(torch_offer(tmp_path, server, wheel), amd("gfx1201"), setup)
+
+
+@pytest.mark.parametrize(
+    ("platform", "wheel"),
+    [
+        (gpusetup.Platform.LINUX_X86_64, "torch-2.15.0-cp312-cp312-manylinux_2_28_x86_64.whl"),
+        # The worker's Python 3.12, not the window's MSYS2 Python.
+        (gpusetup.Platform.WINDOWS_AMD64, "torch-2.15.0-cp312-cp312-win_amd64.whl"),
+    ],
+    ids=["linux", "windows"],
+)
+def test_each_platform_gets_its_own_wheel(platform, wheel):
+    lock = gpusetup.read_lock(str(TESTDATA / "index" / "torch-lock.txt"))
+    page = (TESTDATA / "index" / "torch.html").read_bytes()
+    pages = {
+        "https://index.example/whl/torch/": download.Page(page, "https://index.example/whl/torch/")
+    }
+    (found,) = gpusetup.find_files(lock, pages.__getitem__, platform)
+    assert found.filename == wheel

@@ -286,23 +286,37 @@ class RemoteFile:
     filename: str
 
 
-# Wheel platform tags the AppImage's Python 3.12 on x86-64 Linux runs.
-_PLATFORMS = re.compile(
-    r"^(linux_x86_64|manylinux(1|2010|2014)_x86_64|manylinux_2_\d+_x86_64|any)$"
-)
+class Platform(enum.Enum):
+    """Where the Python 3.12 that installs a lock runs, as wheel platform tags say it.
+
+    The AppImage's Python on Linux, and the Windows worker's (python-build-standalone,
+    BgBeGone.Windows.psm1's $PythonVersion). The window on Windows runs another
+    Python (MSYS2's), so the platform is the worker's, not the running one's.
+    """
+
+    LINUX_X86_64 = re.compile(
+        r"^(linux_x86_64|manylinux(1|2010|2014)_x86_64|manylinux_2_\d+_x86_64|any)$"
+    )
+    WINDOWS_AMD64 = re.compile(r"^(win_amd64|any)$")
+
+    @classmethod
+    def here(cls) -> Platform:
+        return cls.WINDOWS_AMD64 if sys.platform == "win32" else cls.LINUX_X86_64
+
+
 _PYTHONS = {"cp312", "py3", "py2.py3", "cp3", "py312"}
 
 
-def _fits(filename: str) -> bool:
-    """True when a wheel's tags fit this Python, or the file is an sdist."""
+def _fits(filename: str, platform: Platform) -> bool:
+    """True when a wheel's tags fit the installing Python, or the file is an sdist."""
     if filename.endswith((".tar.gz", ".zip")):
         return True
     parts = filename[:-4].split("-") if filename.endswith(".whl") else []
     if len(parts) < 5:
         return False
-    python, _abi, platform = parts[-3:]
+    python, _abi, tags = parts[-3:]
     return bool(set(python.split(".")) & _PYTHONS) and any(
-        _PLATFORMS.match(t) for t in platform.split(".")
+        platform.value.match(t) for t in tags.split(".")
     )
 
 
@@ -313,8 +327,10 @@ def _links(page: download.Page) -> Iterator[tuple[str, str]]:
         yield url, urllib.parse.unquote(url.rsplit("/", 1)[-1])
 
 
-def find_files(lock: Lock, read_page=download.read_page) -> list[RemoteFile]:
-    """The file each pin installs on this platform, as its index lists it.
+def find_files(
+    lock: Lock, read_page=download.read_page, platform: Platform | None = None
+) -> list[RemoteFile]:
+    """The file each pin installs on `platform` (this one's), as its index lists it.
 
     A lock pins every platform's hashes, so the name picks this platform's
     file, and Checking compares its hash.
@@ -322,6 +338,7 @@ def find_files(lock: Lock, read_page=download.read_page) -> list[RemoteFile]:
     Raises:
         IndexLookupError: the index can't be read, or lists no file that fits.
     """
+    platform = platform or Platform.here()
     found = []
     for pin in lock.pins:
         if pin.url:
@@ -344,7 +361,7 @@ def find_files(lock: Lock, read_page=download.read_page) -> list[RemoteFile]:
                 and _normalize(name) == _normalize(pin.name)
                 and version == pin.version
             )
-            if (matches_wheel or matches_sdist) and _fits(filename):
+            if (matches_wheel or matches_sdist) and _fits(filename, platform):
                 candidates.append(RemoteFile(pin, url, filename))
         if not candidates:
             raise IndexLookupError(str(pin), f"{lock.index_url} lists no file for this platform")
@@ -819,6 +836,7 @@ class Context:
     progress: Callable[[Progress], None] = lambda p: None
     cancel: threading.Event = field(default_factory=threading.Event)
     read_page: Callable[[str], download.Page] = download.read_page
+    platform: Platform = field(default_factory=Platform.here)
 
 
 def _cache_dir(name: str) -> str:
@@ -951,7 +969,7 @@ def _wait(ctx: Context, proc: subprocess.Popen, timeout_s: float | None = None) 
     return proc.returncode
 
 
-def _log(ctx: Context, text: str) -> None:
+def log(ctx: Context, text: str) -> None:
     os.makedirs(os.path.dirname(ctx.log_path), exist_ok=True)
     with open(ctx.log_path, "a", encoding="utf-8") as f:
         f.write(f"\n==> {time.strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
@@ -1000,11 +1018,11 @@ def _pip(ctx: Context, lock: Lock, files: list[RemoteFile], site: str) -> None:
         "-r",
         requirements,
     ]
-    _log(ctx, " ".join(argv))
+    log(ctx, " ".join(argv))
     try:
-        with open(ctx.log_path, "a", encoding="utf-8") as log:
+        with open(ctx.log_path, "a", encoding="utf-8") as log_file:
             proc = subprocess.Popen(
-                argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
+                argv, stdout=log_file, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL
             )
             code = _wait(ctx, proc)
     finally:
@@ -1029,13 +1047,15 @@ def _probe(ctx: Context, component: Component, staged: str, gpu: Gpu) -> str:
     if gpu.vendor is Vendor.AMD and gpu.gpu_count > 1 and gpu.index is not None:
         env.setdefault("ROCR_VISIBLE_DEVICES", str(gpu.index))
     argv = [ctx.python, ctx.probe_script, component.value]
-    _log(ctx, " ".join(argv))
+    log(ctx, " ".join(argv))
     out_path = os.path.join(staged, "probe.out")
     with (
         open(out_path, "w", encoding="utf-8") as out,
-        open(ctx.log_path, "a", encoding="utf-8") as log,
+        open(ctx.log_path, "a", encoding="utf-8") as log_file,
     ):
-        proc = subprocess.Popen(argv, stdout=out, stderr=log, stdin=subprocess.DEVNULL, env=env)
+        proc = subprocess.Popen(
+            argv, stdout=out, stderr=log_file, stdin=subprocess.DEVNULL, env=env
+        )
         code = _wait(ctx, proc, PROBE_TIMEOUT_S)
     with open(out_path, encoding="utf-8") as f:
         said = f.read().strip()
@@ -1094,6 +1114,34 @@ def _cancelable(
     return read
 
 
+def fetch(ctx: Context, lock: Lock) -> list[RemoteFile]:
+    """Download `lock`'s files into ctx.cache and check each against its hash.
+
+    Installing from there needs no network. Windows' GPU support runs this,
+    then Enable-PyTorch.ps1 -FindLinks on the folder.
+
+    Raises:
+        SetupError: with the step it failed in, Downloading or Checking.
+    """
+    step = Step.DOWNLOADING
+    try:
+        _check_space(ctx, lock)
+        ctx.progress(Progress(Step.DOWNLOADING, 0, lock.download_bytes))
+        files = find_files(lock, _cancelable(ctx, ctx.read_page), ctx.platform)
+        _download(ctx, files, lock)
+        step = Step.CHECKING
+        _check(ctx, files)
+        return files
+    except SetupError as err:
+        err.step = step
+        raise
+    except OSError as err:
+        # The cache folder, or a file in it.
+        failure = FolderError(err)
+        failure.step = step
+        raise failure from err
+
+
 def install(offer: Offer, gpu: Gpu, ctx: Context | None = None) -> Installed:
     """Download, check, install and test `offer`'s lock, then put it in place.
 
@@ -1113,7 +1161,7 @@ def install(offer: Offer, gpu: Gpu, ctx: Context | None = None) -> Installed:
     try:
         with _exclusive(ctx.root):
             gpuruntime.sweep(ctx.root)  # what a killed setup left
-            _log(ctx, f"installing {offer.title} from {lock.name} for {gpu.label}")
+            log(ctx, f"installing {offer.title} from {lock.name} for {gpu.label}")
             if (
                 lock.requires
                 and installed_state(
@@ -1122,12 +1170,7 @@ def install(offer: Offer, gpu: Gpu, ctx: Context | None = None) -> Installed:
                 is State.MISSING
             ):
                 raise LockError(lock.path, "it runs on PyTorch's CUDA libraries; add PyTorch first")
-            _check_space(ctx, lock)
-            ctx.progress(Progress(Step.DOWNLOADING, 0, lock.download_bytes))
-            files = find_files(lock, _cancelable(ctx, ctx.read_page))
-            _download(ctx, files, lock)
-            step = Step.CHECKING
-            _check(ctx, files)
+            files = fetch(ctx, lock)
             step = Step.INSTALLING
             staged = tempfile.mkdtemp(prefix=f".{offer.component.value}.new-", dir=ctx.root)
             _pip(ctx, lock, files, os.path.join(staged, gpuruntime.SITE_DIR))
@@ -1140,10 +1183,10 @@ def install(offer: Offer, gpu: Gpu, ctx: Context | None = None) -> Installed:
             for remote in files:
                 gpuruntime.remove(os.path.join(ctx.cache, remote.filename))
             ctx.progress(Progress(Step.DONE, 1, 1))
-            _log(ctx, f"done: {offer.title} runs on {device} ({placed.value})")
+            log(ctx, f"done: {offer.title} runs on {device} ({placed.value})")
             return Installed(offer.component, lock, device, placed)
     except SetupError as err:
-        err.step = step
+        err.step = err.step or step  # fetch names its own
         _log_failure(ctx, err)
         raise
     except OSError as err:
@@ -1161,7 +1204,7 @@ def _log_failure(ctx: Context, err: SetupError) -> None:
     """Log why an install failed; a log that can't be written keeps the failure as it is."""
     assert err.step is not None
     with contextlib.suppress(OSError):
-        _log(ctx, f"failed in {err.step.value}: {err}")
+        log(ctx, f"failed in {err.step.value}: {err}")
 
 
 def _write_info(staged: str, offer: Offer, lock: Lock, gpu: Gpu) -> None:
@@ -1205,3 +1248,36 @@ def format_duration(seconds: float | None) -> str:
     if seconds >= 3600:
         return f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
     return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+class FileDetail(enum.Enum):
+    """Whether progress text names the file downloading: a terminal has room, a row doesn't."""
+
+    SHOWN = "shown"
+    HIDDEN = "hidden"
+
+
+def progress_text(progress: Progress, elapsed_s: float, file: FileDetail) -> str:
+    """'640 MB / 1.9 GB · 4.2 MB/s · 5:10 left' while downloading; the time a step took otherwise.
+
+    The terminal and the window both say it this way, after the step's name.
+    """
+    if progress.step is Step.DOWNLOADING and progress.total:
+        parts = [f"{format_bytes(progress.done)} / {format_bytes(progress.total)}"]
+        if progress.rate:
+            parts.append(f"{progress.rate / (1 << 20):.1f} MB/s")
+        if progress.eta_s is not None:
+            parts.append(f"{format_duration(progress.eta_s)} left")
+        if file is FileDetail.SHOWN and progress.filename and progress.file_total:
+            parts.append(
+                f"{_short(progress.filename)} "
+                f"{format_bytes(progress.file_done)} / {format_bytes(progress.file_total)}"
+            )
+        return " · ".join(parts)
+    if progress.step is Step.CHECKING and progress.total:
+        return f"{progress.done} / {progress.total} files"
+    return f"{format_duration(elapsed_s)} so far"
+
+
+def _short(filename: str, keep: int = 28) -> str:
+    return filename if len(filename) <= keep else filename[: keep - 3] + "..."

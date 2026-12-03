@@ -33,7 +33,7 @@ import download
 import gpuruntime
 import gpusetup
 from gpuruntime import Component
-from gpusetup import Default, Offer, Progress, SetupError, State, Step
+from gpusetup import Default, FileDetail, Offer, Progress, SetupError, State, Step
 
 APP_ID = "io.github.cristeigabriela.BgBeGone"
 # The controlling terminal: where answers come from when stdin is a pipe (curl | bash).
@@ -159,30 +159,9 @@ class Screen:
 
 
 def describe(progress: Progress, started: float) -> tuple[str, float | None]:
-    """A status line for `progress`: bytes, speed and time left while downloading."""
-    if progress.step is Step.DOWNLOADING and progress.total:
-        parts = [
-            f"{gpusetup.format_bytes(progress.done)} / {gpusetup.format_bytes(progress.total)}"
-        ]
-        if progress.rate:
-            parts.append(f"{progress.rate / (1 << 20):.1f} MB/s")
-        if progress.eta_s is not None:
-            parts.append(f"{gpusetup.format_duration(progress.eta_s)} left")
-        if progress.filename and progress.file_total:
-            parts.append(
-                f"{_short(progress.filename)} "
-                f"{gpusetup.format_bytes(progress.file_done)} / "
-                f"{gpusetup.format_bytes(progress.file_total)}"
-            )
-        return " · ".join(parts), progress.fraction
-    if progress.step is Step.CHECKING and progress.total:
-        return f"{progress.done} / {progress.total} files", progress.fraction
-    elapsed = gpusetup.format_duration(time.monotonic() - started)
-    return f"{elapsed} so far", None
-
-
-def _short(filename: str, keep: int = 28) -> str:
-    return filename if len(filename) <= keep else filename[: keep - 3] + "..."
+    """A status line for `progress`, and how far along its bar is (None: no bar)."""
+    elapsed = time.monotonic() - started
+    return gpusetup.progress_text(progress, elapsed, FileDetail.SHOWN), progress.fraction
 
 
 # What each step is doing, said once when it starts.
@@ -279,13 +258,13 @@ class Item:
     note: str = ""  # "installed", "update available"
 
 
-def _appimage(environ=os.environ) -> str | None:
+def appimage_path(environ=os.environ) -> str | None:
     """The AppImage file this runs from; the AppImage runtime sets APPIMAGE."""
     path = environ.get("APPIMAGE")
     return path if path and os.path.isfile(path) else None
 
 
-def _model_engine(root: str) -> Component:
+def model_engine(root: str) -> Component:
     """The engine BiRefNet will run on once setup is done: PyTorch when it's installed."""
     try:
         info = gpuruntime.read_info(os.path.join(root, Component.TORCH.value))
@@ -347,7 +326,7 @@ def build_items(
 ) -> list[Item]:
     """The menu's lines for `offers`; `torch_wanted` keeps the user's PyTorch choice."""
     items = []
-    if _appimage(environ):
+    if appimage_path(environ):
         items.append(
             Item(
                 Choice.MENU,
@@ -372,7 +351,7 @@ def build_items(
     items += [torch, _offer_item(Choice.ONNX, offers.onnx)]
     # The model is the file of the engine BiRefNet will run on once setup is done.
     with_torch = torch.pick is Pick.ON or offers.torch.state is not State.MISSING
-    engine = Component.TORCH if with_torch else _model_engine(root)
+    engine = Component.TORCH if with_torch else model_engine(root)
     path = _model_path(engine)
     have = bool(path and os.path.isfile(path))
     size = gpusetup.format_bytes(_model_size(engine))
@@ -537,7 +516,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def retry_command(environ=os.environ) -> str:
-    appimage = _appimage(environ)
+    appimage = appimage_path(environ)
     return f"{shlex.quote(appimage)} --setup" if appimage else "bg-be-gone --setup"
 
 
@@ -699,7 +678,7 @@ def run_items(
             continue
         screen.line()
         if item.choice is Choice.MENU:
-            appimage = _appimage(environ)
+            appimage = appimage_path(environ)
             assert appimage
             try:
                 desktop = install_menu_entry(appimage, environ)
@@ -710,7 +689,7 @@ def run_items(
             screen.line(f"{screen.good(screen.ok_mark)} Menu entry: {desktop}")
             continue
         if item.choice is Choice.MODEL:
-            engine = _model_engine(ctx.root)
+            engine = model_engine(ctx.root)
             runner = Runner(screen, (Step.DOWNLOADING, Step.DONE))
             screen.line(
                 screen.bold(f"{MODEL_NAME} ({'PyTorch' if engine is Component.TORCH else 'ONNX'})")
