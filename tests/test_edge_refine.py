@@ -449,37 +449,6 @@ def test_the_specks_rule_hands_back_only_a_paint_ins_leftovers(gap, released):
 
 
 @pytest.mark.parametrize(
-    "refined_byte, before, after, expected",
-    [
-        (191, 255, 255, 191),
-        (191, 128, 255, 255),
-        (40, 0, 64, 64),
-        (200, 255, 155, 122),
-        (200, 255, 0, 0),
-    ],
-    ids=[
-        # No stroke here: the refined edge stands.
-        "untouched",
-        # An exact paint-in: fully kept.
-        "painted-in-fully",
-        # An edge-following paint-in at 64: the refined edge rises to it (max).
-        "painted-in-softly",
-        # An edge-following paint-out keeping 155 of 255: the refined edge keeps that share.
-        "painted-out-softly",
-        # An exact paint-out: fully out.
-        "painted-out-fully",
-    ],
-)
-def test_strokes_apply_again_after_refining(refined_byte, before, after, expected):
-    out = edge_refine.restroke(
-        np.array([[refined_byte]], np.uint8),
-        np.array([[before]], np.uint8),
-        np.array([[after]], np.uint8),
-    )
-    assert out[0, 0] == expected
-
-
-@pytest.mark.parametrize(
     "coverage, source, expected",
     [(255, 128, 128), (191, 0, 0), (191, 32, 24), (128, 255, 128)],
     ids=[

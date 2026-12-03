@@ -97,15 +97,27 @@ Requests (one JSON object per line on stdin):
       # edges: a refined Result, seg_edges's artifact for this recipe. Its
       # coverage is drawn with the photo's own alpha multiplied in once, and its
       # colors stand in for the photo's.
-  {"op":"seg_edges","recipe":R,"base":R?,"input":P,"edge":E,"coverage":P,
-   "colors":P,"band":P,"device":"cpu"?,"id":N}
+  {"op":"seg_edges","recipe":R,"base":R?,"intent":[I]?,"input":P,"edge":E,
+   "scope":[id]?,"rows":P?,"check":true?,"coverage":P?,"colors":P?,"band":P,
+   "device":"cpu"?,"id":N}
       # Edge quality's Refined or Finest on Segment's Result (edge_refine), on
       # an edges lane of its own. ViTMatte refines only edges between kept
       # pixels and transparency, never a seam between kept objects.
-      # - base: the recipe without brush strokes, when the edit has any. The
-      #   refine reads it, and the strokes apply again after.
-      # - Kept as they are: what a stroke fully covers, the photo's clear
-      #   pixels, the inside of a cut, and a thin hole.
+      # - scope: the rows to refine (every row Result reads by default). It
+      #   plans Result's whole trimap, then runs only the tiles along them;
+      #   their parts and cutters are refined with them (scope_of).
+      # - rows: a path stem: each refined row's edge is written at
+      #   "<rows>.<id>.alpha", one byte a pixel over its box
+      #   (segment_handback.Edge).
+      # - check: answer seg_edges_check with each row's key, and stop.
+      # - recipe: Result with the brush strokes; the refine's trimap is its.
+      # - base: the recipe without brush strokes, when the edit has any: the
+      #   pixels the strokes raised, for the specks rule.
+      # - intent: each stroked row's segment_recipe.RowIntent, a compound's
+      #   too: what its strokes decided, as hard-mask crops.
+      # - Kept as they are: what a stroke decided, the photo's clear pixels,
+      #   the inside of a cut, and a thin hole. A paint-in's leftover specks
+      #   go back to ViTMatte (edge_refine.released_specks).
       # - Writes the artifact: coverage (L PNG, before the photo's own alpha)
       #   and colors (the photo, with the subject's colors under the band).
       # - Replies seg_progress per phase, in order (RefinePhase), each with
@@ -182,12 +194,17 @@ Responses (one JSON object per line on stdout):
       # the GPU couldn't run a refine (out of memory twice, or a fault): it
       # stopped. Sent again with "device":"cpu", it runs on the CPU (about
       # seconds); nothing runs on the CPU without that
-  {"type":"seg_edges","coverage":P,"colors":P,"see_through":f,"solved":n,
-   "cached":n,"seconds":f,"id":N}
+  {"type":"seg_edges","coverage":P?,"colors":P?,"rows":[W],"see_through":f,
+   "solved":n,"cached":n,"seconds":f,"id":N}
+      # W: {"id","key","alpha":P?,"box":[x,y,w,h]?} per refined row; "alpha"
+      #   only for a row that keeps an edge (a leaf, a group's edit layer).
+      #   The key names what its edge read (segment_handback.row_keys).
       # see_through: the share of solid pixels the refine made see-through
       # (edge_refine.see_through); recomposited and a batch's batch_file carry
       # it too, after a refine. An animation's batch_file says "edge":"soft"
       # when it kept Soft for a heavier level
+  {"type":"seg_edges_check","rows":[{"id","key"}],"seconds":f,"id":N}
+      # a check's answer: the same keys a refine would reply
   {"type":"done_single","output":P,"preview":P,"seconds":f,"device":D,"id":N}
       # D: {"provider","label","gpu"} it last ran on; done_batch and gif_done
       # carry it too, so every finished job says where it ran
@@ -343,6 +360,7 @@ except ImportError:
 # Segmentation is optional too (needs the extra numpy dependency + weights).
 try:
     import segmentation as seg
+    import segment_handback
     import segment_recipe
     import segment_render
     import segment_snap
@@ -1141,7 +1159,8 @@ class _GpuTiles:
 def _refine(picture, soft, quality, req_id, cancel, progress, image_key=None, cache=None,
             share=edge_refine.SINGLE_BAND, estimate=None, pieces=None,
             constraints=edge_refine.Constraints(), device=None, band_ready=None,
-            shape=edge_refine.BandShape.WHOLE, phases=None, coverage_ready=None):
+            shape=edge_refine.BandShape.WHOLE, phases=None, coverage_ready=None,
+            specks=None, planned=None):
     """`soft` (uint8 HxW), a coverage of PIL `picture`, with its band solved by the
     stop's ViTMatte (edge_refine.refine), tile by tile through the GPU queue.
 
@@ -1160,7 +1179,10 @@ def _refine(picture, soft, quality, req_id, cancel, progress, image_key=None, ca
     `phases` (Segment's) says the model's download and load, and the colors'
     tiles, as seg_progress; without it, a cut-out's own replies.
     `coverage_ready` gets the refined coverage before the colors run
-    (edge_refine.refine's).
+    (edge_refine.refine's). `specks` hands a paint-in's leftovers back to
+    ViTMatte (edge_refine.released_specks). `planned`, when given, is the
+    plan to run (Segment's, scoped): no plan is made, and `band_ready` gets
+    its band.
 
     Raises:
         _Canceled: `cancel` was set: it's checked while the trimap is made, around the
@@ -1171,11 +1193,12 @@ def _refine(picture, soft, quality, req_id, cancel, progress, image_key=None, ca
     image = np.asarray(picture.convert("RGB"))
     key = image_key or hashlib.sha256(image.tobytes()).hexdigest()
     model = VITMATTE[quality].name
-    try:
-        planned = edge_refine.plan(image, soft, key, model, cache, share, pieces, constraints,
-                                   shape=shape, cancel=cancel)
-    except edge_refine.RefineCanceled:
-        raise _Canceled() from None
+    if planned is None:
+        try:
+            planned = edge_refine.plan(image, soft, key, model, cache, share, pieces,
+                                       constraints, shape=shape, cancel=cancel, specks=specks)
+        except edge_refine.RefineCanceled:
+            raise _Canceled() from None
     if band_ready is not None:
         band_ready(planned.trimap == edge_refine.UNKNOWN)
 
@@ -3390,27 +3413,47 @@ def _png_bytes(array, mode):
     return stream.getvalue()
 
 
-def handle_seg_edges(req, cancel):
-    """Segment's Result refined at Refined or Finest (edge_refine), as an artifact the
-    renders composite from: its coverage, and the photo with the subject's colors under
-    the refined edge.
+@dataclass(frozen=True)
+class _EdgesPlan:
+    """What a Segment refine reads before ViTMatte: Result's layers, what the strokes
+    decided, and the plan of its whole trimap."""
 
-    In order: Result's coverage before the strokes ("base", when the edit has any),
-    the constraints (what a stroke fully covers, the photo's clear pixels, the inside
-    of a cut), the plan and the band, the refine, the colors, the strokes again
-    (edge_refine.restroke). The photo's own alpha comes last, in seg_render.
+    # Strings: Segment's modules may be missing (_HAVE_SEG), and this still loads.
+    recipe: "segment_recipe.Recipe"
+    after: "segment_render.Layers"
+    constraints: edge_refine.Constraints
+    pieces: list
+    planned: edge_refine.Plan
+    reach: int  # how far any object's band reaches (edge_refine.reach)
+    image_key: str
+    model: str
 
-    Says each RefinePhase as it starts. A cancel is seen at every step, and
-    answered seg_canceled (_dispatch).
+
+# The edges lane's last plan, under what it read: planning Result's whole trimap takes
+# a second or more on a large photo, and a check, then the refine, read the same one.
+_edges_plans = {}
+
+
+def _edges_plan(req, cancel):
+    """seg_edges's plan for `req`, the last one again when it read the same inputs.
+
+    In order: Result's coverage with the strokes ("recipe") and before them ("base",
+    when the edit has any), the constraints (what a stroke decided, the photo's clear
+    pixels, the inside of a cut), the plan of Result's whole trimap. The trimap is
+    Result's with the strokes: they are the user's word, so none is put back after.
     """
-    rid = req.get("id")
-    t = time.time()
-    phases = _Phases(rid, t)
-    phases(RefinePhase.PREPARE)
     global _edges_crops
     if _edges_crops is None:
         _edges_crops = segment_render.Crops()
     crops = _edges_crops
+    edge = edgequality.of_request(req)
+    model = VITMATTE[edge].name
+    image_key = f"{os.path.abspath(req['input'])}\0{_stamp_or_none(req['input'])}"
+    read = json.dumps([req["recipe"], req.get("base"), req.get("intent", ()), image_key,
+                       model], sort_keys=True)
+    known = _edges_plans.get(read)
+    if known is not None:
+        return known
     recipe = segment_recipe.Recipe.from_json(req["recipe"])
     after = segment_render.render_layers(recipe, crops, cancel)
     before = after
@@ -3423,14 +3466,76 @@ def handle_seg_edges(req, cancel):
         raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
     inside_cuts = (edge_refine.window_count(after.cutters, CUT_SEAM)
                    == (2 * CUT_SEAM + 1) ** 2) & (before.coverage == 0)
+    intent = segment_render.result_intent(
+        recipe, crops, [segment_recipe.RowIntent.from_json(entry)
+                        for entry in req.get("intent", ())])
     constraints = edge_refine.merged(
         edge_refine.stroke_constraints(before.coverage, after.coverage),
+        edge_refine.intent_constraints(after.coverage, intent.inside, intent.outside),
         edge_refine.Constraints(cut=inside_cuts),
         edge_refine.Constraints(cut=after.source == 0) if after.source is not None
         else edge_refine.Constraints())
+    specks = None
+    if intent.footprint is not None:
+        specks = edge_refine.Specks(intent.footprint, after.coverage > before.coverage)
     pieces = [edge_refine.Piece(box, hard) for box, hard in after.objects]
-    image_key = f"{os.path.abspath(req['input'])}\0{_stamp_or_none(req['input'])}"
     _stop_if(cancel)
+    try:
+        planned = edge_refine.plan(np.asarray(picture), after.coverage, image_key, model,
+                                   _tiles, edge_refine.SEGMENT_BAND, pieces, constraints,
+                                   shape=edge_refine.BandShape.WHOLE, cancel=cancel,
+                                   specks=specks)
+    except edge_refine.RefineCanceled:
+        raise _Canceled() from None
+    found = _EdgesPlan(recipe, after, constraints, pieces, planned,
+                       edge_refine.reach(pieces, edge_refine.SEGMENT_BAND), image_key, model)
+    _edges_plans.clear()
+    _edges_plans[read] = found
+    return found
+
+
+def handle_seg_edges(req, cancel):
+    """Segment's Result refined at Refined or Finest (edge_refine), for the rows asked:
+    each row's refined edge, handed back from Result's one solve (segment_handback).
+
+    Result's whole trimap is planned (_edges_plan), then only the tiles along the
+    asked rows' zones run. Every row the refine touches gets its edge and its
+    key: the asked ones, their parts and their cutters (scope_of). "check" asks
+    for the keys alone: it answers before ViTMatte loads.
+
+    It also writes Result's coverage with those rows refined, and the photo with
+    the subject's colors under the band, which the renders composite from. The
+    photo's own alpha comes last, in seg_render.
+
+    Says each RefinePhase as it starts. A cancel is seen at every step, and
+    answered seg_canceled (_dispatch).
+    """
+    rid = req.get("id")
+    t = time.time()
+    phases = _Phases(rid, t)
+    phases(RefinePhase.PREPARE)
+    found = _edges_plan(req, cancel)
+    recipe, after, crops = found.recipe, found.after, _edges_crops
+    unknown = found.planned.trimap == edge_refine.UNKNOWN
+    asked = req.get("scope")
+    scope = segment_handback.scope_of(recipe, recipe.result if asked is None else asked)
+    zones = segment_handback.zones(recipe, crops, scope, unknown, found.reach)
+    _stop_if(cancel)
+    keys = segment_handback.row_keys(recipe, crops, found.planned, zones, found.model,
+                                     found.image_key)
+    if req.get("check"):
+        out({"type": "seg_edges_check", "rows": [
+            {"id": ident, "key": keys[ident]} for ident in scope],
+            "seconds": round(time.time() - t, 2), "id": rid})
+        return
+    wanted = np.zeros(unknown.shape, bool)
+    for zone in zones.values():
+        wanted |= zone
+    planned = edge_refine.scoped(found.planned, wanted, _tiles)
+    exactly = edge_refine.exact(found.planned, planned)
+    picture = _edges_source(req["input"])
+    if picture.size != (recipe.width, recipe.height):
+        raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
 
     def progress(done, total, **extra):
         phases(RefinePhase.REFINE, done=done, total=total, **extra)
@@ -3439,32 +3544,57 @@ def handle_seg_edges(req, cancel):
         phases(RefinePhase.BAND, band=written)
     edge = edgequality.of_request(req)
     device = Device.CPU if req.get("device") == Device.CPU.value else None
-    # The shimmer plays on the side Result keeps at Off.
-    kept = after.coverage >= edge_refine.HARD
-    # The strokes again, and the coverage's PNG, run beside the colors: they need only the
-    # refined coverage. The PNG is written once the refine ends, so a cancel leaves none.
-    restroked = []
+    # The shimmer plays on the side Result keeps at Off, along the rows refined.
+    kept = (after.coverage >= edge_refine.HARD) & wanted
+    # The coverage's PNG is made beside the colors: it needs only the refined coverage.
+    # It is written once the refine ends, so a cancel leaves none. Away from the tiles
+    # run, Result keeps its own coverage.
+    encoded = []
 
     def coverage_ready(refined_coverage):
-        def restroke(halt):
-            coverage = edge_refine.restroke(refined_coverage, before.coverage, after.coverage)
+        def encode(halt):
             _stop_if(halt)
-            return coverage, _png_bytes(coverage, "L")
-        restroked.append(edge_refine.Beside("edges-restroke", restroke, cancel))
+            solved = np.where(exactly, refined_coverage, after.coverage)
+            return solved, _png_bytes(solved, "L")
+        encoded.append(edge_refine.Beside("edges-coverage-png", encode, cancel))
     try:
-        refined = _refine(picture, before.coverage, edge, rid, cancel, progress, image_key,
-                          _tiles, edge_refine.SEGMENT_BAND, _estimate_foreground, pieces,
-                          constraints, device, _band_writer(req["band"], band, kept),
-                          edge_refine.BandShape.WHOLE, phases, coverage_ready)
+        # Colors only for a caller that composites this artifact: Segment's rows take
+        # their edges, and seg_colors gives their colors on its own.
+        estimate = _estimate_foreground if req.get("colors") else None
+        refined = _refine(picture, after.coverage, edge, rid, cancel, progress,
+                          found.image_key, _tiles, edge_refine.SEGMENT_BAND,
+                          estimate, found.pieces, found.constraints, device,
+                          _band_writer(req["band"], band, kept), edge_refine.BandShape.WHOLE,
+                          phases, coverage_ready, planned=planned)
         _stop_if(cancel)
     except BaseException:
-        for beside in restroked:
+        for beside in encoded:
             beside.stop()
         raise
-    coverage, png = restroked[-1].wait()
-    _write_new(req["coverage"], lambda stream: stream.write(png))
-    _write_png(req["colors"], refined.colors, "RGB")
-    out({"type": "seg_edges", "coverage": req["coverage"], "colors": req["colors"],
+    coverage, png = encoded[-1].wait()
+    rows = []
+    if scope:
+        tiles = [(left, top, right, bottom) for left, top, right, bottom in planned.tiles]
+        region = (min(r[0] for r in tiles), min(r[1] for r in tiles),
+                  max(r[2] for r in tiles), max(r[3] for r in tiles)) if tiles else (0, 0, 1, 1)
+        shares = segment_handback.hand_back(recipe, crops, region, coverage, unknown,
+                                            found.reach)
+        edges = segment_handback.edges_of(recipe, crops, shares, scope, exactly)
+        _stop_if(cancel)
+        for ident in scope:
+            entry = {"id": ident, "key": keys[ident]}
+            refined_edge = edges.get(ident)
+            if refined_edge is not None and req.get("rows") is not None:
+                path = f"{req['rows']}.{ident}.alpha"
+                _write_new(path, lambda stream, e=refined_edge: stream.write(e.pixels))
+                entry.update(alpha=path, box=list(refined_edge.box))
+            rows.append(entry)
+    if req.get("coverage"):
+        _write_new(req["coverage"], lambda stream: stream.write(png))
+    if req.get("colors"):
+        _write_png(req["colors"], refined.colors, "RGB")
+    out({"type": "seg_edges", "coverage": req.get("coverage"), "colors": req.get("colors"),
+         "rows": rows,
          "see_through": edge_refine.see_through(after.coverage, coverage, refined.band),
          "solved": refined.solved, "cached": refined.cached,
          "seconds": round(time.time() - t, 2), "id": rid})

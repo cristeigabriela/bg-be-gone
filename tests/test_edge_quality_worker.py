@@ -17,9 +17,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from segment_document import Alpha, Document, Eye, Row
+from segment_binding import replayed_strokes
+from segment_document import Alpha, Document, Draft, Eye, Row
 from segment_geometry import HitMask
-from segment_recipe import AssetStore, compile_recipe
+from segment_paint import Edge, PaintSign, Stroke, paint
+from segment_recipe import AssetStore, compile_intent, compile_recipe
 from segscene import block
 from workerpipe import TESTDATA, WORKER
 
@@ -309,6 +311,156 @@ def test_a_painted_out_strand_stays_out(start, tmp_path):
         f"the painted-out strand came back at {rgba[60, 17, 3]}: a stroke that fully "
         "covers a pixel beats ViTMatte"
     )
+
+
+LEFT_HALF, RIGHT_HALF, BOTH_HALVES = 3, 4, 9
+# An exact paint-out of a 3 px strand along the square's left edge, made on the group.
+STRAND_OUT = Stroke(PaintSign.OUT, 1.5, ((17.0, 20.0), (17.0, 108.0)), Edge.EXACT)
+
+
+def group_painted_out() -> Document:
+    """The square as a kept group of its two halves, a strand painted out on the group."""
+    document = Document(128, 128)
+    document.add(Row(LEFT_HALF, "Left", block(16, 16, 48, 96), Eye.ON))
+    document.add(Row(RIGHT_HALF, "Right", block(64, 16, 48, 96), Eye.ON))
+    document.combine(BOTH_HALVES, "Square", (LEFT_HALF, RIGHT_HALF))
+    shaped, soft = paint(
+        document.hard(BOTH_HALVES), document.coverage(BOTH_HALVES), [STRAND_OUT], 128, 128
+    )
+    document.replace(BOTH_HALVES, shaped, soft)
+    document.remember_draft(BOTH_HALVES, Draft(strokes=(STRAND_OUT,)))
+    return document
+
+
+def test_a_strand_painted_out_on_a_group_stays_out(start, tmp_path):
+    """A group's stroke lives in its edits, in Result with and without strokes alike:
+    only its intent tells the refine what it did."""
+    document = group_painted_out()
+    store = AssetStore(tmp_path)
+    recipe = compile_recipe(document, store)
+    intent = compile_intent(recipe, document, store, replayed_strokes, lambda stroke: None)
+    # The strand is the square's dark: the true matte keeps it, the stroke says no.
+    w = start(BGBG_TEST_MATTE="darkness")
+    _reply, _replies, rgba = edges(
+        w, document, tmp_path, "group", intent=[entry.to_json() for entry in intent]
+    )
+    assert rgba[60, 17, 3] == 0, (
+        f"the strand painted out on the group came back at {rgba[60, 17, 3]}"
+    )
+
+
+# ---------- Segment: a refine of some rows, handed back per row ----------
+# A 2200 x 400 photo is three tiles across: x 0-1024, 896-1920 and 1176-2200. NEAR sits in
+# the first alone, FAR in the last alone, so a refine of NEAR runs one tile.
+WIDE, TALL = 2200, 400
+NEAR, FAR, BESIDE = 1, 2, 3
+
+
+def wide_photo(folder: Path) -> Path:
+    """A dark-on-light photo the size of three tiles: its pixels don't matter here."""
+    path = folder / "wide.png"
+    if not path.exists():
+        Image.new("RGB", (WIDE, TALL), (200, 200, 200)).save(path)
+    return path
+
+
+class Change(enum.Enum):
+    """What changed between two checks of NEAR's edge."""
+
+    NONE = "nothing"
+    FAR_AWAY = "FAR moved, three tiles away"
+    NEXT_TO_IT = "a new object in NEAR's tile"
+    ITS_SHAPE = "NEAR grew by 2 px"
+
+
+class Key(enum.Enum):
+    """How the check's key for NEAR compares with its refine's."""
+
+    SAME = "the same: the edge holds"
+    CHANGED = "changed: out of date"
+
+
+def two_apart(change: Change = Change.NONE) -> Document:
+    """NEAR at the photo's left end, FAR at its right end, both kept."""
+    document = Document(WIDE, TALL)
+    grow = 2 if change is Change.ITS_SHAPE else 0
+    document.add(Row(NEAR, "Near", block(40, 100, 200 + grow, 200), Eye.ON))
+    far_at = 1940 if change is Change.FAR_AWAY else 1960
+    document.add(Row(FAR, "Far", block(far_at, 100, 200, 200), Eye.ON))
+    if change is Change.NEXT_TO_IT:
+        document.add(Row(BESIDE, "Beside", block(500, 100, 100, 100), Eye.ON))
+    return document
+
+
+def refine_rows(w, document, folder, name, rid, **fields):
+    """seg_edges on `document`, its rows' edges written under `folder`; the reply."""
+    request = {
+        "op": "seg_edges",
+        "recipe": compile_recipe(document, AssetStore(folder)).to_json(),
+        "input": str(wide_photo(folder)),
+        "edge": "refined",
+        "rows": str(folder / name),
+        "coverage": str(folder / f"{name}.coverage.png"),
+        "colors": str(folder / f"{name}.colors.png"),
+        "band": str(folder / f"{name}.band.png"),
+        "id": rid,
+        **fields,
+    }
+    reply, _ = w.ask(request, until={"seg_edges", "seg_edges_check", "error"})
+    assert reply["type"] != "error", reply.get("message")
+    return reply
+
+
+def by_id(reply) -> dict[int, dict]:
+    return {row["id"]: row for row in reply["rows"]}
+
+
+def test_a_scoped_refine_runs_only_its_rows_tiles_and_gives_their_whole_refine_edge(
+    start, tmp_path
+):
+    w = start(BGBG_TEST_MATTE="strands")
+    scoped = refine_rows(w, two_apart(), tmp_path, "scoped", 1, scope=[NEAR])
+    assert scoped["solved"] == 1, "NEAR's one tile, and no other"
+    assert set(by_id(scoped)) == {NEAR}, "FAR wasn't asked: it gets nothing"
+    whole = refine_rows(w, two_apart(), tmp_path, "whole", 2)
+    assert (whole["solved"], whole["cached"]) == (1, 1), "FAR's tile now; NEAR's was solved"
+    mine, theirs = by_id(scoped)[NEAR], by_id(whole)[NEAR]
+    assert mine["key"] == theirs["key"]
+    assert mine["box"] == theirs["box"]
+    assert Path(mine["alpha"]).read_bytes() == Path(theirs["alpha"]).read_bytes(), (
+        "the scoped refine's edge is the whole refine's"
+    )
+    pixels = np.frombuffer(Path(mine["alpha"]).read_bytes(), np.uint8)
+    assert {STRANDS_HIGH, STRANDS_LOW} <= set(pixels.tolist()), "ViTMatte's answer reached it"
+
+
+@pytest.mark.parametrize(
+    "change, key",
+    [
+        (Change.NONE, Key.SAME),
+        (Change.FAR_AWAY, Key.SAME),
+        (Change.NEXT_TO_IT, Key.CHANGED),
+        (Change.ITS_SHAPE, Key.CHANGED),
+    ],
+    ids=[
+        # Planned again from scratch: the same inputs give the same key.
+        "unchanged",
+        # Its tiles read nothing of FAR: the edge holds.
+        "far-change-keeps-it",
+        # A new object in its tile changes the trimap there: out of date.
+        "near-change-dates-it",
+        # Its own shape changed: out of date.
+        "own-change-dates-it",
+    ],
+)
+def test_a_check_answers_the_key_a_refine_would(start, tmp_path, change, key):
+    w = start(BGBG_TEST_MATTE="strands")
+    refined = refine_rows(w, two_apart(), tmp_path, "refined", 1, scope=[NEAR])
+    checked = refine_rows(w, two_apart(change), tmp_path, "checked", 2, scope=[NEAR], check=True)
+    assert checked["type"] == "seg_edges_check"
+    assert probe(w)["runs"]["cuda"] == 1, "a check runs no tile"
+    same = by_id(checked)[NEAR]["key"] == by_id(refined)[NEAR]["key"]
+    assert (Key.SAME if same else Key.CHANGED) is key
 
 
 def test_segment_keeps_the_photo_s_own_transparency(start, tmp_path):

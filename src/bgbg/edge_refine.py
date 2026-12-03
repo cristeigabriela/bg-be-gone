@@ -848,6 +848,43 @@ def plan(
     return Plan(tri, tuple(tiles), tuple(keys), tuple(todo))
 
 
+def scoped(planned: Plan, wanted: np.ndarray, cache: TileCache | None = None) -> Plan:
+    """``planned`` with only its tiles that hold a pixel of ``wanted`` (bool HxW): a refine
+    of some objects runs the tiles along them alone.
+
+    Every tile over a wanted pixel is kept, its overlaps too, so the wanted
+    pixels blend exactly as in the whole refine. Those to solve are the ones
+    ``cache`` holds now: a plan kept from an earlier request may be reused.
+    """
+    tiles, keys, todo = [], [], []
+    for rect, key in zip(planned.tiles, planned.keys, strict=True):
+        left, top, right, bottom = rect
+        if not wanted[top:bottom, left:right].any():
+            continue
+        if cache is None or key not in cache:
+            todo.append(len(tiles))
+        tiles.append(rect)
+        keys.append(key)
+    return Plan(planned.trimap, tuple(tiles), tuple(keys), tuple(todo))
+
+
+def reach(pieces: Sequence[Piece], share: float) -> int:
+    """How far any of ``pieces``' bands reaches from its hard edge (px): every undecided
+    pixel lies this near some object's hard pixels."""
+    return max((band_px(piece.hard, share) for piece in pieces), default=BAND_MIN)
+
+
+def exact(planned: Plan, part: Plan) -> np.ndarray:
+    """Where a refine of ``part``'s tiles alone gives the whole refine's pixels (bool HxW):
+    every decided pixel, and the band's pixels whose tiles ``part`` all runs."""
+    missing = np.zeros(planned.trimap.shape, bool)
+    running = set(part.tiles)
+    for left, top, right, bottom in planned.tiles:
+        if (left, top, right, bottom) not in running:
+            missing[top:bottom, left:right] = True
+    return (planned.trimap != UNKNOWN) | ~missing
+
+
 def refine(
     image: np.ndarray,
     soft: np.ndarray,
@@ -873,8 +910,8 @@ def refine(
 
     In order: the plan (unless given), the tiles, blended into one coverage;
     the haze fallback, then the constraints put back; the colors, on that
-    final coverage. Strokes that don't fully cover a pixel apply after, in
-    the caller (``restroke``).
+    final coverage. ``soft`` already holds the brush strokes: what they
+    decided comes in as ``constraints``.
 
     Args:
         image: RGB uint8 HxWx3, the picture.
@@ -943,11 +980,12 @@ def refine(
             grounds.stop()
         raise
     coverage = np.where(tri == KEPT, np.uint8(KEPT), np.uint8(CUT))
-    # Only the band's pixels are blended: the rest are 0 or 1, cut or kept.
+    # Only the band's pixels are blended: the rest are 0 or 1, cut or kept. A band pixel
+    # no tile ran (a scoped refine's, away from its objects) keeps its coverage.
     blended = acc[unknown]
     reached = weights[unknown]
     np.divide(blended, reached, out=blended, where=reached > 0)
-    blended[reached <= 0] = 0.0
+    blended[reached <= 0] = soft[unknown][reached <= 0] / KEPT
     coverage[unknown] = np.round(np.clip(blended.astype(np.float64), 0.0, 1.0) * 255).astype(
         np.uint8
     )
@@ -1383,31 +1421,6 @@ def _colors(
 
 
 # ---------------------------------------------------------------- after the refine
-
-
-def restroke(refined: np.ndarray, before: np.ndarray, after: np.ndarray) -> np.ndarray:
-    """Refined coverage with the brush strokes' effect applied again: Result ``after`` the
-    strokes against ``before`` them (all uint8 HxW, before the photo's own alpha).
-
-    Where a stroke raised Result, the refined edge rises to it (max, as a
-    paint-in's coverage is maxed in); where it lowered Result, the refined
-    edge is scaled by the same share (as a paint-out multiplies). That is
-    the leaf arithmetic exactly for a stroke on a kept object or on a cutter.
-
-    NOTE: inside a compound's seam fill (two touching parts) it is an
-    approximation: the fill is solved from the parts' hard pixels, not
-    from their alpha, so a stroke's share there isn't exactly the leaf's.
-    Replaying each stroke onto each leaf's refined edge would be exact,
-    and needs refinement per leaf, which Segment's design doesn't do.
-    """
-    refined = np.asarray(refined, np.float64)
-    before = np.asarray(before, np.float64)
-    after = np.asarray(after, np.float64)
-    raised = np.maximum(refined, after)
-    share = np.divide(after, before, out=np.zeros_like(after), where=before > 0)
-    lowered = refined * share
-    out = np.where(after > before, raised, np.where(after < before, lowered, refined))
-    return np.round(np.clip(out, 0, 255)).astype(np.uint8)
 
 
 def with_source(coverage: np.ndarray, source: np.ndarray | None) -> np.ndarray:
