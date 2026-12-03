@@ -74,20 +74,27 @@ Everything is on the [releases page](../../releases/latest), with a `SHA256SUMS`
 
 ### Windows 11
 
-1. Download `bg-be-gone-<version>-directml-win64-setup.exe`.
+1. Download `bg-be-gone-<version>-win64-setup.exe`.
 2. Run it. SmartScreen will clutch its pearls, because the app isn't signed yet: choose *More info*, then *Run anyway*.
 3. Open **bg-be-gone** from the Start Menu.
 
-Setup offers a faster engine (PyTorch) when it finds an AMD or NVIDIA card it knows. Saying yes is usually worth it.
+Setup offers a faster engine (PyTorch) when it finds an AMD or NVIDIA card it knows. Saying yes is usually worth it. Without it, bg-be-gone runs on any DirectX 12 GPU, or the CPU.
 
-**[Install on Windows →](../../wiki/Install-on-Windows)** for the other downloads, the portable zip, and building from source.
+PyTorch doesn't run on NVIDIA's GTX 900 and GTX 10 cards. On those, `bg-be-gone-<version>-cuda-win64-setup.exe` runs the models on CUDA instead.
+
+**[Install on Windows →](../../wiki/Install-on-Windows)** for the CUDA build, and building from source.
 
 ### Linux
 
-1. Download the AppImage for your GPU: `cuda` for NVIDIA, `rocm` for AMD, or `cpu` if you're not sure. The `cpu` one always works.
-2. `chmod +x` it, and run it.
+```sh
+curl -fsSL https://raw.githubusercontent.com/cristeigabriela/bg-be-gone/main/get.sh | sh
+```
 
-**[Install on Linux →](../../wiki/Install-on-Linux)** for which AMD file to pick, and installing from source.
+It downloads the AppImage, checks it against `SHA256SUMS`, puts it in `~/Applications`, and sets it up: a menu entry, GPU support for your card, and the first model. Run it again to update.
+
+Or download `bg-be-gone-<version>-x86_64.AppImage` yourself, `chmod +x` it, and run it. Its first start offers the same setup.
+
+**[Install on Linux →](../../wiki/Install-on-Linux)** for what setup adds for each GPU, and installing from source.
 
 > [!NOTE]
 > The first run downloads its model: about 1 GB for backgrounds, and 110 to 770 MB for Segment, sized to your GPU. After that, everything works offline.

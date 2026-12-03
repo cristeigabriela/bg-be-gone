@@ -70,10 +70,12 @@ import setupcli  # noqa: E402
 from batchpage import BatchPage, Cancel  # noqa: E402
 import edgequality  # noqa: E402
 from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
-from edgesbutton import COMPARE_KEY, CompareButton, EdgesButton, EdgesState, GpuLink, Width  # noqa: E402
+from edgesbutton import (  # noqa: E402
+    COMPARE_KEY, GPU_SUPPORT, CompareButton, EdgesButton, EdgesState, GpuLink, Width,
+)
 from segment_page import Fold, OutputLabel, SegmentPage, Visibility  # noqa: E402
 from options import (  # noqa: E402
-    BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, subject_model,
+    BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, TOONOUT_NEEDS_PYTORCH, subject_model,
 )
 from style import CSS, VENDOR_CSS  # noqa: E402
 from widgets import (  # noqa: E402
@@ -1063,7 +1065,9 @@ class Window(Adw.ApplicationWindow):
             "Subject", [(None, [s[1] for s in SUBJECTS] + [CUSTOM_SUBJECT])],
             self._describe_subject)
         self.subject_row.connect("notify::selected", self._on_subject_changed)
+        self._add_subject_gpu_link()
         model_grp.add(self.subject_row)
+        model_grp.add(self.subject_gpu_row)
 
         self.model_row, self._refresh_model_entries = model_picker(
             "Model",
@@ -1571,6 +1575,15 @@ class Window(Adw.ApplicationWindow):
         if getattr(self, "footer_context", None) is not None:
             self._update_footer()
 
+    def _add_subject_gpu_link(self):
+        """A row under Subject that says ToonOut needs PyTorch, with "GPU
+        support…" (_refresh_bg_subtitles shows it). A row of its own: on the
+        Subject row, the button would cut its value to "Anime / il…"."""
+        self.subject_gpu_button = Gtk.Button(label=GPU_SUPPORT, action_name="win.gpu-support",
+                                             valign=Gtk.Align.CENTER)
+        self.subject_gpu_row = Adw.ActionRow(title=TOONOUT_NEEDS_PYTORCH, visible=False)
+        self.subject_gpu_row.add_suffix(self.subject_gpu_button)
+
     def _bg_model_key(self):
         """The background-removal model the Model group picks."""
         i = self.subject_row.get_selected()
@@ -1727,6 +1740,7 @@ class Window(Adw.ApplicationWindow):
         if self.subject_row.get_selected() >= len(SUBJECTS):
             self.subject_row.set_subtitle("The model chosen below")
             self.subject_row.set_tooltip_text(None)
+            self.subject_gpu_row.set_visible(False)
             self.model_row.set_subtitle(
                 modelinfo.row_subtitle(Pick.MANUAL, info, self._engine_of(info.key),
                                        device=device, stack=self._torch_stack,
@@ -1742,6 +1756,10 @@ class Window(Adw.ApplicationWindow):
             runs = self._subject_model(SUBJECTS[self.subject_row.get_selected()][1])
             self.subject_row.set_tooltip_text(
                 "%s, so %s runs" % (runs.why, info.name) if runs.why else None)
+            # As Edges' "Needs PyTorch": it leads to where PyTorch is added,
+            # where this window can add it.
+            self.subject_gpu_row.set_visible(
+                runs.why == TOONOUT_NEEDS_PYTORCH and self._gpu_backend is not None)
         if getattr(self, "precision_row", None) is not None:
             self._refresh_precision_subtitle()
 

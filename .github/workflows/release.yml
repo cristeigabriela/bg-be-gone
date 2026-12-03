@@ -53,13 +53,8 @@ jobs:
     # (same look as running from source, and the newest libadwaita).
     container:
       image: archlinux:latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # rocm-gfx1031 bundles a provider built for Navi 22 (RX 6700/6750 XT),
-        # which the stock ROCm wheel has no device code for. Single-arch, so it
-        # ships alongside `rocm` rather than replacing it.
-        variant: [cpu, cuda, rocm, rocm-gfx1031, seg]
+    # One AppImage for every Linux PC: --setup adds the GPU runtimes for the
+    # PC it runs on, from the locks it carries.
     steps:
       - name: Install build dependencies
         run: |
@@ -71,10 +66,9 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - name: Build AppImage (${{ matrix.variant }})
+      - name: Build AppImage
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          VARIANT: ${{ matrix.variant }}
         run: |
           chmod +x packaging/build-appimage.sh
           ./packaging/build-appimage.sh
@@ -83,14 +77,29 @@ jobs:
       # runtime locks installed with the AppImage's own Python up to the GPU
       # test, which must fail here. The log doubles as a terminal transcript.
       - name: AppImage --setup
-        if: matrix.variant == 'cpu'
         run: bash packaging/test-appimage-setup.sh dist/*.AppImage
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: linux-${{ matrix.variant }}
+          name: linux
           path: dist/*.AppImage
+
+  # get.sh end to end, on Ubuntu (dash as sh), with the AppImage just built
+  # served as a stand-in release: with no terminal, and in one.
+  get-sh:
+    needs: appimage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: linux
+          path: dist
+
+      - name: get.sh against a stand-in release
+        run: bash packaging/test-get-sh.sh dist/*.AppImage
 
   windows:
     needs: version
@@ -98,10 +107,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # directml replaces the Linux rocm variant (any DirectX 12 GPU). PyTorch
-        # is not an asset: the directml build carries tools\Enable-PyTorch.ps1,
-        # which downloads the pinned wheels for the user's GPU on their PC.
-        variant: [cpu, directml, cuda, seg]
+        # directml is the one for every PC: DirectML on any DirectX 12 GPU, and
+        # the CPU otherwise. PyTorch is not an asset: the directml build carries
+        # tools\Enable-PyTorch.ps1, which downloads the pinned wheels for the
+        # user's GPU on their PC. cuda is for NVIDIA cards PyTorch's build
+        # doesn't run on (GTX 900 and GTX 10).
+        variant: [directml, cuda]
     env:
       VERSION: ${{ needs.version.outputs.version }}
       VARIANT: ${{ matrix.variant }}
@@ -156,25 +167,24 @@ jobs:
           Start-Process -FilePath $setup -Wait -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dir`""
           "ISCC=$(Join-Path $dir 'ISCC.exe')" >> $env:GITHUB_ENV
 
-      # Fails unless both the zip and the installer exist, aren't empty and are
-      # under 2 GiB.
-      - name: Package zip + installer
+      # Fails unless the installer exists, isn't empty and is under 2 GiB.
+      - name: Package the installer
         shell: pwsh
         run: ./packaging/package-windows.ps1 -Version $env:VERSION -Variant $env:VARIANT -Msys2Root "$env:RUNNER_TEMP\msys64" -Iscc $env:ISCC
 
       - name: Start the bundle
         shell: pwsh
-        run: |
-          $expect = if ($env:VARIANT -eq 'seg') { 'seg' } else { 'bgremove' }
-          ./packaging/test-windows-launch.ps1 -Bundle dist/BgBeGone -Expect $expect
+        run: ./packaging/test-windows-launch.ps1 -Bundle dist/BgBeGone -Expect bgremove
 
       # Install, start from the Start Menu and through Open with, upgrade in
       # place, then uninstall: only what Setup wrote may go.
       - name: Install, upgrade and uninstall with Setup
         shell: pwsh
         run: |
-          $expect = if ($env:VARIANT -eq 'seg') { 'seg' } else { 'bgremove' }
-          $setup = "dist-out/bg-be-gone-$env:VERSION-$env:VARIANT-win64-setup.exe"
+          $expect = 'bgremove'
+          # The one installer this job built (package-windows.ps1 names it).
+          $setup = (Get-ChildItem dist-out -Filter '*-setup.exe' -ErrorAction Stop).FullName
+          if (@($setup).Count -ne 1) { throw "expected one installer in dist-out, found: $setup" }
           $app = Join-Path $env:RUNNER_TEMP 'Programas de José\bg-be-gone'
           function Invoke-Setup([string]$exe, [string]$extra) {
             $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /LOG=`"$env:RUNNER_TEMP\setup.log`" $extra"
@@ -210,9 +220,7 @@ jobs:
         with:
           # windows-* apart from linux-*: the assets job downloads each set on its own.
           name: windows-${{ matrix.variant }}
-          path: |
-            dist-out/*.zip
-            dist-out/*.exe
+          path: dist-out/*.exe
 
   # Settles what a release publishes, on dry runs too, so their summary shows
   # every asset and its size.
@@ -228,9 +236,8 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          pattern: linux-*
+          name: linux
           path: linux
-          merge-multiple: true
 
       # Allowed to fail (no Windows artifacts after a failed build), so the
       # check below can name every missing file.
@@ -246,23 +253,26 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           mkdir release
-          mv linux/*.AppImage release/
-          # Windows ships as a full set: every variant's zip and installer.
+          # Exactly these, by name: the README and get.sh look for them.
+          assets=(
+            "linux/bg-be-gone-$VERSION-x86_64.AppImage"
+            "windows/bg-be-gone-$VERSION-win64-setup.exe"
+            "windows/bg-be-gone-$VERSION-cuda-win64-setup.exe"
+          )
           bad=0
           missing=()
-          for v in cpu directml cuda seg; do
-            for f in "bg-be-gone-$VERSION-$v-win64.zip" "bg-be-gone-$VERSION-$v-win64-setup.exe"; do
-              [ -s "windows/$f" ] || missing+=("$f")
-            done
+          # What was built still moves, so a failed run's summary lists it.
+          for f in "${assets[@]}"; do
+            if [ -s "$f" ]; then mv "$f" release/; else missing+=("${f#*/}"); fi
           done
-          if [ "${#missing[@]}" -eq 0 ]; then
-            for v in cpu directml cuda seg; do
-              mv "windows/bg-be-gone-$VERSION-$v-win64.zip" "windows/bg-be-gone-$VERSION-$v-win64-setup.exe" release/
-            done
-          else
-            echo "::error::Not releasing without every Windows asset; missing or empty: ${missing[*]}"
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::Not releasing without every asset; missing or empty: ${missing[*]}"
             bad=1
           fi
+          # Anything else the builds made isn't released, and says so.
+          for f in linux/* windows/*; do
+            echo "::warning::Not released: $f"
+          done
 
           cd release
           files=(*)
@@ -284,8 +294,11 @@ jobs:
           path: release/*
 
   release:
-    needs: [version, assets]
-    if: always() && needs.version.outputs.publish == 'true' && needs.assets.result == 'success'
+    needs: [version, assets, get-sh]
+    # get.sh installs the release this publishes, so it must work on it first.
+    if: >-
+      always() && needs.version.outputs.publish == 'true' && needs.assets.result == 'success'
+      && needs.get-sh.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
