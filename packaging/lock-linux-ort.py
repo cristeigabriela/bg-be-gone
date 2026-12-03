@@ -59,7 +59,14 @@ ROCM_PLATFORM = "x86_64-manylinux_2_34"
 
 # ONNX Runtime 1.24.4 is PyPI's last onnxruntime-gpu on CUDA 12 (1.25 moved to
 # CUDA 13); the Windows CUDA worker pins it too (windows-worker-cuda.txt).
-CUDA12 = ["onnxruntime-gpu[cuda,cudnn]==1.24.4", "nvidia-cublas-cu12"]
+# cuDNN 9.10 is the last with device code for Pascal (sm_60, sm_61) in every
+# library, beside Turing up to Blackwell; from 9.11, cudnn_ops and cudnn_cnn
+# start at sm_75. Windows pins the same (lock-windows-worker.ps1).
+CUDA12 = [
+    "onnxruntime-gpu[cuda,cudnn]==1.24.4",
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12==9.10.2.21",
+]
 # Its CUDA build carries kernels for sm_60 up (sm_60 runs on a GTX 10's 6.1);
 # CUDA 12 needs driver branch R525 or later.
 CUDA12_HEADERS = ["Min-Compute-Capability: 6.0", "Min-Driver: 525"]
@@ -139,7 +146,11 @@ def write(name: str, text: str, headers: list[str], keep=KEEP.match) -> Path:
 
     # Written once to find each file, then again with what they weigh.
     path.write_text(render(0), encoding="ascii", newline="\n")
-    size = sum(_size(f.url) for f in gpusetup.find_files(gpusetup.read_lock(str(path))))
+    # Linux's files, wherever this runs.
+    files = gpusetup.find_files(
+        gpusetup.read_lock(str(path)), platform=gpusetup.Platform.LINUX_X86_64
+    )
+    size = sum(_size(f.url) for f in files)
     path.write_text(render(size), encoding="ascii", newline="\n")
     print(f"{name}: {len(kept)} pins, {size / 2**20:.0f} MB")
     return path
@@ -154,7 +165,8 @@ def _size(url: str) -> int:
 def rocm_headers(path: Path) -> list[str]:
     """Gfx-Targets and Needs-Libs, read from the ROCm provider in the lock's wheel."""
     lock = gpusetup.read_lock(str(path))
-    (wheel,) = [f for f in gpusetup.find_files(lock) if "onnxruntime" in f.filename]
+    files = gpusetup.find_files(lock, platform=gpusetup.Platform.LINUX_X86_64)
+    (wheel,) = [f for f in files if "onnxruntime" in f.filename]
     with urllib.request.urlopen(wheel.url, timeout=300) as response:
         data = response.read()
     digest = hashlib.sha256(data).hexdigest()
