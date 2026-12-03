@@ -86,6 +86,9 @@ from segment_history import (
 from segment_jobs import Candidate, Link, SegmentJobs
 from segment_matte import EditingShape
 from segment_paint import Coverage, Edge, PaintSign, Stroke
+from segment_partition import through_partition
+from segment_pieces import pieces
+from segment_splitting import OnAnswer, PartKind, SplitAnswer, SplitPart, SplitRequest, Splitting
 from segment_unseen import OffScreen, off_screen, result_changes
 from segment_work import Work
 
@@ -115,6 +118,9 @@ BRUSH_STEP = 1.25
 
 MIN_BRUSH_PX, MAX_BRUSH_PX = 1.0, 512.0
 """The brush's radius, in source pixels."""
+
+FIRST_BRUSH_SHARE = 1 / 60
+"""A new brush's radius, as a share of the photo's shorter side: Edit shape's and Split's."""
 
 
 class Tool(Enum):
@@ -167,6 +173,7 @@ class Escape(Enum):
     NEW_FIND = "Esc disarms New find"
     DRAFT = "Esc discards the new object"
     COMBINE = "Esc cancels Combine"
+    SPLIT = "Esc cancels Split"
     CHOICE = "Esc drops the new find"
     EDIT = "Esc discards the edit"
     SCAN = "Esc cancels Find all"
@@ -458,6 +465,14 @@ class SegmentBinding:
         # its slot's seq -> (that pixel, why).
         self._notes: dict[int, tuple[tuple[int, int], str]] = {}
         self.combine: list[int] | None = None
+        # A name being typed in the list, as (row, text): every place the name shows
+        # follows it, outside history, until Enter or Esc (type_name).
+        self.typing: tuple[int, str] | None = None
+        self._named_view: tuple[Document, tuple[int, str], Document] | None = None
+        # Split mode, while it's open: one object's marks, drags and parts.
+        self.splitting: Splitting | None = None
+        self._split_press: tuple[Source, Source] | None = None    # (widget, source) at press
+        self._split_points: list[Source] = []
         self.editing: Editing | None = None
         self._edit_press: _EditPress | None = None
         # A find waiting for Keep, and the press refining it.
@@ -480,13 +495,46 @@ class SegmentBinding:
     # ---------- what the page reads ----------
     @property
     def document(self) -> Document:
-        return self.session.history.document
+        """History's document, with the name being typed in place (named)."""
+        return self.named(self.session.history.document)
+
+    def named(self, document: Document) -> Document:
+        """``document`` with the name being typed in place, or itself when none is.
+
+        An empty name shows the old one: there's nothing yet to call it.
+        """
+        typing = self.typing
+        if typing is None or typing[0] not in document.rows or not typing[1].strip():
+            return document
+        known = self._named_view
+        if known is not None and known[0] is document and known[1] == typing:
+            return known[2]
+        ident, text = typing
+        view = document.clone()
+        view.rows[ident] = replace(view.rows[ident], name=text.strip())
+        self._named_view = (document, typing, view)
+        return view
+
+    def type_name(self, row: int, text: str) -> None:
+        """A name typed in the list, letter by letter: shown everywhere, recorded nowhere."""
+        self.typing = (row, text)
+
+    def finish_typing(self, row: int, text: str) -> Slot | None:
+        """Enter or a click away: one Rename step, if the name changed. Esc gives back the old
+        name as ``text``, which records nothing."""
+        self.typing = None
+        self._named_view = None
+        return self.rename(row, text)
 
     @property
     def pointer(self) -> Controller:
         return self.session.pointer
 
     def undo_label(self) -> str | None:
+        if self.typing is not None:
+            return None                   # Ctrl+Z is the name's own while it's typed
+        if self.splitting is not None:
+            return words.SPLIT_STEP if self.splitting.can_undo else None
         if self.editing is not None and self.editing.edit.dirty:
             return "edit step"
         if self.find_draft is not None:
@@ -497,12 +545,13 @@ class SegmentBinding:
     def redo_step(self) -> int | None:
         """The page history step Redo brings back (its slot's seq), or None: none, or Redo
         acts inside an edit or a draft."""
-        if self.editing is not None or self.find_draft is not None or not self._undone:
+        if self.editing is not None or self.find_draft is not None or \
+                self.splitting is not None or not self._undone:
             return None
         return self._undone[-1]
 
     def redo_label(self) -> str | None:
-        if self.editing is not None:
+        if self.editing is not None or self.splitting is not None or self.typing is not None:
             return None
         if self.find_draft is not None:
             return words.DRAFT_STEP if self._draft_forward else None
@@ -528,6 +577,8 @@ class SegmentBinding:
             return Escape.DRAFT
         if self.combine is not None:
             return Escape.COMBINE
+        if self.splitting is not None:
+            return Escape.SPLIT
         if self.choice() is not None:
             return Escape.CHOICE
         if self.editing is not None:
@@ -608,7 +659,7 @@ class SegmentBinding:
         It reads the document the pointer holds: its geometry is worked out
         already, away from the GTK thread.
         """
-        document = self.pointer.doc
+        document = self.named(self.pointer.doc)
         if self.editing is not None:
             return Hover(None, None)
         draft = self.find_draft
@@ -619,6 +670,8 @@ class SegmentBinding:
         inside = 0 <= x < document.width and 0 <= y < document.height
         point = (floor(x), floor(y))
         stack = self.pointer.stack_at(point) if inside else ()
+        if self.splitting is not None:
+            return Hover(None, self._split_badge(source), stack=stack)
         if self.combine is not None:
             row = self._combine_row(stack)
             if row is None:
@@ -739,6 +792,10 @@ class SegmentBinding:
             return
         if self.combine is not None:
             return
+        if self.splitting is not None:
+            self._split_press = (widget, source)
+            self._split_points = [source]
+            return
         self._draft_press = None
         draft = self.find_draft
         if draft is not None:
@@ -764,6 +821,9 @@ class SegmentBinding:
         """
         if self.editing is not None:
             self._edit_motion(widget, source)
+            return None
+        if self._split_press is not None:
+            self._split_points.append(source)
             return None
         press = self._draft_press
         if press is not None:
@@ -820,6 +880,9 @@ class SegmentBinding:
         if self.combine is not None:
             if count == 1:
                 self._combine_click(source)
+            return None
+        if self.splitting is not None:
+            self._split_release(widget, source)
             return None
         if self.find_draft is not None:
             self._draft_release(source)
@@ -1176,7 +1239,7 @@ class SegmentBinding:
     # ---------- Combine ----------
     def start_combine(self) -> None:
         """Combine…: start picking; chosen again while picking, it leaves Combine."""
-        if self.editing is not None:
+        if self.editing is not None or self.splitting is not None:
             return
         self.discard_draft()
         self.combine = [] if self.combine is None else None
@@ -1225,6 +1288,149 @@ class SegmentBinding:
 
     def cancel_combine(self) -> None:
         self.combine = None
+        self._on_change()
+
+    # ---------- Split ----------
+    def splittable(self, row: int) -> bool:
+        """Whether Split… is offered for a row: a leaf in no group (not Whole photo)."""
+        return row != WHOLE_PHOTO and self.document.splittable(row)
+
+    def start_split(self, row: int) -> None:
+        """Split…: open Split mode on a row, its separate pieces parts already."""
+        if self.editing is not None or not self.splittable(row):
+            return
+        self.discard_draft()
+        self.combine = None
+        self.pointer.escape()
+        document = self.document
+        radius = max(MIN_BRUSH_PX, min(document.width, document.height) * FIRST_BRUSH_SHARE)
+        self.splitting = Splitting(row, radius)
+        self._split_send(self.splitting.request())
+
+    def _split_send(self, request: SplitRequest | None) -> None:
+        if request is not None:
+            self.work.request_split(request)
+        self._on_change()
+
+    def split_answered(self, request: SplitRequest, answer: SplitAnswer) -> Outcome:
+        """The worker's parts for one revision of the gestures (segment_splitting.read_answer);
+        an older revision's are dropped."""
+        splitting = self.splitting
+        if splitting is None or splitting.parent != request.parent:
+            return Outcome.IGNORED
+        if not splitting.answered(request.revision, answer):
+            return Outcome.IGNORED
+        if splitting.on_answer is OnAnswer.SPLIT:
+            self.finish_split()
+        else:
+            self._on_change()
+        return Outcome.APPLIED
+
+    def split_failed(self, request: SplitRequest, cause: str) -> None:
+        splitting = self.splitting
+        if splitting is None or splitting.parent != request.parent:
+            return
+        if request.revision != splitting.revision:
+            return
+        splitting.failed = cause
+        splitting.on_answer = OnAnswer.SHOW
+        self._on_notice(words.split_failed(cause))
+        self._on_change()
+
+    def _split_badge(self, source: Source) -> words.Badge | None:
+        splitting = self.splitting
+        assert splitting is not None
+        marked = splitting.mark_at(source, self.scale)
+        if marked is not None:
+            return words.split_badge(words.SplitPlace.REST_MARK if marked.kind is PartKind.REST
+                                     else words.SplitPlace.MARK, shapes=marked.shapes)
+        x, y = floor(source[0]), floor(source[1])
+        if splitting.on_speck(x, y):
+            return words.split_badge(words.SplitPlace.SPECK)
+        part = splitting.part_at(x, y)
+        if part is not None and splitting.answer is not None:
+            return words.split_badge(words.SplitPlace.PART,
+                                     splitting.answer.parts.index(part) + 1)
+        return words.split_badge(words.SplitPlace.OUTSIDE)
+
+    def _split_release(self, widget: Widget, source: Source) -> None:
+        splitting, press = self.splitting, self._split_press
+        self._split_press = None
+        points, self._split_points = (*self._split_points, source), []
+        if splitting is None or press is None:
+            return
+        moved = max(abs(now - then) for now, then in zip(widget, press[0]))
+        if moved >= BOX_LATCH_PX:
+            self._split_send(splitting.dragged(tuple(points)))
+        else:
+            self._split_send(splitting.click(press[1], self.scale))
+
+    def split_brush(self, source: Source | None) -> float | None:
+        """The repaint brush's radius (source pixels) while a drag from ``source``, or the
+        drag being made, repaints a part. None where a drag would cut or do nothing, and on
+        a mark, where a click takes the mark away or accepts the suggested one."""
+        splitting = self.splitting
+        if splitting is None:
+            return None
+        if self._split_press is not None:
+            source = self._split_press[1]
+        elif source is None or splitting.mark_at(source, self.scale) is not None:
+            return None
+        if splitting.part_at(floor(source[0]), floor(source[1])) is None:
+            return None
+        return splitting.radius
+
+    def split_drag_points(self) -> tuple[Source, ...]:
+        """The drag being made in Split mode, in source pixels, for the canvas to draw."""
+        return tuple(self._split_points) if self._split_press is not None else ()
+
+    def split_other_shape(self, source: Source | None = None) -> None:
+        """"Other shape", or a right-click on a mark: SAM's next shape for that click."""
+        splitting = self.splitting
+        if splitting is None:
+            return
+        part: SplitPart | None = None
+        if source is not None:
+            part = splitting.mark_at(source, self.scale)
+            if part is None:
+                return
+        self._split_send(splitting.other_shape(part))
+
+    def finish_split(self) -> Slot | None:
+        """Split, or Enter: the parts become objects, as one Undo step. Pressed while a
+        revision is out, it splits once that lands."""
+        splitting = self.splitting
+        if splitting is None:
+            return None
+        if splitting.waiting:
+            splitting.on_answer = OnAnswer.SPLIT if splitting.failed is None else OnAnswer.SHOW
+            self._on_change()
+            return None
+        answer = splitting.answer
+        assert answer is not None
+        if len(answer.parts) < 2:
+            splitting.on_answer = OnAnswer.SHOW
+            self._on_change()
+            return None
+        parent = splitting.parent
+        self.splitting = None
+        document = self.document
+        history = self.session.history
+        idents = tuple(history.allocate_id() for _ in answer.parts)
+        involved = sum(parent in (cut.base, cut.cutter) for cut in document.cuts.values())
+        cut_ids = tuple(history.allocate_id() for _ in range(involved * len(idents)))
+        built = pieces(document, parent, answer.territories(), idents, self.snaps.coverage)
+        label = words.split_bar(words.name(document, parent), len(idents))
+        return self._record(Command(lambda d: d.split(parent, built, cut_ids),
+                                    (parent, *idents)), label)
+
+    def cancel_split(self) -> None:
+        """Cancel, or Esc: leave Split mode with nothing changed."""
+        splitting = self.splitting
+        self.splitting = None
+        self._split_press = None
+        if splitting is not None:
+            self.work.cancel_split()
         self._on_change()
 
     # ---------- the worker's answers ----------
@@ -1333,6 +1539,8 @@ class SegmentBinding:
             self.choose(None)
         elif meaning is Escape.COMBINE:
             self.cancel_combine()
+        elif meaning is Escape.SPLIT:
+            self.cancel_split()
         elif meaning is Escape.EDIT:
             self.discard_edit()
         elif meaning in (Escape.SCAN, Escape.SCAN_WITH_CLICK):
@@ -1349,6 +1557,9 @@ class SegmentBinding:
         return meaning
 
     def undo(self) -> None:
+        if self.splitting is not None:
+            self._split_send(self.splitting.undo())
+            return
         if self.editing is not None:
             self._edit_send(self.editing.edit.undo())
             self._on_change()
@@ -1365,6 +1576,8 @@ class SegmentBinding:
         self._changed()
 
     def redo(self) -> None:
+        if self.splitting is not None:
+            return
         if self.editing is not None:
             self._edit_send(self.editing.edit.redo())
             self._on_change()
@@ -1416,10 +1629,12 @@ class SegmentBinding:
             self.discard_edit()
         self.discard_draft()
         self.combine = None
+        if self.splitting is not None:
+            self.cancel_split()
         self.pointer.escape()
         edit = Edit(self.session.history, row)
         document = self.document
-        radius = max(MIN_BRUSH_PX, min(document.width, document.height) / 60)
+        radius = max(MIN_BRUSH_PX, min(document.width, document.height) * FIRST_BRUSH_SHARE)
         start = edit.start
         start_png = self._start_png(start.mask, start.alpha)
         self.editing = Editing(edit, row, radius, asset=start.asset, shown_png=start_png)
@@ -1464,7 +1679,13 @@ class SegmentBinding:
         return editing.tool
 
     def brush(self, step: int) -> None:
-        """[ and ]: the brush's size."""
+        """[ and ]: the brush's size, Edit shape's or Split's repaint drag's."""
+        splitting = self.splitting
+        if splitting is not None:
+            radius = splitting.radius * (BRUSH_STEP ** step)
+            splitting.radius = max(MIN_BRUSH_PX, min(MAX_BRUSH_PX, radius))
+            self._on_change()
+            return
         editing = self.editing
         if editing is not None:
             radius = editing.radius * (BRUSH_STEP ** step)
@@ -1908,8 +2129,12 @@ def strokes_on(row: Row, alpha: Alpha | None, width: int, height: int,
 
     A matte is solved from the decode, before the strokes, so they replay on
     it, each with its coverage (SegmentBinding.snaps): Result and Save both
-    read this, and a stroke never solves again.
+    read this, and a stroke never solves again. A piece of a Split takes its
+    parent's matte, clipped (segment_partition), and its own strokes on top.
     """
+    if alpha is None:
+        return None
+    alpha = through_partition(row, row.mask, alpha, width, height, coverage)[1]
     strokes = replayed_strokes(row)
     if not strokes or alpha is None:
         return alpha

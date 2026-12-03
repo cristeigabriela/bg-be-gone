@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 import segment_paint as paint
+import segment_partition
 from segment_document import AcceptedEdge, Alpha, Document, Override, Row
 from segment_geometry import HitMask
 from segment_paint import Coverage, Stroke
@@ -47,11 +48,20 @@ def own_basis(document: Document, ident: int, k: int) -> str:
     strokes; a group's parts and edits. Its neighbors aren't in it: they go in the key."""
     row = document.row(ident)
     group = document.groups.get(ident)
-    if group is not None:
-        named: object = ("group", group.members, group.edits[:k])
-    else:
-        shape = row.asset if row.asset is not None else row.original or row.mask
-        named = ("leaf", shape, row.draft.prompts, row.draft.box, replayed_strokes(row)[:k])
+    if group is None:
+        return leaf_basis(row, k)
+    named = ("group", group.members, group.edits[:k])
+    return hashlib.sha256(repr(named).encode()).hexdigest()
+
+
+def leaf_basis(row: Row, k: int) -> str:
+    """own_basis for a leaf: its decode, prompts and first ``k`` strokes, and a piece's
+    partition (segment_pieces), which its siblings share the decode with."""
+    shape = row.asset if row.asset is not None else row.original or row.mask
+    named: tuple[object, ...] = ("leaf", shape, row.draft.prompts, row.draft.box,
+                                 replayed_strokes(row)[:k])
+    if row.partition is not None:
+        named = (*named, row.partition.digest)
     return hashlib.sha256(repr(named).encode()).hexdigest()
 
 
@@ -86,13 +96,24 @@ def _region(edits: tuple[Override, ...]) -> HitMask:
 
 def shown(document: Document, alpha_of: AlphaOf, coverage: Coverage) -> tuple[Document, AlphaOf]:
     """The document as Result and Source draw it at Refined and Finest, and each row's
-    soft edge in it (``alpha_of`` for a row that shows no refine)."""
+    soft edge in it (``alpha_of`` for a row that shows no refine).
+
+    A piece of a Split showing its own refine fills seams alone: that edge was
+    solved for it, and its family's seam would leave a see-through line where
+    two pieces refined apart meet. One showing its parent's, clipped, fills
+    them with that parent's other pieces (AcceptedEdge.clipped_from).
+    """
     edges = {ident: edge for ident in document.rows
              if (edge := shown_edge(document, ident)) is not None}
     if not edges:
         return document, alpha_of
     width, height = document.width, document.height
     layered = document
+    families = {ident: edge.clipped_from for ident, edge in edges.items()
+                if document.rows[ident].partition is not None and ident not in document.groups}
+    if any(document.family(ident) != family for ident, family in families.items()):
+        layered = document.clone()
+        layered.regroup(families)
     for ident, edge in edges.items():
         group = document.groups.get(ident)
         if group is None or not edge.strokes:
@@ -135,7 +156,8 @@ def basis(document: Document, held: Mapping[int, int], decoded_alpha: AlphaOf,
 
     ``held`` maps each row whose later strokes don't count to its k: those with
     an edge, and those a refine out read. Every other row reads all its strokes.
-    ``decoded_alpha`` is a row's soft edge as its decode gave it.
+    ``decoded_alpha`` is a row's soft edge as its decode gave it, before its own
+    strokes: a piece of a Split's clipped from its parent's (segment_partition).
     """
     width, height = document.width, document.height
     read = document
@@ -150,8 +172,12 @@ def basis(document: Document, held: Mapping[int, int], decoded_alpha: AlphaOf,
             continue
         row = document.row(ident)
         # The decode's own hard mask: row.mask holds every stroke already.
-        start = (HitMask.read({"path": row.asset.hit, "box": row.asset.hit_box})
-                 if row.asset is not None else row.original or row.mask)
+        if row.asset is not None:
+            decoded = HitMask.read({"path": row.asset.hit, "box": row.asset.hit_box})
+            start = segment_partition.through_partition(row, decoded, None, width, height,
+                                                        coverage)[0]
+        else:
+            start = row.original or row.mask
         mask, alpha = paint.paint(start, decoded_alpha(row), list(replayed_strokes(row)[:k]),
                                   width, height, coverage)
         read.replace(ident, mask, alpha, row.asset)
