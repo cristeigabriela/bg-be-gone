@@ -389,12 +389,13 @@ jobs:
           & $py -m pytest --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # The suite's two models: u2netp for Single (about 5 MB) and MobileSAM
-      # for Segment (about 45 MB), which a GPU-less worker picks.
+      # The suite's two models: Silueta for Single (about 44 MB, the smallest
+      # the window offers) and MobileSAM for Segment (about 45 MB), which a
+      # GPU-less worker picks.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .u2net
-          key: u2net-u2netp
+          key: u2net-silueta
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -406,7 +407,7 @@ jobs:
         shell: pwsh
         run: |
           $py = "$env:RUNNER_TEMP\worker\python.exe"
-          & $py src/bgbg/prefetch.py onnx u2netp $env:U2NET_HOME
+          & $py src/bgbg/prefetch.py onnx silueta $env:U2NET_HOME
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # segmentation.MODELS_DIR is %LOCALAPPDATA%\bg-be-gone\models.
           $env:LOCALAPPDATA = "$env:RUNNER_TEMP\ui-models"

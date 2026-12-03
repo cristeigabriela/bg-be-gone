@@ -20,6 +20,7 @@ if sys.platform != "win32":
     # Before uidrive, which needs Windows to import: CI's Linux job collects tests/ui.
     pytest.skip("the UI driver is Windows only", allow_module_level=True)
 
+import modelinfo  # noqa: E402
 import uidrive  # noqa: E402
 
 TESTDATA = Path(__file__).resolve().parents[1] / "testdata"
@@ -78,6 +79,12 @@ class App:
         settings: dict[str, Any],
         env: dict[str, str],
     ) -> App:
+        model = settings.get("model")
+        # The window ignores a model its picker doesn't offer and runs its first one,
+        # BiRefNet General: a 1 GB download, and 8-13 GB of RAM on a CPU worker.
+        assert model is None or model in modelinfo.PICKER_MODELS, (
+            f"the window doesn't offer {model!r}: pick one of modelinfo.PICKER_MODELS"
+        )
         if scratch.exists():
             shutil.rmtree(scratch)
         config = uidrive.LaunchConfig(
