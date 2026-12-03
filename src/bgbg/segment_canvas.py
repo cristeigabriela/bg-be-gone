@@ -14,6 +14,11 @@ What it draws, never by colour alone:
   Find all         a soft diagonal shimmer sweeping Source while it runs
   a find draft     its points; its box, blue marching dashes with handles; its outline,
                    marching as the old Click to select's did, "Draft"
+  Split's parts    marching ants around each part, and its number in a pill: "● 1" at a
+                   click, "○ 2" at the suggested rest mark, "3" on a separate piece; the
+                   shimmer while the worker works them out; each changed outline tweening
+                   from the part it was; a drag's line as it's made, and over a part, the
+                   repaint brush's ring
 
 Its motion is the old page's, from segment_motion: the same look and timing.
 
@@ -31,7 +36,7 @@ from __future__ import annotations
 import logging
 import math
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
@@ -46,6 +51,7 @@ from segment_controller import Keys
 from segment_document import WHOLE_PHOTO, Alpha, PointSign, Shape
 from segment_geometry import HitMask
 from segment_history import Status
+from segment_splitting import PartKind
 from segment_words import COMPACT_REST_MS, DraftPlace, brush_badge
 import offmain
 from viewer import ImageView, KeyRoute
@@ -153,6 +159,8 @@ HATCH_PERIOD_PX = 7.0
 POINT_RADIUS_PX = 7.0
 """An Edit shape point's marker; the one under the pointer is drawn larger."""
 POINT_SELECTED_RADIUS_PX = 9.0
+MIN_RING_PX = 2.0
+"""A brush's ring is never drawn smaller than this, so a tiny brush still shows."""
 HANDLE_PX = 9.0
 """A box handle's side, as the old Click to select drew it."""
 PILL_PAD_PX = 5.0
@@ -227,6 +235,27 @@ def level_for(scale: float, renderer: _Renderer = _Renderer.GPU) -> int:
     return max(0, round(halvings) if renderer is _Renderer.CAIRO else math.floor(halvings))
 
 
+class SplitWork(Enum):
+    """Whether Split's worker is working out newer parts: the shimmer plays meanwhile."""
+
+    IDLE = "idle"
+    WORKING = "working"
+
+
+@dataclass(frozen=True)
+class PartTag:
+    """A Split part's number, at its mark, or at its middle for a separate piece (source
+    pixels)."""
+
+    number: int
+    point: tuple[float, float]
+    kind: PartKind
+
+    def text(self) -> str:
+        glyph = {PartKind.CLICK: "● ", PartKind.REST: "○ "}.get(self.kind, "")
+        return f"{glyph}{self.number}"
+
+
 @dataclass(frozen=True)
 class Scene:
     """What the canvas draws besides the pointer's own promise."""
@@ -248,6 +277,11 @@ class Scene:
     # The objects whose shape on Source isn't their hard mask, as (id, shape): their ants
     # and glow follow it.
     shapes: tuple[tuple[int, HitMask], ...] = ()
+    # Split mode: its parts, in number order, their numbers, and whether the worker is
+    # working out a newer set.
+    parts: tuple[HitMask, ...] = ()
+    part_tags: tuple[PartTag, ...] = ()
+    split_work: SplitWork = SplitWork.IDLE
 
 
 Region = tuple[int, int, int, int]
@@ -425,6 +459,10 @@ class SegmentCanvas(ImageView):
         self._morph: motion.Morph | None = None
         self._morph_t0 = 0
         self._morph_mask: HitMask | None = None
+        # Outlines tweening beside the target's, several at once: Split's parts as they
+        # change, and the objects one change leaves (a Split's pieces), each under the mask
+        # it ends on, as (its morph, when it started).
+        self._tweens: dict[HitMask, tuple[motion.Morph, int]] = {}
         self._box_decode = BoxDecode.IDLE
         self._box_travel = 0.0                # the box's own dash travel, screen px
         self._zoom_timer = 0                  # set while a zoom is under way
@@ -447,7 +485,8 @@ class SegmentCanvas(ImageView):
         old, self._scene = self._scene, scene
         binding = self.binding
         slot = binding.scanning() if binding is not None else None
-        self.set_scanning(slot is not None and slot.status is Status.PENDING)
+        self.set_scanning((slot is not None and slot.status is Status.PENDING)
+                          or scene.split_work is SplitWork.WORKING)
         if scene == old or not motion.animations_on():
             return
         if self._reveal_after is not None:
@@ -459,16 +498,37 @@ class SegmentCanvas(ImageView):
         was_suggested = set(old.suggestions)
         was_kept = set(old.kept)
         gone = [mask for mask in old.kept if mask not in set(scene.kept)]
-        for mask in scene.kept:
-            if mask in was_kept:
-                continue
+        new = [mask for mask in scene.kept if mask not in was_kept]
+        born = [mask for mask in new if mask not in was_suggested]
+        for mask in new:
             if mask in was_suggested:
                 self._pops[mask] = self._now()
+            elif len(born) > 1:
+                # Several objects from one change (a Split's pieces): each tweens out of
+                # the outline it came from.
+                self._tween(mask, gone)
             elif mask is not self._primary and mask != self._primary:
                 # A kept object whose shape changed (a cut, an edit) tweens from its old
                 # outline; a new find sweeps over from the last one's.
                 self._sweep(mask, max(gone, key=lambda was: _overlap(was, mask), default=None))
+        if scene.parts and scene.parts != old.parts:
+            # Split's parts changed: each new one tweens from the part it was, or, as the
+            # mode opens, out of the object's outline.
+            sources = old.parts or self._split_object()
+            for part in scene.parts:
+                if part not in set(old.parts):
+                    self._tween(part, sources)
         self._kick()
+
+    def _split_object(self) -> tuple[HitMask, ...]:
+        """The object Split mode is open on, as its outline shows: () outside the mode."""
+        binding = self.binding
+        if binding is None or binding.splitting is None:
+            return ()
+        parent = binding.splitting.parent
+        if parent not in binding.document.rows:
+            return ()
+        return (binding.document.hard(parent, Shape.AFTER_CUTS),)
 
     @property
     def hand(self) -> Hand:
@@ -584,6 +644,8 @@ class SegmentCanvas(ImageView):
             return
         binding = self.binding
         binding.drag((x, y), source)
+        if binding.splitting is not None:
+            self.queue_draw()                    # the drag's line follows the pointer
         if binding.editing is None and binding.dragging_box():
             # A box drag only moves the box: no hit test, no badge, no scene.
             if self._box_now is None:
@@ -859,7 +921,7 @@ class SegmentCanvas(ImageView):
             return False
         binding = self.binding
         draft = binding.find_draft if binding is not None else None
-        return bool(self._targets() or self._morph is not None or self._pops
+        return bool(self._targets() or self._morph is not None or self._tweens or self._pops
                     or self._reveal_t0 is not None or self._scanning or self._box_marching()
                     or self._band is not None or self._edge_reveal_t0 is not None
                     or self._press is not None or (draft is not None and draft.outline))
@@ -891,9 +953,9 @@ class SegmentCanvas(ImageView):
         """What moves now: nothing, only steady loops, or something that plays out."""
         if not self._animating():
             return Movement.STILL
-        if self._morph is not None or self._pops or self._reveal_t0 is not None \
-                or self._edge_reveal_t0 is not None or self._box_marching() \
-                or self._press is not None:
+        if self._morph is not None or self._tweens or self._pops \
+                or self._reveal_t0 is not None or self._edge_reveal_t0 is not None \
+                or self._box_marching() or self._press is not None:
             return Movement.CHANGING
         return Movement.STEADY
 
@@ -914,6 +976,10 @@ class SegmentCanvas(ImageView):
         if self._morph is not None and (now - self._morph_t0) / 1000.0 >= motion.MORPH_MS:
             self._morph = None
             self._morph_mask = None
+            ended = True
+        for mask in [m for m, (_, t0) in self._tweens.items()
+                     if (now - t0) / 1000.0 >= motion.MORPH_MS]:
+            del self._tweens[mask]
             ended = True
         if self._reveal_t0 is not None and \
                 motion.reveal_level((now - self._reveal_t0) / 1000.0) >= 1.0:
@@ -946,7 +1012,8 @@ class SegmentCanvas(ImageView):
         if primary is self._primary or primary == self._primary:
             return
         old, self._primary = self._primary, primary
-        if primary is not None and self._morph is not None and primary == self._morph_mask:
+        if primary is not None and (primary in self._tweens or (
+                self._morph is not None and primary == self._morph_mask)):
             return                            # already sweeping in
         start = self._outline(old, level).ring if old is not None else None
         end = self._outline(primary, level).ring if primary is not None else None
@@ -975,6 +1042,31 @@ class SegmentCanvas(ImageView):
         self._morph_t0 = self._now()
         self._morph_mask = mask
         self._last_ring = end
+
+    def _tween(self, mask: HitMask, sources: Sequence[HitMask]) -> None:
+        """An outline tweening in beside the target's: from the source it overlaps most,
+        else out of its centre."""
+        view = self._view()
+        level = view.level if view is not None else 0
+        end = self._outline(mask, level).ring
+        if end is None:
+            return
+        was = max(sources, key=lambda source: _overlap(source, mask), default=None)
+        start = None
+        if was is not None and _overlap(was, mask):
+            start = self._outline(was, level).ring
+        self._tweens[mask] = (motion.Morph(start, end, _BLUE, _BLUE), self._now())
+        self._last_ring = end
+
+    def _tween_frames(self) -> dict[HitMask, tuple[motion.Ring, Gdk.RGBA]]:
+        """Each tween's ring and colour now, under the mask it ends on."""
+        frames = {}
+        for mask, (morph, t0) in self._tweens.items():
+            p = (self._now() - t0) / 1000.0 / motion.MORPH_MS
+            frame = morph.at(motion.ease_out(min(1.0, max(0.0, p))))
+            if p < 1.0 and frame is not None:
+                frames[mask] = frame
+        return frames
 
     # ---------- masks, at about a screen pixel ----------
     def _mask_layer(self, mask: HitMask, level: int) -> motion.MaskLayer | None:
@@ -1036,6 +1128,7 @@ class SegmentCanvas(ImageView):
         self._primary = None
         self._last_ring = None
         self._morph = None
+        self._tweens.clear()
         self._pops.clear()
 
     # ---------- the view, and the layers cached for it ----------
@@ -1356,6 +1449,8 @@ class SegmentCanvas(ImageView):
         scene = self.scene
         if binding.editing is not None:
             return [scene.edit] if scene.edit is not None and scene.edit.area else []
+        if binding.splitting is not None:
+            return [part for part in scene.parts if part.area]
         out: list[HitMask] = []
         hover = self.hover_state
         document = binding.document
@@ -1414,12 +1509,17 @@ class SegmentCanvas(ImageView):
             if layer is not None:
                 motion.append_tint(snapshot, layer, _BLUE, _TARGET_FILL)
         morphing = self._morph_frame()
+        tweening = self._tween_frames()
         for index, mask in enumerate(targets):
             if index == 0 and morphing is not None and mask == self._morph_mask:
                 continue                      # the sweep draws its ants
+            if mask in tweening:
+                continue                      # so does a tween
             motion.append_ants(snapshot, self._outline(mask, level).path, _BLUE, scale, travel)
         if morphing is not None:
             ring, colour = morphing
+            motion.append_ants(snapshot, motion.ring_path(ring), colour, scale, travel)
+        for ring, colour in tweening.values():
             motion.append_ants(snapshot, motion.ring_path(ring), colour, scale, travel)
 
     def _snapshot_press(self, snapshot: Gtk.Snapshot, view: _View) -> None:
@@ -1612,6 +1712,20 @@ class SegmentCanvas(ImageView):
         binding = self.binding
         if binding is None or self.pixbuf is None:
             return
+        if binding.splitting is not None:
+            for tag in self.scene.part_tags:
+                at = self.image_to_widget(*tag.point)
+                if at is not None:
+                    self._pill(snapshot, tag.text(), at[0], at[1],
+                               ring=_ACCENT if tag.kind is PartKind.CLICK else None)
+            self._split_line(snapshot, binding.split_drag_points())
+            pointer = self._pointer
+            source = self.widget_to_image(*pointer) if pointer is not None else None
+            radius = binding.split_brush(source)
+            if pointer is not None and radius is not None:
+                # A drag from here repaints: the ring is its brush, as Edit shape's.
+                self._ring_at(snapshot, pointer, max(MIN_RING_PX, radius * binding.scale))
+            return
         if binding.editing is None:
             for mask, tag in zip(self.scene.cuts, self.scene.cut_tags):
                 self._glyph(snapshot, tag, *paint.centre(mask))
@@ -1636,6 +1750,31 @@ class SegmentCanvas(ImageView):
             self._point(snapshot, prompt.sign, prompt.x + 0.5, prompt.y + 0.5, radius)
         if self._pointer is not None and binding.tool_now(self._keys) is not Tool.POINTS:
             self._brush_ring(snapshot, binding)
+
+    @staticmethod
+    def _ring_at(snapshot: Gtk.Snapshot, at: tuple[float, float], radius: float) -> None:
+        """A brush's ring, light with a dark rim, in widget pixels."""
+        builder = Gsk.PathBuilder.new()
+        builder.add_circle(Graphene.Point().init(*at), radius)
+        path = builder.to_path()
+        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
+        snapshot.append_stroke(path, Gsk.Stroke.new(1.5), _LIGHT)
+
+    def _split_line(self, snapshot: Gtk.Snapshot, points: tuple[tuple[float, float], ...]) -> None:
+        """A Split drag as it's made: a light line with a dark rim, in widget pixels."""
+        shown = [at for at in (self.image_to_widget(x, y) for x, y in points) if at is not None]
+        if len(shown) < 2:
+            return
+        builder = Gsk.PathBuilder.new()
+        builder.move_to(*shown[0])
+        for x, y in shown[1:]:
+            builder.line_to(x, y)
+        path = builder.to_path()
+        for width, colour in ((4.0, _DARK), (2.0, _LIGHT)):
+            stroke = Gsk.Stroke.new(width)
+            stroke.set_line_cap(Gsk.LineCap.ROUND)
+            stroke.set_line_join(Gsk.LineJoin.ROUND)
+            snapshot.append_stroke(path, stroke, colour)
 
     def _glyph(self, snapshot: Gtk.Snapshot, text: str, ix: float, iy: float) -> None:
         at = self.image_to_widget(ix, iy)
@@ -1778,12 +1917,8 @@ class SegmentCanvas(ImageView):
         if editing is None or self._pointer is None:
             return
         x, y = self._pointer
-        radius = max(2.0, editing.radius * binding.scale)
-        builder = Gsk.PathBuilder.new()
-        builder.add_circle(Graphene.Point().init(x, y), radius)
-        path = builder.to_path()
-        snapshot.append_stroke(path, Gsk.Stroke.new(3.0), _DARK)
-        snapshot.append_stroke(path, Gsk.Stroke.new(1.5), _LIGHT)
+        radius = max(MIN_RING_PX, editing.radius * binding.scale)
+        self._ring_at(snapshot, self._pointer, radius)
         if binding.brush_edge is paint.Edge.FOLLOW:
             # The paint starts from what the centre passes over, so the centre shows.
             dot = Gsk.PathBuilder.new()
