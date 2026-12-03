@@ -149,13 +149,14 @@ _JOB_REPLIES = {
     "seg_progress", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "download", "recomposited", "batch_file", "seg_matte", "seg_found", "seg_rendered",
     "seg_effect", "seg_snap", "edge_progress", "edge_waiting", "edge_ask_cpu", "seg_edges",
+    "seg_edges_check", "seg_colors",
 }
 # Reply types that end their request.
 _JOB_ENDS = {
     "done_single", "gif_done", "canceled", "done_batch", "converted", "frames",
     "seg_ready", "seg_objects", "seg_mask", "seg_extracted", "seg_canceled", "error",
     "recomposited", "seg_matte", "seg_found", "seg_rendered", "seg_effect", "seg_snap",
-    "edge_ask_cpu", "seg_edges",
+    "edge_ask_cpu", "seg_edges", "seg_edges_check", "seg_colors",
 }
 # Below this window width, Single's Edges button says "Refined", not "Edges: Refined".
 _EDGES_NARROW_BELOW_SP = 1600
@@ -1839,9 +1840,9 @@ class Window(Adw.ApplicationWindow):
         segment = getattr(self, "segment", None)
         if segment is not None:
             buttons.append(segment.edges_button)
-        # "Needs PyTorch" leads to where it's added, where the window can add it.
-        link = (GpuLink.SHOWN if self._vitmatte_unavailable is not None
-                and self._gpu_backend is not None else GpuLink.HIDDEN)
+            # Refine edge follows what Refined offers.
+            segment.sync_refine_edge()
+        link = self.gpu_support()
         for button in buttons:
             if button is not None:
                 button.set_costs(costs)
@@ -3762,6 +3763,20 @@ class Window(Adw.ApplicationWindow):
 
     def setting(self, key):
         return self._settings.get(key)
+
+    def vitmatte_unavailable(self):
+        """Why ViTMatte can't run in this worker, as its hello said, or None."""
+        return self._vitmatte_unavailable
+
+    def gpu_support(self):
+        """Whether "Needs PyTorch" leads to GPU support: where it's missing, and the
+        window can add it (gpupanel.py)."""
+        if self._vitmatte_unavailable is not None and self._gpu_backend is not None:
+            return GpuLink.SHOWN
+        return GpuLink.HIDDEN
+
+    def open_gpu_support(self):
+        self._on_gpu_support()
 
     def remembered_folder(self, key):
         return self._remembered_folder(key)

@@ -25,6 +25,9 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "ui: drives the real window (run with --ui)")
+    config.addinivalue_line(
+        "markers", "vitmatte: a UI test that refines with ViTMatte, so its worker needs PyTorch"
+    )
 
 
 # Where the app keeps its settings, logs and downloaded models: %LOCALAPPDATA%

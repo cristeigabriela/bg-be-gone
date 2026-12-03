@@ -9,10 +9,10 @@ import segment_paint as paint
 from segbinding import Clock, at, bind
 from segment_binding import Tool
 from segment_brush import Failed, Snapped, SnapWorkerError
-from segment_document import Alpha
+from segment_document import Alpha, Document, Eye, Row
 from segment_history import Outcome
 from segment_paint import Edge, PaintSign, Stroke, stroke_mask
-from segscene import SHIRT, person_scene
+from segscene import SHIRT, block, person_scene, soft_block
 
 # Shirt covers x = 3 to 17 of the 32 x 1 person scene. A stroke at x = 20, radius 3,
 # covers 17 to 23 as a whole disc.
@@ -94,6 +94,65 @@ def test_an_undone_and_redone_stroke_paints_its_coverage_without_asking_again():
     assert work.snaps == [job], "the coverage is kept under the stroke"
     assert binding.apply_edit() is Outcome.APPLIED
     assert covered(binding) == list(range(3, FOLLOWED.stop))
+
+
+HALF_OUT_AT = 10
+"""A shirt pixel a Paint out stroke's coverage takes half of: 255 becomes 127."""
+HALF_OUT = Alpha(HALF_OUT_AT, 0, 1, 1, bytes([128]))
+
+
+def stroke_at(binding, tool: Tool, x: int, edge: Edge) -> None:
+    binding.set_tool(tool)
+    binding.editing.radius = 0.5
+    binding.set_brush_edge(edge)
+    binding.press(at(x), at(x))
+    binding.release(at(x), at(x))
+
+
+def test_a_reedit_paints_only_its_new_strokes_onto_a_shape_that_holds_the_old_ones():
+    """An Edit starts from the row as applied, its strokes already in: they paint once."""
+    binding, work = bind(person_scene())
+    binding.begin_edit(SHIRT)
+    stroke_at(binding, Tool.PAINT_OUT, HALF_OUT_AT, Edge.FOLLOW)
+    (job,) = work.snaps
+    binding.snapped(job, Snapped(HALF_OUT))
+    binding.apply_edit()
+    once = binding.document.rows[SHIRT].alpha.at(HALF_OUT_AT, 0)
+
+    binding.begin_edit(SHIRT)
+    stroke_at(binding, Tool.PAINT_IN, 28, Edge.EXACT)   # far from the first stroke
+    assert binding.apply_edit() is Outcome.APPLIED
+    again = binding.document.rows[SHIRT].alpha.at(HALF_OUT_AT, 0)
+
+    assert once == 127, "the first Apply took half the pixel"
+    assert again == once, "the second Edit painted the first stroke again: 127 -> 63"
+
+
+LEFT, RIGHT, BOTH = 1, 2, 9
+# Left's hard mask is x 3-8 and Right's 9-14, each with SAM's feather outside it.
+LEFT_FEATHER = (0, 7, 59, 255, 255, 255, 255, 255, 255, 196, 59, 7)
+RIGHT_FEATHER = (7, 59, 196, 255, 255, 255, 255, 255, 255, 59, 7, 0)
+
+
+def test_a_stroke_inside_a_group_keeps_its_soft_outline():
+    """Edit starts a group from its soft coverage, so Apply changes only what it painted."""
+    document = Document(20, 1)
+    document.add(Row(LEFT, "Left", block(3, 0, 6, 1), Eye.ON,
+                     alpha=soft_block(0, 0, LEFT_FEATHER, 1)))
+    document.add(Row(RIGHT, "Right", block(9, 0, 6, 1), Eye.ON,
+                     alpha=soft_block(6, 0, RIGHT_FEATHER, 1)))
+    document.combine(BOTH, "Both", (LEFT, RIGHT))
+    binding, _ = bind(document)
+    before = [binding.document.result(x, 0) for x in range(20)]
+
+    binding.begin_edit(BOTH)
+    stroke_at(binding, Tool.PAINT_OUT, 11, Edge.EXACT)
+    assert binding.apply_edit() is Outcome.APPLIED
+    after = [binding.document.result(x, 0) for x in range(20)]
+
+    assert after[:3] == before[:3] == [0, 7, 59], "the feather far from the stroke stays"
+    assert after[11] == 0, "the stroke took its pixel"
+    assert [x for x in range(20) if after[x] != before[x]] == [11], "and only that one"
 
 
 # ---------- a stroke snapped while it's dragged ----------

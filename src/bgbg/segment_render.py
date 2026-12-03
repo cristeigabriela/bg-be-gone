@@ -26,6 +26,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from enum import Enum
 
 import numpy as np
 
@@ -39,10 +40,12 @@ from segment_document import (
 from segment_recipe import (
     Asset,
     Compound,
+    Leaf,
     Photo,
     Recipe,
     RecipeError,
     RecipeFormatError,
+    RowIntent,
 )
 
 BAND_ROWS = 256
@@ -184,46 +187,62 @@ class _Band:
             return self._place(self.crops.alpha(alpha), alpha).astype(np.float64) / OPAQUE
         return self._bits(hit).astype(np.float64)
 
-    def hard(self, ident: int) -> np.ndarray:
-        """A shape's hard pixels after its cuts: Document._seam's ``hard``."""
-        known = self._hard.get(ident)
-        if known is not None:
-            return known
+    def base_hard(self, ident: int) -> np.ndarray:
+        """A shape's hard pixels before its own cuts."""
         shape = self.recipe.shape(ident)
         if isinstance(shape, Photo):
-            covered = np.ones(self.size, bool)
-        elif isinstance(shape, Compound):
+            return np.ones(self.size, bool)
+        if isinstance(shape, Compound):
             covered = np.zeros(self.size, bool)
             for part in shape.parts:
                 covered |= self.hard(part)
             for edit in shape.edits:
                 covered = np.where(self._bits(edit.region), self._bits(edit.mask), covered)
-        else:
-            covered = self._bits(shape.hit)
-        for cutter in shape.cuts:
+            return covered
+        return self._bits(shape.hit)
+
+    def hard(self, ident: int) -> np.ndarray:
+        """A shape's hard pixels after its cuts: Document._seam's ``hard``."""
+        known = self._hard.get(ident)
+        if known is not None:
+            return known
+        covered = self.base_hard(ident)
+        for cutter in self.recipe.shape(ident).cuts:
             covered = covered & ~self.hard(cutter)
         self._hard[ident] = covered
         return covered
+
+    def _leaf(self, ident: int, shape: Leaf) -> np.ndarray:
+        """A leaf's own coverage, 0 to 1."""
+        return self._coverage(shape.hit, shape.alpha)
+
+    def _edited(self, ident: int, shape: Compound, coverage: np.ndarray) -> np.ndarray:
+        """A compound's coverage with its edits over its parts'."""
+        for edit in shape.edits:
+            coverage = np.where(self._bits(edit.region),
+                                self._coverage(edit.mask, edit.alpha), coverage)
+        return coverage
+
+    def base_value(self, ident: int) -> np.ndarray:
+        """A shape's coverage before its own cuts, 0 to 1."""
+        shape = self.recipe.shape(ident)
+        if isinstance(shape, Photo):
+            return np.ones(self.size, np.float64)
+        if isinstance(shape, Compound):
+            coverage = np.zeros(self.size, np.float64)
+            for part in shape.parts:
+                coverage = np.maximum(coverage, self.value(part))
+            coverage = np.maximum(coverage, self.fill(shape.parts))
+            return self._edited(ident, shape, coverage)
+        return self._leaf(ident, shape)
 
     def value(self, ident: int) -> np.ndarray:
         """A shape's coverage after its cuts, 0 to 1: Document._pixel_values's ``value``."""
         known = self._value.get(ident)
         if known is not None:
             return known
-        shape = self.recipe.shape(ident)
-        if isinstance(shape, Photo):
-            coverage = np.ones(self.size, np.float64)
-        elif isinstance(shape, Compound):
-            coverage = np.zeros(self.size, np.float64)
-            for part in shape.parts:
-                coverage = np.maximum(coverage, self.value(part))
-            coverage = np.maximum(coverage, self.fill(shape.parts))
-            for edit in shape.edits:
-                coverage = np.where(self._bits(edit.region),
-                                    self._coverage(edit.mask, edit.alpha), coverage)
-        else:
-            coverage = self._coverage(shape.hit, shape.alpha)
-        for cutter in shape.cuts:
+        coverage = self.base_value(ident)
+        for cutter in self.recipe.shape(ident).cuts:
             coverage = coverage * (1 - self.value(cutter))
         self._value[ident] = coverage
         return coverage
@@ -390,6 +409,71 @@ def _cutters_of(recipe: Recipe) -> set[int]:
         if isinstance(shape, Compound):
             pending.extend(shape.parts)
     return found
+
+
+class Role(Enum):
+    """How a shape bears on Result: its pixels add to it, or take from it."""
+
+    KEEPS = "keeps"     # Result, a compound's part, or what a cut is taken from
+    CUTS = "cuts"       # cut out of a shape that keeps, or a part of such a cutter
+
+
+def roles(recipe: Recipe) -> dict[int, set[Role]]:
+    """Each shape Result reads, and how: a part shares its compound's role, a cutter takes
+    the other one. A shape read both ways has both."""
+    found: dict[int, set[Role]] = {}
+    pending = [(ident, Role.KEEPS) for ident in recipe.result]
+    while pending:
+        ident, role = pending.pop()
+        known = found.setdefault(ident, set())
+        if role in known:
+            continue
+        known.add(role)
+        shape = recipe.shape(ident)
+        other = Role.CUTS if role is Role.KEEPS else Role.KEEPS
+        pending.extend((cutter, other) for cutter in shape.cuts)
+        if isinstance(shape, Compound):
+            pending.extend((part, role) for part in shape.parts)
+    return found
+
+
+@dataclass(frozen=True)
+class ResultIntent:
+    """The rows' brush intent as Result sees it, over the whole photo (bool HxW, or None
+    where no stroke said anything): edge_refine.intent_constraints and Specks read it."""
+
+    inside: np.ndarray | None
+    outside: np.ndarray | None
+    footprint: np.ndarray | None
+
+
+def result_intent(recipe: Recipe, crops: Crops, intents: Sequence[RowIntent]) -> ResultIntent:
+    """What the rows' strokes (segment_recipe.RowIntent) decided about Result's pixels.
+
+    A paint-in on a shape that keeps is Result's paint-in, and so is its disc;
+    a paint-in on a cutter is Result's paint-out. Painting a cutter out
+    decides nothing: what's under it may still be cut by another.
+    """
+    shape = recipe.height, recipe.width
+    found: dict[str, np.ndarray] = {}
+
+    def add(name: str, asset: Asset | None) -> None:
+        if asset is None:
+            return
+        mask = found.setdefault(name, np.zeros(shape, bool))
+        x, y, width, height = asset.box
+        mask[y:y + height, x:x + width] |= crops.hit(asset)
+
+    bearing = roles(recipe)
+    for intent in intents:
+        for role in bearing.get(intent.ident, ()):
+            if role is Role.KEEPS:
+                add("inside", intent.inside)
+                add("outside", intent.outside)
+                add("footprint", intent.footprint)
+            else:
+                add("outside", intent.inside)
+    return ResultIntent(found.get("inside"), found.get("outside"), found.get("footprint"))
 
 
 def render_layers(recipe: Recipe, crops: Crops, cancel: threading.Event | None = None,

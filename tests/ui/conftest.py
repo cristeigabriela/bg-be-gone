@@ -6,6 +6,7 @@ under a Python with GTK 4 (AGENTS.md, "The UI suite").
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,6 +14,11 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tools"))
+
+# How long the worker's Python may take to say whether ViTMatte runs: an import or two.
+VITMATTE_CHECK_TIMEOUT_S = 60
+# The worker's own answer (torch_vitmatte.unavailable), printed; empty when it runs.
+_VITMATTE_CHECK = "from engines import torch_vitmatte; print(torch_vitmatte.unavailable() or '')"
 
 # The test body's report, for the app fixture to tell a failed test at teardown.
 _CALL_REPORT = pytest.StashKey[pytest.TestReport]()
@@ -29,11 +35,17 @@ def pytest_runtest_makereport(item, call):
 def pytest_collection_modifyitems(config, items):
     here = Path(__file__).parent
     reason = _why_not(config)
+    vitmatte: str | None = None
     for item in items:
         if here in Path(item.fspath).parents:
             item.add_marker(pytest.mark.ui)
             if reason:
                 item.add_marker(pytest.mark.skip(reason=reason))
+            elif item.get_closest_marker("vitmatte"):
+                if vitmatte is None:
+                    vitmatte = _why_no_vitmatte(config)
+                if vitmatte:
+                    item.add_marker(pytest.mark.skip(reason=vitmatte))
 
 
 def _why_not(config) -> str | None:
@@ -51,6 +63,21 @@ def _why_not(config) -> str | None:
     except (ImportError, ValueError):
         return "the UI suite runs under a Python with GTK 4 (PyGObject)"
     return None
+
+
+def _why_no_vitmatte(config) -> str:
+    """Why the UI worker can't refine with ViTMatte, as the worker itself judges it at
+    its hello (no PyTorch, or PyTorch switched off); empty when it can."""
+    reply = subprocess.run(
+        [config.getoption("--ui-worker-python"), "-c", _VITMATTE_CHECK],
+        cwd=REPO / "src" / "bgbg",
+        capture_output=True,
+        text=True,
+        timeout=VITMATTE_CHECK_TIMEOUT_S,
+        check=True,
+    )
+    unavailable = reply.stdout.strip()
+    return f"ViTMatte can't run in the UI worker: {unavailable}" if unavailable else ""
 
 
 @pytest.fixture

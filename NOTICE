@@ -141,3 +141,13 @@ Icon
 ================================================================================
 The application icon uses the rabbit from Microsoft Fluent Emoji (MIT).
   https://github.com/microsoft/fluentui-emoji
+
+================================================================================
+Test photo
+================================================================================
+The UI suite's hair and sweater photo, tests/testdata/hair-woman.jpg, is
+"Smiling young woman while dancing" by Basile Morin, resized from 2935 to
+1600 pixels wide.
+  Licensed under the Creative Commons Attribution-ShareAlike 4.0 International
+  License (CC BY-SA 4.0): https://creativecommons.org/licenses/by-sa/4.0/
+  https://commons.wikimedia.org/wiki/File:Smiling_young_woman_while_dancing.jpg

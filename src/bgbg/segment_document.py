@@ -40,6 +40,9 @@ SEAM_REACH = len(SEAM_WEIGHTS) // 2
 SEAM_TOTAL = sum(SEAM_WEIGHTS) ** 2
 """The seam feather's sum over a window of covered pixels: full coverage."""
 
+# Each alpha byte as a coverage, 0 to 1: a row's own value, as _value reads it.
+_BYTE_VALUES = tuple(byte / OPAQUE for byte in range(OPAQUE + 1))
+
 # A source pixel as (x, y), and a box as (left, top, right, bottom).
 Point = tuple[int, int]
 Bounds = tuple[int, int, int, int]
@@ -290,6 +293,26 @@ def preload(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 @dataclass(frozen=True)
+class AcceptedEdge:
+    """The refine an object shows at Refined and Finest: its refined edge, and what it read.
+
+    ``alpha`` is a leaf's coverage before its cuts, or a group's edit layer
+    over its first ``strokes`` edits' regions. ``strokes`` (k) counts the
+    brush strokes (a leaf's) or edits (a group's) the refine read: later ones
+    paint on top of it. ``basis`` names the object's own shape then
+    (segment_edges.own_basis): the edge shows only while it holds. ``key``
+    names everything the edge read (the worker's row key); ``level`` is the
+    Edge quality's value it was refined at.
+    """
+
+    alpha: Alpha
+    strokes: int
+    basis: str
+    key: str
+    level: str
+
+
+@dataclass(frozen=True)
 class Row:
     """One object in the Objects list.
 
@@ -300,6 +323,8 @@ class Row:
     ``asset`` is the decode its shape came from, before brush strokes, or
     None for a shape no decode made. Alpha matting solves the asset, and the
     strokes in ``draft`` replay on the matte, so a stroke never solves again.
+
+    ``edge`` is the refine it shows at Refined and Finest, or None for SAM's.
     """
 
     id: int
@@ -311,6 +336,7 @@ class Row:
     draft: Draft = Draft()
     original: HitMask | None = None
     asset: MaskAsset | None = None
+    edge: AcceptedEdge | None = None
 
     @classmethod
     def from_record(cls, row_id: int, name: str, record: Mapping[str, Any]) -> Row:
@@ -358,8 +384,11 @@ class Override:
         def changes(y: int) -> int:
             bits = _line(before, y) ^ _line(after, y)
             if before_alpha is not None or after_alpha is not None:
-                for x in range(left, right):
-                    if _value(before, before_alpha, x, y) != _value(after, after_alpha, x, y):
+                # _value along the row: Edit's previews run this on the UI thread.
+                was = _own_on(before, before_alpha, y, left, right - left)
+                now = _own_on(after, after_alpha, y, left, right - left)
+                for x, (old, new) in enumerate(zip(was, now), left):
+                    if old != new:
                         bits |= 1 << x
             return bits
 
@@ -390,6 +419,18 @@ def _line(mask: HitMask, y: int) -> int:
         return 0
     start = (y - mask.y) * mask.stride
     return int.from_bytes(mask.bits[start:start + mask.stride], "little") << mask.x
+
+
+def _reach(rows: Sequence[int]) -> int:
+    """The pixels of a line whose seam window reaches a set bit of ``rows``, the window's
+    lines as _line gives them."""
+    merged = 0
+    for row in rows:
+        merged |= row
+    reach = merged
+    for dx in range(1, SEAM_REACH + 1):
+        reach |= (merged << dx) | (merged >> dx)
+    return reach
 
 
 def _packed(lines: Iterable[tuple[int, int]]) -> HitMask:
@@ -442,6 +483,34 @@ def same_support(a: HitMask, b: HitMask) -> bool:
                for y in range(min(a.y, b.y), max(a.y + a.height, b.y + b.height)))
 
 
+def _bits_on(mask: HitMask, y: int, left: int, width: int) -> bytes:
+    """Row ``y`` of ``mask`` from ``left``, one byte a pixel: OPAQUE where it covers."""
+    bits = (_line(mask, y) >> left) & ((1 << width) - 1) if width else 0
+    # Most significant first in the text, so reversed: the first byte is ``left``.
+    text = format(bits, f"0{width}b")[::-1] if width else ""
+    return text.encode("ascii").translate(_BIT_BYTES)
+
+
+_BIT_BYTES = bytes.maketrans(b"01", bytes((0, OPAQUE)))
+
+
+def _own_on(mask: HitMask, alpha: Alpha | None, y: int, left: int,
+            width: int) -> list[float]:
+    """_value along row ``y`` from ``left``: a row's own coverage, its soft edge if it
+    has one."""
+    if alpha is None:
+        return [_BYTE_VALUES[byte] for byte in _bits_on(mask, y, left, width)]
+    line = [0.] * width
+    row = y - alpha.y
+    if 0 <= row < alpha.height:
+        start, stop = max(alpha.x, left), min(alpha.x + alpha.width, left + width)
+        if start < stop:
+            offset = row * alpha.width - alpha.x
+            line[start - left:stop - left] = [
+                _BYTE_VALUES[byte] for byte in alpha.pixels[offset + start:offset + stop]]
+    return line
+
+
 def _value(mask: HitMask, alpha: Alpha | None, x: int, y: int) -> float:
     """A row's own coverage at a pixel, 0 to 1: its soft edge if it has one."""
     if alpha is not None:
@@ -485,7 +554,17 @@ class Document:
         other.photo = self.photo
         other._geometry = self._geometry
         other._hard = self._hard.copy()
+        other._coverage = self._coverage.copy()
         other._guards = self._guards.copy()
+        return other
+
+    def with_soft_edges(self, alphas: Mapping[int, Alpha]) -> Document:
+        """A copy whose leaves in ``alphas`` read those soft edges, their hard masks as
+        they are: the document as its refines show, for ``coverage``."""
+        other = self.clone()
+        for ident, alpha in alphas.items():
+            other.rows[ident] = replace(other.rows[ident], alpha=alpha)
+        other._coverage = {}
         return other
 
     def adopt(self, staged: Document) -> None:
@@ -496,6 +575,8 @@ class Document:
         """Forget what was worked out from the shapes, after one changed."""
         self._geometry: Geometry | None = None
         self._hard: dict[tuple[int, Shape], HitMask] = {}
+        # coverage's answers: an open edit's previews each start from the group's.
+        self._coverage: dict[tuple[int, Shape], Alpha] = {}
         # (base, cutter) -> whether an automatic cut would erase the base's remainder.
         self._guards: dict[tuple[int, int], Refusal | None] = {}
 
@@ -658,6 +739,19 @@ class Document:
     def remember_draft(self, ident: int, draft: Draft) -> None:
         self._touch(ident, draft=draft)
 
+    def restack(self, ident: int, edits: tuple[Override, ...]) -> None:
+        """A compound's edits, all of them: a view of it with some taken off or laid in
+        (segment_edges), never an edit of its own."""
+        self._check_box(*(crop for edit in edits for crop in (edit.region, edit.mask, edit.alpha)))
+        self.groups[ident] = replace(self.groups[ident], edits=edits)
+        self._invalidate()
+
+    def accept_edges(self, edges: Mapping[int, AcceptedEdge]) -> None:
+        """Rows show these refines from now on. A row since deleted takes none."""
+        for ident, edge in edges.items():
+            if ident in self.rows:
+                self.rows[ident] = replace(self.rows[ident], edge=edge)
+
     def rename(self, ident: int, name: str) -> None:
         self._touch(ident, name=name)
 
@@ -669,16 +763,111 @@ class Document:
         """
         self._check_box(mask, alpha)
         if ident in self.groups:
-            left, top, right, bottom = self._bounds(ident)
-            own_cuts = tuple(relation for relation, cut in self.cuts.items() if cut.base == ident)
-            coverage = self._pixel_values
-            pixels = bytes(round(OPAQUE * coverage(x, y, own_cuts)(ident))
-                           for y in range(top, bottom) for x in range(left, right))
-            before = Alpha(left, top, right - left, bottom - top, pixels)
+            before = self.coverage(ident)
             self.override(ident, Override.between(self.hard(ident), before, mask, alpha))
             return
         self._touch(ident, mask=mask, alpha=alpha, asset=asset)
         self._invalidate()
+
+    def coverage(self, ident: int, shape: Shape = Shape.AS_DRAWN) -> Alpha:
+        """A row's soft coverage over its bounds, as Result reads it: before its own cuts
+        (what Edit starts from, and what replace diffs against), or after them.
+
+        _pixel_values's rule, a row at a time: a group's bounds run to a million
+        pixels, and Edit opens on the UI thread. Only the seam fill goes pixel
+        by pixel, where it may not be 0 (_seam_pixels).
+
+        Kept until a shape changes, as the hard masks are.
+        """
+        known = self._coverage.get((ident, shape))
+        if known is not None:
+            return known
+        left, top, right, bottom = self._bounds(ident)
+        own_cuts = frozenset(relation for relation, cut in self.cuts.items()
+                             if cut.base == ident and shape is Shape.AS_DRAWN)
+        width = right - left
+        lines = (self._values_on(ident, y, left, width, own_cuts, {})
+                 for y in range(top, bottom))
+        pixels = b"".join(bytes(round(OPAQUE * value) for value in line) for line in lines)
+        found = Alpha(left, top, width, bottom - top, pixels)
+        self._coverage[ident, shape] = found
+        return found
+
+    def _values_on(self, ident: int, y: int, left: int, width: int, skipped: frozenset[int],
+                   known: dict[int, list[float]]) -> list[float]:
+        """Each row's coverage along row ``y`` from ``left``, as _pixel_values's ``value``
+        gives it a pixel at a time; ``known`` holds the rows done on this line."""
+        if ident in known:
+            return known[ident]
+        if ident == WHOLE_PHOTO:
+            line = [float(0 <= y < self.height and 0 <= x < self.width)
+                    for x in range(left, left + width)]
+        elif ident in self.groups:
+            group = self.groups[ident]
+            parts = [self._values_on(part, y, left, width, skipped, known)
+                     for part in group.included]
+            if len(parts) > 1:
+                line = list(map(max, *parts))
+            else:
+                line = list(parts[0]) if parts else [0.] * width
+            for x in self._seam_pixels(group.included, y, left, width):
+                if line[x - left] >= 1.:
+                    continue                    # opaque already: no fill adds to it
+                fill = self._seam(x, y, skipped)(group.included,
+                                                 self._pixel_values(x, y, skipped))
+                line[x - left] = max(line[x - left], fill)
+            for edit in group.edits:
+                inside = _bits_on(edit.region, y, left, width)
+                if inside.count(OPAQUE):
+                    own = _own_on(edit.mask, edit.alpha, y, left, width)
+                    line = [new if covered else old
+                            for old, new, covered in zip(line, own, inside)]
+        else:
+            row = self.rows[ident]
+            line = _own_on(row.mask, row.alpha, y, left, width)
+        for relation, cut in self.cuts.items():
+            if cut.base == ident and relation not in skipped:
+                cutter = self._values_on(cut.cutter, y, left, width, skipped, known)
+                line = [value * (1 - taken) for value, taken in zip(line, cutter)]
+        known[ident] = line
+        return line
+
+    def _seam_pixels(self, pieces: Sequence[int], y: int, left: int,
+                     width: int) -> list[int]:
+        """The pixels of row ``y`` from ``left`` where _seam's fill may not be 0: their
+        window reaches the hard pixels of two pieces or more, and no one piece covers
+        every covered pixel in it (as a part nested in another does)."""
+        full = (1 << self.width) - 1
+        lines: dict[int, list[int]] = {}
+        for piece in pieces:
+            if piece == WHOLE_PHOTO:
+                lines[piece] = [full] * (2 * SEAM_REACH + 1)
+            else:
+                mask = self.hard(piece, Shape.AFTER_CUTS)
+                lines[piece] = [_line(mask, y + dy)
+                                for dy in range(-SEAM_REACH, SEAM_REACH + 1)]
+        union = [0] * (2 * SEAM_REACH + 1)
+        for rows in lines.values():
+            union = [covered | row for covered, row in zip(union, rows)]
+        once = twice = 0
+        for rows in lines.values():
+            reach = _reach(rows)
+            twice |= once & reach
+            once |= reach
+        found_bits = twice
+        for piece, rows in lines.items():
+            if piece == WHOLE_PHOTO and any(cut.base == WHOLE_PHOTO
+                                            for cut in self.cuts.values()):
+                continue                        # its cuts aren't in its full rows
+            # The fill is 0 where this piece covers all the window's covered pixels.
+            found_bits &= _reach([covered & ~row for covered, row in zip(union, rows)])
+        found_bits = (found_bits >> left) & ((1 << width) - 1)
+        found = []
+        while found_bits:
+            low = found_bits & -found_bits
+            found.append(left + low.bit_length() - 1)
+            found_bits ^= low
+        return found
 
     def override(self, ident: int, edit: Override) -> None:
         self._check_box(edit.region, edit.mask, edit.alpha)

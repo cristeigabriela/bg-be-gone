@@ -386,35 +386,66 @@ def test_a_stroke_that_fully_covers_a_pixel_beats_the_model():
     assert out[150, 248] == CUT, "a painted-out pixel stays out, whatever ViTMatte says"
 
 
+class Gap(Enum):
+    """A clear gap a paint-in left inside its disc, on a 40 x 40 kept patch."""
+
+    SPECK = "speck"  # 2 x 3 px: the brush's leftover
+    HOLE = "hole"  # 16 x 16 px: a real hole, its core 8 px from any raised pixel
+    OFF_THE_DISC = "off the disc"  # a speck no paint-in's disc covers
+    PAINTED_OUT = "painted out"  # a speck a later paint-out cleared on purpose
+
+
+class Released(Enum):
+    """How much of a gap goes back to ViTMatte."""
+
+    ALL = "all of it"
+    NONE = "none of it"
+
+
+GAPS = {
+    Gap.SPECK: (slice(20, 22), slice(20, 23)),
+    Gap.HOLE: (slice(12, 28), slice(12, 28)),
+    Gap.OFF_THE_DISC: (slice(20, 22), slice(20, 23)),
+    Gap.PAINTED_OUT: (slice(20, 22), slice(20, 23)),
+}
+
+
 @pytest.mark.parametrize(
-    "refined_byte, before, after, expected",
+    "gap, released",
     [
-        (191, 255, 255, 191),
-        (191, 128, 255, 255),
-        (40, 0, 64, 64),
-        (200, 255, 155, 122),
-        (200, 255, 0, 0),
+        (Gap.SPECK, Released.ALL),
+        (Gap.HOLE, Released.NONE),
+        (Gap.OFF_THE_DISC, Released.NONE),
+        (Gap.PAINTED_OUT, Released.NONE),
     ],
     ids=[
-        # No stroke here: the refined edge stands.
-        "untouched",
-        # An exact paint-in: fully kept.
-        "painted-in-fully",
-        # An edge-following paint-in at 64: the refined edge rises to it (max).
-        "painted-in-softly",
-        # An edge-following paint-out keeping 155 of 255: the refined edge keeps that share.
-        "painted-out-softly",
-        # An exact paint-out: fully out.
-        "painted-out-fully",
+        # Every pixel lies within 5 px of what the stroke raised: ViTMatte decides it.
+        "speck-goes-to-vitmatte",
+        # The hole keeps its core, so it stays a hole: none of it is released.
+        "real-hole-stays",
+        # Only a paint-in's leftovers: a gap elsewhere is the trimap's.
+        "off-the-disc-stays",
+        # A pixel a stroke cleared on purpose is never handed back.
+        "painted-out-stays",
     ],
 )
-def test_strokes_apply_again_after_refining(refined_byte, before, after, expected):
-    out = edge_refine.restroke(
-        np.array([[refined_byte]], np.uint8),
-        np.array([[before]], np.uint8),
-        np.array([[after]], np.uint8),
-    )
-    assert out[0, 0] == expected
+def test_the_specks_rule_hands_back_only_a_paint_ins_leftovers(gap, released):
+    soft = np.full((40, 40), KEPT, np.uint8)
+    soft[GAPS[gap]] = CUT
+    tri = np.where(soft >= edge_refine.HARD, np.uint8(KEPT), np.uint8(CUT))
+    footprint = np.zeros((40, 40), bool)
+    if gap is not Gap.OFF_THE_DISC:
+        footprint[4:36, 4:36] = True
+    raised = footprint & (soft == KEPT)
+    cut = None
+    if gap is Gap.PAINTED_OUT:
+        cut = soft == CUT
+    out = edge_refine.released_specks(tri, soft, edge_refine.Specks(footprint, raised), cut)
+    gap_pixels = soft == CUT
+    if released is Released.ALL:
+        assert (out == gap_pixels).all(), "the whole speck, and nothing else, goes back"
+    else:
+        assert not out.any(), f"{int(out.sum())} px of the {gap.value} went back to ViTMatte"
 
 
 @pytest.mark.parametrize(

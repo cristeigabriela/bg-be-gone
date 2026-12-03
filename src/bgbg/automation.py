@@ -85,6 +85,9 @@ _EARLY_US = 2_000
 # How long a screenshot waits for the next frame, when the window had none to give.
 _SCREENSHOT_WAIT_MS = 3000
 _MAX_IDLE_TIMEOUT_MS = 300_000
+# A refined fringe pixel (state's "fringe") lies this far inside it, in image pixels, so a
+# click zoomed in on it lands inside whatever the rounding.
+_FRINGE_MARGIN_PX = 3
 
 Reply = Callable[[dict[str, Any]], None]
 
@@ -1700,6 +1703,10 @@ class WindowTarget:
                 reasons.append(f"{len(page._jobs)} Segment job(s) out")
             if getattr(getattr(page, "_load", None), "value", "idle") != "idle":
                 reasons.append("Segment's model is loading")
+            # A reply that asks for a render (seg_colors) leaves nothing out until the
+            # render goes: it's busy until then, or a test reads Result before it changes.
+            if getattr(page, "_render_timer", 0):
+                reasons.append("Segment's Result render is scheduled")
             binding = page.binding
             if binding is not None and binding.jobs is not None:
                 pending = [
@@ -1766,6 +1773,41 @@ def view_state(view: ImageView) -> dict[str, Any]:
     }
 
 
+# The last _fringe: the refined shapes it was for, and its answer. State is read often
+# while a test waits; the shapes change only with the document.
+_fringe_cache: list[Any] = [None, None]
+
+
+def _fringe(page: Any, binding: Any) -> list[int] | None:
+    """A pixel a click on Source hits a refined object on that its hard mask doesn't cover,
+    _FRINGE_MARGIN_PX inside that fringe; None when there's none. The UI suite clicks it."""
+    document = binding.pointer.doc
+    shapes = page._refined_shapes(document)
+    if _fringe_cache[0] is not shapes:
+        _fringe_cache[:] = [shapes, _fringe_in(document, shapes)]
+    return _fringe_cache[1]
+
+
+def _fringe_in(document: Any, shapes: Any) -> list[int] | None:
+    import segment_paint as paint
+
+    margin = _FRINGE_MARGIN_PX
+    for ident, shown in shapes.items():
+        fringe = paint.subtract(shown.hit, document.hard(ident))
+        rows = list(fringe.rows())
+        for index in range(margin, len(rows) - margin):
+            inside = rows[index]
+            for other in rows[index - margin : index + margin + 1]:
+                inside &= other
+            column_wise = inside
+            for step in range(1, margin + 1):
+                inside &= (column_wise >> step) & (column_wise << step)
+            if inside:
+                column = (inside & -inside).bit_length() - 1
+                return [fringe.x + column, fringe.y + index]
+    return None
+
+
 def _segment_state(page: Any) -> dict[str, Any]:
     binding = page.binding
     out: dict[str, Any] = {
@@ -1778,11 +1820,15 @@ def _segment_state(page: Any) -> dict[str, Any]:
     if binding is None:
         return out
     doc = binding.document
+    # Each row's refine as its subtitle says it, and the refine asked for or out.
+    edge_states = page._edge_states()
+    live = page._live
     rows = []
     for ident in doc.order:
         row = doc.rows.get(ident)
         if row is None:
             continue
+        state = edge_states.get(ident)
         rows.append(
             {
                 "id": row.id,
@@ -1790,8 +1836,25 @@ def _segment_state(page: Any) -> dict[str, Any]:
                 "eye": doc.eye(row.id).name,
                 "touched": row.touched.name,
                 "compound": ident in doc.groups,
+                "edge": state.name if state is not None else None,
+                "edge_strokes": row.edge.strokes if row.edge is not None else None,
             }
         )
+    if live is not None:
+        scope = live.asked_scope()
+        out["refine"] = {
+            # How Result's edges are going (segment_matte.Edges): FAILED for a refine that
+            # couldn't run.
+            "edges": page._edge_status()[0].name,
+            "scope": list(scope) if scope is not None else None,
+            "out": live.edges_in_flight is not None,
+            "stale": sorted(live.stale),
+            "colors_pending": live.colors_pending,
+            "colors_round": page._colors_round,
+            # The kept objects Source fills from a refined edge.
+            "source_soft": sum(1 for soft in page.canvas.scene.kept_soft if soft is not None),
+            "fringe": _fringe(page, binding),
+        }
     slots = binding.session.history.slots
     out.update(
         {
@@ -1811,6 +1874,8 @@ def _segment_state(page: Any) -> dict[str, Any]:
                 "row": binding.editing.target,
                 "tool": binding.editing.tool.name,
                 "dirty": binding.editing.edit.dirty,
+                # A Refine edge made in this edit shows (an edit step).
+                "refined": bool(binding.editing.edit.edges),
             },
             "armed": binding.pointer.armed.name,
             "escape": binding.escape_meaning().name,

@@ -36,6 +36,7 @@ import segment_words as words
 from segment_brush import Answer, Canceled, DragShown, Failed, SnapJob, Snaps, SnapWorkerError
 from segment_controller import (
     BOX_LATCH_PX,
+    AcceptEdges,
     Action,
     Armed,
     Blocked,
@@ -53,6 +54,7 @@ from segment_controller import (
 )
 from segment_document import (
     WHOLE_PHOTO,
+    AcceptedEdge,
     Alpha,
     Bounds,
     Chosen,
@@ -314,12 +316,17 @@ class Question:
 
 @dataclass(frozen=True)
 class Decoded:
-    """One decode of an edit's prompts: its mask, soft edge, mask PNG and asset."""
+    """One decode of an edit's prompts: its mask, soft edge, mask PNG and asset.
+
+    ``baked`` is how many of the draft's strokes the shape already holds: the
+    row as applied holds its own. Only the strokes after them are painted on it.
+    """
 
     mask: HitMask
     alpha: Alpha | None
     png: str | None
     asset: MaskAsset | None
+    baked: int = 0
 
 
 @dataclass
@@ -487,6 +494,13 @@ class SegmentBinding:
         slots = self.session.history.slots
         return self._steps.get(slots[-1].seq, "last step") if slots else None
 
+    def redo_step(self) -> int | None:
+        """The page history step Redo brings back (its slot's seq), or None: none, or Redo
+        acts inside an edit or a draft."""
+        if self.editing is not None or self.find_draft is not None or not self._undone:
+            return None
+        return self._undone[-1]
+
     def redo_label(self) -> str | None:
         if self.editing is not None:
             return None
@@ -604,7 +618,7 @@ class SegmentBinding:
         x, y = source
         inside = 0 <= x < document.width and 0 <= y < document.height
         point = (floor(x), floor(y))
-        stack = _stack(document, *point) if inside else ()
+        stack = self.pointer.stack_at(point) if inside else ()
         if self.combine is not None:
             row = self._combine_row(stack)
             if row is None:
@@ -1015,6 +1029,10 @@ class SegmentBinding:
         preview.replace(editing.target, mask, alpha, editing.asset)
         # As Apply records it: Result replays the draft's strokes onto a matte (strokes_on).
         preview.remember_draft(editing.target, editing.draft)
+        edges = editing.edit.edges
+        if edges:
+            # A Refine edge made in this edit shows, with the strokes since on top.
+            preview.accept_edges(edges)
         return preview
 
     def _edit_off_screen(self, editing: Editing) -> OffScreen | None:
@@ -1093,6 +1111,31 @@ class SegmentBinding:
         label = f"Rename {words.name(self.document, row)}"
         return self._record(Command(lambda d: d.rename(row, name), (row,)), label)
 
+    def accept_edges(self, edges: Mapping[int, AcceptedEdge],
+                     asked: tuple[int, ...]) -> Slot | None:
+        """A refine's edges go to their rows as one Undo step, named for the rows asked."""
+        if not edges:
+            return None
+        named = [row for row in asked if row in self.document.rows] or list(edges)
+        label = words.refine_step(self.document, named)
+        command = AcceptEdges(tuple(edges.items()))
+        # The refine's own toast says it.
+        return self._record(Command(command.apply, tuple(edges)), label, Notice.SAID)
+
+    def edit_refined(self, edges: Mapping[int, AcceptedEdge]) -> int | None:
+        """A Refine edge made in Edit shape: an edit step with the edges of every row it
+        touched, which Edit's Undo and Discard take back. Returns the edit's revision that
+        shows it, or None with no edit open."""
+        editing = self.editing
+        if editing is None:
+            return None
+        request = editing.edit.refined(edges)
+        if request is None:
+            return None
+        self._edit_send(request)
+        self._on_change()
+        return request.revision
+
     def keep_all_wholes(self) -> Slot | None:
         """The list menu's Keep all wholes, through the document's own rule."""
         before = set(self.document.contributors())
@@ -1163,7 +1206,9 @@ class SegmentBinding:
         document = self.document
         if not (0 <= x < document.width and 0 <= y < document.height):
             return
-        row = self._combine_row(_stack(document, floor(x), floor(y)))
+        point = floor(x), floor(y)
+        row = self._combine_row(self.pointer.stack_at(point) if document is self.pointer.doc
+                                else _stack(document, *point))
         if row is not None:
             self.toggle_operand(row)
 
@@ -1378,8 +1423,8 @@ class SegmentBinding:
         start = edit.start
         start_png = self._start_png(start.mask, start.alpha)
         self.editing = Editing(edit, row, radius, asset=start.asset, shown_png=start_png)
-        self.editing.decoded[(start.draft.prompts, start.draft.box)] = \
-            Decoded(start.mask, start.alpha, start_png, start.asset)
+        self.editing.decoded[(start.draft.prompts, start.draft.box)] = _start_decoded(
+            start, start_png)
         self.editing.preview = (start.mask, start.alpha)
         self._on_change()
         return None
@@ -1651,8 +1696,7 @@ class SegmentBinding:
             return
         if not request.draft.prompts and request.draft.box is None:
             # Nothing left to decode: back to the starting mask, with the strokes.
-            start = editing.edit.start
-            self._edit_full(request, Decoded(start.mask, start.alpha, None, start.asset))
+            self._edit_full(request, _start_decoded(editing.edit.start))
             return
         if self.held is Held.PAUSED:
             editing.held = Held.PAUSED
@@ -1694,7 +1738,7 @@ class SegmentBinding:
         strokes = _strokes(request.draft)
         # While a stroke waits, it paints what has landed and its disc elsewhere, as it showed
         # while it was dragged; Apply waits for the rest below.
-        shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(strokes),
+        shaped, soft = paint.paint(decoded.mask, decoded.alpha, list(strokes[decoded.baked:]),
                                    document.width, document.height,
                                    lambda stroke: self.snaps.coverage_so_far(
                                        stroke, document.width, document.height))
@@ -1759,8 +1803,7 @@ class SegmentBinding:
             draft = request.draft
             known = editing.decoded.get((draft.prompts, draft.box))
             if known is None and not draft.prompts and draft.box is None:
-                start = editing.edit.start
-                known = Decoded(start.mask, start.alpha, None, start.asset)
+                known = _start_decoded(editing.edit.start)
             if known is not None:
                 self._edit_full(request, known)
         self._on_change()
@@ -1880,4 +1923,9 @@ def replayed_strokes(row: Row) -> tuple[Stroke, ...]:
 
 def _strokes(draft: Draft) -> tuple[Stroke, ...]:
     return tuple(stroke for stroke in draft.strokes if isinstance(stroke, Stroke))
+
+
+def _start_decoded(start: Row, png: str | None = None) -> Decoded:
+    """An Edit's starting shape as a decode: the row as applied, its strokes already in."""
+    return Decoded(start.mask, start.alpha, png, start.asset, baked=len(_strokes(start.draft)))
 

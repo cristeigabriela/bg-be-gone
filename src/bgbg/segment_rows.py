@@ -7,7 +7,7 @@ Plain Python, so the projection is tested without GTK.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from enum import Enum
 
@@ -75,6 +75,8 @@ class ListRow:
     relation: int | None = None
     cut_state: CutState = CutState.ACTIVE
     tooltip: str = ""
+    # Its refine, at Refined and Finest; in ``subtitle`` too.
+    edge: EdgeState | None = None
 
     def walk(self) -> Iterator[ListRow]:
         yield self
@@ -95,12 +97,23 @@ def origin(document: Document, ident: int) -> Origin:
     return Origin.FOUND
 
 
-def _subtitle(document: Document, ident: int) -> str:
+class EdgeState(Enum):
+    """What a row's subtitle says about its refine, at Refined and Finest. Always words,
+    never color alone."""
+
+    REFINING = "Refining…"
+    REFINED = "Refined"
+    OUT_OF_DATE = "Edges out of date"
+
+
+def _subtitle(document: Document, ident: int, edge: EdgeState | None = None) -> str:
     kind = origin(document, ident)
     if kind is Origin.GROUP:
         count = len(document.groups[ident].members)
-        return f"Group · {count} part" + ("" if count == 1 else "s")
-    return str(kind.value)
+        said = f"Group · {count} part" + ("" if count == 1 else "s")
+    else:
+        said = str(kind.value)
+    return said if edge is None else f"{said} · {edge.value}"
 
 
 def _look(document: Document, ident: int) -> tuple[Look, str]:
@@ -128,8 +141,11 @@ def _cuts(document: Document, base: int) -> tuple[ListRow, ...]:
     return tuple(rows)
 
 
-def project(document: Document) -> tuple[ListRow, ...]:
-    """The list's top-level rows, each with its nested rows and cut sub-rows."""
+def project(document: Document,
+            edges: Mapping[int, EdgeState] | None = None) -> tuple[ListRow, ...]:
+    """The list's top-level rows, each with its nested rows and cut sub-rows. ``edges``
+    says each row's refine, at Refined and Finest."""
+    said = edges or {}
     parents = document.parents()
     children: dict[int | None, list[int]] = {}
     for ident in document.order:
@@ -143,8 +159,9 @@ def project(document: Document) -> tuple[ListRow, ...]:
         nested = tuple(build(child) for child in children.get(ident, ()))
         kind = Kind.GROUP if ident in document.groups else Kind.OBJECT
         return ListRow(("object", ident), kind, ident, document.rows[ident].name,
-                       _subtitle(document, ident), look, _cuts(document, ident) + nested,
-                       tooltip=tooltip)
+                       _subtitle(document, ident, said.get(ident)), look,
+                       _cuts(document, ident) + nested,
+                       tooltip=tooltip, edge=said.get(ident))
 
     photo = ListRow(("photo", WHOLE_PHOTO), Kind.PHOTO, WHOLE_PHOTO, words.WHOLE_PHOTO_NAME,
                     Origin.PHOTO.value, _look(document, WHOLE_PHOTO)[0],

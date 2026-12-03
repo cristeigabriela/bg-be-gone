@@ -1,10 +1,13 @@
 """A Segment document's eyes, cuts and compounds, in source pixels, without GTK or a model."""
 
+from enum import Enum
+
 import pytest
 
 from segment_document import (
     OPAQUE,
     WHOLE_PHOTO,
+    Alpha,
     Chosen,
     CutRefusedError,
     Document,
@@ -12,6 +15,8 @@ from segment_document import (
     Override,
     Refusal,
     Row,
+    Shape,
+    _value,
 )
 from segment_geometry import HitMask
 from segscene import (
@@ -24,6 +29,7 @@ from segscene import (
     RIGHT,
     SHIRT,
     TOUCHING_SIZE,
+    block,
     eyes,
     hat_and_logo_scene,
     person_scene,
@@ -31,6 +37,7 @@ from segscene import (
     result_rows,
     samples,
     soft,
+    soft_block,
     strip,
     touching_scene,
 )
@@ -370,3 +377,140 @@ def test_an_object_with_nothing_touching_it_keeps_its_own_edge():
     _, height = TOUCHING_SIZE
     assert result_rows(touching_scene(right=Eye.OFF)) == [list(LEFT_EDGE)] * height, (
         "the seam fill only joins kept objects; an edge alone fades as it was feathered")
+
+
+class Coverage(Enum):
+    """A compound whose coverage Edit starts from."""
+
+    # Two parts that touch, each feathered alone: the seam fill closes them.
+    SEAM = "seam"
+    # A part cut by a soft cutter, the compound cut by another (skipped: its own).
+    CUTS = "cuts"
+    # A painted edit over part of the compound, hard and soft.
+    EDITS = "edits"
+    # A compound inside a compound, with a part of the outer one touching it.
+    NESTED = "nested"
+    # Two parts that meet in the photo's corner: the seam window runs past the frame.
+    EDGES = "edges"
+
+
+def compound_of(case: Coverage) -> tuple[Document, int]:
+    """The case's document and its compound."""
+    if case is Coverage.SEAM:
+        document = touching_scene()
+        document.combine(3, "Pair", (LEFT, RIGHT))
+        return document, 3
+    if case is Coverage.CUTS:
+        document = touching_scene()
+        document.add(Row(5, "Hole", strip(2, 3), alpha=soft(1, (40, 200, 255, 128, 30))))
+        document.add(piece(6, 6, 2))
+        document.add_cut(10, LEFT, 5)
+        document.combine(3, "Pair", (LEFT, RIGHT))
+        document.add_cut(11, 3, 6)
+        return document, 3
+    if case is Coverage.EDITS:
+        document = touching_scene()
+        document.combine(3, "Pair", (LEFT, RIGHT))
+        width, height = TOUCHING_SIZE
+        painted = HitMask.from_rows(0, 0, [[x not in (1, 5) for x in range(width)]] * height)
+        document.override(3, Override.between(document.hard(3), None, painted, None))
+        brushed = Alpha(2, 1, 4, 2, bytes((90, 180, 250, 10)) * 2)
+        document.override(3, Override.between(document.hard(3), document.coverage(3),
+                                               block(2, 1, 3, 2), brushed))
+        return document, 3
+    if case is Coverage.NESTED:
+        document = touching_scene()
+        document.add(Row(5, "Below", block(0, 3, 8, 2), Eye.ON,
+                         alpha=soft_block(0, 2, (120, 250, 250, 250, 250, 250, 250, 90), 3)))
+        document.combine(3, "Pair", (LEFT, RIGHT))
+        document.combine(4, "All", (3, 5))
+        return document, 4
+    document = Document(*TOUCHING_SIZE)
+    document.add(Row(LEFT, "Left", block(0, 0, 7, 3), Eye.ON,
+                     alpha=soft_block(0, 0, (255, 255, 255, 255, 255, 248, 196, 59), 4)))
+    document.add(Row(RIGHT, "Right", block(6, 2, 2, 3), Eye.ON,
+                     alpha=soft_block(5, 1, (59, 196, 255), 4)))
+    document.combine(3, "Pair", (LEFT, RIGHT))
+    return document, 3
+
+
+@pytest.mark.parametrize("shape", list(Shape), ids=[shape.value for shape in Shape])
+@pytest.mark.parametrize("case", list(Coverage), ids=[case.value for case in Coverage])
+def test_a_compounds_coverage_row_by_row_is_the_per_pixel_rule(case, shape):
+    """Document.coverage goes a row at a time (a group's bounds run to a million pixels,
+    on the UI thread); every byte is _pixel_values's, before the compound's own cuts
+    (Edit's start) or after them (Source's fill)."""
+    document, ident = compound_of(case)
+    left, top, right, bottom = document._bounds(ident)
+    own_cuts = tuple(relation for relation, cut in document.cuts.items()
+                     if cut.base == ident and shape is Shape.AS_DRAWN)
+    expected = bytes(round(OPAQUE * document._pixel_values(x, y, own_cuts)(ident))
+                     for y in range(top, bottom) for x in range(left, right))
+    coverage = document.coverage(ident, shape)
+    assert (coverage.x, coverage.y, coverage.width, coverage.height) == (
+        left, top, right - left, bottom - top)
+    assert coverage.pixels == expected
+
+
+def test_an_overrides_region_row_by_row_is_every_pixel_whose_value_changes():
+    """Override.between reads the soft values a row at a time; its region is still each
+    pixel whose _value differs, soft edges and hard masks alike."""
+    document, ident = compound_of(Coverage.SEAM)
+    before, before_alpha = document.hard(ident), document.coverage(ident)
+    after = block(1, 1, 6, 3)
+    after_alpha = Alpha(1, 1, 6, 3, bytes((255, 196, 0, 90, 255, 7)) * 3)
+    edit = Override.between(before, before_alpha, after, after_alpha)
+    width, height = TOUCHING_SIZE
+    expected = {(x, y) for y in range(height) for x in range(width)
+                if _value(before, before_alpha, x, y) != _value(after, after_alpha, x, y)
+                or before.covers(x, y) != after.covers(x, y)}
+    assert {(x, y) for y in range(height) for x in range(width)
+            if edit.region.covers(x, y)} == expected
+
+
+def test_a_compounds_coverage_is_kept_until_a_shape_changes():
+    """coverage is kept with the hard masks: Edit's previews each start from it. A clone
+    starts with it, and a changed part's clone works it out again."""
+    document, ident = compound_of(Coverage.SEAM)
+    before = document.coverage(ident)
+    assert document.coverage(ident) is before, "kept"
+    changed = document.clone()
+    changed.replace(LEFT, block(0, 0, 2, 5))
+    assert document.coverage(ident) is before, "the original keeps its own"
+    left, top, right, bottom = changed._bounds(ident)
+    assert changed.coverage(ident).pixels == bytes(
+        round(OPAQUE * changed._pixel_values(x, y)(ident))
+        for y in range(top, bottom) for x in range(left, right)), "Left's new shape"
+
+
+class Seam(Enum):
+    """How a group's two 60 x 40 parts, soft all over, lie."""
+
+    # Side by side at x = 60: only the pixels whose seam window reaches both (2 columns
+    # each side, 160 in all) take the per-pixel rule, not all 4,800.
+    SIDE_BY_SIDE = "side by side"
+    # Right inside Left (as a sweater in the person wearing it): Left covers every pixel
+    # Right does, so the fill is 0 everywhere and nothing goes pixel by pixel.
+    NESTED = "nested"
+
+
+@pytest.mark.parametrize("seam", list(Seam), ids=[seam.value for seam in Seam])
+def test_a_compounds_coverage_goes_pixel_by_pixel_only_along_its_seam(monkeypatch, seam):
+    document = Document(120, 40)
+    soft = (200,) * 60
+    document.add(Row(LEFT, "Left", block(0, 0, 60, 40), Eye.ON,
+                     alpha=soft_block(0, 0, soft, 40)))
+    inner = 60 if seam is Seam.SIDE_BY_SIDE else 0
+    document.add(Row(RIGHT, "Right", block(inner, 0, 60, 40), Eye.ON,
+                     alpha=soft_block(inner, 0, soft, 40)))
+    document.combine(3, "Pair", (LEFT, RIGHT))
+    calls = []
+    per_pixel = Document._pixel_values
+
+    def counted(self, x, y, skip=()):
+        calls.append((x, y))
+        return per_pixel(self, x, y, skip)
+
+    monkeypatch.setattr(Document, "_pixel_values", counted)
+    document.coverage(3)
+    assert len(calls) == (160 if seam is Seam.SIDE_BY_SIDE else 0)

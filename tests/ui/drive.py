@@ -20,11 +20,14 @@ if sys.platform != "win32":
     # Before uidrive, which needs Windows to import: CI's Linux job collects tests/ui.
     pytest.skip("the UI driver is Windows only", allow_module_level=True)
 
+import modelinfo  # noqa: E402
 import uidrive  # noqa: E402
 
 TESTDATA = Path(__file__).resolve().parents[1] / "testdata"
 SHAPES = TESTDATA / "ui-shapes.png"
 SUBJECT = TESTDATA / "subject.png"
+# A real photo with hair and a sweater, 2935x1957 (NOTICE: "Test photo").
+HAIR = TESTDATA / "hair-woman.jpg"
 SIZE = (1460, 845)
 LOAD_TIMEOUT_MS = 180_000  # a find, once the model is loaded, on a busy CPU
 # Loading Segment's model: seconds for a CPU worker's MobileSAM, but minutes for a
@@ -76,6 +79,12 @@ class App:
         settings: dict[str, Any],
         env: dict[str, str],
     ) -> App:
+        model = settings.get("model")
+        # The window ignores a model its picker doesn't offer and runs its first one,
+        # BiRefNet General: a 1 GB download, and 8-13 GB of RAM on a CPU worker.
+        assert model is None or model in modelinfo.PICKER_MODELS, (
+            f"the window doesn't offer {model!r}: pick one of modelinfo.PICKER_MODELS"
+        )
         if scratch.exists():
             shutil.rmtree(scratch)
         config = uidrive.LaunchConfig(

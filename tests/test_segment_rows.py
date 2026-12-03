@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from segment_document import WHOLE_PHOTO, Document, Draft, Eye, PointSign, Prompt
-from segment_rows import CutState, Kind, Look, Origin, inside, path_to, project
+from segment_rows import CutState, EdgeState, Kind, Look, Origin, inside, path_to, project
 from segscene import PERSON, POCKET, SHIRT, person_scene, piece, strip
 
 
@@ -55,3 +57,24 @@ def test_a_cut_row_says_what_it_was_cut_from():
     document.add_cut(10, PERSON, POCKET)
     cut = next(row for row in project(document)[1].walk() if row.kind is Kind.CUT)
     assert cut.subtitle == "Cut out of Person", "a cut, not a second Pocket"
+
+
+@pytest.mark.parametrize(
+    ("edge", "subtitle"),
+    [
+        # No refine said: the row's origin alone, as at Off and Soft.
+        (None, "Found"),
+        # The row's refine runs now.
+        (EdgeState.REFINING, "Found · Refining…"),
+        # Its refine shows.
+        (EdgeState.REFINED, "Found · Refined"),
+        # A check found its refine reads differently now: words, never a color alone.
+        (EdgeState.OUT_OF_DATE, "Found · Edges out of date"),
+    ],
+    ids=["none", "refining", "refined", "out-of-date"],
+)
+def test_a_rows_subtitle_says_its_refine(edge, subtitle):
+    document = Document(32, 1)
+    document.add(piece(1, 0, 4))
+    edges = {} if edge is None else {1: edge}
+    assert project(document, edges)[1].subtitle == subtitle

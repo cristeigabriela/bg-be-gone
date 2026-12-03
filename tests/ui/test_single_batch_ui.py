@@ -1,8 +1,8 @@
 """Single and Batch, driven in the real window.
 
-Single runs u2netp, rembg's smallest model (about 5 MB, as the worker tests
-use), picked through the Custom subject so no 1 GB download starts. Each
-step waits for the state it leads to, not for a fixed time.
+Single runs Silueta, the smallest model the window offers (about 44 MB),
+picked through the Custom subject so no 1 GB download starts. Each step
+waits for the state it leads to, not for a fixed time.
 """
 
 from __future__ import annotations
@@ -10,8 +10,10 @@ from __future__ import annotations
 import pytest
 from drive import SUBJECT, TESTDATA, Page
 
-SMALL_MODEL = {"subject": "custom", "model": "u2netp"}
-GENERATE_TIMEOUT_MS = 300_000  # downloads u2netp on a first run
+# Not u2netp, the worker tests' 5 MB model: the window doesn't offer it, so it ran
+# BiRefNet General instead, which took up to 13 GB of RAM on a CPU worker.
+SMALL_MODEL = {"subject": "custom", "model": "silueta"}
+GENERATE_TIMEOUT_MS = 300_000  # downloads Silueta on a first run
 KEY_TIMEOUT_S = 10.0  # how long a click's effect may take to show
 
 

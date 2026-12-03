@@ -270,6 +270,71 @@ def stroke_constraints(before: np.ndarray, after: np.ndarray) -> Constraints:
     return Constraints(kept=(after == KEPT) & (after > before), cut=(after == CUT) & (before > CUT))
 
 
+def intent_constraints(
+    after: np.ndarray, inside: np.ndarray | None, outside: np.ndarray | None
+) -> Constraints:
+    """What brush strokes decided, where Result agrees: kept where a paint-in left a pixel
+    opaque and Result is, cut where a paint-out left it clear and Result is.
+
+    ``inside`` and ``outside`` are Result's side of each row's strokes (segment_paint.Intent):
+    a cutter's paint-in is Result's paint-out. Where two rows disagree, Result has the
+    last word.
+    """
+    after = np.asarray(after)
+    return Constraints(
+        kept=(after == KEPT) & inside if inside is not None else None,
+        cut=(after == CUT) & outside if outside is not None else None,
+    )
+
+
+SPECK_REACH = 5
+"""A gap a paint-in left clear is the brush's leftover, not a hole, when all of it lies
+this close (px) to pixels the strokes raised."""
+
+
+@dataclass(frozen=True)
+class Specks:
+    """What the specks rule reads: every paint-in's disc, and the pixels strokes raised."""
+
+    footprint: np.ndarray  # bool HxW
+    raised: np.ndarray  # bool HxW
+
+
+def released_specks(
+    tri: np.ndarray, soft: np.ndarray, specks: Specks, cut: np.ndarray | None
+) -> np.ndarray:
+    """The pixels of ``tri`` to give back to ViTMatte (bool HxW): the brush's leftovers.
+
+    An edge-following paint-in leaves specks under its disc that its coverage
+    didn't reach. The trimap cuts them, and they'd stay holes. A cut component
+    inside a paint-in's disc goes back to ViTMatte only when all of it lies
+    within SPECK_REACH of raised pixels: a real hole's core lies farther.
+    """
+    from scipy import ndimage
+
+    candidates = (tri == CUT) & (np.asarray(soft) < HARD) & specks.footprint
+    if cut is not None:
+        candidates &= ~cut
+    out = np.zeros(candidates.shape, bool)
+    if not candidates.any():
+        return out
+    ys, xs = np.nonzero(candidates)
+    # Grown past the reach, so a distance up to it is exact inside the crop.
+    grow = SPECK_REACH + 1
+    top, left = max(0, ys.min() - grow), max(0, xs.min() - grow)
+    bottom = min(tri.shape[0], ys.max() + 1 + grow)
+    right = min(tri.shape[1], xs.max() + 1 + grow)
+    raised = specks.raised[top:bottom, left:right]
+    if not raised.any():
+        return out
+    far = ndimage.distance_transform_edt(~raised)
+    labels, count = ndimage.label(candidates[top:bottom, left:right])
+    farthest = np.asarray(ndimage.maximum(far, labels, np.arange(1, count + 1)))
+    near = np.flatnonzero(farthest <= SPECK_REACH) + 1
+    out[top:bottom, left:right] = np.isin(labels, near)
+    return out
+
+
 def merged(*constraints: Constraints) -> Constraints:
     """Several constraints at once: kept where any keeps, cut where any cuts (cut wins)."""
 
@@ -747,10 +812,12 @@ def plan(
     overlap: int = OVERLAP,
     shape: BandShape = BandShape.WHOLE,
     cancel: threading.Event | None = None,
+    specks: Specks | None = None,
 ) -> Plan:
     """The trimap, and the tiles a refine of ``soft`` runs: those holding band pixels.
 
     Needs no model: the worker plans, and shows the band, before it loads ViTMatte.
+    ``specks``, when given, hands the brush's leftovers back to ViTMatte (released_specks).
 
     Raises:
         RefineCanceled: ``cancel`` was set while the trimap was made.
@@ -758,6 +825,8 @@ def plan(
     tri = trimap(
         soft, share=share, pieces=pieces, constraints=constraints, shape=shape, cancel=cancel
     )
+    if specks is not None:
+        tri[released_specks(tri, soft, specks, constraints.cut)] = UNKNOWN
     unknown = tri == UNKNOWN
     tiles, keys, todo = [], [], []
     height, width = tri.shape
@@ -777,6 +846,43 @@ def plan(
         tiles.append(rect)
         keys.append(key)
     return Plan(tri, tuple(tiles), tuple(keys), tuple(todo))
+
+
+def scoped(planned: Plan, wanted: np.ndarray, cache: TileCache | None = None) -> Plan:
+    """``planned`` with only its tiles that hold a pixel of ``wanted`` (bool HxW): a refine
+    of some objects runs the tiles along them alone.
+
+    Every tile over a wanted pixel is kept, its overlaps too, so the wanted
+    pixels blend exactly as in the whole refine. Those to solve are the ones
+    ``cache`` holds now: a plan kept from an earlier request may be reused.
+    """
+    tiles, keys, todo = [], [], []
+    for rect, key in zip(planned.tiles, planned.keys, strict=True):
+        left, top, right, bottom = rect
+        if not wanted[top:bottom, left:right].any():
+            continue
+        if cache is None or key not in cache:
+            todo.append(len(tiles))
+        tiles.append(rect)
+        keys.append(key)
+    return Plan(planned.trimap, tuple(tiles), tuple(keys), tuple(todo))
+
+
+def reach(pieces: Sequence[Piece], share: float) -> int:
+    """How far any of ``pieces``' bands reaches from its hard edge (px): every undecided
+    pixel lies this near some object's hard pixels."""
+    return max((band_px(piece.hard, share) for piece in pieces), default=BAND_MIN)
+
+
+def exact(planned: Plan, part: Plan) -> np.ndarray:
+    """Where a refine of ``part``'s tiles alone gives the whole refine's pixels (bool HxW):
+    every decided pixel, and the band's pixels whose tiles ``part`` all runs."""
+    missing = np.zeros(planned.trimap.shape, bool)
+    running = set(part.tiles)
+    for left, top, right, bottom in planned.tiles:
+        if (left, top, right, bottom) not in running:
+            missing[top:bottom, left:right] = True
+    return (planned.trimap != UNKNOWN) | ~missing
 
 
 def refine(
@@ -804,8 +910,8 @@ def refine(
 
     In order: the plan (unless given), the tiles, blended into one coverage;
     the haze fallback, then the constraints put back; the colors, on that
-    final coverage. Strokes that don't fully cover a pixel apply after, in
-    the caller (``restroke``).
+    final coverage. ``soft`` already holds the brush strokes: what they
+    decided comes in as ``constraints``.
 
     Args:
         image: RGB uint8 HxWx3, the picture.
@@ -874,11 +980,12 @@ def refine(
             grounds.stop()
         raise
     coverage = np.where(tri == KEPT, np.uint8(KEPT), np.uint8(CUT))
-    # Only the band's pixels are blended: the rest are 0 or 1, cut or kept.
+    # Only the band's pixels are blended: the rest are 0 or 1, cut or kept. A band pixel
+    # no tile ran (a scoped refine's, away from its objects) keeps its coverage.
     blended = acc[unknown]
     reached = weights[unknown]
     np.divide(blended, reached, out=blended, where=reached > 0)
-    blended[reached <= 0] = 0.0
+    blended[reached <= 0] = soft[unknown][reached <= 0] / KEPT
     coverage[unknown] = np.round(np.clip(blended.astype(np.float64), 0.0, 1.0) * 255).astype(
         np.uint8
     )
@@ -1278,31 +1385,18 @@ def _colors(
     Raises:
         RefineCanceled: ``cancel`` was set between two tiles.
     """
-    height, width = coverage.shape
     colors = np.array(image, np.uint8)
     if progress is not None:
         progress(0, len(tiles))
-    for done, (left, top, right, bottom) in enumerate(tiles, start=1):
+    for done, rect in enumerate(tiles, start=1):
         _check(cancel)
-        g_left, g_top = max(0, left - margin), max(0, top - margin)
-        g_right, g_bottom = min(width, right + margin), min(height, bottom + margin)
-        grown = slice(g_top, g_bottom), slice(g_left, g_right)
-        key = _key(
-            "colors",
-            image_key,
-            (left, top, right, bottom),
-            (g_left, g_top),
-            np.ascontiguousarray(coverage[grown]).tobytes(),
-        )
+        key = colors_key(image_key, rect, coverage, margin)
         known = cache.get(key) if cache is not None else None
         if known is None:
-            alpha = coverage[grown].astype(np.float64) / 255.0
-            estimated = estimate(image[grown].astype(np.float64) / 255.0, alpha)
-            rgb = np.clip(np.round(np.asarray(estimated) * 255.0), 0, 255).astype(np.uint8)
-            inner = rgb[top - g_top : bottom - g_top, left - g_left : right - g_left]
-            known = Solved(np.ascontiguousarray(inner))
+            known = estimate_colors(image, coverage, rect, margin, estimate)
             if cache is not None:
                 cache.put(key, known)
+        left, top, right, bottom = rect
         window = (slice(top, bottom), slice(left, right))
         # A fully kept pixel shows the subject alone: the photo's own color is its color.
         # The estimate smooths it toward its neighbors' (by up to 45 of 255 beside 0.5).
@@ -1313,32 +1407,59 @@ def _colors(
     return colors
 
 
+def _grown(rect: Rect, shape: tuple[int, ...], margin: int) -> tuple[slice, slice]:
+    """``rect`` grown by ``margin``, within a picture of ``shape``: what its colors read."""
+    left, top, right, bottom = rect
+    height, width = shape[:2]
+    return (
+        slice(max(0, top - margin), min(height, bottom + margin)),
+        slice(max(0, left - margin), min(width, right + margin)),
+    )
+
+
+def colors_key(image_key: str, rect: Rect, coverage: np.ndarray, margin: int) -> str:
+    """What a tile's colors read: the picture, and the coverage over the tile grown by
+    ``margin``. A tile whose neighborhood didn't change keeps its colors."""
+    grown = _grown(rect, coverage.shape, margin)
+    return _key(
+        "colors",
+        image_key,
+        rect,
+        (grown[1].start, grown[0].start),
+        np.ascontiguousarray(coverage[grown]).tobytes(),
+    )
+
+
+def estimate_colors(
+    image: np.ndarray, coverage: np.ndarray, rect: Rect, margin: int, estimate: Estimate
+) -> Solved:
+    """The foreground's colors over one tile (uint8 RGB, the tile's size), estimated over
+    the tile grown by ``margin`` so they agree across its edge."""
+    grown = _grown(rect, coverage.shape, margin)
+    alpha = coverage[grown].astype(np.float64) / 255.0
+    estimated = estimate(image[grown].astype(np.float64) / 255.0, alpha)
+    rgb = np.clip(np.round(np.asarray(estimated) * 255.0), 0, 255).astype(np.uint8)
+    left, top, right, bottom = rect
+    inner = rgb[
+        top - grown[0].start : bottom - grown[0].start,
+        left - grown[1].start : right - grown[1].start,
+    ]
+    return Solved(np.ascontiguousarray(inner))
+
+
+def soft_tiles(coverage: np.ndarray, tile: int = TILE, overlap: int = OVERLAP) -> list[Rect]:
+    """The grid's tiles that hold a soft pixel of ``coverage`` (neither 0 nor 255): the
+    tiles whose colors a refined Result shows."""
+    height, width = coverage.shape
+    soft = (coverage > CUT) & (coverage < KEPT)
+    return [
+        rect
+        for rect in grid(height, width, tile, overlap)
+        if soft[rect[1] : rect[3], rect[0] : rect[2]].any()
+    ]
+
+
 # ---------------------------------------------------------------- after the refine
-
-
-def restroke(refined: np.ndarray, before: np.ndarray, after: np.ndarray) -> np.ndarray:
-    """Refined coverage with the brush strokes' effect applied again: Result ``after`` the
-    strokes against ``before`` them (all uint8 HxW, before the photo's own alpha).
-
-    Where a stroke raised Result, the refined edge rises to it (max, as a
-    paint-in's coverage is maxed in); where it lowered Result, the refined
-    edge is scaled by the same share (as a paint-out multiplies). That is
-    the leaf arithmetic exactly for a stroke on a kept object or on a cutter.
-
-    NOTE: inside a compound's seam fill (two touching parts) it is an
-    approximation: the fill is solved from the parts' hard pixels, not
-    from their alpha, so a stroke's share there isn't exactly the leaf's.
-    Replaying each stroke onto each leaf's refined edge would be exact,
-    and needs refinement per leaf, which Segment's design doesn't do.
-    """
-    refined = np.asarray(refined, np.float64)
-    before = np.asarray(before, np.float64)
-    after = np.asarray(after, np.float64)
-    raised = np.maximum(refined, after)
-    share = np.divide(after, before, out=np.zeros_like(after), where=before > 0)
-    lowered = refined * share
-    out = np.where(after > before, raised, np.where(after < before, lowered, refined))
-    return np.round(np.clip(out, 0, 255)).astype(np.uint8)
 
 
 def with_source(coverage: np.ndarray, source: np.ndarray | None) -> np.ndarray:
