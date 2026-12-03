@@ -1,0 +1,7 @@
+status=Unsupported
+name=NVIDIA GeForce GTX 1080
+bytes=0
+reason=PyTorch's CUDA build needs an RTX 20 series or newer (compute capability 7.5); this GPU is 6.1
+vendor=nvidia
+gfx=
+lock=

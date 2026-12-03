@@ -42,7 +42,15 @@ class Width(Enum):
     NARROW = "narrow"  # "Refined"
 
 
+class GpuLink(Enum):
+    """Whether the popover offers GPU support, where Refined and Finest need PyTorch."""
+
+    SHOWN = "shown"  # this install can add PyTorch from the window (gpupanel.py)
+    HIDDEN = "hidden"
+
+
 ARMED_NOTE = "Applies at the next Generate"
+GPU_SUPPORT = "GPU support…"
 CANCEL = "Cancel"
 COMPARE = "Compare"
 COMPARE_TIP = "Hold to see the model's own edges (\\ key)"
@@ -118,6 +126,13 @@ class EdgesButton(Gtk.MenuButton):
         self._cancel = Gtk.Button(label=CANCEL, visible=False, margin_top=4)
         self._cancel.connect("clicked", lambda *_: self._act("cancel"))
         box.append(self._cancel)
+        # The window's own action, which opens GPU support's dialog: the
+        # popover goes, as for a level, so it isn't left over the dialog.
+        self._gpu = Gtk.Button(
+            label=GPU_SUPPORT, action_name="win.gpu-support", visible=False, margin_top=4
+        )
+        self._gpu.connect("clicked", lambda *_: self.popdown())
+        box.append(self._gpu)
         self.set_popover(Gtk.Popover(child=box))
         self._sync()
 
@@ -151,6 +166,9 @@ class EdgesButton(Gtk.MenuButton):
         """Levels past ``highest`` can't run here (no PyTorch): shown, not pickable."""
         for quality, (button, _title, _cost) in self._rows.items():
             button.set_sensitive(quality.index <= highest.index)
+
+    def offer_gpu_support(self, link: GpuLink) -> None:
+        self._gpu.set_visible(link is GpuLink.SHOWN)
 
     def label_text(self) -> str:
         label = self._labels.get_visible_child()

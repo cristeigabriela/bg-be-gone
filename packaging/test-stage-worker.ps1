@@ -88,6 +88,68 @@ try {
     if ($out -match 'NonInteractive') { $failures.Add('the wait for Enter failed: the console would close at once') }
     $why = @(Get-Content -LiteralPath $log -ErrorAction SilentlyContinue | Where-Object { $_ -like '!! *' })
     if (-not ($why -match 'not a path inside the folder')) { $failures.Add("-LogFile has no '!! <why>' line for Setup to show") }
+
+    # --- As the window runs it (-Stage): the reason on stdout, nothing left --
+    # The window's GPU support reads the "!! <why>" line from the output.
+    # The window names the folder (-Stage <folder>): a profile folder's name can
+    # have letters the console's code page can't print back. Spelled by code
+    # point: Windows PowerShell reads this file as ANSI.
+    $profileName = "Jo$([char]0xE3)o Gon$([char]0xE7)alves"
+    $windowRun = Join-Path $work "$profileName\worker"
+    New-StandInWorker $windowRun
+    Add-Content -LiteralPath (Join-Path $windowRun 'bg-be-gone-files.txt') -Value '..\outside.txt'
+    $out = & { $ErrorActionPreference = 'Continue'
+               powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1') `
+                   -WorkerDir $windowRun -GfxArch gfx1031 -FindLinks (Join-Path $work 'downloads') `
+                   -Stage "$windowRun.new-1234abcd" 2>&1 |
+                   ForEach-Object { "$_" } }
+    $code = $LASTEXITCODE
+    $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $windowRun) -Directory -Filter 'worker.new-*')
+    Write-Host "Enable-PyTorch.ps1 -Stage on a worker that can't be copied: exit $code"
+    if ($code -ne 1) { $failures.Add("a failure under -Stage exited $code, not 1") }
+    if (-not ($out -match '^!! .*not a path inside the folder')) { $failures.Add("-Stage printed no '!! <why>' line for the window") }
+    if ($left.Count) { $failures.Add("the failed -Stage left $($left.Name -join ', ')") }
+
+    # --- -Stage builds only a new copy of the worker, beside it --------------
+    foreach ($bad in (Join-Path $work 'elsewhere'), $windowRun) {
+        $out = & { $ErrorActionPreference = 'Continue'
+                   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1') `
+                       -WorkerDir $windowRun -GfxArch gfx1031 -Stage $bad 2>&1 | ForEach-Object { "$_" } }
+        $code = $LASTEXITCODE
+        Write-Host "Enable-PyTorch.ps1 -Stage $(Split-Path -Leaf $bad): exit $code"
+        if ($code -ne 1) { $failures.Add("-Stage $bad exited $code, not 1") }
+        if (-not ($out -match "isn't a new copy of")) { $failures.Add("-Stage $bad did not say why it refused") }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $windowRun 'Lib\site-packages\ours.py'))) { $failures.Add('a refused -Stage touched the worker') }
+
+    # --- -RemoveOld: the copy the window renamed aside, by its inventory ------
+    $live = Join-Path $work 'swap\worker'
+    New-StandInWorker $live
+    $old = Join-Path $work 'swap\worker.old-1234abcd'
+    New-StandInWorker $old
+    Set-Content -LiteralPath (Join-Path $old 'notes.txt') -Value "the user's, added after the build"
+    $out = & { $ErrorActionPreference = 'Continue'
+               powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1') `
+                   -WorkerDir $live -RemoveOld $old 2>&1 | ForEach-Object { "$_" } }
+    $code = $LASTEXITCODE
+    Write-Host "Enable-PyTorch.ps1 -RemoveOld: exit $code"
+    $out | Select-Object -Last 2 | ForEach-Object { Write-Host "  $_" }
+    if ($code -ne 0) { $failures.Add("-RemoveOld exited $code") }
+    if (Test-Path -LiteralPath (Join-Path $old 'Lib\site-packages\ours.py')) { $failures.Add('-RemoveOld left a file the old inventory lists') }
+    if (-not (Test-Path -LiteralPath (Join-Path $old 'notes.txt'))) { $failures.Add("-RemoveOld deleted notes.txt, which the inventory doesn't list") }
+    if (-not (Test-Path -LiteralPath (Join-Path $live 'Lib\site-packages\ours.py'))) { $failures.Add('-RemoveOld touched the live worker') }
+
+    # --- -RemoveOld refuses anything but an old copy of the worker ------------
+    $other = Join-Path $work 'swap\something-else'
+    New-StandInWorker $other
+    $out = & { $ErrorActionPreference = 'Continue'
+               powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1') `
+                   -WorkerDir $live -RemoveOld $other 2>&1 | ForEach-Object { "$_" } }
+    $code = $LASTEXITCODE
+    Write-Host "Enable-PyTorch.ps1 -RemoveOld on another folder: exit $code"
+    if ($code -ne 1) { $failures.Add("-RemoveOld on another folder exited $code, not 1") }
+    if (-not ($out -match "isn't an old copy of")) { $failures.Add('-RemoveOld on another folder did not say why it refused') }
+    if (-not (Test-Path -LiteralPath (Join-Path $other 'Lib\site-packages\ours.py'))) { $failures.Add('-RemoveOld removed a folder that is not an old copy') }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force
 }

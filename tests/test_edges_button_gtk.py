@@ -10,6 +10,7 @@ stops the refine and keeps the level (test_segment_page_gtk.py).
 from __future__ import annotations
 
 import enum
+import time
 from dataclasses import dataclass
 
 import pytest
@@ -21,7 +22,7 @@ try:
     gi.require_version("Adw", "1")
 except ValueError:
     pytest.skip("GTK 4 or libadwaita is missing", allow_module_level=True)
-from gi.repository import Adw, Gdk, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 if not Gtk.init_check() or Gdk.Display.get_default() is None:
     pytest.skip("no display to build GTK widgets on", allow_module_level=True)
@@ -32,9 +33,11 @@ from edgequality import STOPS, EdgeQuality  # noqa: E402
 from edgesbutton import (  # noqa: E402
     ARMED_NOTE,
     CANCEL,
+    GPU_SUPPORT,
     ActionSlot,
     EdgesButton,
     EdgesState,
+    GpuLink,
     Offer,
     Slot,
     SlotText,
@@ -176,6 +179,45 @@ def test_a_running_refine_offers_cancel_and_no_result_says_when_it_applies():
     assert offered(button) == {CANCEL}
     button.show_state(EdgesState.ARMED)
     assert offered(button) == {ARMED_NOTE}, "before any result, a pick waits for Generate"
+
+
+def test_the_gpu_support_link_closes_the_popover_it_sits_in():
+    """It opens GPU support's dialog: the popover mustn't stay over it."""
+    window = Gtk.Window()
+    opened: list[str] = []
+    actions = Gio.SimpleActionGroup()
+    gpu_support = Gio.SimpleAction.new("gpu-support", None)
+    gpu_support.connect("activate", lambda *_: opened.append("GPU support"))
+    actions.add_action(gpu_support)
+    window.insert_action_group("win", actions)
+    button = EdgesButton()
+    button.offer_gpu_support(GpuLink.SHOWN)
+    window.set_child(button)
+    window.present()
+    popover = button.get_popover()
+    assert popover is not None
+    try:
+        button.popup()
+        run_until(popover.get_mapped)
+        link = next(
+            w
+            for w in popover_widgets(button)
+            if isinstance(w, Gtk.Button) and w.get_label() == GPU_SUPPORT
+        )
+        link.emit("clicked")
+        run_until(lambda: not popover.get_visible())
+        assert opened == ["GPU support"]
+    finally:
+        window.destroy()
+
+
+def run_until(until, deadline_s: float = 5) -> None:
+    end = time.monotonic() + deadline_s
+    context = GLib.MainContext.default()
+    while not until():
+        assert time.monotonic() < end, "not in time"
+        context.iteration(False)
+        time.sleep(0.005)
 
 
 def test_without_pytorch_refined_and_finest_show_but_cant_be_picked():

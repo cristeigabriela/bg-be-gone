@@ -14,6 +14,12 @@
     name=<GPU name>       as the driver names it
     bytes=<count>         what installing it downloads
     reason=<text>         why not, when not
+    vendor=<vendor>       amd, nvidia, intel, other or none
+    gfx=<target>          an AMD GPU's gfx target
+    lock=<file name>      the lock to install, in LockDir, when Supported
+
+  Setup reads the first four; the window's GPU support reads them all
+  (gpupanel.py), with the same answer as Setup.
 
   It never fails Setup: an error is written as status=Unsupported, with the
   error as the reason.
@@ -44,6 +50,9 @@ try {
         "name=$(ConvertTo-Line $build.Name)"
         "bytes=$($build.DownloadBytes)"
         "reason=$(ConvertTo-Line $build.Reason)"
+        "vendor=$($build.Vendor)"
+        "gfx=$($build.Gfx)"
+        "lock=$(if ($build.Lock) { Split-Path -Leaf $build.Lock })"
     )
 } catch {
     $lines = @('status=Unsupported', 'name=', 'bytes=0', "reason=$(ConvertTo-Line "the GPU check failed: $_")")
