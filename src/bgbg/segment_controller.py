@@ -708,13 +708,14 @@ class Rendered(Enum):
 class Output:
     """How Result is composited: ``background`` as seg_render's "bg", and its blur strength.
 
-    ``edges`` is a refined Result's artifact to composite, as (coverage, colors)
-    paths: seg_render's "edges" (segment_matte.EdgesArtifact). None for none.
+    ``colors`` asks for a refined Result's colors under its soft edge
+    (seg_render's "colors"): the count of seg_colors answers so far, so a
+    render after one reads the colors it brought. None for none.
     """
 
     background: str = "transparent"
     blur: int | None = None
-    edges: tuple[str, str] | None = None
+    colors: int | None = None
 
 
 @dataclass(frozen=True)
@@ -801,7 +802,7 @@ class Renders:
         recipe, settings = self._result_inputs(document, output, alpha_of)
         request = {"op": "seg_render", "recipe": recipe.to_json(), "input": self.source,
                    **settings}
-        return self._ask(Purpose.RESULT, _key(recipe.digest, sorted(settings.items())),
+        return self._ask(Purpose.RESULT, self._result_key(recipe, settings, output),
                          ".png", request)
 
     def result_key(self, document: Document, output: Output = Output(),
@@ -809,7 +810,12 @@ class Renders:
         """The key ``result`` would give the same arguments: whether a render already
         shown is that one, without asking for it."""
         recipe, settings = self._result_inputs(document, output, alpha_of)
-        return _key(recipe.digest, sorted(settings.items()))
+        return self._result_key(recipe, settings, output)
+
+    @staticmethod
+    def _result_key(recipe: Recipe, settings: Mapping[str, Any], output: Output) -> str:
+        # Colors that landed since render the same request again: it reads newer ones.
+        return _key(recipe.digest, sorted(settings.items()), output.colors)
 
     def _result_inputs(self, document: Document, output: Output,
                        alpha_of: Callable[[Row], Alpha | None]
@@ -818,9 +824,8 @@ class Renders:
         settings: dict[str, Any] = {"bg": output.background, "png": PREVIEW_PNG}
         if output.blur is not None:
             settings["blur"] = output.blur
-        if output.edges is not None:
-            coverage, colors = output.edges
-            settings["edges"] = {"coverage": coverage, "colors": colors}
+        if output.colors is not None:
+            settings["colors"] = True
         return recipe, settings
 
     def hatch(self, document: Document, after: Document,

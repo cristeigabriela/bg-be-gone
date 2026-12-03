@@ -36,6 +36,7 @@ import segment_words as words
 from segment_brush import Answer, Canceled, DragShown, Failed, SnapJob, Snaps, SnapWorkerError
 from segment_controller import (
     BOX_LATCH_PX,
+    AcceptEdges,
     Action,
     Armed,
     Blocked,
@@ -53,6 +54,7 @@ from segment_controller import (
 )
 from segment_document import (
     WHOLE_PHOTO,
+    AcceptedEdge,
     Alpha,
     Bounds,
     Chosen,
@@ -491,6 +493,13 @@ class SegmentBinding:
             return words.DRAFT_STEP
         slots = self.session.history.slots
         return self._steps.get(slots[-1].seq, "last step") if slots else None
+
+    def redo_step(self) -> int | None:
+        """The page history step Redo brings back (its slot's seq), or None: none, or Redo
+        acts inside an edit or a draft."""
+        if self.editing is not None or self.find_draft is not None or not self._undone:
+            return None
+        return self._undone[-1]
 
     def redo_label(self) -> str | None:
         if self.editing is not None:
@@ -1020,6 +1029,10 @@ class SegmentBinding:
         preview.replace(editing.target, mask, alpha, editing.asset)
         # As Apply records it: Result replays the draft's strokes onto a matte (strokes_on).
         preview.remember_draft(editing.target, editing.draft)
+        edges = editing.edit.edges
+        if edges:
+            # A Refine edge made in this edit shows, with the strokes since on top.
+            preview.accept_edges(edges)
         return preview
 
     def _edit_off_screen(self, editing: Editing) -> OffScreen | None:
@@ -1097,6 +1110,31 @@ class SegmentBinding:
             return None
         label = f"Rename {words.name(self.document, row)}"
         return self._record(Command(lambda d: d.rename(row, name), (row,)), label)
+
+    def accept_edges(self, edges: Mapping[int, AcceptedEdge],
+                     asked: tuple[int, ...]) -> Slot | None:
+        """A refine's edges go to their rows as one Undo step, named for the rows asked."""
+        if not edges:
+            return None
+        named = [row for row in asked if row in self.document.rows] or list(edges)
+        label = words.refine_step(self.document, named)
+        command = AcceptEdges(tuple(edges.items()))
+        # The refine's own toast says it.
+        return self._record(Command(command.apply, tuple(edges)), label, Notice.SAID)
+
+    def edit_refined(self, edges: Mapping[int, AcceptedEdge]) -> int | None:
+        """A Refine edge made in Edit shape: an edit step with the edges of every row it
+        touched, which Edit's Undo and Discard take back. Returns the edit's revision that
+        shows it, or None with no edit open."""
+        editing = self.editing
+        if editing is None:
+            return None
+        request = editing.edit.refined(edges)
+        if request is None:
+            return None
+        self._edit_send(request)
+        self._on_change()
+        return request.revision
 
     def keep_all_wholes(self) -> Slot | None:
         """The list menu's Keep all wholes, through the document's own rule."""

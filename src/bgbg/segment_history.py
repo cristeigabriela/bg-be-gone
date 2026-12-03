@@ -12,7 +12,7 @@ with its own undo steps.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import (
     dataclass,
     field,
@@ -22,6 +22,7 @@ from enum import Enum
 from typing import Union
 
 from segment_document import (
+    AcceptedEdge,
     Document,
     Draft,
     Refusal,
@@ -453,6 +454,12 @@ class Edit:
     Each change is a new revision, decoded from the row's starting mask
     with the complete draft. Only the current revision's full answer can be
     applied, and only while the row's shape is still the one it started from.
+
+    A Refine edge in Edit is a step too (``refined``): the same draft, with the
+    edges it made, the edited row's and those of every row it touched (a
+    group's parts, its cutters). The steps after it carry them, as strokes
+    paint on top; Undo and Discard take them back, and Apply gives them to
+    their rows.
     """
 
     def __init__(self, history: History, target: int) -> None:
@@ -465,6 +472,9 @@ class Edit:
             self.start = replace(self.start, alpha=document.coverage(target))
         self._token = object()
         self._drafts = [self.start.draft]
+        # Each step's refine made in Edit, as _drafts lists them: the edges it gave each
+        # row it touched; empty for the rows' own.
+        self._edges: list[Mapping[int, AcceptedEdge]] = [{}]
         self._at = 0
         self.revision = 0
         self.preview: object = None
@@ -477,6 +487,12 @@ class Edit:
     def dirty(self) -> bool:
         """Whether applying would change anything, so switching rows must ask first."""
         return self.state is EditState.OPEN and self._at != 0
+
+    @property
+    def edges(self) -> Mapping[int, AcceptedEdge]:
+        """The refine made in this edit that its current step shows, by row; empty for the
+        rows' own."""
+        return self._edges[self._at]
 
     def request(self) -> EditRequest:
         return EditRequest(edit=self._token, revision=self.revision, target=self.start.id,
@@ -491,8 +507,19 @@ class Edit:
         """One edit step: a point, a box drag or a stroke. Returns what to decode."""
         if self.state is EditState.CLOSED or self._drafts[self._at] == draft:
             return None
+        return self._step(draft, self.edges)
+
+    def refined(self, edges: Mapping[int, AcceptedEdge]) -> EditRequest | None:
+        """A Refine edge made in this edit: one step, the same draft with its refine's edges."""
+        if self.state is EditState.CLOSED:
+            return None
+        return self._step(self._drafts[self._at], edges)
+
+    def _step(self, draft: Draft, edges: Mapping[int, AcceptedEdge]) -> EditRequest:
         del self._drafts[self._at + 1:]
+        del self._edges[self._at + 1:]
         self._drafts.append(draft)
+        self._edges.append(edges)
         self._at += 1
         return self._changed()
 
@@ -535,13 +562,17 @@ class Edit:
             return Outcome.IGNORED
         command = self._full
         draft = self._drafts[self._at]
+        edges = dict(self.edges)
         row = self.start.id
 
         def commit(document: Document) -> None:
             command.apply(document)
             document.remember_draft(row, draft)
+            if edges:
+                document.accept_edges(edges)
 
-        self.history.record(Command(commit, (row, *command.targets)))
+        touched = tuple(ident for ident in edges if ident != row)
+        self.history.record(Command(commit, (row, *command.targets, *touched)))
         self.discard()
         return Outcome.APPLIED
 

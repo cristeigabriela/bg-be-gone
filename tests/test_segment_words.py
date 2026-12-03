@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import pytest
 
 import segment_words as words
+from edgequality import Kernels, Phase
 from segment_controller import Find, Restore, SetEye
 from segment_document import Eye
 from segment_paint import Edge, PaintSign
@@ -94,3 +95,48 @@ def test_the_brush_pill_says_whole_disc_only_while_shift_is_held():
 
 def test_a_cut_on_source_is_tagged_in_words():
     assert words.cut_tag(person_scene(), POCKET) == "− Pocket cut out"
+
+
+@dataclass(frozen=True)
+class RefiningCase:
+    name: str
+    phase: Phase
+    kernels: Kernels
+    done: int
+    total: int
+    expected: str
+
+
+REFINING_CASES = [
+    # The trimap and the band: before any tile.
+    RefiningCase("preparing", Phase.PREPARE, Kernels.READY, 0, 0, "Refining Shirt · preparing"),
+    RefiningCase("the band is out", Phase.BAND, Kernels.READY, 0, 0,
+                 "Refining Shirt · preparing"),
+    # The first GPU tiles compile the kernels: it says why it's slow.
+    RefiningCase("the GPU's first run", Phase.REFINE, Kernels.COMPILING, 0, 8,
+                 "Refining Shirt · preparing the GPU, first time only"),
+    RefiningCase("tiles", Phase.REFINE, Kernels.READY, 3, 8, "Refining Shirt · 3 / 8 tiles"),
+    RefiningCase("tiles not counted yet", Phase.REFINE, Kernels.READY, 0, 0, "Refining Shirt"),
+    RefiningCase("loading ViTMatte", Phase.LOAD, Kernels.READY, 0, 0,
+                 "Refining Shirt · loading ViTMatte"),
+    # Bytes, the first time only.
+    RefiningCase("downloading ViTMatte", Phase.DOWNLOAD, Kernels.READY, 2 << 20, 105 << 20,
+                 "Refining Shirt · downloading ViTMatte · 2.0 MB of 105 MB"),
+    RefiningCase("matching colors", Phase.COLORS, Kernels.READY, 4, 12,
+                 "Refining Shirt · matching colors · 4 of 12"),
+    # A phase this window doesn't know is working all the same.
+    RefiningCase("a phase it doesn't know", Phase.WORKING, Kernels.READY, 0, 0,
+                 "Refining Shirt"),
+]
+
+
+@pytest.mark.parametrize("case", REFINING_CASES, ids=lambda case: case.name)
+def test_the_refine_footer_names_the_object_in_every_phase(case):
+    document = person_scene()
+    text = words.refining(document, (SHIRT,), case.phase, case.kernels, case.done, case.total)
+    assert text == case.expected
+
+
+def test_the_refine_footer_counts_objects_when_it_refines_several():
+    text = words.refining(person_scene(), (PERSON, SHIRT), Phase.REFINE, Kernels.READY, 1, 4)
+    assert text == "Refining 2 objects · 1 / 4 tiles"

@@ -33,6 +33,7 @@ from segment_matte import (
     MatteWorkerError,
     Need,
     Progress,
+    RefinedRow,
     SaveReady,
     SaveWaiting,
     Solved,
@@ -345,24 +346,19 @@ def test_a_reply_names_the_solved_crop_under_the_jobs_key(matting):
     assert job.answer({"type": "seg_canceled"}) is Canceled.CANCELED
 
 
-# ---------- Refined and Finest: a refine of Result, asked for, never automatic ----------
+# ---------- Refined and Finest: a refine of some rows, asked for, never automatic ----------
 def refined(quality=EdgeQuality.REFINED):
     return LiveMatting(image=object(), quality=quality)
 
 
-def key(recipe="r1", quality=EdgeQuality.REFINED):
-    """Result's refine inputs, as the page makes them: its recipe digest, the photo, the level."""
-    return EdgesKey(recipe, None, "photo.png", quality)
+def key(recipe="r1", quality=EdgeQuality.REFINED, scope=()):
+    """A refine's inputs, as the page makes them: what it reads, the photo, the level, and
+    the rows asked for (() for every row Result reads)."""
+    return EdgesKey(recipe, None, "photo.png", quality, scope)
 
 
 def artifact(of):
-    return EdgesArtifact(of, f"{of.recipe}.coverage.png", f"{of.recipe}.colors.png")
-
-
-def show(matting, revision):
-    """Render ``revision`` and show it, as the page does once its texture loaded."""
-    matting.want(revision)
-    matting.rendered(revision, f"render of {revision.edges}")
+    return EdgesArtifact(of, (RefinedRow(PERSON, "k1", "person.alpha", (0, 0, 2, 2)),))
 
 
 def sent(matting):
@@ -373,32 +369,31 @@ def sent(matting):
 
 
 def refine(matting, of):
-    """Pick the level (or Refine again) with Result at ``of``; the worker answers."""
-    matting.refine_now()
+    """Refine ``of.scope`` with its rows at ``of``; the worker answers."""
+    matting.refine_now(of.scope)
     assert matting.at(of) is None
     job = sent(matting)
-    assert job.key == of, "the refine is of Result as it is"
+    assert job.key == of, "the refine is of its rows as they are"
     matting.edges_answer(job, artifact(of))
     return job
 
 
-def test_picking_refined_shows_sams_edges_until_the_refine_lands():
+def test_a_refine_of_one_object_shows_result_at_once_and_finishes_when_it_lands():
     matting = refined()
     document = scene(PERSON)
     plan = matting.plan(document)
     assert matting.next_job(plan) is None, "ViTMatte solves no object's edge on its own"
-    matting.refine_now()
-    matting.at(key())
+    matting.refine_now((PERSON,))
+    assert matting.asked_scope() == (PERSON,)
+    matting.at(key(scope=(PERSON,)))
     job = sent(matting)
-    assert job.key == key()
+    assert job.key.scope == (PERSON,), "only the row asked for is refined"
     assert matting.status(plan).edges is Edges.FINISHING
     first = matting.revision(plan, "v1")
-    assert (first.stage, first.edges) == (Stage.PROVISIONAL, None), (
-        "Result shows at once, with SAM's edges")
-    matting.edges_answer(job, artifact(key()))
-    final = matting.revision(plan, "v1")
-    assert (final.stage, final.edges, final.level) == (
-        Stage.FINAL, artifact(key()), EdgeQuality.REFINED)
+    assert (first.stage, first.level) == (Stage.FINAL, EdgeQuality.REFINED), (
+        "Result shows at once, as the objects show: no render waits on ViTMatte")
+    matting.edges_answer(job, artifact(job.key))
+    assert matting.asked_scope() is None, "the refine asked for is done"
     assert matting.status(plan).edges is Edges.FINISHED
 
 
@@ -419,57 +414,73 @@ def test_an_edit_never_refines_again_by_itself():
     matting = refined()
     document = scene(PERSON)
     plan = matting.plan(document)
-    refine(matting, key("r1"))
-    assert matting.at(key("r2")) is None, "nothing was out to cancel"
+    refine(matting, key("r1", scope=(PERSON,)))
+    assert matting.at(None) is None, "nothing was out to cancel"
     assert matting.next_edges() is None, "an edit never reruns ViTMatte"
+    assert matting.status(plan).edges is Edges.FINISHED, (
+        "the edit is only out of date once a check says its refine reads differently")
+    matting.stale = frozenset({PERSON})
     assert matting.status(plan).edges is Edges.OUT_OF_DATE
     edited = matting.revision(plan, "v2")
-    assert edited.stage is Stage.PROVISIONAL, "Result shows the edit at once, with SAM's edges"
     matting.want(edited)
     assert matting.save(document, plan, "v2") == SaveWaiting(Wait.UPDATING), (
-        "until the edit is on screen, the refined Result there is old: never saved")
+        "until the edit is on screen, Result there is old: never saved")
     matting.rendered(edited, "edited.png")
     assert matting.save(document, plan, "v2") == SaveWaiting(Wait.OUT_OF_DATE), (
         "Save asks: refine first, or save as shown")
-    matting.refine_now()
-    assert matting.at(key("r2")) is None
-    assert sent(matting).key == key("r2"), "Refine again refines Result as it is"
+    matting.refine_now((PERSON,))
+    assert matting.at(key("r2", scope=(PERSON,))) is None
+    assert sent(matting).key == key("r2", scope=(PERSON,)), "Refine again refines it as it is"
 
 
-def test_undo_onto_a_refined_result_shows_it_at_once():
+def test_a_dropped_answer_reads_out_of_date_until_refined_again():
+    # The page drops an answer whose rows changed under it (PLAN D5), marking it asked.
     matting = refined()
     plan = matting.plan(scene(PERSON))
-    refine(matting, key("r1"))
-    matting.at(key("r2"))
-    matting.at(key("r1"))
-    assert matting.next_edges() is None, "no refine again: it's cached"
-    back = matting.revision(plan, "v1")
-    assert (back.stage, back.edges) == (Stage.FINAL, artifact(key("r1")))
-    assert matting.status(plan).edges is Edges.FINISHED
+    job = refine(matting, key("r1", scope=(PERSON,)))
+    matting.asked = job.key
+    matting.at(key("r2", scope=(PERSON,)))
+    assert matting.status(plan).edges is Edges.OUT_OF_DATE
+    assert matting.next_edges() is None, "it waits for Refine again"
+
+
+def test_colors_hold_up_save_and_never_the_render():
+    matting = refined()
+    document = scene(PERSON)
+    plan = matting.plan(document)
+    refine(matting, key(scope=(PERSON,)))
+    matting.colors_pending = 2
+    shown = matting.revision(plan, "v1")
+    assert shown.stage is Stage.FINAL, "the render goes out with the colors it has"
+    matting.want(shown)
+    matting.rendered(shown, "render.png")
+    assert matting.save(document, plan, "v1") == SaveWaiting(Wait.FINISHING_COLORS)
+    matting.colors_pending = 0
+    assert matting.save(document, plan, "v1") == SaveReady(shown, "render.png")
 
 
 def test_an_edit_cancels_the_refine_out_and_its_late_answer_is_dropped():
     matting = refined()
     plan = matting.plan(scene(PERSON))
-    matting.refine_now()
-    matting.at(key("r1"))
+    matting.refine_now((PERSON,))
+    matting.at(key("r1", scope=(PERSON,)))
     job = sent(matting)
-    assert matting.at(key("r2")) == job, "the refine out is for Result before the edit"
+    assert matting.at(key("r2", scope=(PERSON,))) == job, "the refine out is of before the edit"
     matting.edges_lost()
     assert matting.status(plan).edges is Edges.OUT_OF_DATE
     assert matting.edges_answer(job, artifact(key("r1"))) is Outcome.IGNORED
-    matting.at(key("r1"))
-    assert matting.refined() is None, "an abandoned refine's answer is never shown"
 
 
-def test_refined_and_finest_are_never_taken_for_each_other():
+def test_switching_level_drops_the_refine_asked_for():
     matting = refined()
     plan = matting.plan(scene(PERSON))
-    refine(matting, key(quality=EdgeQuality.REFINED))
-    matting.switch(EdgeQuality.FINEST)
-    matting.at(key(quality=EdgeQuality.FINEST))
-    assert matting.refined() is None
-    assert matting.revision(plan, "v1").edges is None, "Finest never shows Refined's edges"
+    matting.refine_now((PERSON,))
+    matting.at(key(scope=(PERSON,)))
+    job = sent(matting)
+    assert matting.switch(EdgeQuality.FINEST) == job, "the refine out of Refined is stopped"
+    matting.edges_lost()
+    assert matting.asked_scope() is None
+    assert matting.status(plan).edges is Edges.FINISHED
 
 
 def test_cancel_pauses_and_refine_again_resumes():

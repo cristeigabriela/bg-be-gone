@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 
+from edgequality import Kernels, Phase
+from modelinfo import size_text
 from segment_controller import (
     Action,
     Blocked,
@@ -293,6 +295,51 @@ def delete_step(document: Document, ident: int) -> str:
     if bases:
         return f"Delete {name(document, ident)} (also cut from {names(document, bases)})"
     return f"Delete {name(document, ident)}"
+
+
+def refine_hidden(document: Document, ident: int) -> str:
+    """Refine edge on an object Result doesn't show: nothing to refine, and why."""
+    return f"Show {name(document, ident)} first: Refine edge refines what Result shows"
+
+
+def refine_step(document: Document, idents: Sequence[int]) -> str:
+    """A refine's Undo step: "Refine Sweater's edge", "Refine edges of 3 objects"."""
+    if len(idents) == 1:
+        return f"Refine {name(document, idents[0])}'s edge"
+    return f"Refine edges of {len(idents)} objects"
+
+
+def edge_refined(document: Document, idents: Sequence[int]) -> str:
+    """A refine's toast: "Sweater's edge refined", "Edges of 3 objects refined"."""
+    if len(idents) == 1:
+        return f"{name(document, idents[0])}'s edge refined"
+    return f"Edges of {len(idents)} objects refined"
+
+
+def refining(document: Document, idents: Sequence[int], phase: Phase, kernels: Kernels,
+             done: int, total: int) -> str:
+    """The footer while a refine of these objects runs, in each phase (edgequality.Phase):
+    "Refining Sweater · 3 / 8 tiles", "Refining Sweater · preparing"."""
+    what = name(document, idents[0]) if len(idents) == 1 else f"{len(idents)} objects"
+    head = f"Refining {what}"
+    if phase is Phase.REFINE and kernels is Kernels.COMPILING:
+        # The first GPU tiles also compile its kernels: 10-14 s, once.
+        return f"{head} · preparing the GPU, first time only"
+    if phase in (Phase.PREPARE, Phase.BAND):
+        return f"{head} · preparing"
+    if phase is Phase.LOAD:
+        return f"{head} · loading ViTMatte"
+    if phase is Phase.DOWNLOAD:
+        if total:
+            return f"{head} · downloading ViTMatte · {size_text(done)} of {size_text(total)}"
+        return f"{head} · downloading ViTMatte"
+    if phase is Phase.REFINE and total:
+        return f"{head} · {done} / {total} tiles"
+    if phase is Phase.COLORS and total:
+        return f"{head} · matching colors · {done} of {total}"
+    if phase is Phase.COLORS:
+        return f"{head} · matching colors"
+    return head
 
 
 def undo_tooltip(label: str | None) -> str:

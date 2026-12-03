@@ -2,6 +2,8 @@
 
 from segment_controller import AddCut
 from segment_document import (
+    AcceptedEdge,
+    Alpha,
     Chosen,
     CutRefusedError,
     Document,
@@ -227,6 +229,40 @@ def test_edit_undo_is_local_and_only_the_current_full_revision_applies():
     assert history.document.rows[CAT].mask == changed
     history.undo()
     assert history.document.rows[CAT].mask == first.start.mask, "applying was one page step"
+
+
+def test_a_refine_in_edit_is_an_edit_step_that_undo_and_discard_take_back():
+    """Refine edge inside Edit shape: an edit step of its own, carried through the strokes
+    after it, and the row's edge once applied, as one page step with the shape."""
+    history = scene(piece(CAT, 0, 4))
+    edit = Edit(history, CAT)
+    stroke = Draft((), ("stroke",))
+    stroked = edit.change(stroke)
+    assert edit.edges == {}, "the row's own edge, until a refine in Edit"
+    refined = AcceptedEdge(Alpha(0, 0, 4, 1, bytes([200, 200, 60, 0])), 1, "basis", "key",
+                           "refined")
+    step = edit.refined({CAT: refined})
+    assert step.draft == stroked.draft and step.revision > stroked.revision, (
+        "the same shape, as a step of its own")
+    assert edit.edges == {CAT: refined} and edit.dirty
+    later = edit.change(Draft((), ("stroke", "another")))
+    assert later is not None and edit.edges == {CAT: refined}, "strokes after it paint on top"
+    edit.undo()
+    edit.undo()
+    assert edit.edges == {}, "Edit's Undo takes the refine back"
+    edit.redo()
+    assert edit.edges == {CAT: refined}, "and Redo brings it"
+    full = edit.request()
+    assert edit.full(full, Command(lambda d: None, (CAT,))) is Outcome.APPLIED
+    assert edit.apply() is Outcome.APPLIED
+    assert history.document.rows[CAT].edge == refined, "Apply keeps it as the row's edge"
+    history.undo()
+    assert history.document.rows[CAT].edge is None, "one page step with the shape"
+
+    discarded = Edit(history, CAT)
+    discarded.refined({CAT: refined})
+    discarded.discard()
+    assert history.document.rows[CAT].edge is None, "Discard takes it back with the edit"
 
 
 def test_discard_rejects_late_edit_results_and_leaves_page_undo_alone():

@@ -66,6 +66,15 @@ def shown_edge(document: Document, ident: int) -> AcceptedEdge | None:
     return edge
 
 
+def dropped(document: Document) -> frozenset[int]:
+    """The rows Result reads whose kept refine no longer fits their shape (a point or a
+    stroke since took it away): out of date, as a refine whose inputs changed is."""
+    kept = document.contributors()
+    return frozenset(ident for ident, row in document.rows.items()
+                     if row.edge is not None and shown_edge(document, ident) is None
+                     and any(document.depends(contributor, ident) for contributor in kept))
+
+
 def edged(document: Document) -> dict[int, AcceptedEdge]:
     """Every row's refine kept, shown or not."""
     return {ident: row.edge for ident, row in document.rows.items() if row.edge is not None}
