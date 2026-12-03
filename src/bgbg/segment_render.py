@@ -40,6 +40,7 @@ from segment_document import (
 from segment_recipe import (
     Asset,
     Compound,
+    Leaf,
     Photo,
     Recipe,
     RecipeError,
@@ -186,46 +187,62 @@ class _Band:
             return self._place(self.crops.alpha(alpha), alpha).astype(np.float64) / OPAQUE
         return self._bits(hit).astype(np.float64)
 
-    def hard(self, ident: int) -> np.ndarray:
-        """A shape's hard pixels after its cuts: Document._seam's ``hard``."""
-        known = self._hard.get(ident)
-        if known is not None:
-            return known
+    def base_hard(self, ident: int) -> np.ndarray:
+        """A shape's hard pixels before its own cuts."""
         shape = self.recipe.shape(ident)
         if isinstance(shape, Photo):
-            covered = np.ones(self.size, bool)
-        elif isinstance(shape, Compound):
+            return np.ones(self.size, bool)
+        if isinstance(shape, Compound):
             covered = np.zeros(self.size, bool)
             for part in shape.parts:
                 covered |= self.hard(part)
             for edit in shape.edits:
                 covered = np.where(self._bits(edit.region), self._bits(edit.mask), covered)
-        else:
-            covered = self._bits(shape.hit)
-        for cutter in shape.cuts:
+            return covered
+        return self._bits(shape.hit)
+
+    def hard(self, ident: int) -> np.ndarray:
+        """A shape's hard pixels after its cuts: Document._seam's ``hard``."""
+        known = self._hard.get(ident)
+        if known is not None:
+            return known
+        covered = self.base_hard(ident)
+        for cutter in self.recipe.shape(ident).cuts:
             covered = covered & ~self.hard(cutter)
         self._hard[ident] = covered
         return covered
+
+    def _leaf(self, ident: int, shape: Leaf) -> np.ndarray:
+        """A leaf's own coverage, 0 to 1."""
+        return self._coverage(shape.hit, shape.alpha)
+
+    def _edited(self, ident: int, shape: Compound, coverage: np.ndarray) -> np.ndarray:
+        """A compound's coverage with its edits over its parts'."""
+        for edit in shape.edits:
+            coverage = np.where(self._bits(edit.region),
+                                self._coverage(edit.mask, edit.alpha), coverage)
+        return coverage
+
+    def base_value(self, ident: int) -> np.ndarray:
+        """A shape's coverage before its own cuts, 0 to 1."""
+        shape = self.recipe.shape(ident)
+        if isinstance(shape, Photo):
+            return np.ones(self.size, np.float64)
+        if isinstance(shape, Compound):
+            coverage = np.zeros(self.size, np.float64)
+            for part in shape.parts:
+                coverage = np.maximum(coverage, self.value(part))
+            coverage = np.maximum(coverage, self.fill(shape.parts))
+            return self._edited(ident, shape, coverage)
+        return self._leaf(ident, shape)
 
     def value(self, ident: int) -> np.ndarray:
         """A shape's coverage after its cuts, 0 to 1: Document._pixel_values's ``value``."""
         known = self._value.get(ident)
         if known is not None:
             return known
-        shape = self.recipe.shape(ident)
-        if isinstance(shape, Photo):
-            coverage = np.ones(self.size, np.float64)
-        elif isinstance(shape, Compound):
-            coverage = np.zeros(self.size, np.float64)
-            for part in shape.parts:
-                coverage = np.maximum(coverage, self.value(part))
-            coverage = np.maximum(coverage, self.fill(shape.parts))
-            for edit in shape.edits:
-                coverage = np.where(self._bits(edit.region),
-                                    self._coverage(edit.mask, edit.alpha), coverage)
-        else:
-            coverage = self._coverage(shape.hit, shape.alpha)
-        for cutter in shape.cuts:
+        coverage = self.base_value(ident)
+        for cutter in self.recipe.shape(ident).cuts:
             coverage = coverage * (1 - self.value(cutter))
         self._value[ident] = coverage
         return coverage
