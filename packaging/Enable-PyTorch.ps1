@@ -41,6 +41,24 @@
   Where to keep what this run prints, for Setup's log. A failure's last
   line is "!! <why>".
 
+.PARAMETER FindLinks
+  A folder that already holds the lock's files, downloaded and hash-checked.
+  pip installs from it alone. The window's GPU support fills it first, so it
+  can show the bytes as they arrive.
+
+.PARAMETER Stage
+  Build the new worker in this folder (<worker>.new-<hex>, which mustn't
+  exist yet), and stop once it passes its test ("==> Staged: <folder>"),
+  instead of swapping it in. The window runs it this way while its own
+  worker still runs; once it has closed that worker, it renames the staged
+  folder into place itself and runs -RemoveOld on the old one. The window
+  names the folder because this script's output reaches it in the
+  console's code page, which can't spell every profile folder's name.
+
+.PARAMETER RemoveOld
+  Remove a worker folder the window renamed aside, by its inventory, and
+  nothing else. Files someone added to it stay, and are reported.
+
 .EXAMPLE
   .\Enable-PyTorch.ps1 -WhatIf
   Says which GPU it found and what it would download, and changes nothing.
@@ -51,7 +69,10 @@ param(
     [ValidatePattern('^gfx[0-9a-f]+$')]
     [string]$GfxArch,
     [switch]$WaitOnExit,
-    [string]$LogFile
+    [string]$LogFile,
+    [string]$FindLinks,
+    [string]$Stage,
+    [string]$RemoveOld
 )
 
 # Any failure stops it, and the directml worker stays. pip runs through
@@ -82,6 +103,17 @@ function Assert-DirectmlWorker {
     }
 }
 
+function Resolve-StageFolder {
+    <# -Stage's folder: a sibling of the worker named <worker>.new-*, not there yet, since a failure removes it. #>
+    $folder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Stage).TrimEnd('\')
+    if ((Split-Path -Parent $folder) -ne (Split-Path -Parent $WorkerDir) -or
+        (Split-Path -Leaf $folder) -notlike "$(Split-Path -Leaf $WorkerDir).new-*") {
+        throw "$folder isn't a new copy of $WorkerDir"
+    }
+    if (Test-Path -LiteralPath $folder) { throw "$folder is there already" }
+    return $folder
+}
+
 function Enable-PyTorch {
     $build = Find-PyTorchBuild -LockDir $LockDir -GfxArch $GfxArch
     if ($build.Status -ne 'Supported') {
@@ -96,14 +128,18 @@ function Enable-PyTorch {
         return
     }
 
-    $staged = New-UniqueName $WorkerDir '.new'
+    $staged = if ($Stage) { Resolve-StageFolder } else { New-UniqueName $WorkerDir '.new' }
     try {
         # Inside the try, so a copy that fails halfway (a full disk) goes too.
         Write-Host "==> Copying the worker to $staged"
         Copy-InventoriedTree -Source $WorkerDir -Dest $staged
 
-        Write-Host "==> Downloading PyTorch ($size from $source)"
-        Install-LockedPackage -WorkerDir $staged -Lock $build.Lock -IndexUrl $build.IndexUrl
+        if ($FindLinks) {
+            Write-Host "==> Installing PyTorch from $FindLinks"
+        } else {
+            Write-Host "==> Downloading PyTorch ($size from $source)"
+        }
+        Install-LockedPackage -WorkerDir $staged -Lock $build.Lock -IndexUrl $build.IndexUrl -FindLinks $FindLinks
 
         Write-Host "==> Starting the new worker's PyTorch engine"
         $probe = Test-Worker -WorkerDir $staged -AppDir $AppDir -Engine Torch -TimeoutSeconds 600
@@ -128,12 +164,35 @@ function Enable-PyTorch {
         throw
     }
 
+    if ($Stage) {
+        # The window's: it swaps the folder in once its own worker is closed.
+        Write-Host "==> Staged: $staged"
+        return
+    }
     Switch-OwnedFolder -Path $WorkerDir -Staged $staged
     $torch = (Get-Content -LiteralPath (Join-Path $WorkerDir 'versions.json') -Raw | ConvertFrom-Json).packages.torch
     Write-Host "==> PyTorch installed (torch $torch). BiRefNet runs on it, with DirectML as the fallback."
 }
 
+function Remove-OldWorker {
+    <# -RemoveOld: a worker the window renamed aside (<worker>.old-<hex>), by its inventory. #>
+    $old = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RemoveOld).TrimEnd('\')
+    # Only that sibling, so a wrong path can't take another folder with it.
+    if ((Split-Path -Parent $old) -ne (Split-Path -Parent $WorkerDir) -or
+        (Split-Path -Leaf $old) -notlike "$(Split-Path -Leaf $WorkerDir).old-*") {
+        throw "$old isn't an old copy of $WorkerDir"
+    }
+    if (-not (Test-Inventory $old)) { throw "$old has no inventory, so it may not be bg-be-gone's" }
+    $left = @(Remove-Inventory $old)
+    if ($left.Count) { Write-Warning "Kept $($left.Count) file(s) in $old that its inventory doesn't list" }
+    Write-Host "==> Removed $old"
+}
+
 function Invoke-EnablePyTorch {
+    if ($RemoveOld) {
+        Remove-OldWorker
+        return
+    }
     # Checked first: a folder that may not be bg-be-gone's gets nothing written into it.
     Assert-DirectmlWorker
     try {
@@ -147,9 +206,9 @@ function Invoke-EnablePyTorch {
     }
 }
 
-# Run on its own (Setup, its Start menu entry), it says why it failed and
-# exits 1; called from install.ps1, the error propagates instead.
-$ownProcess = $WaitOnExit -or $LogFile
+# Run on its own (Setup, its Start menu entry, the window), it says why it
+# failed and exits 1; called from install.ps1, the error propagates instead.
+$ownProcess = $WaitOnExit -or $LogFile -or $Stage -or $RemoveOld
 $failure = $null
 if ($LogFile) { $null = Start-Transcript -LiteralPath $LogFile -Force }
 try {

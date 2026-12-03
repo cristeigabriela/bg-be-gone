@@ -1,0 +1,1 @@
+{"python": "3.12.14", "packages": {"onnxruntime-directml": "1.24.4", "torch": "2.14.1+rocm10.1.0"}}

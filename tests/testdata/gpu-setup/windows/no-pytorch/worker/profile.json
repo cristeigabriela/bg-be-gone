@@ -1,0 +1,4 @@
+{
+    "engines": ["ort"],
+    "variant": "directml"
+}

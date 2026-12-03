@@ -1,0 +1,7 @@
+status=Supported
+name=AMD Radeon RX 9070 XT
+bytes=1619922776
+reason=
+vendor=amd
+gfx=gfx1201
+lock=windows-torch-rocm-gfx1201.txt

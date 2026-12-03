@@ -648,21 +648,27 @@ function Install-LockedPackage {
       --no-deps with --require-hashes: every package and its hash comes from
       the lock, so nothing resolves at install time. uv is used where it
       exists (builds, source installs); the worker's own pip on a user's PC.
+
+      -FindLinks names a folder that already holds the lock's files: pip
+      installs from it alone, with no index. The window downloads them
+      there first, so it can show the bytes as they arrive.
     #>
     param(
         [Parameter(Mandatory)][string]$WorkerDir,
         [Parameter(Mandatory)][string]$Lock,
-        [string]$IndexUrl
+        [string]$IndexUrl,
+        [string]$FindLinks
     )
     $py = Get-WorkerPython $WorkerDir
+    $source = if ($FindLinks) { @('--no-index', '--find-links', $FindLinks) }
+              elseif ($IndexUrl) { @('--index-url', $IndexUrl) }
+              else { @() }
     if (Get-Command uv -ErrorAction SilentlyContinue) {
-        $pipArgs = @('pip', 'install', '--python', $py, '--no-deps', '--require-hashes', '-r', $Lock)
-        if ($IndexUrl) { $pipArgs += @('--index-url', $IndexUrl) }
+        $pipArgs = @('pip', 'install', '--python', $py, '--no-deps', '--require-hashes', '-r', $Lock) + $source
         Invoke-NativeShown uv $pipArgs
     } else {
         $pipArgs = @('-I', '-m', 'pip', 'install', '--no-deps', '--require-hashes',
-                     '--disable-pip-version-check', '--no-warn-script-location', '-r', $Lock)
-        if ($IndexUrl) { $pipArgs += @('--index-url', $IndexUrl) }
+                     '--disable-pip-version-check', '--no-warn-script-location', '-r', $Lock) + $source
         Invoke-NativeShown $py $pipArgs
     }
     if ($LASTEXITCODE -ne 0) { throw "Installing $Lock into $WorkerDir failed" }

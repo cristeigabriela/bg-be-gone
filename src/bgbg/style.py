@@ -154,4 +154,6 @@ paned.card-split > separator:active {
   background-position: center;
   background-repeat: no-repeat;
 }
+/* GPU support's "✓ Installed": blue, never green, so it reads as good for every eye. */
+.gpu-good { color: @blue_3; font-weight: bold; }
 """
