@@ -10,8 +10,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 
+from bytesize import size_text
 from edgequality import Download, EdgeQuality, Kernels, Phase, Runs, cost
-from modelinfo import size_text
 from segment_controller import (
     Action,
     Blocked,

@@ -46,6 +46,7 @@ import colorscheme  # noqa: E402
 import formats  # noqa: E402
 from gi.repository import GObject  # noqa: E402
 import modelinfo  # noqa: E402
+from bytesize import size_text  # noqa: E402
 from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
 from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
@@ -1980,7 +1981,7 @@ class Window(Adw.ApplicationWindow):
         self._vitmatte_noticed.add(edge)
         weights = VITMATTE[edge]
         self._toast("%s downloads ViTMatte %s (%s) once, then runs from disk."
-                    % (edge.label, weights.size_of.value, modelinfo.size_text(weights.size)))
+                    % (edge.label, weights.size_of.value, size_text(weights.size)))
 
     def _on_edge_device(self, msg):
         """A ViTMatte loaded: where it runs, and its weights are on disk now."""
