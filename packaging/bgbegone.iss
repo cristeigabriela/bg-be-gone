@@ -70,6 +70,11 @@
 ; the installed runtime is skipped without decompressing it (E5: 0.2 s, against
 ; 19.7 s extracted). setup-runtime.ps1 -Action Prepare decides which.
 #define PartFlags "recursesubdirs createallsubdirs ignoreversion uninsneveruninstall solidbreak"
+; A second entry of the same part: in the block the entry before it started.
+#define SamePartFlags "recursesubdirs createallsubdirs ignoreversion uninsneveruninstall"
+; The app's release notes, which share\ holds: the app's part, not GTK's
+; (BgBeGone.Windows.psm1, PartRules). Every release changes them.
+#define AppNotes "\share\metainfo"
 
 [Setup]
 AppId={#AppIdValue}
@@ -82,7 +87,9 @@ DefaultDirName={autopf}\{#AppKey}
 DefaultGroupName={#AppKey}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; The app's update passes the install's own scope, /ALLUSERS or /CURRENTUSER
+; (tools\Apply-Update.ps1); a person running Setup picks it in the dialog.
+PrivilegesRequiredOverridesAllowed=commandline dialog
 OutputDir={#OutDir}
 OutputBaseFilename={#OutName}
 SetupIconFile={#Icon}
@@ -123,11 +130,12 @@ Source: "{#Bundle}\tools\locks\windows-torch-*.txt"; DestDir: "{tmp}\gpu\locks";
 #endif
 ; Into a new folder of this run's own; CurStepChanged swaps it in. Setup's
 ; own uninstall leaves these alone: the files move, and setup-runtime.ps1
-; removes the runtime by its inventory. A part, by its top folder, as
-; parts.json splits them (BgBeGone.Windows.psm1, Get-PartName):
-Source: "{#Bundle}\*"; Excludes: "\worker,\app,\tools,{#TopRecords}"; DestDir: "{code:StagingDir}"; Check: ExtractPart('gtk'); Flags: {#PartFlags}
+; removes the runtime by its inventory. Each part as parts.json splits them
+; (BgBeGone.Windows.psm1, PartRules):
+Source: "{#Bundle}\*"; Excludes: "\worker,\app,\tools,{#AppNotes},{#TopRecords}"; DestDir: "{code:StagingDir}"; Check: ExtractPart('gtk'); Flags: {#PartFlags}
 Source: "{#Bundle}\worker\*"; Excludes: "{#WorkerRecords}"; DestDir: "{code:StagingDir}\worker"; Check: ExtractPart('worker'); Flags: {#PartFlags}
 Source: "{#Bundle}\app\*"; DestDir: "{code:StagingDir}\app"; Check: ExtractPart('app'); Flags: {#PartFlags}
+Source: "{#Bundle}{#AppNotes}\*"; DestDir: "{code:StagingDir}{#AppNotes}"; Check: ExtractPart('app'); Flags: {#SamePartFlags}
 Source: "{#Bundle}\tools\*"; DestDir: "{code:StagingDir}\tools"; Check: ExtractPart('tools'); Flags: {#PartFlags}
 ; The records, which every install writes for itself. A worker whose PyTorch
 ; stays brings its own (setup-runtime.ps1 copies them).
@@ -203,6 +211,13 @@ const
   LockPollMs = 500;
   WaitingText = 'bg-be-gone is open, so the update is ready but not in place yet. ' +
                 'Close bg-be-gone, then run Setup again: it only swaps the new version in.';
+  // The switch tools\Apply-Update.ps1 passes: this run updates the install
+  // in {app}, for the scope it was given, and nothing else (CheckAppUpdate).
+  AppUpdateSwitch = '/APPUPDATE';
+  // Where Inno Setup registers an install for uninstall, under HKA: HKLM for
+  // all users, HKCU for one. The value names its folder.
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppIdValue}_is1';
+  AppPathValue = 'Inno Setup: App Path';
 
 type
   // Where the runtime swap got to: not yet run, in place, refused, or ready
@@ -639,13 +654,58 @@ begin
   Result := '';
 end;
 
+function HasSwitch(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then begin
+      Result := True;
+      Exit;
+    end;
+end;
+
+function ScopeName: String;
+begin
+  Result := 'this user';
+  if IsAdminInstallMode then
+    Result := 'all users';
+end;
+
+// An update the app started (/APPUPDATE) installs over that install alone:
+// this scope's uninstall registration must name {app}. Otherwise the scope
+// or the folder it was given is wrong, and Setup would install a second copy
+// beside the first. Returns why it can't go on, or ''.
+function CheckAppUpdate: String;
+var
+  Registered: String;
+begin
+  Result := '';
+  if not HasSwitch(AppUpdateSwitch) then
+    Exit;
+  if not RegQueryStringValue(HKA, UninstallKey, AppPathValue, Registered) then
+    Registered := '';
+  Log('App update: registered for ' + ScopeName + ' in "' + Registered + '", asked for "' + ExpandConstant('{app}') + '"');
+  if (Registered <> '') and
+     (CompareText(RemoveBackslash(Registered), RemoveBackslash(ExpandConstant('{app}'))) = 0) then
+    Exit;
+  if Registered = '' then
+    Registered := 'no folder';
+  // One line: Inno Setup reads a line that starts with "[" as a section tag, in [Code] too.
+  Result := Format('This update is for the bg-be-gone in %s, installed for %s, but its registration for %s names %s. Nothing was changed.', [ExpandConstant('{app}'), ScopeName, ScopeName, Registered]);
+end;
+
 // The same guard for /SILENT and /DIR=, which skip the wizard pages and so
 // NextButtonClick. Then the staging folder, before any file is extracted.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Room: Integer;
 begin
-  Result := '';
+  // First: an app update with the wrong scope or folder changes nothing.
+  Result := CheckAppUpdate;
+  if Result <> '' then
+    Exit;
   if not IsOurFolder(ExpandConstant('{app}')) then begin
     Result := NotOurFolder;
     Exit;

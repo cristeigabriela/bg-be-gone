@@ -62,6 +62,8 @@ import appimageupdate  # noqa: E402
 import automation  # noqa: E402
 import gpubackend  # noqa: E402
 import gpupanel  # noqa: E402
+import noticedialogs  # noqa: E402
+import notices  # noqa: E402
 import gpusetup  # noqa: E402
 import menus  # noqa: E402
 import offmain  # noqa: E402
@@ -367,6 +369,7 @@ class _PendingSave:
     choices: tuple
     staging: str             # our temporary copy of the result, deleted afterwards
     part: str                # the temp file beside the target the worker writes
+    retry: Callable[[], None]  # the save's start, for its failure's Try again
 
 
 # PNG options for render(path, png_options) in Window._save_result: the saved
@@ -717,6 +720,8 @@ class Window(Adw.ApplicationWindow):
         self._quit_timer = 0           # the wait for a stopping batch, while one runs
         # Restart's new AppImage, which starts once this window has closed; None when not asked.
         self._restart_into = None
+        self._workers_started = 0      # each "ready": a GPU fault's dialog shows once per worker
+        self._ort_label = None         # what ONNX Runtime runs on, from "ready"
         # What this launch's "What's new" claim said: whether it follows an update.
         self._whats_new = None
         self.busy = False
@@ -981,6 +986,12 @@ class Window(Adw.ApplicationWindow):
         menu_corner.add_overlay(self.update_panel.badge)
         # Below the worker banner, which keeps the top while it's up.
         tv.add_top_bar(self.update_panel.banner)
+        # The few failures that need an answer: dialogs, one at a time, each once.
+        self.notice_dialogs = noticedialogs.NoticeDialogs(
+            self, self._settings.get(notices.SHOWN_KEY) or [],
+            lambda shown: self._remember(**{notices.SHOWN_KEY: shown}))
+        if self.update_panel.update_failed is not None:
+            self.notice_dialogs.add(self.update_panel.update_failed)
         # After the restore: the one-time "Segment changed" toast reads what was remembered.
         self.segment.page_shown(Visibility.SHOWN if self._cur_page == "segment"
                                 else Visibility.HIDDEN)
@@ -1549,7 +1560,8 @@ class Window(Adw.ApplicationWindow):
 
     def start_launch_dialogs(self):
         """The launch's dialogs, one at a time: the AppImage's first-run
-        setup, then "What's new" and, after an update, GPU support's, then
+        setup, then "What's new" and, after an update, GPU support's, then the
+        notices known by then (a failed update, then PyTorch's failure), then
         the update banner. The worker banner keeps the top over all of them."""
         self.update_panel.hold_banner()
         self.update_panel.start()       # the check runs while the dialogs show
@@ -1559,12 +1571,15 @@ class Window(Adw.ApplicationWindow):
             done()
 
         whatsnew.LaunchQueue([self.offer_first_run, self.offer_whats_new, self.offer_gpu_updates,
-                              banner]).start()
+                              self.notice_dialogs.launch_step, banner]).start()
 
     def restart_into(self, appimage):
         """Restart into the AppImage Update put at `appimage`: the window's normal close,
         so a running batch still asks first. The new one starts once this one has
-        gone (main), or it would hand its launch to this one."""
+        gone (main), or it would hand its launch to this one.
+
+        Windows' Restart to Update comes here too, with the runtime's folder:
+        the close's helper installs the update, then starts bg-be-gone again."""
         self._restart_into = appimage
         self.close()
 
@@ -3658,13 +3673,15 @@ class Window(Adw.ApplicationWindow):
             # No reply will come to end the busy state: end it here.
             self._seg_set_busy(False)
             self.seg_status.set_text("Couldn't save: the background process isn't running.")
-            self._toast_error("Could not save the selection: the background process "
-                              "isn't running.")
+            self._save_failed("Couldn't save the selection",
+                              "the background process isn't running", self._on_seg_save)
 
-    def _seg_save_file(self, src, alpha, view=None):
+    def _seg_save_file(self, src, alpha, view=None, retry=None):
         """Offer the export at `src`, whose background `alpha` describes; `view`'s
-        rotate/flip goes into the file."""
+        rotate/flip goes into the file. `retry` starts the save again, for its
+        failure's Try again: Save selection's, unless the Segment page's."""
         view = view or self.seg_res_panel.view
+        retry = retry or self._on_seg_save
 
         def save(target, choices):
             # The result panel's rotate/flip goes into the file, as on Single.
@@ -3676,7 +3693,7 @@ class Window(Adw.ApplicationWindow):
                 else:
                     pb = transform_pixbuf(GdkPixbuf.Pixbuf.new_from_file(src), transform)
                     pb.savev(path, "png", *png_options)
-            self._save_result(target, choices, render, formats.PNG)
+            self._save_result(target, choices, render, formats.PNG, retry=retry)
         self._ask_save_path("_object", formats.save_formats(alpha), save)
 
     def _on_seg_cancel(self):
@@ -3874,8 +3891,20 @@ class Window(Adw.ApplicationWindow):
 
     def _show_notice(self, msg):
         """The worker's "notice": a toast that stays, since it explains a slow
-        run, or why files were left out. Its "action" adds a button where this
-        window can do what it says."""
+        run, or why files were left out. Its "action" makes it a dialog where
+        this window can do what it says: GPU support for PyTorch's failed
+        install, a new worker for a GPU fault."""
+        action = msg.get("action")
+        if action == selection.NoticeAction.GPU_SUPPORT.value and self._gpu_backend is not None:
+            self.notice_dialogs.add(notices.pytorch_failed(
+                msg.get("reason") or msg["message"], self._ort_label, self._on_gpu_support,
+                msg.get("once") or msg["message"]))
+            return
+        if action == selection.NoticeAction.RESTART.value:
+            self.notice_dialogs.add(notices.gpu_fault(
+                msg.get("what") or "The model", msg.get("reason") or msg["message"],
+                self._restart_for_gpu, self._workers_started))
+            return
         toast = Adw.Toast(timeout=0)
         # A title label of its own, which wraps: the toast's own title is one
         # line, and cut off the end of a long reason. It asks for the whole
@@ -3884,12 +3913,17 @@ class Window(Adw.ApplicationWindow):
                           natural_wrap_mode=Gtk.NaturalWrapMode.NONE, xalign=0)
         title.add_css_class("heading")  # as the toast's own title
         toast.set_custom_title(title)
-        if (msg.get("action") == selection.NoticeAction.GPU_SUPPORT.value
-                and self._gpu_backend is not None):
-            # Adding PyTorch failed: GPU support tries again, with the window open.
-            toast.set_button_label("GPU support…")  # as the menu names it
-            toast.connect("button-clicked", lambda *_: self._on_gpu_support())
         self.toasts.add_toast(toast)
+
+    def _restart_for_gpu(self):
+        """A GPU fault's Restart: a new worker, with a new GPU context, once no job runs.
+
+        The fault lives in the worker process (worker.py's _bg_gpu_faults and
+        _sam_fault), and this window forgets its marks when the new worker is
+        ready (_set_bg_engine), so the window itself needn't restart.
+        """
+        self._engine_switch = "The background process restarted: the GPU is tried again."
+        self._replace_worker_when_idle()
 
     def toast(self, text, button="", clicked=None, timeout=3):
         """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast.
@@ -3963,7 +3997,8 @@ class Window(Adw.ApplicationWindow):
         return self.segment_result
 
     def save_segment(self, path, background):
-        self._seg_save_file(path, _alpha_of(background), self.segment_result.view)
+        self._seg_save_file(path, _alpha_of(background), self.segment_result.view,
+                            retry=self.segment.save)
 
     def seg_detail(self):
         return self._seg_detail()
@@ -4199,7 +4234,7 @@ class Window(Adw.ApplicationWindow):
                 "_nobg", (animated,), lambda target, choices: self._save_result(
                     target, choices, lambda path, _: shutil.copyfile(result, path), animated,
                     turn=turn,
-                    finished=release),
+                    finished=release, retry=self._on_save),
                 dismissed=release)
             return
         # The shown result and its rotate/flip, taken at the press: the encode
@@ -4216,7 +4251,7 @@ class Window(Adw.ApplicationWindow):
             transform_pixbuf(shown, transform).savev(path, "png", keys, values)
         self._ask_save_path("_nobg", formats.save_formats(self._result_alpha),
                             lambda target, choices: self._save_result(
-                                target, choices, render, formats.PNG))
+                                target, choices, render, formats.PNG, retry=self._on_save))
 
     def _replace_result(self, path):
         """Make `path` the result Save offers; an animation it replaces goes
@@ -4248,8 +4283,12 @@ class Window(Adw.ApplicationWindow):
             _remove_quietly(path)
             _remove_quietly(path + ".preview.png")
 
-    def _save_result(self, target, choices, render, rendered, finished=None, turn=None):
+    def _save_result(self, target, choices, render, rendered, finished=None, turn=None,
+                     retry=None):
         """Write a result to `target` off the UI thread, whole or not at all.
+
+        `retry` starts the save again from where the user started it, for a
+        failure's Try again: Single's Save when not given.
 
         render(path, png_options) writes the result, in format `rendered`, to
         `path`, on a background thread. A failed or interrupted save leaves the
@@ -4264,6 +4303,7 @@ class Window(Adw.ApplicationWindow):
           a copy, and the worker turns every frame of it into the temp file.
         """
         direct = rendered is target.format and turn is None
+        retry = retry or self._on_save
 
         def work():
             if direct:
@@ -4288,14 +4328,15 @@ class Window(Adw.ApplicationWindow):
             if finished is not None:
                 finished()                   # render is done with what it read
             if isinstance(result, (OSError, GLib.Error)):
-                self._report_save_failure(target, result)
+                self._report_save_failure(target, result, retry)
             elif isinstance(result, Exception):
                 self._after_save(SaveOutcome.FAILED)
                 raise result                 # a bug, not a save failure
             elif direct:
                 self._report_saved(target, choices)
             else:
-                self._save_via_worker(result, target, choices, staging=result, turn=turn)
+                self._save_via_worker(result, target, choices, staging=result, turn=turn,
+                                      retry=retry)
         self._saves_writing += 1
         offmain.run(work, written)
 
@@ -4368,10 +4409,19 @@ class Window(Adw.ApplicationWindow):
         self._remember(save_folder=os.path.dirname(target.path))
         self._after_save(SaveOutcome.WRITTEN)
 
-    def _report_save_failure(self, target, exc):
-        self._report_failure("saving " + target.path, exc, "Could not save %s: %s." % (
-            os.path.basename(target.path), plain_reason(exc)))
+    def _report_save_failure(self, target, exc, retry):
+        _log.error("saving %s failed", target.path, exc_info=exc)
+        self._save_failed("Couldn't save %s" % os.path.basename(target.path),
+                          plain_reason(exc), retry)
         self._after_save(SaveOutcome.FAILED)
+
+    def _save_failed(self, heading, reason, retry):
+        """A save failed: a dialog with Try again and the log, which waits for any other."""
+        self.notice_dialogs.add(notices.save_failed(heading, reason, retry, self._on_open_log))
+
+    def save_failed(self, heading, reason, retry):
+        """The Segment page's save failed (segment_page.SegmentHost)."""
+        self._save_failed(heading, reason, retry)
 
     def _saves_running(self):
         """Saves still being written: rendered off the UI thread, or re-encoded
@@ -4390,7 +4440,7 @@ class Window(Adw.ApplicationWindow):
             self._quit = Quit.NOT_ASKED
             self.close()
 
-    def _save_via_worker(self, src, target, choices, staging, turn=None):
+    def _save_via_worker(self, src, target, choices, staging, turn=None, retry=None):
         """Have the worker re-encode `src` as `target`; `staging` is ours to delete.
 
         With `turn`, a view's (rot, fh, fv), `src` is an animation the worker
@@ -4404,18 +4454,20 @@ class Window(Adw.ApplicationWindow):
             part = saving.part_beside(target)
         except OSError as e:
             _remove_quietly(staging)
-            self._report_save_failure(target, e)
+            self._report_save_failure(target, e, retry or self._on_save)
             return
         req = {"op": "convert", "input": src, "output": part}
         if turn is not None:
             rot, fh, fv = turn
             req = {"op": "turn", "input": src, "output": part, "rot": rot, "fh": fh, "fv": fv}
-        rid = self._send_job(Job.SAVE, req, save=_PendingSave(target, choices, staging, part))
+        retry = retry or self._on_save
+        rid = self._send_job(Job.SAVE, req,
+                             save=_PendingSave(target, choices, staging, part, retry))
         if rid == -1:
             _remove_quietly(staging)
             _remove_quietly(part)
-            self._toast_error("Could not save %s: the background process isn't running."
-                              % os.path.basename(target.path))
+            self._save_failed("Couldn't save %s" % os.path.basename(target.path),
+                              "the background process isn't running", retry)
             self._after_save(SaveOutcome.FAILED)
 
     def _on_save_reply(self, pending, msg):
@@ -4423,15 +4475,15 @@ class Window(Adw.ApplicationWindow):
         if msg["type"] == "error":
             _remove_quietly(pending.part)
             _log.warning("saving %s failed: %s", pending.target.path, msg["message"])
-            self._toast_error("Could not save %s: %s" % (
-                os.path.basename(pending.target.path), msg["message"]))
+            self._save_failed("Couldn't save %s" % os.path.basename(pending.target.path),
+                              msg["message"], pending.retry)
             self._after_save(SaveOutcome.FAILED)
             return
         try:
             os.replace(pending.part, pending.target.path)
         except OSError as e:
             _remove_quietly(pending.part)
-            self._report_save_failure(pending.target, e)
+            self._report_save_failure(pending.target, e, pending.retry)
             return
         self._report_saved(pending.target, pending.choices)
 
@@ -4631,6 +4683,9 @@ class Window(Adw.ApplicationWindow):
                                                msg.get("engine_why"))
             self._sync_engine_subtitle()
             provs = msg.get("providers") or []
+            self._workers_started += 1
+            # What ONNX Runtime runs on, for PyTorch's failure dialog.
+            self._ort_label = PROVIDER_LABELS.get(provs[0], provs[0]) if provs else None
             if provs:
                 # Installed is not proven: the first run says where it really ran.
                 self._set_device(provs[0],
@@ -5177,16 +5232,20 @@ class Window(Adw.ApplicationWindow):
         if self._gpu_dialog is not None:
             jobs += self._gpu_dialog.stop()
         gpupanel.stop_jobs(jobs)
+        worker_pid = self.worker.pid
         self.worker.shutdown()
         # A GPU runtime still waiting for a job to end: the next start runs on it.
         # A failure goes unsaid, with no window left to say it in: what waits
         # still waits, and the next start puts it in place (_start_first_worker).
         self._put_waiting_gpu_runtime_in_place()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        # Restart: the new AppImage starts once the application has let go of its id.
+        # A Windows update's helper starts here, and restarts bg-be-gone itself
+        # after Setup. An AppImage's Restart starts the new file once the
+        # application has let go of its id (main).
+        restart = self.update_panel.closing(self._restart_into, worker_pid)
         app = self.get_application()
-        if self._restart_into is not None and isinstance(app, App):
-            app.restart_into = self._restart_into
+        if restart is not None and isinstance(app, App):
+            app.restart_into = restart
 
 
 class App(Adw.Application):

@@ -158,6 +158,8 @@ class Host:
     toasts: list = field(default_factory=list)
     # Every Toast the page showed, with its button, in order.
     shown: list = field(default_factory=list)
+    # Each failed save's dialog: (its heading, its Try again).
+    save_failures: list = field(default_factory=list)
     # Requests the page asked the worker to stop, keeping their last reply (cancel_segment).
     canceled: list = field(default_factory=list)
     # Each refine's measured time, as (level, seconds) (refined_in).
@@ -245,6 +247,9 @@ class Host:
         toast = Toast(text, button, clicked)
         self.shown.append(toast)
         return toast
+
+    def save_failed(self, heading, reason, retry):
+        self.save_failures.append((heading, retry))
 
     def edges_toast(self, level, text, button, clicked, timeout):
         return self.toast(text, button, clicked, timeout)
@@ -1227,7 +1232,7 @@ class Fails(Enum):
 @pytest.mark.parametrize("fails", list(Fails), ids=[fails.value for fails in Fails])
 def test_save_when_refined_is_dropped_by_a_failed_refine_saying_so(page, tmp_path,
                                                                   monkeypatch, fails):
-    """The refine "Save when refined" waits for fails: that Save is off, and a toast says
+    """The refine "Save when refined" waits for fails: that Save is off, and a dialog says
     so beside the slot's Refine again. A later refine saves nothing."""
     page, host = page
     rid, refine = refining(page, host, tmp_path)
@@ -1237,7 +1242,8 @@ def test_save_when_refined_is_dropped_by_a_failed_refine_saying_so(page, tmp_pat
     page.on_reply(rid, {"type": "error", "message": "No module named 'torch'", "id": rid})
     if fails is Fails.WHILE_ASKING:
         dialog.emit("response", "refined")
-    assert host.shown[-1].title == SAVE_DROPPED
+    [(heading, try_again)] = host.save_failures
+    assert heading == SAVE_DROPPED, "a dialog says so, with Try again"
     assert (page.slot.slot, page.slot.offered()) == (Slot.REFINE_AGAIN, Offer.ENABLED)
     assert page.save_btn.get_sensitive(), "Save asks again, rather than wait in silence"
     page.refine_again()

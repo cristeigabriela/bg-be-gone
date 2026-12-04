@@ -50,6 +50,17 @@ def spin_until(ready: Callable[[], object], what: str, timeout_s: float = WAIT_S
             time.sleep(0.01)  # nothing to dispatch yet: the check's thread is still out
 
 
+def settle(seconds: float = 0.0) -> None:
+    """Run GTK's main loop for ``seconds``, and what's pending then."""
+    context = GLib.MainContext.default()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not context.iteration(False):
+            time.sleep(0.01)
+    while context.pending():
+        context.iteration(False)
+
+
 @pytest.fixture
 def release() -> Iterator[ReleaseServer]:
     """A stand-in GitHub whose latest release is v1.6.0."""
@@ -281,11 +292,13 @@ def test_see_what_s_new_opens_the_dialog_with_the_size_and_the_notes(release, wi
     ]
     last = [w.get_label() for w in _descendants(notes) if isinstance(w, Gtk.Label)][-1]
     assert last == releasenotes.NO_NOTES, "the notes end saying a version was left out"
-    assert [dialog.get_response_label(r) for r in ("update", "remind", "not-now")] == [
-        "Update",
+    assert [dialog.get_response_label(r) for r in ("remind", "update")] == [
         "Remind Me in 3 Days",
-        "Not Now",
+        "Update Now",
     ]
+    assert dialog.get_response_appearance("update") is Adw.ResponseAppearance.SUGGESTED, (
+        "Update Now is the way forward: blue, and labeled"
+    )
 
 
 def test_remind_me_hides_the_banner_saves_three_days_and_keeps_the_marker(release, windows):
@@ -300,14 +313,44 @@ def test_remind_me_hides_the_banner_saves_three_days_and_keeps_the_marker(releas
     assert window.marked(), "the marker is never silenced"
 
 
-def test_not_now_hides_the_banner_and_saves_nothing(release, windows):
+def test_closing_the_dialog_reminds_in_three_days(release, windows):
+    """Escape and the close button: Remind Me in 3 Days is the only "not yet"."""
     window = windows(release.origin)
     window.launch()
-    saved = dict(window.saved)
     window.panel.open_dialog()
-    _respond(window, updatepanel.NOT_NOW)
+    dialog = window.panel.dialog
+    assert dialog is not None, "the dialog is open"
+    asked = time.time()
+    dialog.close()  # as Escape does
+    spin_until(lambda: updates.SILENCED_UNTIL_KEY in window.saved, "the silence saved")
+    until = window.saved[updates.SILENCED_UNTIL_KEY]
+    assert isinstance(until, float) and abs(until - (asked + 3 * 24 * 3600)) < 60
     assert not window.panel.banner.get_revealed()
-    assert window.saved == saved, "Not Now lasts this session only"
+
+
+def test_enter_on_the_dialog_starts_no_update(release, windows, monkeypatch):
+    """No default response: a stray Enter would download the Setup and restart on close."""
+    window = windows(release.origin)
+    window.launch()
+    started = []
+    monkeypatch.setattr(window.panel, "install", started.append)
+    # The window in front, as hers is: keys and the dialog's first focus go to it.
+    window.window.present()
+    spin_until(window.window.is_active, "the window in front")
+    window.panel.open_dialog()
+    dialog = window.panel.dialog
+    assert dialog is not None, "the dialog is open"
+    spin_until(lambda: dialog.get_mapped(), "the dialog on screen")
+    settle(seconds=1.0)  # its opening animation: a dialog sets its first focus as it ends
+    # Enter, as GTK binds it: the default widget, else the focused one, is activated.
+    focus = window.window.get_focus()
+    assert not isinstance(focus, Gtk.Button), (
+        f"Enter activates the focused button, here {focus.get_label() if focus else None!r}"
+    )
+    window.window.emit("activate-default")
+    settle(seconds=1.0)  # a response comes a few frames after its button is activated
+    assert started == [], "Update Now takes a click on it"
+    assert window.panel.dialog is dialog, "and the dialog stays open"
 
 
 def test_update_starts_the_update_of_the_version_offered(release, windows, monkeypatch):
@@ -339,12 +382,24 @@ def test_checks_switched_off_ask_github_nothing_at_launch(release, windows):
     assert state is not None and not state.get_boolean(), "the menu shows the switch off"
 
 
+def click_response(dialog: Adw.AlertDialog, response: str) -> None:
+    """Click ``response``'s own button, as she does.
+
+    Not an emitted "response" then a close: the close fires the close
+    response too, Remind Me in 3 Days, as Escape does.
+    """
+    label = dialog.get_response_label(response)
+    [button] = [
+        w for w in _descendants(dialog) if isinstance(w, Gtk.Button) and w.get_label() == label
+    ]
+    button.emit("clicked")
+
+
 def _respond(window: Window, response: str) -> None:
     """Answer the open dialog, as its button does."""
     dialog = window.panel.dialog
     assert dialog is not None, "the dialog is open"
-    dialog.emit("response", response)
-    dialog.force_close()
+    click_response(dialog, response)
 
 
 def _descendants(widget: Gtk.Widget) -> Iterator[Gtk.Widget]:

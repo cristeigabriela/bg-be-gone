@@ -6,7 +6,8 @@ The update dialog's Update (updatepanel.py) runs `update` off the GTK thread:
    download.fetch, into ``.<name>.new-<hex>`` beside ``$APPIMAGE``. Beside it,
    so the rename stays on one filesystem.
 2. **Checking:** its size against the one the server announced, and its sha256
-   against the release's SHA256SUMS, which is read first.
+   against the release's SHA256SUMS, which is read first (releasefile.py, which
+   Windows' Setup download shares).
 3. **Replacing:** it gets the old file's mode, executable, and is renamed over it.
 
 A cut-off, canceled or wrong download, or a rename that fails, leaves the
@@ -42,21 +43,32 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import BinaryIO
 
 import download
 import gpuruntime
 import gpusetup
+import releasefile
 import updates
 import whatsnew
 from gpuruntime import Component
 from gpusetup import Progress, State, Step
 from updates import Endpoints, InstallKind, Latest, Variant
 
+# The download and its checks, shared with Windows' Setup, under this module's names too.
+from releasefile import (  # noqa: E402, F401
+    FAIL_MARK,
+    SUMS,
+    CanceledError,
+    CutOffError,
+    DownloadFailedError,
+    HashMismatchError,
+    SumsError,
+    failure_text,
+    parse_sums,
+)
+
 _log = logging.getLogger("bgbg")
 
-# The release file that lists every asset's sha256, as sha256sum writes it.
-SUMS = "SHA256SUMS"
 # Where the repository keeps the GPU runtimes' locks; the AppImage ships the same folder.
 LOCKS = "packaging/locks"
 # Between the AppImage's own name and the random part, in its partial download's name.
@@ -67,14 +79,15 @@ PROBE_PREFIX = ".bg-be-gone-write-test-"
 EXECUTABLE_MODE = 0o755
 # Long enough for the OS to free a killed holder's update lock; another update holds it minutes.
 LOCK_WAIT = whatsnew.LOCK_WAIT
-_HASH_BLOCK = 1 << 20
 # What a failed small read raises: no answer, an error status, or a broken protocol.
 _READ_FAILED = (urllib.error.URLError, OSError, http.client.HTTPException)
-FAIL_MARK = "✗"
 
 
 class AppImageUpdateError(Exception):
-    """Base for every failure updating the AppImage. The installed one stays as it was."""
+    """Base for the AppImage's own failures; the download's are releasefile.ReleaseFileError.
+
+    Either way the installed AppImage stays as it was.
+    """
 
 
 class UnwritableFolderError(AppImageUpdateError):
@@ -101,45 +114,6 @@ class UpdateLockError(AppImageUpdateError):
         super().__init__(f"can't open the update lock {path}: {reason}")
         self.path = path
         self.reason = reason
-
-
-class SumsError(AppImageUpdateError):
-    """The release's SHA256SUMS couldn't be read, or doesn't list the AppImage."""
-
-    def __init__(self, url: str, reason: str):
-        super().__init__(f"can't check against {url}: {reason}")
-        self.url = url
-        self.reason = reason
-
-
-class DownloadFailedError(AppImageUpdateError):
-    def __init__(self, url: str, reason: str):
-        super().__init__(f"downloading {url} failed: {reason}")
-        self.url = url
-        self.reason = reason
-
-
-class CutOffError(AppImageUpdateError):
-    """The download ended before the size the server announced."""
-
-    def __init__(self, name: str, done: int, total: int):
-        super().__init__(f"{name} stopped at {done} of {total} bytes")
-        self.name = name
-        self.done = done
-        self.total = total
-
-
-class HashMismatchError(AppImageUpdateError):
-    def __init__(self, name: str, expected: str, actual: str):
-        super().__init__(f"{name} isn't the file SHA256SUMS lists (its sha256 is {actual})")
-        self.name = name
-        self.expected = expected
-        self.actual = actual
-
-
-class CanceledError(AppImageUpdateError):
-    def __init__(self):
-        super().__init__("canceled")
 
 
 class ReplaceFailedError(AppImageUpdateError):
@@ -229,8 +203,9 @@ def update(
         lock_wait: how long another update's lock is waited for.
 
     Raises:
-        AppImageUpdateError: a subclass for each way it fails. The installed
-            AppImage is as it was, and the partial file is gone.
+        AppImageUpdateError, releasefile.ReleaseFileError: a subclass for each
+            way it fails. The installed AppImage is as it was, and the partial
+            file is gone.
     """
     with _update_lock(state_root, target.appimage, lock_wait):
         sweep(target.appimage)
@@ -242,9 +217,10 @@ def update(
             raise UnwritableFolderError(target.folder, err.strerror or str(err)) from err
         try:
             with file:
-                _download(endpoints.asset(target.tag, target.asset), file, target, report, cancel)
+                url = endpoints.asset(target.tag, target.asset)
+                releasefile.fetch(url, file, target.asset, report, cancel)
             report(Progress(Step.CHECKING))
-            _check(new, target.asset, expected, cancel)
+            releasefile.check(new, target.asset, expected, cancel)
             _replace(new, target.appimage)
         except BaseException:
             _remove(new)
@@ -301,69 +277,7 @@ def expected_sha256(endpoints: Endpoints, target: Target) -> str:
     Raises:
         SumsError: it couldn't be read, or doesn't list the file.
     """
-    url = endpoints.asset(target.tag, SUMS)
-    try:
-        body = download.ask(url).body
-    except urllib.error.HTTPError as err:
-        raise SumsError(url, f"HTTP {err.code}") from err
-    except (*_READ_FAILED, download.TooLargeError) as err:
-        raise SumsError(url, str(err)) from err
-    listed = parse_sums(body.decode("utf-8", errors="replace"))
-    if target.asset not in listed:
-        raise SumsError(url, f"it doesn't list {target.asset}")
-    return listed[target.asset]
-
-
-def parse_sums(text: str) -> dict[str, str]:
-    """A SHA256SUMS file's sha256 of each name, as sha256sum writes it.
-
-    Each line is the hash, two spaces and the name; a ``*`` before the name
-    marks a file hashed in binary mode, the same file. Other lines are skipped.
-    """
-    listed = {}
-    for line in text.splitlines():
-        parts = line.split()
-        if len(parts) != 2 or len(parts[0]) != hashlib.sha256().digest_size * 2:
-            continue
-        listed[parts[1].removeprefix("*")] = parts[0].lower()
-    return listed
-
-
-def _download(
-    url: str,
-    file: BinaryIO,
-    target: Target,
-    report: Callable[[Progress], None],
-    cancel: threading.Event,
-) -> None:
-    meter = gpusetup.Meter(0)
-
-    def progress(done: int, total: int) -> None:
-        if cancel.is_set():
-            raise CanceledError()
-        meter.total = total
-        meter.add(done - meter.done)
-        report(Progress(Step.DOWNLOADING, done, total, rate=meter.rate, eta_s=meter.eta_s))
-
-    try:
-        fetched = download.fetch(url, file, progress)
-    except _READ_FAILED as err:
-        raise DownloadFailedError(url, str(err)) from err
-    # A body cut short ends the download like a whole one (download.fetch).
-    if fetched.total and fetched.done != fetched.total:
-        raise CutOffError(target.asset, fetched.done, fetched.total)
-
-
-def _check(path: Path, name: str, expected: str, cancel: threading.Event) -> None:
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(_HASH_BLOCK), b""):
-            if cancel.is_set():
-                raise CanceledError()
-            digest.update(block)
-    actual = digest.hexdigest()
-    if actual != expected:
-        raise HashMismatchError(name, expected, actual)
+    return releasefile.expected_sha256(endpoints, target.tag, target.asset)
 
 
 def _replace(new: Path, appimage: Path) -> None:
@@ -387,13 +301,6 @@ def _replace(new: Path, appimage: Path) -> None:
 def _remove(path: Path) -> None:
     with contextlib.suppress(FileNotFoundError):
         os.remove(path)
-
-
-def failure_text(err: BaseException) -> str:
-    """What the window says when an update ended without replacing anything."""
-    if isinstance(err, CanceledError):
-        return "Canceled. Nothing changed."
-    return f"{FAIL_MARK} The update failed: {err}. Nothing changed."
 
 
 # ---------------------------------------------------------------------------

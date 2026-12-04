@@ -132,6 +132,12 @@ class Worker:
             self._dispatch(self._on_message, {"type": "worker_exited", "code": code})
 
     @property
+    def pid(self) -> int | None:
+        """The worker's process id; None when it never started."""
+        proc = getattr(self, "proc", None)  # set only once Popen succeeded
+        return proc.pid if proc is not None else None
+
+    @property
     def next_id(self) -> int:
         return self._next_id
 

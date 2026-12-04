@@ -88,6 +88,12 @@ jobs:
         shell: powershell
         run: ./packaging/test-updated-from.ps1
 
+      # The helper the app starts as it closes, to install a downloaded update.
+      # The app runs it in Windows PowerShell, which every Windows has.
+      - name: The app's update helper
+        shell: powershell
+        run: ./packaging/test-apply-update.ps1
+
       # Which installed parts Setup links instead of extracting, and how it
       # recovers from an interrupted run, in the Windows PowerShell Setup
       # runs it in.

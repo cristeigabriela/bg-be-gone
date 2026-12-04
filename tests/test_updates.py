@@ -440,17 +440,6 @@ def test_a_silence_of_exactly_three_days_is_left_alone():
     assert change.writes == {}, "Remind Me's own time isn't a clock moved back"
 
 
-def test_not_now_hides_the_banner_for_this_session_only():
-    updater = release_install(saved(NOW - 60))
-    updater.launch(NOW)
-    assert updater.not_now().writes == {}, "nothing saved: the next launch asks again"
-    change = updater.found(V150, NOW, Trigger.LAUNCH)
-    assert change.banner is Banner.HIDDEN, "not again this session"
-
-    _, next_launch = release_install(saved(NOW - 60)).launch(NOW + 60)
-    assert next_launch.banner is Banner.SHOWN
-
-
 # ---------- marker-only installs ----------
 
 

@@ -1,0 +1,7 @@
+﻿2026-12-04 05:01:12.311   Setup version: Inno Setup version 6.4.3
+2026-12-04 05:01:12.313   Original Setup EXE: C:\Users\someone\AppData\Local\bg-be-gone\updates\bg-be-gone-1.6.0-win64-setup.exe
+2026-12-04 05:01:12.640   GPU check: no PyTorch for Stand-in GPU: no supported GPU
+2026-12-04 05:01:13.020   App update: registered for this user in "", asked for "C:\Program Files\bg-be-gone"
+2026-12-04 05:01:13.021   PrepareToInstall failed: This update is for the bg-be-gone in C:\Program Files\bg-be-gone, installed for this user, but its registration for this user names no folder. Nothing was changed.
+2026-12-04 05:01:13.022   Need to restart Windows? No
+2026-12-04 05:01:13.540   Deinitializing Setup.

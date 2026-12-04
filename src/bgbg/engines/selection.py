@@ -182,6 +182,8 @@ class NoticeAction(enum.Enum):
 
     # Opens GPU support, where adding PyTorch can be tried again.
     GPU_SUPPORT = "gpu-support"
+    # Restarts the worker: a GPU fault moved a model to the CPU until it restarts.
+    RESTART = "restart"
 
 
 def install_failure(profile_path: str | None = None, environ=os.environ) -> str | None:

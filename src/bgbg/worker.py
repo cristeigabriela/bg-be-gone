@@ -287,8 +287,11 @@ Responses (one JSON object per line on stdout):
    "kept_by":[k,...],"seconds":f,"id":N}
       # kept_by: rows still keeping pixels the action takes from another
   {"type":"seg_canceled","id":N}
-  {"type":"notice","message":str,"id":N|null,"action":str?}   # shown to the user; null at start-up
+  {"type":"notice","message":str,"id":N|null,"action":str?,"reason":str?,"what":str?,"once":str?}
+      # shown to the user; id null at start-up
       # action: a button to add (selection.NoticeAction), e.g. "gpu-support"
+      # reason, what: why, and the model it's about, for the dialog an action makes
+      # once: names this failure; the window shows each once (a failed PyTorch install)
   {"type":"error","message":str,"id":N}
   {"type":"exiting","part_left":bool}   # the last reply; part_left: a batch's
                                         # part file couldn't be deleted
@@ -446,12 +449,20 @@ def out(obj):
         stream.flush()
 
 
-def _notice(message, req_id=None, action=None):
-    """Tell the user `message`; `action` (a selection.NoticeAction) asks for a button."""
+def _notice(message, req_id=None, action=None, reason=None, what=None, once=None):
+    """Tell the user `message`; `action` (a selection.NoticeAction) asks for a button.
+
+    A notice with an action becomes a dialog, which draws `reason` (why, in
+    a few words) and `what` (the model it's about) on their own. `once`
+    names this failure, so the window shows it once however often it's sent.
+    """
     sys.stderr.write(message + "\n")
     reply = {"type": "notice", "message": message, "id": req_id}
     if action is not None:
         reply["action"] = action.value
+    for key, value in (("reason", reason), ("what", what), ("once", once)):
+        if value is not None:
+            reply[key] = value
     out(reply)
 
 
@@ -730,7 +741,7 @@ def _after_gpu_fault(key, req_id, img, err):
     _drop_sessions_of(model)
     reason = gpufault.reason(err)
     _bg_gpu_faults[model] = reason
-    _notice(_gpu_fault_notice(_model_name(model), reason), req_id)
+    _tell_gpu_fault(_model_name(model), reason, req_id)
     try:
         return _fault_cpu_mask(model, req_id, img)
     except _Canceled:
@@ -749,6 +760,16 @@ def _gpu_fault_notice(what, reason):
     """What the window tells the user, once, when a GPU fault moved `what` to the CPU."""
     return (f"The GPU failed ({reason}), so {what} runs on the CPU until bg-be-gone "
             "restarts.")
+
+
+def _tell_gpu_fault(what, reason, req_id):
+    """The notice that a GPU fault moved `what` to the CPU, with the window's restart.
+
+    A new worker gets a new GPU context, and none of this one's faults
+    (_bg_gpu_faults, _sam_fault), so restarting the worker tries the GPU again.
+    """
+    _notice(_gpu_fault_notice(what, reason), req_id, action=selection.NoticeAction.RESTART,
+            reason=reason, what=what)
 
 
 def _log_gpu_fault(what, err):
@@ -2916,7 +2937,7 @@ def _sam_to_cpu(rid, run, fault):
         raise
     except Exception as err:
         raise CpuFallbackFailedError("Segment", reason, err) from err
-    _notice(_gpu_fault_notice("Segment", reason), rid)
+    _tell_gpu_fault("Segment", reason, rid)
     out({"type": "device", **_CPU_DEVICE, "model": _seg["rung"],
          "engine": _seg["engine"].value, "gpu_failed": reason, "id": rid})
     try:
@@ -3967,10 +3988,16 @@ def _settle_engine():
 
 @dataclass(frozen=True)
 class _EngineNotice:
-    """What the start-up tells the user about the engine, and the button it asks for."""
+    """What the start-up tells the user about the engine, and the button it asks for.
+
+    A failed PyTorch install also names its reason, and `once`, which tells
+    this failure apart from a later one: the window shows each once.
+    """
 
     message: str
     action: Optional[selection.NoticeAction] = None
+    reason: Optional[str] = None
+    once: Optional[str] = None
 
 
 # The Engine row's reason on Automatic when adding PyTorch failed: "Automatic:
@@ -3999,9 +4026,25 @@ def _install_failed_notice(reason):
     """
     if _in_release():
         return _EngineNotice(f"PyTorch setup failed during install, so ONNX Runtime runs instead. "
-                             f"Why: {reason}", selection.NoticeAction.GPU_SUPPORT)
+                             f"Why: {reason}", selection.NoticeAction.GPU_SUPPORT, reason,
+                             _install_failure_key(reason))
     return _EngineNotice(f"PyTorch setup failed during install, so ONNX Runtime runs instead. "
                          f"Retry: run install.ps1 again. Why: {reason}")
+
+
+def _install_failure_key(reason):
+    """This PyTorch failure, told apart from any other: its reason, and when it was recorded.
+
+    Every try of Enable-PyTorch.ps1 writes the worker's profile anew, so a
+    later failure with the same words is still a new one. A profile that
+    can't be read is keyed by its reason alone.
+    """
+    try:
+        written = os.stat(selection.default_profile_path()).st_mtime_ns
+    except OSError:
+        written = 0
+    digest = hashlib.sha256(f"{written}:{reason}".encode()).hexdigest()
+    return f"pytorch-install:{digest[:16]}"
 
 
 def _apply_engine_choice(refusal):
@@ -4013,7 +4056,8 @@ def _apply_engine_choice(refusal):
     so the Engine row can say what runs, without a job having to ask first.
     """
     if refusal:
-        _notice(refusal.message, action=refusal.action)
+        _notice(refusal.message, action=refusal.action, reason=refusal.reason,
+                once=refusal.once)
     elif _engine is selection.Engine.TORCH:
         _torch.start()
 

@@ -1036,10 +1036,26 @@ function Switch-OwnedFolder {
 # ---------------------------------------------------------------------------
 # Upgrades that reuse what didn't change: parts.json, links, the staging record
 # ---------------------------------------------------------------------------
-# A release's runtime is four parts that change apart. The worker, the app's
-# code and Setup's tools each have a top folder; everything else is GTK's.
-$script:PartFolders = @{ worker = 'worker'; app = 'app'; tools = 'tools' }
-$script:GtkPart = 'gtk'
+# A release's runtime is four parts that change apart. Each runtime-relative
+# path belongs to the part of the first rule it starts with; a path no rule
+# names is an error, so a new file can't land in GTK's part unseen.
+$script:PartRules = @(
+    # The app's code, and its release notes: each release changes both. The
+    # notes stay where the AppImage keeps them (whatsnew.py, metainfo_path).
+    @{ Prefix = 'app\'; Part = 'app' },
+    @{ Prefix = 'share\metainfo\'; Part = 'app' },
+    @{ Prefix = 'worker\'; Part = 'worker' },
+    @{ Prefix = 'tools\'; Part = 'tools' },
+    # MSYS2's GTK and Python (build-windows-gtk.sh), and the files packed
+    # beside them: the launch module in its site-packages, the app's icons,
+    # the console launcher, and the record of what was collected.
+    @{ Prefix = 'bin\'; Part = 'gtk' },
+    @{ Prefix = 'lib\'; Part = 'gtk' },
+    @{ Prefix = 'share\'; Part = 'gtk' },
+    @{ Prefix = 'bg-be-gone.ico'; Part = 'gtk' },
+    @{ Prefix = 'BgBeGone.cmd'; Part = 'gtk' },
+    @{ Prefix = 'gtk-versions.txt'; Part = 'gtk' }
+)
 $script:PartNames = @('gtk', 'worker', 'app', 'tools')
 $script:ManifestName = 'parts.json'
 $script:ManifestFormat = 1
@@ -1193,13 +1209,19 @@ function Get-FileSha256 {
 }
 
 function Get-PartName {
-    <# The part a runtime-relative path belongs to: gtk, worker, app or tools. #>
+    <#
+    .SYNOPSIS
+      The part a runtime-relative path belongs to: gtk, worker, app or tools.
+      A folder's path ends with '\'. Throws for a path no rule in
+      $script:PartRules names: package-windows.ps1 then fails to write parts.json.
+    #>
     param([Parameter(Mandatory)][string]$Path)
-    $top = ($Path -split '\\', 2)[0]
-    foreach ($part in $script:PartFolders.Keys) {
-        if ($top -eq $script:PartFolders[$part]) { return $part }
+    foreach ($rule in $script:PartRules) {
+        if ($Path.StartsWith($rule.Prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            return $rule.Part
+        }
     }
-    $script:GtkPart
+    throw "$Path is in no part of the runtime: add it to PartRules in BgBeGone.Windows.psm1"
 }
 
 function Get-JsonSerializer {

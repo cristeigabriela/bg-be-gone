@@ -126,6 +126,19 @@ def test_the_user_hears_once_why_segment_moved_to_the_cpu(start, tmp_path):
     assert notices(second) == [], "said once, not on every find"
 
 
+def test_the_notice_offers_the_restart_that_brings_the_gpu_back(start, tmp_path):
+    """The window makes it a dialog: what moved, why, and Restart, which starts a new worker."""
+    w = start(faults=2)
+    load(w, tmp_path)
+    _, seen = find(w)
+    [notice] = [r for r in seen if r.get("type") == "notice"]
+    assert notice.get("action") == "restart", "a new worker gets a new GPU context"
+    assert (notice.get("what"), notice.get("reason")) == (
+        "Segment",
+        "device kernel image is invalid",
+    ), "the dialog says what moved to the CPU, and why, on their own"
+
+
 def test_after_the_move_segment_never_tries_the_gpu_again(start, tmp_path):
     """Until bg-be-gone restarts: the next find and the next image stay on the CPU."""
     w = start(faults=2)

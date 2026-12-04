@@ -114,7 +114,7 @@ def test_update_downloads_in_the_footer_can_be_canceled_then_restarts(app, tmp_p
     window.quiet()
     window.session.screenshot("dialog")
 
-    window.session.click({"widget": {"text": "Update"}})
+    window.session.click({"widget": {"text": "Update Now"}})
     window.wait_for(lambda: footer_says(window, "Downloading ·"), TIMEOUT_S, "the download")
     window.session.screenshot("downloading")
     # The footer's Cancel, the flat one: Single's own Cancel is in its toolbar.
@@ -126,7 +126,7 @@ def test_update_downloads_in_the_footer_can_be_canceled_then_restarts(app, tmp_p
 
     window.session.click({"widget": {"type": "GtkButton", "text": updatepanel.SEE_WHATS_NEW}})
     window.wait_for(lambda: window.session.find({"type": "AdwAlertDialog"}), 30.0, "the dialog")
-    window.session.click({"widget": {"text": "Update"}})
+    window.session.click({"widget": {"text": "Update Now"}})
     window.wait_for(
         lambda: str((banner(window) or {}).get("title", "")).endswith("It starts next time."),
         TIMEOUT_S,

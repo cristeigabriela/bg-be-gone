@@ -301,6 +301,8 @@ REFINE_EDGE = "Refine edge"
 
 SAVE_DROPPED = "Couldn't refine, so nothing was saved"
 """The refine a "Save when refined" waited for failed: that Save is off."""
+SAVE_DROPPED_WHY = "Save when refined waited for this refine, and it failed. The log says why"
+"""Its dialog's body, under SAVE_DROPPED."""
 
 
 def refine_unavailable(unavailable: str) -> str:

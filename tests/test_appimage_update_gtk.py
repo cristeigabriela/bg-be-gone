@@ -54,7 +54,7 @@ from test_appimage_update import (  # noqa: E402
     release_of,
     sums,
 )
-from test_update_panel_gtk import spin_until  # noqa: E402
+from test_update_panel_gtk import click_response, spin_until  # noqa: E402
 from updatepanel import Installing  # noqa: E402
 from updates import InstallKind, Version  # noqa: E402
 
@@ -124,8 +124,7 @@ class Window:
         """Answer the open dialog, as its button does."""
         dialog = self.panel.dialog
         assert dialog is not None, "the dialog is open"
-        dialog.emit("response", response)
-        dialog.force_close()
+        click_response(dialog, response)
 
     def first_row(self) -> str:
         section = self.menu.get_item_link(0, "section")
@@ -284,7 +283,7 @@ def test_a_folder_it_can_t_write_says_so_and_update_opens_the_release_page(
     assert f"bg-be-gone can't write to {unwritable.parent}, so Update opens the release page." in (
         body
     )
-    window.respond(updatepanel.CLOSED)
+    window.respond(updatepanel.REMIND)
     window.update()
     spin_until(lambda: window.opened, "the release page")
     assert window.opened == ["v1.6.0"]
