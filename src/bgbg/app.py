@@ -717,6 +717,8 @@ class Window(Adw.ApplicationWindow):
         self._quit_timer = 0           # the wait for a stopping batch, while one runs
         # Restart's new AppImage, which starts once this window has closed; None when not asked.
         self._restart_into = None
+        # What this launch's "What's new" claim said: whether it follows an update.
+        self._whats_new = None
         self.busy = False
         self._holder = Holder.SINGLE   # whose job set busy: the page whose Cancel stops it
         self._gpu_notified = False
@@ -1526,14 +1528,29 @@ class Window(Adw.ApplicationWindow):
 
     def offer_whats_new(self, done):
         """The first launch after an update: "What's new", or its toast; done() once it's closed."""
+        def claimed_as(whats_new):
+            self._whats_new = whats_new
+
         whatsnewdialog.offer(
             self, whatsnew.install_of(INSTALL_KIND, os.environ), METAINFO, RUNNING_VERSION,
-            self.update_panel.open_release_page, self.toast, done)
+            self.update_panel.open_release_page, self.toast, done, claimed_as)
+
+    def offer_gpu_updates(self, done):
+        """The first launch after an update: one toast for the GPU runtimes beside the
+        AppImage that its locks outdated, pointing to GPU support's Update."""
+        backend = self._gpu_backend
+        followed = self._whats_new is not None and self._whats_new.show is not whatsnew.Show.NOTHING
+        if followed and isinstance(backend, gpubackend.AppImageRuntimes):
+            titles = appimageupdate.outdated_runtimes(backend.root, backend.locks_dir)
+            if titles:
+                self.toast(appimageupdate.runtimes_toast_text(titles), GPU_SUPPORT,
+                           self._on_gpu_support, timeout=whatsnewdialog.TOAST_S)
+        done()
 
     def start_launch_dialogs(self):
         """The launch's dialogs, one at a time: the AppImage's first-run
-        setup, then "What's new", then the update banner. The worker banner
-        keeps the top over all of them."""
+        setup, then "What's new" and, after an update, GPU support's, then
+        the update banner. The worker banner keeps the top over all of them."""
         self.update_panel.hold_banner()
         self.update_panel.start()       # the check runs while the dialogs show
 
@@ -1541,7 +1558,8 @@ class Window(Adw.ApplicationWindow):
             self.update_panel.release_banner()
             done()
 
-        whatsnew.LaunchQueue([self.offer_first_run, self.offer_whats_new, banner]).start()
+        whatsnew.LaunchQueue([self.offer_first_run, self.offer_whats_new, self.offer_gpu_updates,
+                              banner]).start()
 
     def restart_into(self, appimage):
         """Restart into the AppImage Update put at `appimage`: the window's normal close,

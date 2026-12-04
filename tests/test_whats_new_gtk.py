@@ -206,6 +206,7 @@ class Launch:
         self.toasts: list[tuple[str, str]] = []
         self.pages: list[str] = []
         self.done = 0
+        self.claimed: list[WhatsNew] = []
         whatsnewdialog.offer(
             window,
             install,
@@ -214,6 +215,7 @@ class Launch:
             self.pages.append,
             lambda text, button, clicked, timeout: self.toasts.append((text, button)),
             self._done,
+            self.claimed.append,
         )
 
     def _done(self) -> None:
@@ -240,6 +242,13 @@ def test_a_launch_whose_versions_have_no_notes_shows_the_toast(window):
     spin_until(lambda: launch.done, "the step")
     assert launch.toasts == [("Updated to 1.5.1", whatsnewdialog.SEE_RELEASE_NOTES)]
     assert not dialogs(window)
+
+
+def test_the_launch_s_next_step_hears_whether_it_follows_an_update(window):
+    """GPU support's toast after an update reads it (app.Window.offer_gpu_updates)."""
+    launch = Launch(window, Install(APPIMAGE, Version(1, 5, 0)), "1.5.1")
+    spin_until(lambda: launch.done, "the step")
+    assert [claim.show for claim in launch.claimed] == [whatsnew.Show.TOAST]
 
 
 def test_an_install_that_never_shows_it_moves_the_launch_on_at_once(window):

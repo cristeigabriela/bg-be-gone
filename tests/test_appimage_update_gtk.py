@@ -31,17 +31,20 @@ Adw.init()
 
 import app  # noqa: E402
 import appimageupdate  # noqa: E402
+import gpubackend  # noqa: E402
 import gpupanel  # noqa: E402
 import gpuruntime  # noqa: E402
 import menus  # noqa: E402
 import updatepanel  # noqa: E402
 import updates  # noqa: E402
+import whatsnew  # noqa: E402
 from gpuruntime import Component  # noqa: E402
 from releaseserver import Pace, ReleaseServer  # noqa: E402
 from test_appimage_update import (  # noqa: E402
     ASSET,
     INSTALLED_LOCKS,
     NAME,
+    NEXT_LOCKS,
     NEW,
     OLD,
     TORCH_LOCK,
@@ -379,3 +382,62 @@ def test_restart_during_a_batch_asks_first(closing, answer, after):
     dialog.emit("response", answer)
     assert window.stopped_batch == (1 if after is After.RESTARTS else 0)
     assert window._restart_into == (appimage if after is After.RESTARTS else None)
+
+
+# ---------- GPU support's toast, the launch after an update ----------
+
+
+class Launched:
+    """Just what app.Window's launch step for GPU support reads: the GPU backend, the
+    "What's new" claim, and toasts."""
+
+    offer_gpu_updates = app.Window.offer_gpu_updates
+
+    def __init__(self, runtimes: Path, whats_new: whatsnew.WhatsNew | None):
+        locks = {"locks_dir": str(NEXT_LOCKS)}  # the release now running ships the changed lock
+        self._gpu_backend = gpubackend.AppImageRuntimes(str(runtimes), "python", locks)
+        self._whats_new = whats_new
+        self.toasts: list[tuple[str, str]] = []
+        self.done = 0
+
+    def toast(self, text: str, button: str, clicked: Callable[[], None], timeout: int) -> None:
+        self.toasts.append((text, button))
+
+    def _on_gpu_support(self) -> None:
+        pass
+
+    def step(self) -> None:
+        self.offer_gpu_updates(self._done)
+
+    def _done(self) -> None:
+        self.done += 1
+
+
+class Launch(enum.Enum):
+    """What the launch follows, as its "What's new" claim says."""
+
+    AN_UPDATE = "an update"  # the claim covered versions since the last run
+    NO_UPDATE = "no update"  # a fresh install, or the same version again
+
+
+@pytest.mark.parametrize(
+    ("launch", "toasts"),
+    [
+        pytest.param(
+            Launch.AN_UPDATE,
+            [("PyTorch (gfx1031) has an update in GPU support.", app.GPU_SUPPORT)],
+            id="after-an-update",
+        ),
+        pytest.param(Launch.NO_UPDATE, [], id="any-other-launch"),
+    ],
+)
+def test_the_launch_after_an_update_points_an_outdated_runtime_to_gpu_support(
+    tmp_path, launch, toasts
+):
+    runtimes = tmp_path / "runtimes"
+    install_runtime(runtimes, Component.TORCH, INSTALLED_LOCKS / TORCH_LOCK)
+    show = whatsnew.Show.DIALOG if launch is Launch.AN_UPDATE else whatsnew.Show.NOTHING
+    window = Launched(runtimes, whatsnew.WhatsNew(show, Version(1, 6, 0)))
+    window.step()
+    assert window.toasts == toasts, "one toast, and only after an update"
+    assert window.done == 1, "the banner's turn comes next either way"
