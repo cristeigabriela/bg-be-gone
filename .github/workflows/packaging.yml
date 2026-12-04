@@ -1,0 +1,257 @@
+name: Packaging
+
+# The installers, Setup and the release worker, on PRs that change them, and on
+# main. Any other branch runs it by hand: gh workflow run packaging.yml --ref <branch>.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - packaging/**
+      - install.sh
+      - uninstall.sh
+      - install.ps1
+      - uninstall.ps1
+      - bin/**
+      - data/**
+      - .github/workflows/packaging.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Every other run (main, by hand)
+# has a group of its own, so none waits for or cancels another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# Actions are pinned by commit, with the tag they were at as a comment, so a
+# moved tag can't change what runs for the same source.
+jobs:
+  # install.sh end to end on a machine with no GPU, in a home of its own: it
+  # must get past the PyTorch step to the launcher and the desktop entry.
+  linux-install-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # What README's "Build from source" asks for: the distro's GTK 4,
+      # libadwaita and PyGObject, and uv (the runner's Python is newer than
+      # the worker's 3.12).
+      - name: GTK 4, libadwaita and PyGObject
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gir1.2-gtk-4.0 gir1.2-adw-1 python3-gi
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+
+      - name: install.sh with no GPU
+        env:
+          BGBG_VENDOR: cpu
+        run: |
+          set -o pipefail
+          export HOME="$RUNNER_TEMP/home"
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" XDG_CONFIG_HOME="$HOME/.config"
+          mkdir -p "$HOME"
+          ./install.sh --no-model-download </dev/null | tee "$RUNNER_TEMP/install.log"
+          grep -q "Installed. Launch 'bg-be-gone'" "$RUNNER_TEMP/install.log"
+          test -f "$XDG_DATA_HOME/applications/io.github.cristeigabriela.BgBeGone.desktop"
+          test -L "$HOME/.local/bin/bg-be-gone"
+
+  # The Windows scripts' own tests, on stand-ins: no Python, no GPU.
+  windows-scripts:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Uninstall waits for helpers and refuses while bg-be-gone runs
+        shell: pwsh
+        run: ./packaging/test-uninstall-running.ps1
+
+      # Which PyTorch Setup and install.ps1 pick, on stand-in GPUs, in the
+      # Windows PowerShell they run in.
+      - name: PyTorch detection (Windows)
+        shell: powershell
+        run: ./packaging/test-pytorch-detect.ps1
+
+      # What Enable-PyTorch.ps1 copies into its staging folder, and that a
+      # copy that fails leaves none behind.
+      - name: PyTorch staging
+        shell: powershell
+        run: ./packaging/test-stage-worker.ps1
+
+      # The version an upgrade replaces, which the app's "What's new" starts after.
+      - name: Setup records the version it replaces
+        shell: powershell
+        run: ./packaging/test-updated-from.ps1
+
+      # Which installed parts Setup links instead of extracting, and how it
+      # recovers from an interrupted run, in the Windows PowerShell Setup
+      # runs it in.
+      - name: Setup reuses unchanged parts
+        shell: powershell
+        run: ./packaging/test-setup-parts.ps1
+
+      # The release job writes parts.json in PowerShell 7 (package-windows.ps1).
+      - name: Setup reuses unchanged parts (PowerShell 7)
+        shell: pwsh
+        run: ./packaging/test-setup-parts.ps1
+
+  # The worker as releases build it: a standalone CPython from the real script,
+  # probed for "ready" before it is kept.
+  windows-worker:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # directml lists the DirectML provider without touching a GPU.
+        variant: [cpu, directml]
+    env:
+      U2NET_HOME: ${{ github.workspace }}\.u2net
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+          enable-cache: true
+          cache-dependency-glob: packaging/locks/*.txt
+
+      - name: Build the ${{ matrix.variant }} worker
+        shell: pwsh
+        run: ./packaging/build-windows-worker.ps1 -Variant ${{ matrix.variant }} -Dest "$env:RUNNER_TEMP\worker"
+
+      # Its dry run, on the worker it would extend: what it would download,
+      # with nothing changed. A runner has no GPU, so detection must say so.
+      - name: Enable-PyTorch.ps1 -WhatIf
+        if: matrix.variant == 'directml'
+        shell: powershell
+        run: |
+          $worker = "$env:RUNNER_TEMP\worker"
+          $before = (Get-Item "$worker\bg-be-gone-files.txt").LastWriteTimeUtc
+          ./packaging/Enable-PyTorch.ps1 -WorkerDir $worker -GfxArch gfx1031 -WhatIf
+          if ((Get-Item "$worker\bg-be-gone-files.txt").LastWriteTimeUtc -ne $before) { throw '-WhatIf changed the worker' }
+          $out = try { ./packaging/Enable-PyTorch.ps1 -WorkerDir $worker -WhatIf 2>&1 | Out-String } catch { "$_" }
+          Write-Host $out
+          if ($out -notmatch 'no GPU was found') { throw "Without a GPU, Enable-PyTorch.ps1 must say so: $out" }
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: matrix.variant == 'cpu'
+        with:
+          path: .u2net
+          key: u2net-u2netp
+
+      - name: One CPU cutout on the built worker
+        if: matrix.variant == 'cpu'
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\worker\python.exe"
+          uv pip install --quiet --python $py pytest
+          & $py -m pytest "tests/test_worker.py::test_a_single_cutout_succeeds" -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+
+  # Setup's PyTorch task on a stand-in release: Setup builds with it, the GPU
+  # check runs before the wizard, a runner (no GPU) isn't offered it, and the
+  # step runs in the new copy before the runtime swap.
+  windows-setup:
+    runs-on: windows-latest
+    env:
+      # Inno Setup 6.7.4, checked against this digest before it runs (as release.yml).
+      INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+      INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $setup
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+          if ($actual -ne $env:INNO_SHA256) { throw "Inno Setup's SHA-256 is $actual, expected $env:INNO_SHA256" }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Start-Process -FilePath $setup -Wait -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$dir`""
+          "ISCC=$(Join-Path $dir 'ISCC.exe')" >> $env:GITHUB_ENV
+
+      - name: Setup's PyTorch task
+        shell: powershell
+        run: ./packaging/test-setup-pytorch-task.ps1 -Iscc $env:ISCC -Expect NotOffered
+
+      # The step itself, with a stand-in GPU check and Enable-PyTorch.ps1: it
+      # runs in the new copy before the runtime swap, can keep its console
+      # open, and its failure reaches Setup's log.
+      - name: Setup's PyTorch step
+        shell: powershell
+        run: ./packaging/test-setup-pytorch-step.ps1 -Iscc $env:ISCC
+
+  # A source install end to end, for a user named José whose install folder
+  # holds a literal %TEMP%: bg-be-gone's own pinned MSYS2, the worker, the
+  # shortcut, a real start (and one with a file to open), then an uninstall
+  # that must leave files it does not own.
+  windows-frontend:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+          enable-cache: true
+          cache-dependency-glob: packaging/locks/*.txt
+
+      - name: Install (seg) for a user named José
+        shell: pwsh
+        run: |
+          $user = Join-Path $env:RUNNER_TEMP 'Users\José Tester'
+          $env:LOCALAPPDATA = Join-Path $user 'AppData\Local'
+          $env:APPDATA = Join-Path $user 'AppData\Roaming'
+          $prefix = Join-Path $user '%TEMP%\bg-be-gone'
+          ./install.ps1 -Variant seg -Prefix $prefix -ShortcutName 'bg-be-gone (ci)' -SkipModelDownload
+          "LOCALAPPDATA=$env:LOCALAPPDATA" >> $env:GITHUB_ENV
+          "APPDATA=$env:APPDATA" >> $env:GITHUB_ENV
+          "BGBG_PREFIX=$prefix" >> $env:GITHUB_ENV
+          "BGBG_LNK=$env:APPDATA\Microsoft\Windows\Start Menu\Programs\bg-be-gone (ci).lnk" >> $env:GITHUB_ENV
+
+      - name: Start it from its shortcut
+        shell: pwsh
+        run: ./packaging/test-windows-launch.ps1 -Shortcut $env:BGBG_LNK -Expect seg
+
+      # As dropping a photo on the shortcut does. Not under a "%TEMP%" folder:
+      # the shell expands %VAR% in what it hands a shortcut, before the app runs.
+      - name: Start it with a file to open
+        shell: pwsh
+        run: |
+          $photos = Join-Path $env:RUNNER_TEMP 'Fotos de José'
+          New-Item -ItemType Directory -Force $photos | Out-Null
+          $photo = Join-Path $photos 'retrato é.png'
+          Copy-Item tests/testdata/subject.png $photo
+          ./packaging/test-windows-launch.ps1 -Shortcut $env:BGBG_LNK -Open $photo -Expect seg
+
+      # A second install, on the MSYS2 above, whose shortcut step can't succeed.
+      - name: A failed step fails the install
+        shell: pwsh
+        run: ./packaging/test-install-failure.ps1 -Msys2Root "$env:BGBG_PREFIX\msys64" -Prefix "$env:RUNNER_TEMP\failtest\bg-be-gone"
+
+      - name: Uninstall removes only what it installed
+        shell: pwsh
+        run: |
+          $mine = Join-Path $env:BGBG_PREFIX 'not-bg-be-gone.txt'
+          $shared = Join-Path $env:BGBG_PREFIX 'share\other-app\keep.txt'
+          $inWorker = Join-Path $env:BGBG_PREFIX 'worker\added-later.txt'
+          New-Item -ItemType Directory -Force (Split-Path $shared) | Out-Null
+          'unrelated' | Set-Content -LiteralPath $mine, $shared, $inWorker
+          ./uninstall.ps1 -Prefix $env:BGBG_PREFIX
+          foreach ($f in $mine, $shared, $inWorker) { if (-not (Test-Path -LiteralPath $f)) { throw "uninstall deleted $f" } }
+          foreach ($f in 'msys64', 'worker\python.exe', 'bg-be-gone-install.json') {
+            if (Test-Path -LiteralPath (Join-Path $env:BGBG_PREFIX $f)) { throw "uninstall left $f" }
+          }
+          if (Test-Path -LiteralPath $env:BGBG_LNK) { throw "uninstall left the shortcut" }
+
+      - name: Worker log
+        if: failure()
+        shell: pwsh
+        run: Get-Content "$env:LOCALAPPDATA\bg-be-gone\bg-be-gone-worker.log" -ErrorAction SilentlyContinue
