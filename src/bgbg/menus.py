@@ -111,9 +111,13 @@ def _on_height_changed(
 ) -> None:
     """Make room beside the rows for a classic scrollbar, only while one shows.
 
-    Only a menu taller than the screen's room scrolls. With Windows' "Always show
-    scrollbars" on, GTK draws a classic scrollbar there, over 15 px of the rows'
-    right edge, unless the policy is ALWAYS, which asks for its width.
+    Only a menu taller than the screen's room scrolls. With GTK's gtk-overlay-scrolling
+    off, GTK draws a classic scrollbar there, over 15 px of the rows' right edge, unless
+    the policy is ALWAYS, which asks for its width.
+
+    That setting comes from GTK's settings.ini on Windows, and from GNOME's own setting
+    on Linux. GTK 4.24 holds no lookup of Windows' "Always show scrollbars"; whether
+    that toggle reaches it is unchecked.
     """
     settings = Gtk.Settings.get_default()
     overlay = (
@@ -125,7 +129,14 @@ def _on_height_changed(
     wanted = Gtk.PolicyType.ALWAYS if scrolls and not overlay else Gtk.PolicyType.AUTOMATIC
     if window.get_policy()[1] != wanted:
         window.set_policy(Gtk.PolicyType.NEVER, wanted)
+        # HACK: this runs inside the menu's layout. Presenting now keeps the popup open
+        # (without it, the resize the policy queued closes it), but sizes it as it was
+        # measured before the policy changed: the rows end under the bar.
+        #
+        # Presenting once more after this layout gives it the bar's width. The real fix
+        # is upstream: GtkPopoverMenu sizing its popup to its content itself.
         _present_again(menu)
+        GLib.idle_add(_present_again_later, menu)
 
 
 def _present_again(menu: Gtk.PopoverMenu) -> None:
@@ -133,6 +144,11 @@ def _present_again(menu: Gtk.PopoverMenu) -> None:
     if menu.get_mapped():
         menu.queue_resize()
         menu.present()
+
+
+def _present_again_later(menu: Gtk.PopoverMenu) -> bool:
+    _present_again(menu)
+    return GLib.SOURCE_REMOVE
 
 
 def _popup_when_built(menu: Gtk.PopoverMenu) -> bool:
