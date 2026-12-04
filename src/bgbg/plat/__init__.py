@@ -27,6 +27,8 @@ and for the frontend:
 - ``frontend_window(window)``: called with the main window once presented.
 - ``frontend_handed_off()``: this start passed its files to a bg-be-gone
   already running, and ends without a window.
+- ``clear_update_leftovers()``: finish what an interrupted upgrade left
+  beside the install. Slow; call it on a thread.
 """
 
 import os
@@ -35,6 +37,7 @@ from .filelock import Lock
 
 if os.name == "nt":
     from .windows import (
+        clear_update_leftovers,
         config_dir,
         default_worker_python,
         frontend_handed_off,
@@ -56,6 +59,7 @@ if os.name == "nt":
     )
 else:
     from .linux import (
+        clear_update_leftovers,
         config_dir,
         default_worker_python,
         frontend_handed_off,
@@ -78,6 +82,7 @@ else:
 
 __all__ = [
     "Lock",
+    "clear_update_leftovers",
     "config_dir",
     "default_worker_python",
     "frontend_handed_off",

@@ -17,6 +17,7 @@ import errno
 import glob
 import logging
 import os
+import re
 import subprocess
 import sys
 import sysconfig
@@ -358,6 +359,101 @@ def frontend_window(window):
 
     if _render_choice is not None and _render_choice.renderer is wincompose.Renderer.DCOMP:
         wincompose.confirm_on_first_frame(window, _start_marker())
+
+
+# ---------------------------------------------------------------------------
+# After an upgrade
+# ---------------------------------------------------------------------------
+# What Setup can leave in its folder beside the release bundle, as
+# tools\setup-runtime.ps1 names them: the record of a staging folder an
+# interrupted Setup built, and an old bundle still in use when it swapped.
+_STAGING_RECORD = "setup-staging.txt"
+_OLD_RUNTIME = re.compile(r"^runtime\.old-[0-9a-f]{8}$")
+_RUNTIME = "runtime"
+_SETUP_SCRIPT = os.path.join("tools", "setup-runtime.ps1")
+
+
+def release_folders(here=__file__):
+    """The release bundle this module runs from, and Setup's folder around it.
+
+    The bundle is <folder>\\runtime, and this module its
+    app\\src\\bgbg\\plat\\windows.py.
+
+    Returns:
+        ``(runtime, folder)``, or None when this isn't a release Setup installed.
+    """
+    runtime = os.path.abspath(here)
+    for _ in range(5):  # plat, bgbg, src, app, runtime
+        runtime = os.path.dirname(runtime)
+    if os.path.basename(runtime) != _RUNTIME or not os.path.isfile(
+        os.path.join(runtime, _SETUP_SCRIPT)
+    ):
+        return None
+    return runtime, os.path.dirname(runtime)
+
+
+def update_leftovers(folder):
+    """Whether Setup left something in ``folder`` for the app's start to finish."""
+    if os.path.isfile(os.path.join(folder, _STAGING_RECORD)):
+        return True
+    with os.scandir(folder) as entries:
+        return any(entry.is_dir() and _OLD_RUNTIME.match(entry.name) for entry in entries)
+
+
+def clear_update_leftovers(here=__file__):
+    """Finish what an interrupted or waiting Setup left beside the release.
+
+    A staging folder a power-off or a killed Setup left goes, and an old
+    bundle that was still in use at the swap goes once nothing uses it.
+    Setup itself does the same first; this covers a user who never runs it
+    again. The bundle's setup-runtime.ps1 does the work, under Setup's lock,
+    so it never touches a folder a running Setup is building.
+
+    Slow (it removes gigabytes), so the frontend calls it on a thread.
+
+    Args:
+        here: this module's path, as in release_folders.
+    """
+    assert sys.platform == "win32"
+    folders = release_folders(here)
+    if folders is None or not update_leftovers(folders[1]):
+        return
+    runtime, folder = folders
+    powershell = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    os.makedirs(data_dir(), exist_ok=True)
+    done = subprocess.run(
+        [
+            powershell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            os.path.join(runtime, _SETUP_SCRIPT),
+            "-Action",
+            "Cleanup",
+            "-App",
+            folder,
+            "-LogFile",
+            os.path.join(data_dir(), "setup-cleanup.log"),
+        ],
+        cwd=folder,  # not inside a folder it may remove
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=False,
+    )
+    if done.returncode != 0:
+        logging.warning(
+            "cleaning up after an update failed (%s); see setup-cleanup.log", done.returncode
+        )
 
 
 # ---------------------------------------------------------------------------

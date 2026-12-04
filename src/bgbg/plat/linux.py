@@ -427,3 +427,7 @@ def frontend_window(window):
 
 def frontend_handed_off():
     """Called when this start passed its files to a running bg-be-gone."""
+
+
+def clear_update_leftovers(here=__file__):
+    """Finish what an interrupted upgrade left. An AppImage is one file: nothing to do."""

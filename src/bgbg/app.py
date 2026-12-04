@@ -835,6 +835,9 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append_section(None, colorscheme.menu_section())
         menu.append("How to use…", "app.help")
+        # What an interrupted or waiting upgrade left beside the install: gigabytes too.
+        threading.Thread(target=plat.clear_update_leftovers, name="update-leftovers",
+                         daemon=True).start()
         if self._gpu_backend is not None:
             # Copies of the worker a closed session left: gigabytes, on a thread.
             threading.Thread(target=self._gpu_backend.clear_leftovers, name="gpu-leftovers",
