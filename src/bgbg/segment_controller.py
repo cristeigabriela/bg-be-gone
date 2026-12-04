@@ -12,13 +12,11 @@ possibly fractional, floored to a pixel here.
 """
 from __future__ import annotations
 
-import os
 from collections.abc import (
     Callable,
     Mapping,
     Sequence,
 )
-from contextlib import suppress
 from dataclasses import (
     dataclass,
     replace,
@@ -33,6 +31,7 @@ from typing import (
 )
 from uuid import uuid4
 
+import tempfiles
 from segment_document import (
     WHOLE_PHOTO,
     AcceptedEdge,
@@ -931,6 +930,8 @@ def _key(*parts: object) -> str:
 
 
 def _release(path: str) -> None:
-    """Delete a render's file that nothing shows any more."""
-    with suppress(FileNotFoundError):
-        os.remove(path)
+    """Delete a render's file that nothing shows any more.
+
+    A texture may still be loading from it: then it goes later (tempfiles).
+    """
+    tempfiles.remove(path)
