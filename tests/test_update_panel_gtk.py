@@ -147,7 +147,9 @@ def _draws_the_arrow(badge: Gtk.Widget) -> bool:
         return False
     icon = badge.get_gicon()
     assert isinstance(icon, Gio.FileIcon)
-    if icon.get_file().get_path() != updatepanel.BADGE_ICON:
+    # The same file, however its path is spelled: GIO gives back backslashes, while
+    # MSYS2's Python writes "/" when MSYSTEM is set, as Git Bash sets it.
+    if not icon.get_file().equal(Gio.File.new_for_path(updatepanel.BADGE_ICON)):
         return False
     theme = Gtk.IconTheme.get_for_display(badge.get_display())
     paintable = theme.lookup_by_gicon(
