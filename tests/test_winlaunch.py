@@ -8,6 +8,7 @@ import json
 
 import pytest
 
+import updates
 from plat import winlaunch
 
 # The folder names a user can give that a shell would rewrite: an accent, a
@@ -93,7 +94,6 @@ def test_a_source_install_takes_its_worker_from_the_install_folder(tmp_path):
         "a source install's worker is in its install folder, not the checkout"
     )
     assert paths["icons"] == str(install / "share" / "icons"), "the app icon is the install's"
-    assert paths["version"] == "1.3.0", "the version comes from the install manifest"
     assert app_argv == ["winlaunch.py", "C:\\photos\\%TEMP% é.png"], (
         "the flag is the launcher's; the file to open reaches the app unchanged"
     )
@@ -116,6 +116,58 @@ def test_a_side_by_side_install_starts_as_its_own_instance(tmp_path):
     assert env["BGBG_APP_ID"] == "io.github.cristeigabriela.BgBeGone.Test", (
         "the install's own app id reaches the app"
     )
+
+
+def bundle_env(bundle, versions):
+    """The app's environment when the bundle's versions.json holds ``versions``."""
+    (bundle / "versions.json").write_text(json.dumps(versions), encoding="utf-8")
+    script = bundle / "app" / "src" / "bgbg" / "plat" / "winlaunch.py"
+    paths, _ = paths_for(script, bundle / "bin" / "pythonw.exe")
+    return winlaunch.environment(paths, {})
+
+
+def test_a_release_bundle_tells_the_app_it_is_one_and_which_variant(bundle):
+    env = bundle_env(bundle, {"app": "1.4.0", "variant": "cuda"})
+    assert env["BGBG_INSTALL_KIND"] == "windows-release", "a release offers its own update"
+    assert env["BGBG_VARIANT"] == "cuda", "the update downloads this variant's Setup"
+    assert env["BGBG_VERSION"] == "1.4.0"
+
+
+def test_a_test_build_tells_the_app_it_is_one(bundle):
+    """package-windows.ps1 -TestName records the name: a release's Setup installs beside it."""
+    env = bundle_env(bundle, {"app": "1.4.0", "variant": "directml", "test_name": "Upd"})
+    assert env["BGBG_INSTALL_KIND"] == "windows-test"
+
+
+def test_a_source_install_runs_as_one_with_its_code_s_version(tmp_path):
+    """install.ps1 froze app_version when it ran; the checkout's code moves on with each pull."""
+    install = tmp_path / "bg-be-gone"
+    install.mkdir()
+    (install / "bg-be-gone-install.json").write_text(
+        json.dumps({"app_version": "1.3.0"}), encoding="utf-8"
+    )
+    paths, _ = paths_for(
+        tmp_path / "src" / "bgbg" / "plat" / "winlaunch.py",
+        tmp_path / "ucrt64" / "bin" / "pythonw.exe",
+        f"--install={install}",
+    )
+    env = winlaunch.environment(paths, {})
+    assert env["BGBG_INSTALL_KIND"] == "windows-source"
+    assert "BGBG_VERSION" not in env, "the app takes the version its code carries, not 1.3.0"
+
+
+def test_every_kind_the_launcher_names_is_one_the_app_knows():
+    """winlaunch.py runs before the app's modules can be imported, so it spells the kinds out."""
+    known = {kind.value for kind in updates.InstallKind}
+    assert set(winlaunch.KINDS) <= known, "a kind the app doesn't know reads as a checkout"
+
+
+def test_a_launcher_setting_for_the_kind_wins(bundle):
+    """For development and tests: a driven bundle can act as another kind of install."""
+    script = bundle / "app" / "src" / "bgbg" / "plat" / "winlaunch.py"
+    paths, _ = paths_for(script, bundle / "bin" / "pythonw.exe")
+    env = winlaunch.environment(paths, {"BGBG_INSTALL_KIND": "windows-source"})
+    assert "BGBG_INSTALL_KIND" not in env, "the setting already in the environment stays"
 
 
 def test_a_launcher_setting_for_the_worker_wins(bundle):
