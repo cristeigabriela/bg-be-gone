@@ -9,7 +9,8 @@ checks off the GTK thread, and saves what each event says to save.
 - **The banner:** "bg-be-gone 1.5.0 is available", below the worker banner,
   and hidden while that one is up. Release installs only.
 - **The dialog:** the version, the download size, and the notes of every
-  version since the running one, with Update, Remind Me in 3 Days and Not Now.
+  version since the running one, with Update Now and Remind Me in 3 Days.
+  Closing it reminds in 3 days too.
 - **The switch:** "Check for updates", a check item in the main menu.
 - **Updating:** an AppImage downloads its new self in the footer, with Cancel,
   then the banner offers Restart (appimageupdate.py). Every other install
@@ -78,11 +79,9 @@ SWITCH_LABEL = "Check for updates"
 # How tall the dialog's notes may grow before they scroll, in logical pixels.
 NOTES_MAX_HEIGHT = 360
 
-# The dialog's responses.
+# The dialog's responses. Escape and the close button are REMIND: the only "not yet".
 UPDATE = "update"
 REMIND = "remind"
-NOT_NOW = "not-now"
-CLOSED = "closed"  # Escape: nothing changes
 
 # What a source install or a test build says instead of opening the dialog.
 _MARKER_ONLY_HINT = {
@@ -360,7 +359,7 @@ class UpdatePanel:
         worker = self._worker_banner is not None and self._worker_banner.get_revealed()
         free = not worker and self._hold is Hold.FREE
         if self.installing is Installing.IN_PLACE and self._in_place is not None:
-            # Asked for this session, so no silence or Not Now hides it.
+            # Asked for this session, so no silence hides it.
             self.banner.set_title(
                 f"bg-be-gone {self._in_place.version} is installed. It starts next time."
             )
@@ -392,17 +391,20 @@ class UpdatePanel:
         if newer is None or self.updates.kind.offer is not updates.Offer.PROMPT:
             return
         dialog = Adw.AlertDialog(heading=f"bg-be-gone {newer.version}")
-        dialog.add_response(NOT_NOW, "Not Now")
         dialog.add_response(REMIND, "Remind Me in 3 Days")
-        dialog.add_response(UPDATE, "Update")
+        dialog.add_response(UPDATE, "Update Now")
         dialog.set_response_appearance(UPDATE, Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response(UPDATE)
-        dialog.set_close_response(CLOSED)
+        # No default response: a stray Enter mustn't start a download and a restart.
+        # Update Now takes a click, or Space or Enter on the button itself.
+        dialog.set_close_response(REMIND)
         # Wide enough for the notes to read as lines, not a column.
         dialog.set_prefer_wide_layout(True)
-        self._notes_area = Gtk.Stack(vhomogeneous=False)
+        # It takes the dialog's first focus, which a dialog gives a button otherwise:
+        # Enter then has nothing to press (see set_close_response's comment above).
+        self._notes_area = Gtk.Stack(vhomogeneous=False, focusable=True)
         self._notes_area.add_named(Adw.Spinner(height_request=32), "loading")
         dialog.set_extra_child(self._notes_area)
+        dialog.set_focus(self._notes_area)
         dialog.connect("response", self._on_response, newer)
         self.dialog = dialog
         self._fill(newer, None, None)
@@ -479,9 +481,6 @@ class UpdatePanel:
             self.install(newer)
         elif response == REMIND:
             self._save(self.updates.remind_later(time.time()).writes)
-            self._hide_banner()
-        elif response == NOT_NOW:
-            self.updates.not_now()
             self._hide_banner()
 
     def install(self, newer: Latest) -> None:

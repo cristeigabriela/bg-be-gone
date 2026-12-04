@@ -452,13 +452,6 @@ class Banner(enum.Enum):
     HIDDEN = "hidden"
 
 
-class Dismissed(enum.Enum):
-    """Whether Not Now hid the banner for this session."""
-
-    NO = "no"
-    THIS_SESSION = "this-session"
-
-
 @dataclass(frozen=True)
 class Change:
     """What an event changes: the settings.json keys to save, and whether the banner rises."""
@@ -503,7 +496,6 @@ class Updates:
         self.outcome: Outcome | None = None
         self.checked_at: float | None = None
         self.silenced_until: float | None = None
-        self.dismissed = Dismissed.NO
         if kind.offer is not Offer.PROMPT:
             return
         self.checked_at = _number(settings.get(CHECKED_AT_KEY))
@@ -570,7 +562,6 @@ class Updates:
         if (
             self.kind.offer is not Offer.PROMPT
             or self.marker() is None
-            or self.dismissed is Dismissed.THIS_SESSION
             or (self.silenced_until is not None and now < self.silenced_until)
         ):
             return Banner.HIDDEN
@@ -580,11 +571,6 @@ class Updates:
         """Remind Me in 3 Days: the banner hides for three days, for every version."""
         self.silenced_until = now + SILENCE.total_seconds()
         return Change(self._saved({SILENCED_UNTIL_KEY: self.silenced_until}))
-
-    def not_now(self) -> Change:
-        """Not Now: the banner hides for this session; nothing is saved."""
-        self.dismissed = Dismissed.THIS_SESSION
-        return Change({})
 
     def set_checks(self, checks: Checks) -> Change:
         """The menu's switch. Saved by every install: it's the user's choice, not a record."""
