@@ -62,3 +62,47 @@ python -X utf8 -m pytest tests/ui --ui --ui-worker-python <worker python> -q
   - **Two runners** take half the tests each (`--shard 1/2` and `--shard 2/2`).
   - **When a shard fails,** its `ui-sessions-<shard>` artifact holds each test's session folder and `ui.log`. A failed test's folder ends with a screenshot and a state dump of where it stopped (`NNN-failed`).
 - **Its tests assert on what the app reports:** rows, finds, markers, widget visibility and sizes, frame timings. Never on pixels.
+
+## Releases
+
+**A release is a version-bump PR, a tag, and notes written by hand.** Only the maintainer decides when one goes out: an AI coding tool asks before the bump, the tag and the publish.
+
+### Steps
+
+1. **The bump PR,** on a branch `release/vX.Y.Z`, titled "Set the version to X.Y.Z". It changes six places, as [#115](https://github.com/cristeigabriela/bg-be-gone/pull/115) did:
+
+   | File | Line |
+   | --- | --- |
+   | `install.ps1` | `$Version = 'X.Y.Z'` |
+   | `packaging/build-appimage.sh` | `VERSION="${VERSION:-X.Y.Z}"` |
+   | `pyproject.toml` | `version = "X.Y.Z"` |
+   | `src/bgbg/app.py` | `CODE_VERSION = "X.Y.Z"` |
+   | `uv.lock` | the `bg-be-gone` package's `version`, not another package's |
+   | `data/io.github.cristeigabriela.BgBeGone.metainfo.xml` | a new `<release>` entry, first in `<releases>` |
+
+2. **The metainfo entry is what users read in the app.** "What's new" shows it after an update, and the update dialog before one. Write it for them: one plain `<p>`, then a short `<ul>` when there's more than one change. `tools/check_release_notes.py --version X.Y.Z` must pass; the release job runs it too, and fails a release whose entry is missing or that drops an older one.
+3. **Merge, then tag the merge commit:** `git tag -a vX.Y.Z -m "bg-be-gone X.Y.Z"` and push the tag. `release.yml` builds the downloads and publishes the release, with GitHub's generated list of merged PRs as its notes.
+4. **Put the notes on top of that list,** keeping it below them (see the structure below): `gh release edit vX.Y.Z --notes-file <notes>`.
+5. **Check the release:** exactly the three downloads plus `SHA256SUMS`, and every name in `SHA256SUMS`.
+6. **The wiki,** when a release changes what a page describes (`Using-bg-be-gone`, `Hotkeys`, `GPU-support`, the install pages).
+
+### The notes
+
+Every release follows the same shape. Read the closest example before writing one:
+
+| Release | Shows |
+| --- | --- |
+| [v1.4.0](https://github.com/cristeigabriela/bg-be-gone/releases/tag/v1.4.0) | A feature release: a section per feature, each with its GIF, a table of downloads |
+| [v1.3.0](https://github.com/cristeigabriela/bg-be-gone/releases/tag/v1.3.0) | Before and after pictures over black, a table of levels, credits for art |
+| [v1.2.0](https://github.com/cristeigabriela/bg-be-gone/releases/tag/v1.2.0) | A big release: a contents line, and measured before and after tables |
+| [v1.2.2](https://github.com/cristeigabriela/bg-be-gone/releases/tag/v1.2.2) | A patch release: one fix, "What changed", "Updating" |
+
+- **First, one bold sentence** saying what the release brings, then one or two plain ones.
+- **Right under it, a picture or a GIF** of the headline change. Every release has pictures; a patch release with nothing to show is the only exception.
+- **A `##` section per feature,** opening with a bold line on how to use it, then its picture, then a few bullets.
+- **Pictures show the release as users get it:** real version numbers and real notes, never a test build's "9.9.0" or a stand-in's text. Record them with `tools/uidrive.py`, and upload them to `cristeigabriela/pr-assets` under `bg-be-gone/release-X.Y.Z/`, linked by commit SHA. A PR's pictures can be reused when they already show the real thing.
+- **Credit any art or photo** in a `>` line under it.
+- **Tables for comparisons:** downloads, levels, before and after numbers.
+- **`## Fixed`** for bugs users could have hit, one bullet each.
+- **`## Updating`** last, per platform: which file to run, and what carries over.
+- **Then `---`, and GitHub's generated "What's Changed" list,** with its "Full Changelog" link.
