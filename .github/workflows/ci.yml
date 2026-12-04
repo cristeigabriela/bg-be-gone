@@ -191,6 +191,18 @@ jobs:
         shell: powershell
         run: ./packaging/test-updated-from.ps1
 
+      # Which installed parts Setup links instead of extracting, and how it
+      # recovers from an interrupted run, in the Windows PowerShell Setup
+      # runs it in.
+      - name: Setup reuses unchanged parts
+        shell: powershell
+        run: ./packaging/test-setup-parts.ps1
+
+      # The release job writes parts.json in PowerShell 7 (package-windows.ps1).
+      - name: Setup reuses unchanged parts (PowerShell 7)
+        shell: pwsh
+        run: ./packaging/test-setup-parts.ps1
+
   # The worker as releases build it: a standalone CPython from the real script,
   # probed for "ready" before it is kept.
   windows-worker:
@@ -246,7 +258,7 @@ jobs:
 
   # Setup's PyTorch task on a stand-in release: Setup builds with it, the GPU
   # check runs before the wizard, a runner (no GPU) isn't offered it, and the
-  # step runs once the runtime is in place.
+  # step runs in the new copy before the runtime swap.
   windows-setup:
     runs-on: windows-latest
     env:
@@ -272,8 +284,8 @@ jobs:
         run: ./packaging/test-setup-pytorch-task.ps1 -Iscc $env:ISCC -Expect NotOffered
 
       # The step itself, with a stand-in GPU check and Enable-PyTorch.ps1: it
-      # runs after the runtime swap, can keep its console open, and its
-      # failure reaches Setup's log.
+      # runs in the new copy before the runtime swap, can keep its console
+      # open, and its failure reaches Setup's log.
       - name: Setup's PyTorch step
         shell: powershell
         run: ./packaging/test-setup-pytorch-step.ps1 -Iscc $env:ISCC
