@@ -1,0 +1,14 @@
+{
+  "app": "1.5.0",
+  "variant": "directml",
+  "gtk": {
+    "gtk4": "4.20.2-1",
+    "libadwaita": "1.8.1-1"
+  },
+  "worker": {
+    "python": "3.12.14",
+    "packages": {
+      "onnxruntime-directml": "1.23.0"
+    }
+  }
+}

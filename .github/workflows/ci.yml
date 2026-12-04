@@ -186,6 +186,11 @@ jobs:
         shell: powershell
         run: ./packaging/test-stage-worker.ps1
 
+      # The version an upgrade replaces, which the app's "What's new" starts after.
+      - name: Setup records the version it replaces
+        shell: powershell
+        run: ./packaging/test-updated-from.ps1
+
   # The worker as releases build it: a standalone CPython from the real script,
   # probed for "ready" before it is kept.
   windows-worker:

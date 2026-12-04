@@ -1370,6 +1370,37 @@ function New-AppIcon {
     $bw.Dispose(); $ms.Dispose()
 }
 
+function Set-UpdatedFrom {
+    <#
+    .SYNOPSIS
+      Record in a staged runtime's versions.json the version it replaces.
+
+    .DESCRIPTION
+      The app's "What's new" dialog covers every version after this one
+      (src\bgbg\whatsnew.py). It's the installed runtime's 'app'. Nothing is
+      written for a fresh install, or an installed runtime that names no version.
+
+      The file is written anew, never through its old name: a hard link would
+      carry the write into the installed runtime's copy.
+    #>
+    param([Parameter(Mandatory)][string]$Staged, [Parameter(Mandatory)][string]$Installed)
+    $old = Join-Path $Installed 'versions.json'
+    if (-not (Test-Path -LiteralPath $old)) { return }
+    try {
+        $from = ([IO.File]::ReadAllText($old) | ConvertFrom-Json).app
+    } catch {
+        Write-Warning "Can't read the installed version from ${old}: $_"
+        return
+    }
+    if (-not $from) { return }
+    $new = Join-Path $Staged 'versions.json'
+    $record = [IO.File]::ReadAllText($new) | ConvertFrom-Json
+    $record | Add-Member -NotePropertyName 'updated_from' -NotePropertyValue "$from" -Force
+    $text = $record | ConvertTo-Json -Depth 10
+    Remove-Item -LiteralPath $new
+    Write-Utf8File $new $text
+}
+
 Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName, New-PrivateTempDir,
     Test-ReparsePoint, Assert-NoReparseBelow, Get-TreeFiles, Write-Inventory, Test-Inventory,
     Read-Inventory, Update-Inventory, Test-LegacyInstall,
@@ -1381,4 +1412,5 @@ Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName
     Get-PyTorchBuild, Find-PyTorchBuild, Format-DownloadSize,
     Get-LaunchCommand, Install-LaunchModule,
     ConvertTo-CommandLine,
-    New-AppShortcut, Read-AppShortcut, New-AppIcon
+    New-AppShortcut, Read-AppShortcut, New-AppIcon,
+    Set-UpdatedFrom
