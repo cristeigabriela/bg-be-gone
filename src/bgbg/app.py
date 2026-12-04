@@ -67,6 +67,8 @@ import saving  # noqa: E402
 import selftest  # noqa: E402
 import settings  # noqa: E402
 import setupcli  # noqa: E402
+import updatepanel  # noqa: E402
+import updates  # noqa: E402
 from batchpage import BatchPage, Cancel  # noqa: E402
 import edgequality  # noqa: E402
 from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
@@ -92,7 +94,12 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 VENV_PY = os.environ.get("BGBG_VENV_PYTHON") or plat.default_worker_python()
 WORKER = os.environ.get("BGBG_WORKER", os.path.join(APP_DIR, "worker.py"))
 LOG = plat.worker_log_path()
-APP_VERSION = os.environ.get("BGBG_VERSION", "1.4.0")
+# The version this code carries, which a release sets with pyproject.toml's. A
+# source install runs it; a release runs the version it recorded at build time.
+CODE_VERSION = "1.4.0"
+INSTALL_KIND = updates.install_kind(os.environ)
+RUNNING_VERSION = updates.running_version(INSTALL_KIND, os.environ, CODE_VERSION)
+APP_VERSION = str(RUNNING_VERSION)
 _log = logging.getLogger("bgbg")
 
 
@@ -838,7 +845,9 @@ class Window(Adw.ApplicationWindow):
         menu_btn = menus.menu_button(menu, icon_name="open-menu-symbolic",
                                      tooltip_text="Main menu")
         menu_btn.get_popover().add_child(colorscheme.switcher(), colorscheme.MENU_ITEM)
-        header.pack_end(menu_btn)
+        # The update badge goes over the button's corner, once the update panel exists.
+        menu_corner = Gtk.Overlay(child=menu_btn)
+        header.pack_end(menu_corner)
         tv.add_top_bar(header)
         # Stays up while there is no worker, since nothing would answer a request.
         self.worker_banner = Adw.Banner()
@@ -947,6 +956,15 @@ class Window(Adw.ApplicationWindow):
 
         self.connect("close-request", self._on_close)
         self._restore_settings()
+        # After the restore: the update rules read the saved check and silence.
+        self.update_panel = updatepanel.UpdatePanel(
+            self, INSTALL_KIND, RUNNING_VERSION, self._settings, self._remember, self._toast)
+        # The switch goes just above About.
+        menu.insert_item(menu.get_n_items() - 1, self.update_panel.switch_item())
+        self.update_panel.attach(menu, menu_btn, self.worker_banner)
+        menu_corner.add_overlay(self.update_panel.badge)
+        # Below the worker banner, which keeps the top while it's up.
+        tv.add_top_bar(self.update_panel.banner)
         # After the restore: the one-time "Segment changed" toast reads what was remembered.
         self.segment.page_shown(Visibility.SHOWN if self._cur_page == "segment"
                                 else Visibility.HIDDEN)
@@ -5065,6 +5083,7 @@ class Window(Adw.ApplicationWindow):
             self._remember(window_maximized=False, window_width=self.get_width(),
                            window_height=self.get_height())
         self.batch.shutdown()
+        self.update_panel.stop()
         self._settings_writer.close()      # the changes still waiting, written now
         # A GPU runtime still installing stops, with the pip or GPU test it started.
         jobs = self.gpu_task.stop()
@@ -5132,6 +5151,9 @@ class App(Adw.Application):
             self._pending_open = None
         win.present()
         win.offer_first_run()
+        if not selftest.PATH:
+            # A self-test only asks whether the worker starts: it asks GitHub nothing.
+            win.update_panel.start()
         plat.frontend_window(win)
         if self._automation_port is not None:
             automation.serve(win, self._automation_port)
@@ -5153,16 +5175,21 @@ class App(Adw.Application):
     def _on_about(self, *_):
         # A dialog over the window, animated like Help's. AboutWindow, which
         # libadwaita 1.6 deprecated, is a second window of its own.
+        win = self.get_active_window()
+        comments = ("Local image background remover (BiRefNet / rembg) and "
+                    "object segmentation (Segment Anything / SAM 2.1).")
+        if isinstance(win, Window):
+            # What the last check found; AboutDialog has no other place for a line of text.
+            comments = "%s\n\n%s" % (win.update_panel.about_line(), comments)
         about = Adw.AboutDialog(
             application_name="bg-be-gone",
             application_icon="io.github.cristeigabriela.BgBeGone",
             developer_name="bg-be-gone",
             version=APP_VERSION,
-            comments="Local image background remover (BiRefNet / rembg) and "
-                     "object segmentation (Segment Anything / SAM 2.1).",
+            comments=comments,
             license_type=Gtk.License.MIT_X11,
             website="https://github.com/cristeigabriela/bg-be-gone")
-        about.present(self.get_active_window())
+        about.present(win)
 
 
 def main():
