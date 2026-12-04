@@ -783,7 +783,8 @@ class Renders:
 
     A reply counts only for the newest attempt of its purpose. Any other's
     file is deleted when its reply comes, and a shown file when a newer one
-    replaces it, or on close.
+    replaces it, or on close. An attempt the page takes back (withdraw, or a
+    cancel) keeps its file until its reply: the worker may still be writing it.
     """
 
     def __init__(self, folder: Path, source: str, assets: AssetStore) -> None:
@@ -874,6 +875,18 @@ class Renders:
             _release(lane.shown.output)
         lane.shown = ticket
         return Rendered.SHOWN
+
+    def withdraw(self, ticket: RenderTicket) -> None:
+        """Take back the attempt in flight, unanswered: the same ask sends it again.
+
+        Its file stays. The worker may still be writing it, so it goes with the
+        request's last reply (SegmentPage._abandon).
+        """
+        lane = self._lanes[ticket.purpose]
+        if ticket.image is not self._image or ticket != lane.pending:
+            return
+        lane.pending = None
+        lane.wanted = lane.shown.key if lane.shown is not None else None
 
     def current(self, ticket: RenderTicket) -> bool:
         """Whether a shown render is still the newest, as after its texture loaded."""

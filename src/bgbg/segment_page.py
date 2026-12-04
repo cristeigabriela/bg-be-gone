@@ -36,6 +36,7 @@ import offmain
 import segment_paint as paint
 import edgequality
 import segment_words as words
+import tempfiles
 from edgequality import EdgeQuality, EdgesDevice, Kernels, Phase, Unrefined, at
 from edgesbutton import (
     COMPARE_KEY,
@@ -668,6 +669,9 @@ class SegmentPage:
         self.session: _Session | None = None
         self._pixbuf: GdkPixbuf.Pixbuf | None = None
         self._jobs: dict[int, _Job] = {}
+        # Renders taken back while out (_abandon), by request id -> the file each may
+        # still be writing. Each goes at its last reply, kept across images.
+        self._withdrawn: dict[int, str] = {}
         self._queue: list[tuple[object, Callable[[], None]]] = []
         self._load = _Load.IDLE
         # A mask the worker found -> its soft PNG and the soft edge that PNG holds.
@@ -1595,6 +1599,9 @@ class SegmentPage:
         """The worker went: nothing will answer what's out."""
         lost = dict(self._jobs)
         self._jobs.clear()
+        withdrawn, self._withdrawn = self._withdrawn, {}
+        for output in withdrawn.values():
+            tempfiles.remove(output)        # no worker holds them now
         self._link.lost()
         self._load_failed("The background process stopped.")
         if self.binding is not None:
@@ -3199,11 +3206,27 @@ class SegmentPage:
         return rid
 
     def _abandon(self, rids: Sequence[int]) -> None:
-        rids = [rid for rid in rids if rid in self._jobs]
-        for rid in rids:
-            del self._jobs[rid]
-        if rids:
-            self.host.abandon_segment(rids)
+        """Stop these requests: their replies no longer count.
+
+        A render is canceled rather than abandoned: the worker may be writing its
+        file, which Windows can't delete until it's closed. Its last reply still
+        comes, and deletes the file then (_withdrawn_ended).
+        """
+        given_up = []
+        for rid in [rid for rid in rids if rid in self._jobs]:
+            job = self._jobs.pop(rid)
+            if isinstance(job.key, RenderTicket):
+                self._withdrawn[rid] = job.key.output
+                self.host.cancel_segment(rid)
+            else:
+                given_up.append(rid)
+        if given_up:
+            self.host.abandon_segment(given_up)
+
+    def _withdrawn_ended(self, rid: int, reply: Mapping[str, Any]) -> None:
+        """A taken-back render's reply: at its last, the worker is done with its file."""
+        if reply.get("type") in _ENDS:
+            tempfiles.remove(self._withdrawn.pop(rid))
 
     def _fail(self, job: _Job, text: str) -> None:
         binding = self.binding
@@ -3238,6 +3261,9 @@ class SegmentPage:
         finding = self._link.owned(rid)
         if finding is not None:
             self._found_reply(finding, rid, reply)
+            return
+        if rid in self._withdrawn:
+            self._withdrawn_ended(rid, reply)
             return
         job = self._jobs.get(rid)
         if job is None:
@@ -3917,8 +3943,9 @@ class SegmentPage:
         for rid in rids:
             ticket = self._jobs[rid].key
             if compare is not None and isinstance(ticket, RenderTicket):
-                # Unsent as far as its lane knows: the next ask sends it again.
-                compare.finish(ticket, {"type": "seg_canceled", "id": rid})
+                # Unsent as far as its lane knows: the next ask sends it again. Its
+                # file goes with its last reply, not now: the worker may be writing it.
+                compare.withdraw(ticket)
         self._abandon(rids)
 
     def _ensure_compare_renders(self) -> Renders | None:
