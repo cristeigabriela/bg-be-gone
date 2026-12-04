@@ -62,6 +62,8 @@ import appimageupdate  # noqa: E402
 import automation  # noqa: E402
 import gpubackend  # noqa: E402
 import gpupanel  # noqa: E402
+import noticedialogs  # noqa: E402
+import notices  # noqa: E402
 import gpusetup  # noqa: E402
 import menus  # noqa: E402
 import offmain  # noqa: E402
@@ -981,6 +983,10 @@ class Window(Adw.ApplicationWindow):
         menu_corner.add_overlay(self.update_panel.badge)
         # Below the worker banner, which keeps the top while it's up.
         tv.add_top_bar(self.update_panel.banner)
+        # The few failures that need an answer: dialogs, one at a time, each once.
+        self.notice_dialogs = noticedialogs.NoticeDialogs(
+            self, self._settings.get(notices.SHOWN_KEY) or [],
+            lambda shown: self._remember(**{notices.SHOWN_KEY: shown}))
         # After the restore: the one-time "Segment changed" toast reads what was remembered.
         self.segment.page_shown(Visibility.SHOWN if self._cur_page == "segment"
                                 else Visibility.HIDDEN)
@@ -1549,7 +1555,8 @@ class Window(Adw.ApplicationWindow):
 
     def start_launch_dialogs(self):
         """The launch's dialogs, one at a time: the AppImage's first-run
-        setup, then "What's new" and, after an update, GPU support's, then
+        setup, then "What's new" and, after an update, GPU support's, then the
+        notices known by then (a failed update, then PyTorch's failure), then
         the update banner. The worker banner keeps the top over all of them."""
         self.update_panel.hold_banner()
         self.update_panel.start()       # the check runs while the dialogs show
@@ -1559,7 +1566,7 @@ class Window(Adw.ApplicationWindow):
             done()
 
         whatsnew.LaunchQueue([self.offer_first_run, self.offer_whats_new, self.offer_gpu_updates,
-                              banner]).start()
+                              self.notice_dialogs.launch_step, banner]).start()
 
     def restart_into(self, appimage):
         """Restart into the AppImage Update put at `appimage`: the window's normal close,
