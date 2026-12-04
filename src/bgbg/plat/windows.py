@@ -13,12 +13,18 @@ Run as a script, it starts another script with :func:`worker_env` (see
 :func:`main`), which is how the install scripts probe a worker.
 """
 
+import errno
 import glob
 import logging
 import os
 import subprocess
 import sys
 import sysconfig
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # Imported where it's used too: install.ps1 runs this file as a script, outside its package.
+    from .filelock import Lock
 
 # The module imports anywhere, so worker_env() is tested on every system.
 # Each function that calls Windows-only APIs asserts Windows first: type
@@ -70,6 +76,48 @@ def config_dir():
 def kernel_cache_dir():
     """Where the GPU stack keeps compiled kernels (MIOpen's, for ROCm PyTorch)."""
     return os.path.join(data_dir(), "miopen")
+
+
+def state_dir():
+    """Where the app keeps records of its own, such as each install's update history."""
+    return data_dir()
+
+
+# ---------------------------------------------------------------------------
+# File locks
+# ---------------------------------------------------------------------------
+# What msvcrt.locking raises when another handle holds the byte.
+_LOCK_HELD = (errno.EACCES, errno.EDEADLOCK)
+
+
+def try_lock_file(file) -> "Lock":
+    """Lock an open file's first byte for this handle alone, unless another handle holds it.
+
+    TRICK: Windows ties the lock to the handle, so it's freed when the handle
+    closes, and when the process dies, however it dies.
+    """
+    assert sys.platform == "win32"
+    import msvcrt
+
+    from .filelock import Lock
+
+    file.seek(0)
+    try:
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as err:
+        if err.errno in _LOCK_HELD:
+            return Lock.HELD_ELSEWHERE
+        raise
+    return Lock.TAKEN
+
+
+def unlock_file(file):
+    """Free a lock `try_lock_file` took through the same handle."""
+    assert sys.platform == "win32"
+    import msvcrt
+
+    file.seek(0)
+    msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 # ---------------------------------------------------------------------------
