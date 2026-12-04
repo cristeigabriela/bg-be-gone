@@ -11,7 +11,11 @@
   in a PowerShell of its own.
 #>
 [CmdletBinding()]
-param()
+param(
+    # A built bundle's inventory (its bg-be-gone-files.txt), checked path by
+    # path besides testdata\setup-parts\bundle-paths.txt: every one in a part.
+    [string]$Inventory
+)
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'BgBeGone.Windows.psm1') -Force
@@ -28,6 +32,7 @@ function New-StandInRelease {
         [string]$App = '1.5.0',
         [string]$AppCode = 'x = 1',
         [string]$Bytecode = 'bytecode one',
+        [string]$Notes = '<release version="1.5.0"/>',
         [string]$WorkerProfile = (Join-Path $data 'profile-directml.json'),
         [string]$Lock = (Join-Path $data $lockName)
     )
@@ -35,6 +40,7 @@ function New-StandInRelease {
         'bin\python.exe'                                          = 'the frontend Python'
         'lib\python3.14\site-packages\gi\__pycache__\a.cpython-314.pyc' = $Bytecode
         'share\gtk-4.0\settings.ini'                              = '[Settings]'
+        'share\metainfo\io.github.cristeigabriela.BgBeGone.metainfo.xml' = $Notes
         'bg-be-gone.ico'                                          = 'icon'
         'worker\python.exe'                                       = 'the worker Python'
         'worker\Lib\site-packages\pymatting\util.py'              = 'def f(): pass'
@@ -184,6 +190,49 @@ try {
         if ("$_" -notmatch 'junction or symbolic link') { Add-Failure "a part behind a junction failed for another reason: $_" }
     } finally {
         [IO.Directory]::Delete($tools)
+    }
+
+    # --- The release notes are the app's: GTK matches a release that only adds its own
+    # Each release adds its notes; as part of GTK, they made GTK never match.
+    $notesOnly = Join-Path $work 'match\notes'
+    New-StandInRelease $notesOnly -App '1.4.0' -Bytecode 'bytecode two' -Notes '<release version="1.4.0"/>'
+    $gtkCheck = Test-PartMatch -Runtime $notesOnly -Part $manifest['parts']['gtk']
+    $appCheck = Test-PartMatch -Runtime $notesOnly -Part $manifest['parts']['app']
+    Write-Host "release notes changed alone: gtk matches $($gtkCheck.Matches) ($($gtkCheck.Reason)); app matches $($appCheck.Matches) ($($appCheck.Reason))"
+    if (-not $gtkCheck.Matches) { Add-Failure "GTK didn't match a release that differs only in its release notes: $($gtkCheck.Reason)" }
+    if ($appCheck.Matches) { Add-Failure "the app part matched a release with other release notes: they'd never be updated" }
+
+    # --- Every path of a real bundle is in a part; one no rule names fails ------
+    $records = & (Get-Module BgBeGone.Windows) { $script:RecordFiles }
+    $listing = @(Get-Content -LiteralPath (Join-Path $data 'bundle-paths.txt') | Where-Object { $_ -and -not $_.StartsWith('#') })
+    if ($Inventory) { $listing += @(Get-Content -LiteralPath $Inventory) }
+    $unplaced = @($listing | Where-Object { $records -notcontains $_ } | Where-Object {
+            try { $null = Get-PartName $_; $false } catch { $true } })
+    Write-Host "bundle paths checked: $($listing.Count), in no part: $($unplaced.Count)"
+    foreach ($rel in $unplaced) { Add-Failure "a bundle path is in no part: $rel" }
+    foreach ($case in @(
+            # The release notes: the app's, which every release changes.
+            @{ Path = 'share\metainfo\io.github.cristeigabriela.BgBeGone.metainfo.xml'; Part = 'app' },
+            @{ Path = 'share\metainfo\'; Part = 'app' },
+            # MSYS2's own, beside them in share\.
+            @{ Path = 'share\glib-2.0\schemas\gschemas.compiled'; Part = 'gtk' },
+            # Packed into GTK's Python by package-windows.ps1 (Install-LaunchModule).
+            @{ Path = 'lib\python3.14\site-packages\bg_be_gone_launch.py'; Part = 'gtk' },
+            @{ Path = 'BgBeGone.cmd'; Part = 'gtk' })) {
+        $got = try { Get-PartName $case.Path } catch { "none ($_)" }
+        if ($got -ne $case.Part) { Add-Failure "$($case.Path) is in the $got part, not $($case.Part)" }
+    }
+    $stray = $null
+    try { $stray = Get-PartName 'stray.txt' } catch { Write-Host "a path no rule names: $_" }
+    if ($null -ne $stray) { Add-Failure "a path no rule names fell into the $stray part, as GTK's did before" }
+    $strayRelease = Join-Path $work 'stray'
+    New-StandInRelease $strayRelease
+    Set-Content -LiteralPath (Join-Path $strayRelease 'stray.txt') -Value 'a file no part names'
+    try {
+        Write-PartsManifest -Root $strayRelease -App '1.5.0' -Variant directml
+        Add-Failure 'parts.json was written for a bundle with a file in no part: the release would ship it'
+    } catch {
+        Write-Host "parts.json for a bundle with a file in no part: $_"
     }
 
     # --- Prepare: links what matches, records the staging folder ---------------

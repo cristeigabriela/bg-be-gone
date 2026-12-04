@@ -70,6 +70,11 @@
 ; the installed runtime is skipped without decompressing it (E5: 0.2 s, against
 ; 19.7 s extracted). setup-runtime.ps1 -Action Prepare decides which.
 #define PartFlags "recursesubdirs createallsubdirs ignoreversion uninsneveruninstall solidbreak"
+; A second entry of the same part: in the block the entry before it started.
+#define SamePartFlags "recursesubdirs createallsubdirs ignoreversion uninsneveruninstall"
+; The app's release notes, which share\ holds: the app's part, not GTK's
+; (BgBeGone.Windows.psm1, PartRules). Every release changes them.
+#define AppNotes "\share\metainfo"
 
 [Setup]
 AppId={#AppIdValue}
@@ -123,11 +128,12 @@ Source: "{#Bundle}\tools\locks\windows-torch-*.txt"; DestDir: "{tmp}\gpu\locks";
 #endif
 ; Into a new folder of this run's own; CurStepChanged swaps it in. Setup's
 ; own uninstall leaves these alone: the files move, and setup-runtime.ps1
-; removes the runtime by its inventory. A part, by its top folder, as
-; parts.json splits them (BgBeGone.Windows.psm1, Get-PartName):
-Source: "{#Bundle}\*"; Excludes: "\worker,\app,\tools,{#TopRecords}"; DestDir: "{code:StagingDir}"; Check: ExtractPart('gtk'); Flags: {#PartFlags}
+; removes the runtime by its inventory. Each part as parts.json splits them
+; (BgBeGone.Windows.psm1, PartRules):
+Source: "{#Bundle}\*"; Excludes: "\worker,\app,\tools,{#AppNotes},{#TopRecords}"; DestDir: "{code:StagingDir}"; Check: ExtractPart('gtk'); Flags: {#PartFlags}
 Source: "{#Bundle}\worker\*"; Excludes: "{#WorkerRecords}"; DestDir: "{code:StagingDir}\worker"; Check: ExtractPart('worker'); Flags: {#PartFlags}
 Source: "{#Bundle}\app\*"; DestDir: "{code:StagingDir}\app"; Check: ExtractPart('app'); Flags: {#PartFlags}
+Source: "{#Bundle}{#AppNotes}\*"; DestDir: "{code:StagingDir}{#AppNotes}"; Check: ExtractPart('app'); Flags: {#SamePartFlags}
 Source: "{#Bundle}\tools\*"; DestDir: "{code:StagingDir}\tools"; Check: ExtractPart('tools'); Flags: {#PartFlags}
 ; The records, which every install writes for itself. A worker whose PyTorch
 ; stays brings its own (setup-runtime.ps1 copies them).
