@@ -7,10 +7,13 @@ import pytest
 # from src/bgbg), so the unit tests import them the same way.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "bgbg"))
 
+from shard import Shard  # noqa: E402
 from workerpipe import Worker  # noqa: E402
 
 
 def pytest_addoption(parser):
+    # CI splits the unit tests and the UI suite across runners (tests/shard.py).
+    parser.addoption("--shard", metavar="K/N", help="run only shard K of N, e.g. 2/3")
     # tests/ui drives real windows, so it runs only when asked (AGENTS.md, "The UI suite").
     group = parser.getgroup("ui", "the UI suite in tests/ui")
     group.addoption("--ui", action="store_true", help="run the UI suite")
@@ -21,6 +24,21 @@ def pytest_addoption(parser):
         help="where instances keep their folders (default: a "
         "temp folder); on the models' drive, to link them",
     )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    # Last, so the shard splits the tests in the order and the set every other
+    # hook leaves: each runner must deal out the same list.
+    text = config.getoption("--shard")
+    if text is None:
+        return
+    shard = Shard.parse(text)
+    kept, others = [], []
+    for position, item in enumerate(items):
+        (kept if shard.takes(position) else others).append(item)
+    config.hook.pytest_deselected(items=others)
+    items[:] = kept
 
 
 def pytest_configure(config):

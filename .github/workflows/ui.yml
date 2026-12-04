@@ -1,0 +1,163 @@
+name: UI
+
+# The UI suite, on PRs that change what it drives or runs on, and on main. Any
+# other branch runs it by hand: gh workflow run ui.yml --ref <branch>.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - src/**
+      - tests/ui/**
+      - tests/testdata/**
+      # The test helpers the suite and uidrive import.
+      - tests/conftest.py
+      - tests/shard.py
+      - tests/workerpipe.py
+      - tests/releaseserver.py
+      - tests/indexserver.py
+      - tools/**
+      # The GTK runtime and the worker it builds, and the locks the window reads.
+      - packaging/install-windows-gtk.ps1
+      - packaging/build-windows-worker.ps1
+      - packaging/BgBeGone.Windows.psm1
+      - packaging/locks/**
+      - .github/workflows/ui.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a PR cancels its older run. Every other run (main, by hand)
+# has a group of its own, so none waits for or cancels another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# Actions are pinned by commit, with the tag they were at as a comment, so a
+# moved tag can't change what runs for the same source.
+jobs:
+  # The UI suite (tests/ui, AGENTS.md): each test starts the app on a hidden
+  # desktop and drives it with posted input, on the pinned GTK runtime and a
+  # CPU worker. Two runners take half the tests each (tests/shard.py). A failed
+  # or cancelled run uploads every test's session folder.
+  windows-ui:
+    name: windows-ui (${{ matrix.shard }}/2)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      U2NET_HOME: ${{ github.workspace }}\.u2net
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+          enable-cache: true
+          cache-dependency-glob: packaging/locks/*.txt
+
+      # As release.yml: outside the MSYS2 root, which install-windows-gtk.ps1
+      # unpacks new and copies the cached package files into.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\pacman-pkg
+          key: msys2-${{ hashFiles('packaging/locks/msys2-*.txt') }}
+
+      - name: Pinned GTK runtime
+        shell: pwsh
+        run: >-
+          ./packaging/install-windows-gtk.ps1 -Msys2Root "$env:RUNNER_TEMP\msys64" -Mode Owned
+          -PackageCache "$env:RUNNER_TEMP\pacman-pkg"
+
+      # The CPU worker runs rembg for Single and MobileSAM for Segment.
+      - name: Build the cpu worker
+        shell: pwsh
+        run: ./packaging/build-windows-worker.ps1 -Variant cpu -Dest "$env:RUNNER_TEMP\worker"
+
+      # pytest is pure Python, so its wheels go straight into the GTK Python's
+      # site-packages; pacman would resolve against the live repo, past the lock.
+      # MSYS2's own python-packaging is already there.
+      - name: pytest for the GTK Python
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
+          $site = & $py -c "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+          uv pip install --quiet --no-deps --target $site pytest==9.2.0 pluggy==1.7.0 iniconfig==2.3.1 colorama==0.4.6 pygments==2.21.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $py -m pytest --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The suite's two models: Silueta for Single (about 44 MB, the smallest
+      # the window offers) and MobileSAM for Segment (about 45 MB), which a
+      # GPU-less worker picks.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .u2net
+          key: u2net-silueta
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\ui-models
+          key: sam-mobile-onnx
+
+      # Through the app's own downloads, which skip a file already there.
+      - name: Fetch the models
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\worker\python.exe"
+          & $py src/bgbg/prefetch.py onnx silueta $env:U2NET_HOME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # segmentation.MODELS_DIR is %LOCALAPPDATA%\bg-be-gone\models.
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\ui-models"
+          & $py -c "import sys; sys.path.insert(0, 'src/bgbg'); import segmentation; print(segmentation.ensure_model('mobile'))"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # A hidden desktop has its session's screen size, 1024x768 on a runner,
+      # and the suite's windows (up to 1920x1032) must fit in its work area.
+      - name: A screen the suite's windows fit
+        shell: pwsh
+        run: ./tools/set-screen-size.ps1 -Width 1920 -Height 1080
+
+      # Every instance links the models in from one drive: the pytest folder
+      # stays beside them, in the runner's temp folder. The whole suite takes
+      # about 9 minutes on one runner, so a shard about half that. A hang
+      # leaves evidence before the job's 45 minutes run out, with time left for
+      # the upload below:
+      # - a test past 20 minutes dumps every thread's stack into ui.log
+      #   (pytest's faulthandler_timeout);
+      # - uidrive's --timeout ends the suite at 30 minutes;
+      # - the step's own limit, 35 minutes, ends it if uidrive can't.
+      - name: UI suite
+        timeout-minutes: 35
+        shell: pwsh
+        run: |
+          $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
+          $run = "$env:RUNNER_TEMP\ui-run"
+          New-Item -ItemType Directory -Force $run | Out-Null
+          & $py -X utf8 tools/uidrive.py hidden --log "$run\ui.log" --timeout 1800 -- `
+            $py -X utf8 -m pytest tests/ui --ui -q -rfE -o faulthandler_timeout=1200 `
+            --shard ${{ matrix.shard }}/2 `
+            --ui-worker-python "$env:RUNNER_TEMP\worker\python.exe" `
+            --ui-models "$env:RUNNER_TEMP\ui-models\bg-be-gone\models" `
+            --basetemp "$run\pytest"
+          exit $LASTEXITCODE
+
+      # Each test's session folder (screenshots, state dumps, recordings,
+      # protocol), its instance's app.out and worker log, and ui.log. Not the
+      # models linked into each instance, nor pytest's "<test>current" links,
+      # which would upload each test's folder twice. A cancelled or timed-out
+      # suite uploads too: that's when they're needed most.
+      - name: Upload the UI sessions
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ui-sessions-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/ui-run
+            !${{ runner.temp }}/ui-run/**/models/**
+            !${{ runner.temp }}/ui-run/pytest/*current/**
+          if-no-files-found: ignore
