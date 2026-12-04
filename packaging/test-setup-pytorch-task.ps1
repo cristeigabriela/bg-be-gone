@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   The stand-in release holds tools\ as package-windows.ps1 lays it out, and
-  no runtime, so Setup's runtime swap fails on purpose after the tasks are
+  no worker or frontend to start, so Setup's probe fails on purpose after the tasks are
   settled: nothing downloads, and nothing of the real install is touched (the
   test name gives Setup its own AppId, Start Menu entry and Open with entry).
   Setup runs silently with its default tasks, its log is checked, and the
@@ -47,7 +47,7 @@ try {
     Copy-Item -Path (Join-Path $PSScriptRoot 'locks\windows-torch-*.txt') -Destination (Join-Path $tools 'locks')
     $ico = Join-Path $bundle 'bg-be-gone.ico'
     New-AppIcon -Png (Join-Path $Root 'data\io.github.cristeigabriela.BgBeGone.png') -Ico $ico
-    Write-Inventory $bundle
+    & (Join-Path $PSScriptRoot 'testdata\Add-StandInParts.ps1') -Bundle $bundle
 
     # --- Build it -------------------------------------------------------------------
     $name = "bg-be-gone-test-$TestName-setup"
@@ -60,8 +60,8 @@ try {
     # --- Run it with its default tasks -------------------------------------------------
     $p = Start-Process -FilePath (Join-Path $work "$name.exe") -Wait -PassThru -ArgumentList (
         "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$app`" /LOG=`"$log`"")
-    # The stand-in has no runtime, so Setup reports the failed swap; that's the point.
-    Write-Host "Setup exited $($p.ExitCode) (1 expected: the stand-in has no runtime)"
+    # The stand-in has no worker to start, so Setup reports the failed probe; that's the point.
+    Write-Host "Setup exited $($p.ExitCode) (1 expected: the stand-in has no worker to start)"
     $lines = @(Get-Content -LiteralPath $log)
     $check = @($lines | Where-Object { $_ -match 'GPU check' })
     $task = @($lines | Where-Object { $_ -match 'PyTorch task selected: (\d)' })

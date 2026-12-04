@@ -3,33 +3,68 @@
   Setup's half of installing and removing bg-be-gone's runtime folder.
 
 .DESCRIPTION
-  Setup (bgbegone.iss) extracts each release into a new folder beside the
-  installed one, then runs this from that folder's tools\:
+  Setup (bgbegone.iss) builds each release in a new folder beside the
+  installed one, runtime.new-<8 hex>, and runs this for each step:
 
-  - Install: probe the new runtime (the worker answers, and the frontend's
-    Python loads GTK and libadwaita), then put it in place of {app}\runtime.
-    The old runtime is removed by its inventory once the new one is in place.
-    If the probe fails, the new folder is removed and the old one stays.
-  - Uninstall: remove {app}\runtime by its inventory, and any folder a failed
-    run left beside it. Files bg-be-gone didn't write stay.
+  - Prepare, from {tmp} before anything is extracted: finish what an
+    interrupted Setup left (Invoke-StagingRecovery), then record the staging
+    folder in {app}\setup-staging.txt and hard-link into it every installed
+    part that matches the new release's parts.json. Setup extracts only the
+    parts that weren't linked. A copy an earlier run probed, built from this
+    same install for this same update, is reused whole instead. If reusing
+    fails (a bad parts.json, a part it can't read), every part is extracted.
+  - Install, from the staging folder's tools\: probe the new runtime (the
+    worker answers, and the frontend's Python loads GTK and libadwaita),
+    with the PyTorch worker Setup staged in it if any, then swap it in for
+    {app}\runtime. If bg-be-gone is open, the probed copy stays, ready, and
+    the next Setup only swaps it in (exit 2). If the probe fails, the copy
+    goes and the old runtime stays (exit 1).
+  - Cleanup, which the app runs at start: Prepare's first step, inside the
+    staging lock, and nothing else. Quietly nothing while Setup runs.
+  - Uninstall: remove {app}\runtime by its inventory, and any folder a
+    failed run left beside it. Files bg-be-gone didn't write stay.
+
+  Prepare and Install run inside the staging lock Setup itself holds;
+  Cleanup and Uninstall take it.
 
 .PARAMETER Action
-  Install or Uninstall.
+  Prepare, Install, Cleanup or Uninstall.
 
 .PARAMETER App
   Setup's {app} folder.
 
 .PARAMETER Staged
-  Install only: the folder Setup extracted the release into.
+  Prepare and Install: the staging folder, runtime.new-<8 hex> in {app}.
+
+.PARAMETER Manifest
+  Prepare: the new release's parts.json.
+
+.PARAMETER PyTorchLock
+  Prepare: the PyTorch lock the user's GPU wants, when Setup's PyTorch task
+  is ticked (e.g. windows-torch-rocm-gfx1031.txt). Without it, PyTorch isn't
+  wanted, and an installed one isn't kept.
+
+.PARAMETER ResultFile
+  Prepare: where to write what Setup does next, one key=value a line:
+  staging=<folder name>, mode=stage|swap, linked=<part> for each part
+  linked, pytorch=kept|stage|none.
+
+.PARAMETER PyTorch
+  Install: a PyTorch worker Setup staged inside the copy (Enable-PyTorch.ps1
+  -Stage <copy>\worker.new-<8 hex>), to put in place of its DirectML one.
 
 .PARAMETER LogFile
   Where to keep what this run prints, for Setup's log.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Install', 'Uninstall')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Install', 'Cleanup', 'Uninstall')][string]$Action,
     [Parameter(Mandatory)][string]$App,
     [string]$Staged,
+    [string]$Manifest,
+    [string]$PyTorchLock,
+    [string]$ResultFile,
+    [string]$PyTorch,
     [string]$LogFile
 )
 
@@ -43,6 +78,188 @@ $DataDir = Join-Path $env:LOCALAPPDATA 'bg-be-gone'
 # Python that imports what the frontend needs at start-up, nothing more.
 $FrontendProbe = "import gi; gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1'); from gi.repository import Gtk, Adw"
 
+# The worker's own records: a kept PyTorch's worker brings them along, copied.
+$WorkerRecords = @('profile.json', 'versions.json', 'bg-be-gone-files.txt')
+
+# Install's outcomes, as its exit code tells Setup.
+$Installed = 'Installed'
+$Waiting = 'Waiting'
+$ExitWaiting = 2
+
+function Resolve-StagedFolder {
+    <# -Staged, checked: a folder right in {app} named runtime.new-<8 hex>. #>
+    if (-not $Staged) { throw "-Staged is required for $Action" }
+    $full = [IO.Path]::GetFullPath($Staged).TrimEnd('\')
+    if ([IO.Path]::GetDirectoryName($full) -ne $App -or (Split-Path -Leaf $full) -notmatch '^runtime\.new-[0-9a-f]{8}$') {
+        throw "$full isn't a staging folder in $App"
+    }
+    $full
+}
+
+function Get-UpdateTarget {
+    <# The update a staged copy builds, in words a ready copy is compared by: the release, its parts and the PyTorch wanted. #>
+    param([Parameter(Mandatory)][string]$ManifestPath, $Parts)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = Get-FileSha256 $ManifestPath $sha } finally { $sha.Dispose() }
+    $torch = if ($PyTorchLock) { $PyTorchLock } else { 'none' }
+    "app=$($Parts['app']);variant=$($Parts['variant']);parts=$digest;pytorch=$torch"
+}
+
+function Test-Linkable {
+    <# Whether {app}'s drive makes hard links (FAT32 and exFAT don't): one link from the runtime into $Dest, then gone. #>
+    param([Parameter(Mandatory)][string]$Dest)
+    $probe = Join-Path $Dest 'bg-be-gone-link-probe.tmp'
+    try {
+        New-FileLink -Link $probe -Target (Join-Path $Runtime 'bg-be-gone-files.txt')
+        [IO.File]::Delete($probe)
+        return $true
+    } catch {
+        Write-Host "==> No part is reused: $_"
+        return $false
+    }
+}
+
+function Invoke-PartLink {
+    <#
+    .SYNOPSIS
+      Link every installed part that matches the new manifest into $Dest.
+
+    .OUTPUTS
+      @{ Linked = <part names>; PyTorch = kept|stage|none }
+    #>
+    param([Parameter(Mandatory)][string]$Dest, [Parameter(Mandatory)]$Parts)
+    $linked = New-Object System.Collections.Generic.List[string]
+    $torch = if ($PyTorchLock) { 'stage' } else { 'none' }
+    $usable = (Test-Inventory $Runtime) -and -not (Test-ReparsePoint $Runtime) -and (Test-Linkable $Dest)
+    foreach ($name in 'gtk', 'worker', 'app', 'tools') {
+        if (-not $usable) { break }
+        $part = $Parts['parts'][$name]
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            $check = Test-PartMatch -Runtime $Runtime -Part $part
+        } catch {
+            # A file it can't read, or a junction inside: extracted, as any part that doesn't match.
+            $check = @{ Matches = $false; Reason = "it can't be checked: $_" }
+        }
+        if (-not $check.Matches) {
+            Write-Host ("==> {0}: extracted, {1} ({2:N1} s)" -f $name, $check.Reason, $clock.Elapsed.TotalSeconds)
+            continue
+        }
+        $files = @($part['files'].Keys)
+        $keepTorch = $false
+        if ($name -eq 'worker') {
+            $worker = Join-Path $Runtime 'worker'
+            # PyTorch stays when the lock it came from is the one wanted, by name and bytes (C4).
+            $installedLock = Get-WorkerTorchLock $worker
+            if ($PyTorchLock -and $installedLock -eq $PyTorchLock) {
+                $mine = Join-Path $Runtime "tools\locks\$installedLock"
+                $theirs = $Parts['parts']['tools']['files']["tools\locks\$PyTorchLock"]
+                $sha = [Security.Cryptography.SHA256]::Create()
+                try { $keepTorch = (Test-Path -LiteralPath $mine) -and (Get-FileSha256 $mine $sha) -eq $theirs } finally { $sha.Dispose() }
+            }
+            if ($keepTorch) {
+                # The installed worker whole: the release's files, and those PyTorch added. Its
+                # inventory can list files that aren't there (a release's lists 372), so only
+                # those that are. Its records are copied below.
+                $listed = [Collections.Generic.HashSet[string]]::new([string[]]$files, [StringComparer]::OrdinalIgnoreCase)
+                $added = @(Read-Inventory $worker | Where-Object { -not $_.EndsWith('\') -and $_ -notin $WorkerRecords } |
+                    ForEach-Object { "worker\$_" } |
+                    Where-Object { -not $listed.Contains($_) -and [IO.File]::Exists([IO.Path]::Combine($Runtime, $_)) })
+                $files = @($files) + $added
+            }
+            # A worker inventoried after it ran (Enable-PyTorch.ps1's) lists some of numba's cache already.
+            $files = @(@($files) + @(Get-NumbaCacheFile $worker | ForEach-Object { "worker\$_" }) | Sort-Object -Unique)
+        }
+        try {
+            New-PartLink -From $Runtime -To $Dest -Files $files -Folders @($part['folders'])
+        } catch {
+            Write-Host "==> $($name): extracted, linking failed: $_"
+            continue
+        }
+        if ($keepTorch) {
+            foreach ($rel in $WorkerRecords) { Copy-Item -LiteralPath (Join-Path $worker $rel) (Join-Path $Dest "worker\$rel") -ErrorAction Stop }
+            $torch = 'kept'
+        }
+        $linked.Add($name)
+        Write-Host ("==> {0}: reused, {1} files linked ({2:N1} s)" -f $name, $files.Count, $clock.Elapsed.TotalSeconds)
+    }
+    @{ Linked = $linked; PyTorch = $torch }
+}
+
+function Invoke-Prepare {
+    $dest = Resolve-StagedFolder
+    if (-not $Manifest -or -not $ResultFile) { throw '-Manifest and -ResultFile are required for Prepare' }
+    # Its failure stops Setup: going on could leave an interrupted swap half done.
+    Invoke-StagingRecovery $App
+    try {
+        $lines = Invoke-PartReuse $dest
+    } catch {
+        # Reusing parts only saves time: a failure falls back to extracting
+        # every part, which needs nothing from the installed runtime.
+        Write-Host "==> Every part is extracted, since reusing the installed ones failed: $_"
+        $lines = Initialize-WholeStaging $dest
+    }
+    Write-Utf8File $ResultFile (($lines -join "`r`n") + "`r`n")
+}
+
+function Initialize-WholeStaging {
+    <#
+    .SYNOPSIS
+      The staging folder for a release extracted whole: empty, and recorded.
+      Returns Prepare's result lines.
+
+    .DESCRIPTION
+      A failure here stops Setup: [Files] must not extract over a link, which
+      would write into the installed runtime, nor into a folder no record
+      names, which nothing would clean up.
+    #>
+    param([Parameter(Mandatory)][string]$Dest)
+    $name = Split-Path -Leaf $Dest
+    $record = Read-StagingRecord $App
+    # With reuse failed, a copy an earlier run left ready can't be checked against this update.
+    if ($record -and $record.staging -ne $name) { Remove-StagingFolder -App $App -Name $record.staging }
+    # Whatever the failed reuse linked.
+    Remove-StagingFolder -App $App -Name $name
+    # No source or target: a later run never takes this copy for one it can reuse.
+    Write-StagingRecord $App ([ordered]@{ staging = $name; state = 'staging'; source = ''; target = '' })
+    New-Item -ItemType Directory -Force $Dest -ErrorAction Stop | Out-Null
+    $torch = if ($PyTorchLock) { 'stage' } else { 'none' }
+    @("staging=$name", 'mode=stage', "pytorch=$torch")
+}
+
+function Invoke-PartReuse {
+    <#
+    .SYNOPSIS
+      Record the staging folder and link into it each installed part the new
+      release didn't change, or find a ready copy for this update. Returns
+      Prepare's result lines.
+    #>
+    param([Parameter(Mandatory)][string]$Dest)
+    $parts = Read-PartsManifest $Manifest
+    $source = Get-RuntimeIdentity $Runtime
+    $target = Get-UpdateTarget -ManifestPath $Manifest -Parts $parts
+
+    # A copy an earlier run probed but couldn't swap in (bg-be-gone was open):
+    # reused whole if it's from this install and for this update, else rebuilt.
+    $record = Read-StagingRecord $App
+    if ($record -and $record.state -eq 'ready') {
+        if ($record.source -eq $source -and $record.target -eq $target) {
+            Write-Host "==> $($record.staging) is ready for this update; it only needs swapping in"
+            return @("staging=$($record.staging)", 'mode=swap')
+        }
+        Write-Host "==> Discarding $($record.staging): it was built from another install, or for another update"
+        Remove-StagingFolder -App $App -Name $record.staging
+        Remove-StagingRecord $App
+    }
+
+    $name = Split-Path -Leaf $Dest
+    Write-StagingRecord $App ([ordered]@{ staging = $name; state = 'staging'; source = $source; target = $target })
+    New-Item -ItemType Directory -Force $Dest -ErrorAction Stop | Out-Null
+    $plan = Invoke-PartLink -Dest $Dest -Parts $parts
+    @("staging=$name", 'mode=stage', "pytorch=$($plan.PyTorch)") +
+        @($plan.Linked | ForEach-Object { "linked=$_" })
+}
+
 function Test-Runtime {
     param([string]$Root)
     $ready = Test-Worker -WorkerDir (Join-Path $Root 'worker') -AppDir (Join-Path $Root 'app\src\bgbg')
@@ -51,52 +268,156 @@ function Test-Runtime {
     if ($LASTEXITCODE -ne 0) { throw "The frontend's Python can't load GTK and libadwaita ($LASTEXITCODE)" }
 }
 
-function Install-Runtime {
-    if (-not $Staged) { throw '-Staged is required for Install' }
-    $Staged = [IO.Path]::GetFullPath($Staged).TrimEnd('\')
-    if ([IO.Path]::GetDirectoryName($Staged) -ne $App) { throw "$Staged is not inside $App" }
-    if (-not (Test-Inventory $Staged)) { throw "$Staged has no inventory; it isn't a release Setup extracted" }
-    # The old runtime is renamed aside in the swap, which fails if it runs.
-    if (Test-Path -LiteralPath $Runtime) { Assert-InstallIdle -Roots @($Runtime) }
-    try {
-        Test-Runtime $Staged
-    } catch {
-        $null = Remove-Inventory $Staged
-        throw "The new runtime didn't start, so the installed one stays: $_"
+function Test-StagedRuntime {
+    <#
+    .SYNOPSIS
+      Probe the copy, with the PyTorch worker Setup staged in it if any.
+
+    .DESCRIPTION
+      The DirectML worker moves aside and the PyTorch one takes its name.
+      If that or the probe fails, the DirectML worker goes back, the failure
+      is recorded in its profile (the next launch says so), and the copy is
+      probed again with it: the update goes ahead without PyTorch (C11).
+    #>
+    param([Parameter(Mandatory)][string]$Dest)
+    $worker = Join-Path $Dest 'worker'
+    $aside = $null
+    if ($PyTorch) {
+        $torch = [IO.Path]::GetFullPath($PyTorch).TrimEnd('\')
+        if ([IO.Path]::GetDirectoryName($torch) -ne $Dest -or (Split-Path -Leaf $torch) -notlike 'worker.new-*') {
+            throw "$torch isn't a PyTorch worker staged in $Dest"
+        }
+        $aside = New-UniqueName $worker '.old'
+        Rename-Item -LiteralPath $worker (Split-Path -Leaf $aside) -ErrorAction Stop
+        try {
+            Rename-Item -LiteralPath $torch 'worker' -ErrorAction Stop
+            Test-Runtime $Dest
+        } catch {
+            $why = "$_"
+            Write-Host "==> The update goes ahead without PyTorch: $why"
+            if (Test-Path -LiteralPath $worker) { Rename-Item -LiteralPath $worker (Split-Path -Leaf $torch) -ErrorAction Stop }
+            Rename-Item -LiteralPath $aside 'worker' -ErrorAction Stop
+            $aside = $null
+            Write-PyTorchFailure -WorkerDir $worker -Reason "The new release didn't start with PyTorch: $why"
+            if (Test-Path -LiteralPath $torch) { $null = Remove-Inventory $torch }
+            Test-Runtime $Dest
+        }
+    } else {
+        Test-Runtime $Dest
     }
-    # The version it replaces, for the app's "What's new": every upgrade
-    # comes through here, by hand or from the app.
-    Set-UpdatedFrom -Staged $Staged -Installed $Runtime
-    Switch-OwnedFolder -Path $Runtime -Staged $Staged
+    # The DirectML worker PyTorch replaced; mostly links into the installed runtime.
+    if ($aside) { $null = Remove-Inventory $aside }
+}
+
+function Install-Runtime {
+    $dest = Resolve-StagedFolder
+    $record = Read-StagingRecord $App
+    if (-not $record -or $record.staging -ne (Split-Path -Leaf $dest)) {
+        throw "$dest isn't the staging folder Setup recorded in $App"
+    }
+    if ($record.state -ne 'ready') {
+        if (-not (Test-Inventory $dest)) { throw "$dest has no inventory; it isn't a release Setup extracted" }
+        try {
+            Test-StagedRuntime $dest
+        } catch {
+            Remove-StagingFolder -App $App -Name $record.staging
+            Remove-StagingRecord $App
+            throw "The new runtime didn't start, so the installed one stays: $_"
+        }
+        Update-PyTorchFailurePath -WorkerDir (Join-Path $dest 'worker') -From $dest -To $Runtime
+        # The version it replaces, for the app's "What's new": every upgrade
+        # comes through here, by hand or from the app. A ready copy keeps it,
+        # since it's reused only for the same installed runtime.
+        Set-UpdatedFrom -Staged $dest -Installed $Runtime
+        $record.state = 'ready'
+        Write-StagingRecord $App $record
+    }
+
+    # A 1.4.0 launcher holds no handle on the runtime, so its processes are looked for.
+    if (Test-Path -LiteralPath $Runtime) {
+        try {
+            Assert-InstallIdle -Roots @($Runtime)
+        } catch {
+            Write-Host "!! bg-be-gone is open, so the update waits, ready: close it, then run Setup again. $_"
+            return $Waiting
+        }
+    }
+    # Recorded before the first rename: a power-off between the two is undone
+    # by the next Setup, which renames this one back (Invoke-StagingRecovery).
+    $old = New-UniqueName $Runtime '.old'
+    $record.state = 'swapping'
+    $record.old = Split-Path -Leaf $old
+    Write-StagingRecord $App $record
+    try {
+        # The rename is the check: a running bg-be-gone holds runtime\versions.json, which refuses it.
+        Switch-OwnedFolder -Path $Runtime -Staged $dest -Old $old -OldCopy Keep
+    } catch {
+        $record.state = 'ready'
+        $record.Remove('old')
+        Write-StagingRecord $App $record
+        Write-Host "!! bg-be-gone is open, so the update waits, ready: close it, then run Setup again. $_"
+        return $Waiting
+    }
+    Remove-StagingRecord $App
+    Remove-OldRuntime $App
     # So a source install's uninstall -Purge keeps the models this one uses.
     Register-DataUser -DataDir $DataDir -Prefix $App
+    $Installed
+}
+
+function Invoke-Cleanup {
+    $lock = Enter-StagingLock $App
+    if (-not $lock) {
+        Write-Host '==> Setup is running; it finishes its own folders'
+        return
+    }
+    try { Invoke-StagingRecovery $App } finally { $lock.Dispose() }
 }
 
 function Uninstall-Runtime {
-    # A failed or interrupted run can leave a staged or renamed copy beside it.
-    $leftovers = Get-ChildItem -LiteralPath $App -Directory -Filter 'runtime.*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match '^runtime\.(new|old)-[0-9a-f]{8}$' -and (Test-Inventory $_.FullName) }
-    $folders = @(@($Runtime) + @($leftovers | ForEach-Object FullName) | Where-Object { Test-Path -LiteralPath $_ })
-    # Nothing is removed while bg-be-gone runs or a file of it is open.
-    if ($folders.Count) { Assert-InstallIdle -Roots $folders }
-    foreach ($folder in @($Runtime) + @($leftovers | ForEach-Object FullName)) {
-        if (-not (Test-Path -LiteralPath $folder)) { continue }
-        if (-not (Test-Inventory $folder)) {
-            Write-Warning "$folder has no inventory; leaving it alone"
-            continue
+    $lock = Enter-StagingLock $App
+    if (-not $lock) { throw "bg-be-gone's Setup is running; let it finish, then uninstall again" }
+    try {
+        # A staging folder an interrupted Setup left, with or without an inventory.
+        $record = Read-StagingRecord $App
+        if ($record -and $record.staging -match '^runtime\.new-[0-9a-f]{8}$' -and $record.state -ne 'swapping') {
+            Remove-StagingFolder -App $App -Name $record.staging
+            Remove-StagingRecord $App
         }
-        $left = @(Remove-Inventory $folder)
-        if ($left.Count) { Write-Warning "Kept $($left.Count) file(s) in $folder that bg-be-gone didn't write" }
+        # A failed or interrupted run can leave a staged or renamed copy beside it.
+        $leftovers = Get-ChildItem -LiteralPath $App -Directory -Filter 'runtime.*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^runtime\.(new|old)-[0-9a-f]{8}$' -and (Test-Inventory $_.FullName) }
+        $folders = @(@($Runtime) + @($leftovers | ForEach-Object FullName) | Where-Object { Test-Path -LiteralPath $_ })
+        # Nothing is removed while bg-be-gone runs or a file of it is open.
+        if ($folders.Count) { Assert-InstallIdle -Roots $folders }
+        foreach ($folder in @($Runtime) + @($leftovers | ForEach-Object FullName)) {
+            if (-not (Test-Path -LiteralPath $folder)) { continue }
+            if (-not (Test-Inventory $folder)) {
+                Write-Warning "$folder has no inventory; leaving it alone"
+                continue
+            }
+            $left = @(Remove-Inventory $folder)
+            if ($left.Count) { Write-Warning "Kept $($left.Count) file(s) in $folder that bg-be-gone didn't write" }
+        }
+        if (Test-Path -LiteralPath $DataDir) { Unregister-DataUser -DataDir $DataDir -Prefix $App }
+    } finally {
+        $lock.Dispose()
     }
-    if (Test-Path -LiteralPath $DataDir) { Unregister-DataUser -DataDir $DataDir -Prefix $App }
 }
 
 if ($LogFile) { $null = Start-Transcript -LiteralPath $LogFile -Force }
+$code = 0
 try {
-    if ($Action -eq 'Install') { Install-Runtime } else { Uninstall-Runtime }
+    switch ($Action) {
+        'Prepare' { Invoke-Prepare }
+        'Install' { if ((Install-Runtime) -eq $Waiting) { $code = $ExitWaiting } }
+        'Cleanup' { Invoke-Cleanup }
+        'Uninstall' { Uninstall-Runtime }
+    }
 } catch {
     Write-Host "!! $_"
-    exit 1
+    $code = 1
 } finally {
     if ($LogFile) { $null = Stop-Transcript }
 }
+exit $code

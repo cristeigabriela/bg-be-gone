@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
   Build a test-named directml Setup around a stand-in release and check its
-  PyTorch step: it runs on the runtime just swapped in, in a console that
-  can stay open, and a failure reaches Setup's log with its reason. For CI.
+  PyTorch step: it builds PyTorch's worker inside the new copy before the
+  swap, in a console that can stay open, and a failure reaches Setup's log
+  with its reason. For CI.
 
 .DESCRIPTION
-  Setup runs [Run] entries before CurStepChanged(ssPostInstall), so before
-  its runtime swap; a step there never ran. This builds Setup with stand-ins
-  from testdata\setup-step for the GPU check (always "Supported"), the
-  runtime swap (a plain move) and Enable-PyTorch.ps1 (records how it was
-  run, then fails), so nothing downloads and any PC offers the task.
+  This builds Setup with stand-ins from testdata\setup-step for the GPU
+  check (always "Supported"), setup-runtime.ps1 (a plain move, recording its
+  arguments) and Enable-PyTorch.ps1 (records how it was run, then fails), so
+  nothing downloads and any PC offers the task.
 
   Setup runs silently with the PyTorch task alone, into a folder of its own;
   the test name gives it its own AppId, Start Menu entries and Open with
@@ -51,7 +51,7 @@ try {
     Copy-Item -Path (Join-Path $StandIns '*.ps1') -Destination $tools
     $ico = Join-Path $bundle 'bg-be-gone.ico'
     New-AppIcon -Png (Join-Path $Root 'data\io.github.cristeigabriela.BgBeGone.png') -Ico $ico
-    Write-Inventory $bundle
+    & (Join-Path $PSScriptRoot 'testdata\Add-StandInParts.ps1') -Bundle $bundle
 
     # --- Build it -------------------------------------------------------------------
     $name = "$appKey-setup"
@@ -69,14 +69,26 @@ try {
     $lines | Where-Object { $_ -match 'PyTorch|enable-pytorch:|setup-runtime:' } | ForEach-Object { Write-Host "  log: $_" }
 
     if ($p.ExitCode -ne 0) { $failures.Add("Setup exited $($p.ExitCode): the stand-in runtime swap should succeed") }
+    $prepare = Get-Content -LiteralPath (Join-Path $app 'setup-step-prepare.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    $install = Get-Content -LiteralPath (Join-Path $app 'setup-step-install.json') -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+    if (-not $prepare) { $failures.Add('Setup never ran setup-runtime.ps1 -Action Prepare') }
+    elseif ($prepare.pytorch_lock -ne 'windows-torch-rocm-gfx1031.txt') {
+        $failures.Add("Prepare was told PyTorch lock '$($prepare.pytorch_lock)', not the one the GPU check found")
+    }
+    if ($install -and $install.pytorch) { $failures.Add("the swap was handed a PyTorch worker ($($install.pytorch)) though staging it failed") }
     $marker = Join-Path $app 'pytorch-step.json'
     if (-not (Test-Path -LiteralPath $marker)) {
         $failures.Add("Setup never ran Enable-PyTorch.ps1, though the PyTorch task was ticked")
-    } else {
+    } elseif ($prepare) {
         $step = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
         Write-Host "  step: $($step.command_line)"
-        $expected = Join-Path $app 'runtime\tools\Enable-PyTorch.ps1'
-        if ($step.script -ne $expected) { $failures.Add("Enable-PyTorch.ps1 ran from $($step.script), not the swapped-in $expected") }
+        # From the new copy, into a worker beside its own, before the swap.
+        $expected = Join-Path $prepare.staged 'tools\Enable-PyTorch.ps1'
+        if ($step.script -ne $expected) { $failures.Add("Enable-PyTorch.ps1 ran from $($step.script), not the new copy's $expected") }
+        if ($step.stage -notlike (Join-Path $prepare.staged 'worker.new-*')) {
+            $failures.Add("Enable-PyTorch.ps1 staged into '$($step.stage)', not a worker.new-* in the new copy")
+        }
+        if ($step.runtime_in_place) { $failures.Add('Enable-PyTorch.ps1 ran after the swap; the old version must keep running meanwhile') }
         if ($step.command_line -match '-NonInteractive') {
             $failures.Add('Enable-PyTorch.ps1 ran -NonInteractive: its wait for Enter throws, and the console closes on a failure')
         }
@@ -102,4 +114,4 @@ if ($failures.Count) {
     throw "$($failures.Count) Setup PyTorch step check(s) failed"
 }
 Remove-Item -LiteralPath $work -Recurse -Force
-Write-Host "Setup's PyTorch step: runs after the swap, in a console that can wait, and reports its failure."
+Write-Host "Setup's PyTorch step: runs in the new copy before the swap, in a console that can wait, and reports its failure."
