@@ -46,6 +46,26 @@ jobs:
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
           echo "Building version $ver (publish=$publish)"
 
+      # Every tag, for the previous release's metainfo.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0
+
+      # The app's "What's new" and About read the notes it ships: a release
+      # needs its own entry, and keeps every entry the previous one had. A
+      # dry run builds a version no entry names yet, so there it only warns.
+      - name: Release notes in the metainfo
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          PUBLISH: ${{ steps.ver.outputs.publish }}
+        run: |
+          if python3 tools/check_release_notes.py --version "$VERSION"; then
+            exit 0
+          elif [ "$PUBLISH" = "true" ]; then
+            exit 1
+          fi
+          echo "::warning::A dry run: these notes must be fixed before $VERSION is released."
+
   appimage:
     needs: version
     runs-on: ubuntu-latest
