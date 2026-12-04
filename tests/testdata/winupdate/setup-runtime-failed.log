@@ -1,0 +1,4 @@
+﻿2026-12-04 05:03:40.110   setup-prepare: ==> gtk: reused, 5302 files linked (4.7 s)
+2026-12-04 05:03:58.002   setup-prepare: ==> worker: reused, 16160 files linked (17.9 s)
+2026-12-04 05:04:31.870   setup-runtime: !! The new runtime didn't start, so the installed one stays: The worker in C:\bg-be-gone\runtime.new-52415E1B\worker exited before it sent ready
+2026-12-04 05:04:31.875   Exit code: 1

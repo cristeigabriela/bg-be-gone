@@ -1,0 +1,3 @@
+﻿2026-12-04 05:06:02.410   setup-prepare: ==> app: extracted, app\src\bgbg\app.py differs (0.0 s)
+2026-12-04 05:06:30.120   setup-runtime: Worker ready: DmlExecutionProvider, CPUExecutionProvider
+2026-12-04 05:06:30.180   setup-runtime: ==> Removed runtime.old-7a77d50c

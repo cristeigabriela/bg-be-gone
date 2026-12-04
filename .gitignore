@@ -21,6 +21,8 @@ squashfs-root/
 # Runtime
 worker.log
 *.log
+# Logs that are test fixtures, such as Setup's own (tests/testdata/winupdate).
+!tests/testdata/**/*.log
 
 # Editor / OS
 .idea/

@@ -500,6 +500,8 @@ def test_a_record_that_cant_be_read_is_no_update(records):
     ids=["prepare-refused", "runtime-failed", "no-reason"],
 )
 def test_setups_log_gives_the_reason_a_failure_reports(log, reason):
+    # A missing log reads as "no reason" too, so the fixture must be there to test anything.
+    assert (TESTDATA / log).is_file(), f"{log} is missing from the checkout (see .gitignore)"
     assert winupdate.setup_log_reason(TESTDATA / log) == reason
 
 

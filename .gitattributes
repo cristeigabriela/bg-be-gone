@@ -1,3 +1,7 @@
 # Text files are stored with LF, whatever the machine they're committed on;
 # Git picks text from binary itself.
 * text=auto
+
+# Setup's logs as Inno Setup 6 writes them, UTF-8 with a BOM and CRLF endings,
+# kept byte for byte: winupdate.py's reader is tested on what Setup leaves.
+tests/testdata/winupdate/*.log -text
