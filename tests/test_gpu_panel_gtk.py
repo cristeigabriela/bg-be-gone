@@ -592,6 +592,7 @@ class Worker:
         self.events = events
         self.ok = True
         self.next_id = 1
+        self.pid = None
 
     def shutdown(self) -> None:
         self.events.append("worker shut down")
@@ -610,6 +611,9 @@ class Writer:
 class UpdatePanel:
     def stop(self) -> None:
         pass
+
+    def closing(self, restart: Path | None, worker_pid: int | None) -> Path | None:
+        return restart  # no Windows update: an AppImage's Restart, if any, starts after run()
 
 
 class SwapWindow(Adw.Window):

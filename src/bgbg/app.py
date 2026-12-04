@@ -987,6 +987,8 @@ class Window(Adw.ApplicationWindow):
         self.notice_dialogs = noticedialogs.NoticeDialogs(
             self, self._settings.get(notices.SHOWN_KEY) or [],
             lambda shown: self._remember(**{notices.SHOWN_KEY: shown}))
+        if self.update_panel.update_failed is not None:
+            self.notice_dialogs.add(self.update_panel.update_failed)
         # After the restore: the one-time "Segment changed" toast reads what was remembered.
         self.segment.page_shown(Visibility.SHOWN if self._cur_page == "segment"
                                 else Visibility.HIDDEN)
@@ -1571,7 +1573,10 @@ class Window(Adw.ApplicationWindow):
     def restart_into(self, appimage):
         """Restart into the AppImage Update put at `appimage`: the window's normal close,
         so a running batch still asks first. The new one starts once this one has
-        gone (main), or it would hand its launch to this one."""
+        gone (main), or it would hand its launch to this one.
+
+        Windows' Restart to Update comes here too, with the runtime's folder:
+        the close's helper installs the update, then starts bg-be-gone again."""
         self._restart_into = appimage
         self.close()
 
@@ -5184,16 +5189,20 @@ class Window(Adw.ApplicationWindow):
         if self._gpu_dialog is not None:
             jobs += self._gpu_dialog.stop()
         gpupanel.stop_jobs(jobs)
+        worker_pid = self.worker.pid
         self.worker.shutdown()
         # A GPU runtime still waiting for a job to end: the next start runs on it.
         # A failure goes unsaid, with no window left to say it in: what waits
         # still waits, and the next start puts it in place (_start_first_worker).
         self._put_waiting_gpu_runtime_in_place()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
-        # Restart: the new AppImage starts once the application has let go of its id.
+        # A Windows update's helper starts here, and restarts bg-be-gone itself
+        # after Setup. An AppImage's Restart starts the new file once the
+        # application has let go of its id (main).
+        restart = self.update_panel.closing(self._restart_into, worker_pid)
         app = self.get_application()
-        if self._restart_into is not None and isinstance(app, App):
-            app.restart_into = self._restart_into
+        if restart is not None and isinstance(app, App):
+            app.restart_into = restart
 
 
 class App(Adw.Application):

@@ -13,7 +13,9 @@ checks off the GTK thread, and saves what each event says to save.
   Closing it reminds in 3 days too.
 - **The switch:** "Check for updates", a check item in the main menu.
 - **Updating:** an AppImage downloads its new self in the footer, with Cancel,
-  then the banner offers Restart (appimageupdate.py). Every other install
+  then the banner offers Restart (appimageupdate.py). A Windows release
+  downloads its Setup the same way, which installs when the window closes,
+  or at once with Restart to Update (winupdatepanel.py). Every other install
   opens the release page.
 """
 
@@ -38,14 +40,17 @@ import appimageupdate  # noqa: E402
 import gpupanel  # noqa: E402
 import gpuruntime  # noqa: E402
 import gpusetup  # noqa: E402
+import notices  # noqa: E402
 import offmain  # noqa: E402
 import plat  # noqa: E402
 import releasefile  # noqa: E402
 import releasenotes  # noqa: E402
 import updates  # noqa: E402
+import winupdatepanel  # noqa: E402
 from appimageupdate import Preview, Writable  # noqa: E402
 from releasenotes import Bullets, Paragraph, Release  # noqa: E402
 from updates import Banner, Checks, Details, InstallKind, Latest, LaunchStep, Trigger  # noqa: E402
+from winupdate import After, Stage  # noqa: E402
 
 _log = logging.getLogger("bgbg")
 
@@ -118,6 +123,9 @@ class Installing(enum.Enum):
     OFFERED = "offered"  # not started, or it ended without a change
     DOWNLOADING = "downloading"  # the footer shows it, with Cancel; the banner waits
     IN_PLACE = "in place"  # the next launch runs it: the banner offers Restart
+    # Windows: the checked Setup installs when the window closes; the banner
+    # offers Restart to Update.
+    READY = "ready"
 
 
 # The window's Restart: its normal close, then the AppImage at the path starts.
@@ -170,6 +178,11 @@ class UpdatePanel:
         self._restart: Restart | None = None
         self.installing = Installing.OFFERED
         self._in_place: Latest | None = None  # the version Update put in place
+        # A Windows release updates through its Setup; any other install has None here.
+        self.windows = winupdatepanel.WindowsUpdate.of(kind, running, environ)
+        self._ready: Latest | None = None  # Windows: the version that installs on close
+        # Windows: the last close's update failed; the window shows it once, as a dialog.
+        self.update_failed: notices.Notice | None = None
         self._notes_area: Gtk.Stack | None = None
         self.dialog: Adw.AlertDialog | None = None
         self.timer = 0  # the 24-hour check's GLib source
@@ -201,6 +214,8 @@ class UpdatePanel:
         switch = Gio.SimpleAction.new_stateful(CHECKS_ACTION, None, GLib.Variant.new_boolean(on))
         switch.connect("change-state", self._on_switch)
         window.add_action(switch)
+        if self.windows is not None:
+            self._settle_windows_launch(self.windows)
 
     # ---------- building ----------
 
@@ -249,6 +264,8 @@ class UpdatePanel:
         if self.timer:
             GLib.source_remove(self.timer)
             self.timer = 0
+        if self.windows is not None:
+            self.windows.stop()  # a download that ends from here on records nothing
 
     def _on_timer(self) -> bool:
         if self.updates.checks is Checks.ON:
@@ -308,13 +325,15 @@ class UpdatePanel:
     def _row_label(self, newer: Latest) -> str:
         if self.installing is Installing.IN_PLACE and self._in_place is not None:
             return f"Restart to use {self._in_place.version}"
+        if self.installing is Installing.READY:
+            return winupdatepanel.RESTART_TO_UPDATE
         return f"Update to {newer.version}…"
 
     def _on_update_row(self) -> None:
         newer = self.updates.marker()
         if newer is None:
             return
-        if self.installing is Installing.IN_PLACE:
+        if self.installing in (Installing.IN_PLACE, Installing.READY):
             self.restart()
             return
         if self.updates.kind.offer is updates.Offer.PROMPT:
@@ -366,6 +385,12 @@ class UpdatePanel:
             self.banner.set_button_label(RESTART)
             self.banner.set_revealed(free)
             return
+        if self.installing is Installing.READY and self._ready is not None:
+            # Asked for, as above: it shows at every launch until it's in.
+            self.banner.set_title(winupdatepanel.READY_TEXT.format(version=self._ready.version))
+            self.banner.set_button_label(winupdatepanel.RESTART_TO_UPDATE)
+            self.banner.set_revealed(free)
+            return
         self.banner.set_button_label(SEE_WHATS_NEW)
         if newer is not None:
             self.banner.set_title(f"bg-be-gone {newer.version} is available")
@@ -374,7 +399,7 @@ class UpdatePanel:
         self.banner.set_revealed(self._wanted is Banner.SHOWN and free and offered)
 
     def _on_banner_button(self) -> None:
-        if self.installing is Installing.IN_PLACE:
+        if self.installing in (Installing.IN_PLACE, Installing.READY):
             self.restart()
         else:
             self.open_dialog()
@@ -489,8 +514,12 @@ class UpdatePanel:
         An AppImage downloads its new self in the footer and renames it over
         itself (appimageupdate.py). Every other install opens the release page.
 
-        NOTE: Setup installing in place on Windows comes here too.
+        A Windows release downloads its Setup in the footer, which installs
+        when the window closes (winupdatepanel.py).
         """
+        if self.windows is not None and self._footer is not None:
+            self._install_windows(newer, self.windows, self._footer)
+            return
         if self.appimage is None or self._footer is None:
             self.open_release_page(newer.tag)
             return
@@ -539,10 +568,85 @@ class UpdatePanel:
             task.failed(appimageupdate.failure_text(error))
         self._sync_banner()
 
+    def _install_windows(
+        self, newer: Latest, windows: winupdatepanel.WindowsUpdate, footer: gpupanel.FooterTask
+    ) -> None:
+        if self.installing is not Installing.OFFERED:
+            return  # the footer shows the download, or the banner offers Restart to Update
+        if windows.scope() is None:
+            # No uninstall registration names this folder: Setup can't be told its scope.
+            self.open_release_page(newer.tag)
+            return
+        windows.download(self._endpoints, newer, self._variant, footer, self._windows_changed)
+
+    def _windows_changed(self) -> None:
+        """The Windows update's stage moved: the banner, the menu's row and About follow."""
+        windows = self.windows
+        if self._life is Life.STOPPED or windows is None:
+            return
+        pending = windows.pending
+        if windows.stage is Stage.DOWNLOADING:
+            self.installing = Installing.DOWNLOADING
+        elif windows.stage in (Stage.READY, Stage.APPLYING) and pending is not None:
+            self.installing = Installing.READY
+            self._ready = Latest(pending.tag, pending.version)
+        else:
+            self.installing = Installing.OFFERED
+        self._show_marker()
+
+    def _settle_windows_launch(self, windows: winupdatepanel.WindowsUpdate) -> None:
+        """What the last close's helper did: still ready, or failed, which shows as a dialog."""
+        launch = windows.at_launch()
+        self._windows_changed()
+        failed = launch.failed
+        if failed is None:
+            return
+        again = Latest(f"v{failed.version}", failed.version)
+        log = failed.setup_log
+        self.update_failed = windows.failure_notice(
+            failed,
+            lambda: self.install(again),
+            lambda: self._open_file(log) if log is not None else None,
+        )
+
+    def _open_file(self, path: Path) -> None:
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(str(path)))
+
+        def done(launcher: Gtk.FileLauncher, result: Gio.AsyncResult) -> None:
+            try:
+                launcher.launch_finish(result)
+            except GLib.Error as err:
+                self._toast(f"Couldn't open {path}: {err.message}")
+
+        launcher.launch(self.window, None, done)
+
     def restart(self) -> None:
-        """Restart into the version Update put in place, through the window's normal close."""
-        if self._restart is not None and self.appimage is not None:
+        """Restart into the version Update put in place, through the window's normal close.
+
+        On Windows the close's helper installs it first, then starts bg-be-gone again.
+        """
+        if self._restart is None:
+            return
+        if self.windows is not None and self.installing is Installing.READY:
+            self._restart(self.windows.runtime)
+        elif self.appimage is not None:
             self._restart(self.appimage)
+
+    def closing(self, restart: Path | None, worker_pid: int | None) -> Path | None:
+        """The window closes, Restart asked or not: what to start once the app has gone.
+
+        A Windows update's helper starts here, hidden; with Restart it starts
+        bg-be-gone again itself, after Setup, so nothing is left to start. An
+        AppImage's Restart starts the new file once run() returns.
+
+        Args:
+            restart: what the window's Restart asked to start; None for a plain close.
+            worker_pid: the worker's process, which the helper waits for too.
+        """
+        if self.windows is not None:
+            self.windows.close(After.CLOSE if restart is None else After.RESTART, worker_pid)
+            return None
+        return restart
 
     def open_release_page(self, tag: str) -> None:
         """Release ``tag``'s page on GitHub, in the browser."""
@@ -559,6 +663,8 @@ class UpdatePanel:
     def about_line(self) -> str:
         if self.installing is Installing.IN_PLACE and self._in_place is not None:
             return f"{self._in_place.version} is installed. It starts when bg-be-gone restarts."
+        if self.installing is Installing.READY and self._ready is not None:
+            return f"{self._ready.version} is downloaded. It installs when bg-be-gone closes."
         return self.updates.about_line()
 
 
