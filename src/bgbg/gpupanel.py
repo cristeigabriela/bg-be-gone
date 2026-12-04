@@ -201,6 +201,17 @@ def failure_text(err: BaseException, outcome: str = NOTHING_CHANGED) -> str:
     return f"{FAIL_MARK} {where} failed: {err}. {outcome}"
 
 
+def hide_progress(bar: Gtk.ProgressBar) -> None:
+    """Hide ``bar``, ending its pulse: every bar here hides through this.
+
+    TRICK: a bar that pulsed (a step with no total) asks GTK for a frame at every
+    tick while it's realized, hidden or not; a fraction ends that pulsing mode.
+    Hidden as it was, the window repainted ~90 times a second until the next job.
+    """
+    bar.set_fraction(0)
+    bar.set_visible(False)
+
+
 class RuntimeRow(Adw.ActionRow):
     """One runtime: its state, its Add or Update button, and its progress while it installs."""
 
@@ -239,7 +250,7 @@ class RuntimeRow(Adw.ActionRow):
         self.state = RowState.IDLE
         self.set_title(offer.title if offer.available else gpusetup.NAMES[offer.component])
         self.set_subtitle(describe_offer(offer, self.device))
-        self.bar.set_visible(False)
+        hide_progress(self.bar)
         self.log_button.set_visible(False)
         installed = offer.state is State.BUILT_IN or (
             offer.available and offer.state is State.INSTALLED
@@ -316,7 +327,7 @@ class RuntimeRow(Adw.ActionRow):
     def finished(self, device: str | None, error: BaseException | None) -> None:
         self.state = RowState.IDLE
         self.job = None
-        self.bar.set_visible(False)
+        hide_progress(self.bar)
         self.action_clicks.set(Clicks.TAKEN)
         if error is None:
             self.device = device
@@ -688,7 +699,7 @@ class FooterTask(Gtk.Box):
         if self._next:
             self.start(*self._next.pop(0))
             return
-        self.bar.set_visible(False)
+        hide_progress(self.bar)
         self.cancel.set_visible(False)
         self._show_good(mark)
         self.label.set_label(text)

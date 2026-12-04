@@ -238,6 +238,73 @@ def test_a_second_footer_job_waits_for_the_first_to_end():
     until(lambda: task.job is None)
 
 
+def frames_painted(window: Gtk.Window, seconds: float) -> int:
+    """How many frames `window` paints in `seconds` of its main loop."""
+    clock = window.get_frame_clock()
+    assert clock is not None, "the window is realized"
+    painted = [0]
+    handler = clock.connect("after-paint", lambda *_: painted.__setitem__(0, painted[0] + 1))
+    settle_loop(seconds)
+    clock.disconnect(handler)
+    return painted[0]
+
+
+def test_a_job_that_ended_pulsing_leaves_the_window_still():
+    """A step with no total pulses the bar. A pulsing GtkProgressBar asks for a frame at
+    every tick while it's realized, hidden or not: the window repainted ~90 times a second."""
+    window = Gtk.Window()
+    task = gpupanel.FooterTask()
+    window.set_child(task)
+    window.present()
+    gate = threading.Event()
+
+    def job_for(task: gpupanel.FooterTask) -> gpupanel.Job:
+        def work(report, cancel):
+            report(gpusetup.Progress(gpusetup.Step.CHECKING))  # no total: the bar pulses
+            gate.wait(10)
+
+        def end(result, error):
+            task.succeeded("bg-be-gone 1.6.0 installs when you close bg-be-gone")
+
+        return gpupanel.Job(work, task.progress, end)
+
+    try:
+        task.start("bg-be-gone 1.6.0", job_for)
+        settle_loop(gpupanel.REDRAW_MS / 1000 * 2)  # the job's progress drawn: pulsing
+        gate.set()
+        until(lambda: task.job is None)
+        settle_loop()
+        assert frames_painted(window, 1.0) == 0, "nothing moves on screen, so nothing paints"
+    finally:
+        window.destroy()
+
+
+def test_a_runtime_install_that_ended_pulsing_leaves_the_window_still():
+    """GPU support's row: its install's Testing step has no total, so the bar pulses."""
+    window = Gtk.Window()
+    row = gpupanel.RuntimeRow(Component.TORCH, lambda r: None, lambda: None)
+    rows = Gtk.ListBox()
+    rows.append(row)
+    window.set_child(rows)
+    window.present()
+    gate = threading.Event()
+
+    def work(report, cancel):
+        report(gpusetup.Progress(gpusetup.Step.TESTING))  # no total: the bar pulses
+        gate.wait(10)
+        return "AMD Radeon RX 6750 XT"
+
+    try:
+        row.started(gpupanel.Job(work, row.progress, row.finished))
+        settle_loop(gpupanel.REDRAW_MS / 1000 * 2)  # the install's progress drawn: pulsing
+        gate.set()
+        until(lambda: row.state is gpupanel.RowState.IDLE)
+        settle_loop()
+        assert frames_painted(window, 1.0) == 0, "nothing moves on screen, so nothing paints"
+    finally:
+        window.destroy()
+
+
 def canceled_footer_job(number: int, ended: list[int]):
     """A footer job that runs until its Cancel; `ended` gets `number` once it's gone."""
 
