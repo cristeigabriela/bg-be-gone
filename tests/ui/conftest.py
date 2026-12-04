@@ -86,6 +86,9 @@ def app(request, tmp_path):
 
     ``release="v1.5.0"`` makes its stand-in GitHub name that as the latest
     release (none by default), with ``release_notes`` as its metainfo file.
+    ``release_assets``, ``release_raw`` and ``release_pace`` are uidrive's
+    ``--release-*`` options: the release's downloads, its repository files, and
+    how fast it sends them.
 
     Each runs on a hidden desktop with posted input and Cairo drawing, and is
     closed after the test. Its session folder (screenshots, state dumps) is in
@@ -104,6 +107,9 @@ def app(request, tmp_path):
         env: dict[str, str] | None = None,
         release: str | None = None,
         release_notes: Path | None = None,
+        release_assets: Path | None = None,
+        release_raw: Path | None = None,
+        release_pace: drive.uidrive.Pace = drive.uidrive.Pace.WHOLE,
     ) -> drive.App:
         name = f"{request.node.name[:40]}-{len(started)}"
         instance = drive.App.start(
@@ -116,6 +122,9 @@ def app(request, tmp_path):
             env=env or {},
             release=release,
             release_notes=release_notes,
+            release_assets=release_assets,
+            release_raw=release_raw,
+            release_pace=release_pace,
         )
         started.append(instance)
         return instance
