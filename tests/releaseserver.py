@@ -1,13 +1,18 @@
-"""A stand-in GitHub release on this machine, for get.sh's tests.
+"""A stand-in GitHub release on this machine, for get.sh's tests and the app's update check.
 
-It answers the three things get.sh asks GitHub, under the same paths:
+It answers what get.sh and the app ask GitHub, under the same paths:
 
-- /<repo>/releases/latest redirects to /<repo>/releases/tag/<tag>, as GitHub does;
-- /<repo>/releases/download/<tag>/<file> serves a file of the release;
+- /<repo>/releases/latest redirects to /<repo>/releases/tag/<tag>, as GitHub does
+  (a 404 when there's no release);
+- /<repo>/releases/download/<tag>/<file> serves a file of the release, or only
+  its size to a HEAD, for a file given by size;
+- /<repo>/<tag>/data/<metainfo> serves the release's metainfo, as
+  raw.githubusercontent.com does;
 - anything else is a 404.
 
 get.sh only knows https://github.com; tests put a `curl` first on PATH that
-sends those URLs here instead (testdata/get-sh/curl).
+sends those URLs here instead (testdata/get-sh/curl). The app's check comes
+here when BGBG_UPDATE_ORIGIN names this server's origin.
 
 Run as a script, it serves a folder until killed, for packaging/test-get-sh.sh:
 
@@ -24,6 +29,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 REPO = "cristeigabriela/bg-be-gone"
+METAINFO = "data/io.github.cristeigabriela.BgBeGone.metainfo.xml"
 # The pace of a slow body: a piece this size, then a tick's pause.
 SLOW_PIECE = 64 * 1024
 SLOW_TICK_S = 0.02
@@ -44,13 +50,33 @@ class Reply(enum.Enum):
 
 
 class ReleaseServer:
-    """Serves `files` (name: bytes) as release `tag`, at `pace`."""
+    """Serves `files` (name: bytes) as release `tag`, at `pace`.
 
-    def __init__(self, tag: str, files: dict[str, bytes], pace: Pace = Pace.WHOLE):
+    - `tag` None: no release yet, so the latest release is a 404.
+    - `sizes` (name: bytes): files a HEAD tells the size of, with no body to download.
+    - `metainfo`: the release's metainfo file; a 404 when None.
+    - `latency_s`: how long each answer waits, as a slow network does, so a
+      recording can start before the app hears back.
+    """
+
+    def __init__(
+        self,
+        tag: str | None,
+        files: dict[str, bytes],
+        pace: Pace = Pace.WHOLE,
+        sizes: dict[str, int] | None = None,
+        metainfo: bytes | None = None,
+        latency_s: float = 0.0,
+    ):
         self.tag = tag
         self.files = files
         self.pace = pace
+        self.sizes = sizes or {}
+        self.metainfo = metainfo
+        self.latency_s = latency_s
         self.requests: list[str] = []
+        # Each request's headers, in order, as the server read them.
+        self.headers: list[dict[str, str]] = []
         self.closing = threading.Event()
         self._http = _Server(self)
         self._thread = threading.Thread(target=self._http.serve_forever, daemon=True)
@@ -90,7 +116,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _answer(self, reply: Reply) -> None:
         owner = self.server.owner
         owner.requests.append(f"{self.command} {self.path}")
+        owner.headers.append(dict(self.headers.items()))
+        if owner.closing.wait(owner.latency_s):
+            return  # closing: the app sees a dropped connection, as offline
         releases = f"/{REPO}/releases"
+        if owner.tag is None:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
         if self.path == f"{releases}/latest":
             self.send_response(HTTPStatus.FOUND)
             self.send_header("Location", f"{releases}/tag/{owner.tag}")
@@ -100,17 +132,26 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if self.path == f"{releases}/tag/{owner.tag}":
             self._send(b"<html>the release's page</html>", reply)
             return
+        if self.path == f"/{REPO}/{owner.tag}/{METAINFO}" and owner.metainfo is not None:
+            self._send(owner.metainfo, reply)
+            return
         prefix = f"{releases}/download/{owner.tag}/"
         name = self.path[len(prefix) :] if self.path.startswith(prefix) else None
         if name in owner.files:
             self._send(owner.files[name], reply)
             return
+        if name in owner.sizes and reply is Reply.HEADERS:
+            self._send_headers(owner.sizes[name])
+            return
         self.send_error(HTTPStatus.NOT_FOUND)
 
-    def _send(self, data: bytes, reply: Reply) -> None:
+    def _send_headers(self, length: int) -> None:
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Length", str(length))
         self.end_headers()
+
+    def _send(self, data: bytes, reply: Reply) -> None:
+        self._send_headers(len(data))
         if reply is Reply.HEADERS:
             return
         if self.server.owner.pace is Pace.WHOLE:
