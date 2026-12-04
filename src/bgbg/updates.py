@@ -226,9 +226,14 @@ def asset_name(kind: InstallKind, version: Version, build: Variant, machine: str
             return f"bg-be-gone-{version}-win64-setup.exe"
         return f"bg-be-gone-{version}-{build.value}-win64-setup.exe"
     if kind is InstallKind.APPIMAGE:
-        # build-appimage.sh names it after `uname -m`, which platform.machine() is.
-        return f"bg-be-gone-{version}-{machine}.AppImage"
+        # build-appimage.sh names it after `uname -m`, which platform.machine() is on
+        # Linux. Windows spells the same machine its own way, for a run named an AppImage.
+        return f"bg-be-gone-{version}-{_UNAME_MACHINE.get(machine, machine)}.AppImage"
     return None
+
+
+# platform.machine()'s Windows names for what `uname -m` calls x86_64 and aarch64.
+_UNAME_MACHINE = {"AMD64": "x86_64", "ARM64": "aarch64"}
 
 
 # ---------- asking GitHub ----------
@@ -257,7 +262,11 @@ class Endpoints:
         return f"{self.github}/{REPO}/releases/download/{quoted[0]}/{quoted[1]}"
 
     def metainfo(self, tag: str) -> str:
-        return f"{self.raw}/{REPO}/{urllib.parse.quote(tag)}/{METAINFO}"
+        return self.raw_file(tag, METAINFO)
+
+    def raw_file(self, tag: str, path: str) -> str:
+        """A file of the repository as release ``tag`` has it, by its path in the repository."""
+        return f"{self.raw}/{REPO}/{urllib.parse.quote(tag)}/{urllib.parse.quote(path)}"
 
 
 @dataclass(frozen=True)
