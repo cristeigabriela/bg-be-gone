@@ -9,6 +9,7 @@ import json
 import pytest
 
 import updates
+import whatsnew
 from plat import winlaunch
 
 # The folder names a user can give that a shell would rewrite: an accent, a
@@ -154,6 +155,30 @@ def test_a_source_install_runs_as_one_with_its_code_s_version(tmp_path):
     env = winlaunch.environment(paths, {})
     assert env["BGBG_INSTALL_KIND"] == "windows-source"
     assert "BGBG_VERSION" not in env, "the app takes the version its code carries, not 1.3.0"
+
+
+def test_a_release_bundle_tells_the_app_its_folder(bundle):
+    """The app reads updated_from and the metainfo there, and keys its update history by it."""
+    env = bundle_env(bundle, {"app": "1.4.0", "variant": "directml"})
+    assert env[whatsnew.INSTALL_DIR_ENV] == str(bundle)
+
+
+def test_a_source_install_names_no_bundle_folder(tmp_path):
+    install = tmp_path / "bg-be-gone"
+    install.mkdir()
+    (install / "bg-be-gone-install.json").write_text(json.dumps({}), encoding="utf-8")
+    paths, _ = paths_for(
+        tmp_path / "src" / "bgbg" / "plat" / "winlaunch.py",
+        tmp_path / "ucrt64" / "bin" / "pythonw.exe",
+        f"--install={install}",
+    )
+    env = winlaunch.environment(paths, {})
+    assert whatsnew.INSTALL_DIR_ENV not in env, "a checkout keeps no update history"
+
+
+def test_the_launcher_names_the_folder_as_the_app_reads_it():
+    """winlaunch.py runs before the app's modules can be imported, so it spells the name out."""
+    assert winlaunch.INSTALL_DIR_ENV == whatsnew.INSTALL_DIR_ENV
 
 
 def test_every_kind_the_launcher_names_is_one_the_app_knows():

@@ -25,6 +25,10 @@ The app learns what kind of install it is from here (updates.py): a release,
 a test build or a source install. A source install's version is left to the
 app, which takes the one its code carries: install.ps1 recorded the
 checkout's version once, and a later pull moves the code on.
+
+A release also names its own folder (BGBG_INSTALL_DIR), where the app finds
+the metainfo it ships and the version Setup replaced, and which keys its
+update history (whatsnew.py).
 """
 
 import json
@@ -40,6 +44,8 @@ RELEASE = "windows-release"
 TEST_BUILD = "windows-test"  # package-windows.ps1 -TestName
 SOURCE = "windows-source"
 KINDS = (RELEASE, TEST_BUILD, SOURCE)
+# whatsnew.INSTALL_DIR_ENV, spelled out for the same reason.
+INSTALL_DIR_ENV = "BGBG_INSTALL_DIR"
 
 
 class LaunchError(Exception):
@@ -81,8 +87,9 @@ def layout(argv, script=__file__, interpreter=sys.executable):
 
     app_id = None
     variant = None
+    bundle = None
     if install is None:  # the release bundle: one folder holds it all
-        root = gtk_root
+        root = bundle = gtk_root
         versions = _read_json(os.path.join(root, "versions.json"))
         version = versions.get("app")
         variant = versions.get("variant")
@@ -104,6 +111,7 @@ def layout(argv, script=__file__, interpreter=sys.executable):
         "app_id": app_id,
         "kind": kind,
         "variant": variant,
+        "bundle": bundle,  # None for a source install
     }
     return paths, app_argv
 
@@ -129,6 +137,8 @@ def environment(paths, environ):
         env["BGBG_INSTALL_KIND"] = paths["kind"]
     if paths["variant"] and not environ.get("BGBG_VARIANT"):
         env["BGBG_VARIANT"] = paths["variant"]
+    if paths["bundle"] and not environ.get(INSTALL_DIR_ENV):
+        env[INSTALL_DIR_ENV] = paths["bundle"]
     return env
 
 
