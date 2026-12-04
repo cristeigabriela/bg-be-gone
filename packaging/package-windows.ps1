@@ -9,9 +9,11 @@
   - versions.json at its top: the app version, the variant, and the GTK,
     Python, onnxruntime and torch versions inside, so every artifact says
     what it was built from, and a test build's -TestName (the app then
-    offers no update: the release's Setup would install beside it);
+    offers no update: the release's Setup would install beside it), and
+    Setup's AppId, which names the install's uninstall registration;
   - the launch module the shortcuts run (-m bg_be_gone_launch);
-  - tools\: the scripts Setup runs, and on directml the PyTorch add-on;
+  - tools\: the scripts Setup runs, the helper that installs the app's own
+    update as it closes, and on directml the PyTorch add-on;
   - bytecode for the app from the worker's Python too;
   - parts.json: each part's files and their sha256, so Setup reuses the
     installed parts that didn't change instead of extracting them;
@@ -91,6 +93,11 @@ $versions = [ordered]@{
 }
 # plat\winlaunch.py reads it: a test build shows the update marker only.
 if ($TestName) { $versions.test_name = $TestName }
+# Setup's AppId, as bgbegone.iss names it: the app's update reads this
+# install's uninstall registration by it, for its scope (src\bgbg\winupdate.py).
+$setupId = 'io.github.cristeigabriela.BgBeGone'
+if ($TestName) { $setupId += ".$TestName" } elseif ($IsolatedName) { $setupId += ".$IsolatedName" }
+$versions.setup_id = $setupId
 Remove-Item -LiteralPath $gtkRecord
 Write-Utf8File (Join-Path $Bundle 'versions.json') ($versions | ConvertTo-Json -Depth 5)
 
@@ -101,8 +108,9 @@ $null = Install-LaunchModule -GtkRoot $Bundle
 $tools = Join-Path $Bundle 'tools'
 if (Test-Path -LiteralPath $tools) { Remove-Item -LiteralPath $tools -Recurse -Force -ErrorAction Stop }
 New-Item -ItemType Directory -Force $tools -ErrorAction Stop | Out-Null
+# Apply-Update.ps1: the app runs it as it closes, to install a downloaded update.
 Copy-Item -LiteralPath (Join-Path $Here 'setup-runtime.ps1'), (Join-Path $Here 'BgBeGone.Windows.psm1'),
-    (Join-Path $Here 'ShellLink.cs') -Destination $tools -ErrorAction Stop
+    (Join-Path $Here 'ShellLink.cs'), (Join-Path $Here 'Apply-Update.ps1') -Destination $tools -ErrorAction Stop
 # The directml build carries the script and the pinned lists that add PyTorch
 # for the user's GPU on their PC, so no multi-GB variant has to ship.
 if ($Variant -eq 'directml') {
