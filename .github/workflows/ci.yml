@@ -59,8 +59,15 @@ jobs:
       - name: AppStream metadata
         run: appstreamcli validate --no-net data/io.github.cristeigabriela.BgBeGone.metainfo.xml
 
+  # Many tests start a worker process of their own, so the suite takes about
+  # 10 minutes on one runner. Three runners take a third each (tests/shard.py).
   tests:
+    name: tests (${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       U2NET_HOME: ${{ github.workspace }}/.u2net
     steps:
@@ -80,7 +87,7 @@ jobs:
           key: u2net-u2netp
 
       - name: Tests
-        run: python -m pytest tests -q
+        run: python -m pytest tests -q --shard ${{ matrix.shard }}/3
 
   windows-check:
     runs-on: windows-latest
@@ -114,8 +121,14 @@ jobs:
           $bad | ForEach-Object { Write-Host "::error file=$($_.FullName)::non-ASCII character" }
           if ($bad) { throw "$($bad.Count) Windows script(s) hold non-ASCII text" }
 
+  # As tests, in three shards. The packaging scripts' own tests are in packaging.yml.
   windows-unit:
+    name: windows-unit (${{ matrix.shard }}/3)
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       U2NET_HOME: ${{ github.workspace }}\.u2net
     steps:
@@ -125,10 +138,20 @@ jobs:
         with:
           python-version: "3.12"
 
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.7"
+          enable-cache: true
+          cache-dependency-glob: packaging/locks/*.txt
+
+      # Through uv, as the worker's own build installs them.
       - name: Install the cpu worker's pinned packages
         run: |
-          python -m pip install --quiet --no-deps --require-hashes -r packaging/locks/windows-worker-cpu.txt
-          python -m pip install --quiet pytest
+          $py = "$env:pythonLocation\python.exe"
+          uv pip install --quiet --python $py --no-deps --require-hashes -r packaging/locks/windows-worker-cpu.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install --quiet --python $py pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -136,7 +159,7 @@ jobs:
           key: u2net-u2netp
 
       - name: Tests
-        run: python -m pytest tests -q
+        run: python -m pytest tests -q --shard ${{ matrix.shard }}/3
 
   # The UI suite (tests/ui, AGENTS.md): each test starts the app on a hidden
   # desktop and drives it with posted input, on the pinned GTK runtime and a

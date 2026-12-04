@@ -20,6 +20,7 @@ What CI runs, so run them before calling a change done:
 | Unit tests | `python -m pytest tests -q` |
 
 - **The worker's tests need its packages** (rembg, onnxruntime): run pytest with the worker's Python, or one with `rembg[cpu]` and `pi-heif`.
+- **CI splits the unit tests across three runners** with `--shard K/N` (`tests/shard.py`). To rerun one shard's tests, pass the same `--shard` on the same OS: the share depends on which tests are collected.
 - **GTK tests skip without GTK and a display.** Run them with the GTK Python. On Windows, run them on a hidden desktop, so no window takes the focus:
 
   ```
