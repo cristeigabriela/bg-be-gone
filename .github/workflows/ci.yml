@@ -1,12 +1,22 @@
 name: CI
 
+# Every PR, and main. A branch without a PR runs it by hand:
+# gh workflow run ci.yml --ref <branch>. The UI suite (ui.yml) and the
+# installers (packaging.yml) run on PRs that change their files.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a PR cancels its older run. Every other run (main, by hand)
+# has a group of its own, so none waits for or cancels another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 # Actions are pinned by commit, with the tag they were at as a comment, so a
 # moved tag can't change what runs for the same source.
