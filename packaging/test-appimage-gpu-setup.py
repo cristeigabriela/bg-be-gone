@@ -20,6 +20,7 @@ import tempfile
 appdir, locks = sys.argv[1], sys.argv[2:]
 sys.path.insert(0, os.path.join(appdir, "usr", "lib", "bg-be-gone", "src", "bgbg"))
 
+import bytesize  # noqa: E402
 import gpusetup  # noqa: E402
 from gpuruntime import Component  # noqa: E402
 from gpusetup import Default, Gpu, Step, Vendor  # noqa: E402
@@ -56,7 +57,7 @@ for path in locks:
         log_path=os.path.join(work, "setup.log"),
         progress=report,
     )
-    print(f"== {name}: {offer.title}, {gpusetup.format_bytes(lock.download_bytes)}", flush=True)
+    print(f"== {name}: {offer.title}, {bytesize.size_text(lock.download_bytes)}", flush=True)
     try:
         gpusetup.install(offer, GPUS[name], ctx)
     except gpusetup.ProbeFailedError as err:
