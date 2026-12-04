@@ -359,6 +359,8 @@ NOT_OFFERED = {
     "withoutbg": "sends the photo to withoutBG's API, with an API key; the app stays local",
     "birefnet-general-fp16": "BiRefNet General converted to fp16 on first use, not measured",
     "birefnet-dynamic": "BiRefNet for any input size, not measured",
+    # From rembg 2.0.89.
+    "ben3": "BEN3, not measured yet",
 }
 
 
