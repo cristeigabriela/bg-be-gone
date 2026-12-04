@@ -565,6 +565,8 @@ class SwapWindow(Adw.Window):
         # The real window builds its update panel in __init__, before it can
         # be shown, so every close stops one.
         self.update_panel = UpdatePanel()
+        # No Restart asked: a close only closes.
+        self._restart_into = None
         self.tmpdir = str(tmp_path / "tmp")
         self.toasts: list[str] = []
         self.gpu_task = gpupanel.FooterTask()

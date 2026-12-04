@@ -11,6 +11,9 @@ checks off the GTK thread, and saves what each event says to save.
 - **The dialog:** the version, the download size, and the notes of every
   version since the running one, with Update, Remind Me in 3 Days and Not Now.
 - **The switch:** "Check for updates", a check item in the main menu.
+- **Updating:** an AppImage downloads its new self in the footer, with Cancel,
+  then the banner offers Restart (appimageupdate.py). Every other install
+  opens the release page.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import os
 import platform
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 import gi
 
@@ -29,9 +33,15 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
+import appimageupdate  # noqa: E402
+import gpupanel  # noqa: E402
+import gpuruntime  # noqa: E402
+import gpusetup  # noqa: E402
 import offmain  # noqa: E402
+import plat  # noqa: E402
 import releasenotes  # noqa: E402
 import updates  # noqa: E402
+from appimageupdate import Preview, Writable  # noqa: E402
 from releasenotes import Bullets, Paragraph, Release  # noqa: E402
 from updates import Banner, Checks, Details, InstallKind, Latest, LaunchStep, Trigger  # noqa: E402
 
@@ -60,6 +70,8 @@ CSS = f"""
 }}
 """
 UPDATE_ACTION = "update"  # the menu's "Update to 1.5.0…" row
+SEE_WHATS_NEW = "See What's New"  # the banner's button while an update is offered
+RESTART = "Restart"  # its button once Update put the new version in place
 CHECKS_ACTION = "check-updates"  # the menu's switch
 SWITCH_LABEL = "Check for updates"
 # How tall the dialog's notes may grow before they scroll, in logical pixels.
@@ -100,6 +112,18 @@ class Hold(enum.Enum):
     FREE = "free"
 
 
+class Installing(enum.Enum):
+    """How far Update got in this session."""
+
+    OFFERED = "offered"  # not started, or it ended without a change
+    DOWNLOADING = "downloading"  # the footer shows it, with Cancel; the banner waits
+    IN_PLACE = "in place"  # the next launch runs it: the banner offers Restart
+
+
+# The window's Restart: its normal close, then the AppImage at the path starts.
+Restart = Callable[[Path], None]
+
+
 class UpdatePanel:
     """The marker, the banner and the dialog of one window.
 
@@ -137,7 +161,15 @@ class UpdatePanel:
         self._worker_banner: Adw.Banner | None = None
         self._wanted = Banner.HIDDEN  # the banner, once the worker banner lets it show
         self._hold = Hold.FREE
-        self._details: tuple[str, Details] | None = None  # the dialog's, by tag
+        # The dialog's, by tag: the notes and size, and an AppImage's preview.
+        self._details: tuple[str, Details, Preview | None] | None = None
+        # An AppImage updates itself; any other install has None here.
+        self.appimage = appimageupdate.appimage_of(kind, environ)
+        self._runtimes = environ.get(gpuruntime.ROOT_ENV)
+        self._footer: gpupanel.FooterTask | None = None
+        self._restart: Restart | None = None
+        self.installing = Installing.OFFERED
+        self._in_place: Latest | None = None  # the version Update put in place
         self._notes_area: Gtk.Stack | None = None
         self.dialog: Adw.AlertDialog | None = None
         self.timer = 0  # the 24-hour check's GLib source
@@ -159,8 +191,8 @@ class UpdatePanel:
         if display is not None:
             _style(display)
 
-        self.banner = Adw.Banner(button_label="See What's New")
-        self.banner.connect("button-clicked", lambda *_: self.open_dialog())
+        self.banner = Adw.Banner(button_label=SEE_WHATS_NEW)
+        self.banner.connect("button-clicked", lambda *_: self._on_banner_button())
 
         update = Gio.SimpleAction.new(UPDATE_ACTION, None)
         update.connect("activate", lambda *_: self._on_update_row())
@@ -176,11 +208,25 @@ class UpdatePanel:
         """The main menu's "Check for updates" check item."""
         return Gio.MenuItem.new(SWITCH_LABEL, f"win.{CHECKS_ACTION}")
 
-    def attach(self, menu: Gio.Menu, button: Gtk.MenuButton, worker_banner: Adw.Banner) -> None:
-        """Take the main menu and its button for the marker, and follow the worker banner."""
+    def attach(
+        self,
+        menu: Gio.Menu,
+        button: Gtk.MenuButton,
+        worker_banner: Adw.Banner,
+        footer: gpupanel.FooterTask | None = None,
+        restart: Restart | None = None,
+    ) -> None:
+        """Take the main menu and its button for the marker, and follow the worker banner.
+
+        Args:
+            footer: where an AppImage's update shows its progress, and Cancel.
+            restart: the window's Restart, which the banner offers once it's in place.
+        """
         self._menu = menu
         self._menu_button = button
         self._worker_banner = worker_banner
+        self._footer = footer
+        self._restart = restart
         worker_banner.connect("notify::revealed", lambda *_: self._sync_banner())
 
     # ---------- checking ----------
@@ -255,13 +301,21 @@ class UpdatePanel:
                 self._marker_row = None
             if newer is not None:
                 self._marker_row = Gio.Menu()
-                self._marker_row.append(f"Update to {newer.version}…", f"win.{UPDATE_ACTION}")
+                self._marker_row.append(self._row_label(newer), f"win.{UPDATE_ACTION}")
                 self._menu.insert_section(0, None, self._marker_row)
         self._sync_banner()
+
+    def _row_label(self, newer: Latest) -> str:
+        if self.installing is Installing.IN_PLACE and self._in_place is not None:
+            return f"Restart to use {self._in_place.version}"
+        return f"Update to {newer.version}…"
 
     def _on_update_row(self) -> None:
         newer = self.updates.marker()
         if newer is None:
+            return
+        if self.installing is Installing.IN_PLACE:
+            self.restart()
             return
         if self.updates.kind.offer is updates.Offer.PROMPT:
             self.open_dialog()
@@ -303,10 +357,27 @@ class UpdatePanel:
         if newer is None:
             self._wanted = Banner.HIDDEN
         worker = self._worker_banner is not None and self._worker_banner.get_revealed()
-        shown = self._wanted is Banner.SHOWN and not worker and self._hold is Hold.FREE
+        free = not worker and self._hold is Hold.FREE
+        if self.installing is Installing.IN_PLACE and self._in_place is not None:
+            # Asked for this session, so no silence or Not Now hides it.
+            self.banner.set_title(
+                f"bg-be-gone {self._in_place.version} is installed. It starts next time."
+            )
+            self.banner.set_button_label(RESTART)
+            self.banner.set_revealed(free)
+            return
+        self.banner.set_button_label(SEE_WHATS_NEW)
         if newer is not None:
             self.banner.set_title(f"bg-be-gone {newer.version} is available")
-        self.banner.set_revealed(shown)
+        # While it downloads, the footer shows it, with Cancel.
+        offered = self.installing is Installing.OFFERED
+        self.banner.set_revealed(self._wanted is Banner.SHOWN and free and offered)
+
+    def _on_banner_button(self) -> None:
+        if self.installing is Installing.IN_PLACE:
+            self.restart()
+        else:
+            self.open_dialog()
 
     def _hide_banner(self) -> None:
         self._wanted = Banner.HIDDEN
@@ -333,33 +404,44 @@ class UpdatePanel:
         dialog.set_extra_child(self._notes_area)
         dialog.connect("response", self._on_response, newer)
         self.dialog = dialog
-        self._fill(newer, None)
+        self._fill(newer, None, None)
         dialog.present(self.window)
         if self._details is not None and self._details[0] == newer.tag:
-            self._fill(newer, self._details[1])
+            self._fill(newer, *self._details[1:])
             return
         endpoints, running = self._endpoints, self.updates.running
         asset = updates.asset_name(
             self.updates.kind, newer.version, self._variant, platform.machine()
         )
-        offmain.run(
-            lambda: updates.details(endpoints, newer, running, asset),
-            lambda got: self._loaded(newer, dialog, got),
-        )
+        appimage, runtimes = self.appimage, self._runtimes
 
-    def _loaded(self, newer: Latest, dialog: Adw.AlertDialog, got: Details | Exception) -> None:
-        if not isinstance(got, Details):
+        def load() -> tuple[Details, Preview | None]:
+            details = updates.details(endpoints, newer, running, asset)
+            if appimage is None:
+                return details, None
+            return details, appimageupdate.preview(endpoints, newer.tag, appimage, runtimes)
+
+        offmain.run(load, lambda got: self._loaded(newer, dialog, got))
+
+    def _loaded(
+        self,
+        newer: Latest,
+        dialog: Adw.AlertDialog,
+        got: tuple[Details, Preview | None] | Exception,
+    ) -> None:
+        if isinstance(got, Exception):
             _log.error("loading the update's notes failed", exc_info=got)
-            got = Details([], updates.DetailsFailedError(got), None, None)
+            details, preview = Details([], updates.DetailsFailedError(got), None, None), None
         else:
-            self._details = (newer.tag, got)
+            details, preview = got
+            self._details = (newer.tag, details, preview)
         if dialog is self.dialog:
-            self._fill(newer, got)
+            self._fill(newer, details, preview)
 
-    def _fill(self, newer: Latest, details: Details | None) -> None:
+    def _fill(self, newer: Latest, details: Details | None, preview: Preview | None) -> None:
         """The dialog's text; ``details`` None while the notes and size load."""
         assert self.dialog is not None and self._notes_area is not None
-        self.dialog.set_body(self.body(newer, details))
+        self.dialog.set_body(self.body(newer, details, preview))
         if details is None:
             self._notes_area.set_visible_child_name("loading")
             return
@@ -369,14 +451,24 @@ class UpdatePanel:
         self._notes_area.add_named(notes_view(details), "notes")
         self._notes_area.set_visible_child_name("notes")
 
-    def body(self, newer: Latest, details: Details | None) -> str:
-        """The dialog's text above the notes."""
+    def body(self, newer: Latest, details: Details | None, preview: Preview | None = None) -> str:
+        """The dialog's text above the notes.
+
+        An AppImage's ``preview`` adds a line for each GPU runtime the release
+        changes, and says when Update can only open the release page.
+        """
         lines = [f"You have {self.updates.running}."]
         if details is not None and details.size is not None:
             lines.append(f"The download is {GLib.format_size(details.size)}.")
         lines.append("Your models and settings stay.")
-        # NOTE: a Linux GPU runtime whose lock changed in this release adds its
-        # own line here, with its size (the design's B2).
+        for runtime in preview.runtimes if preview is not None else ():
+            # In GPU support's own units, so its Update shows the same size.
+            size = gpusetup.format_bytes(runtime.download_bytes)
+            lines.append(f"{runtime.title} needs an update too, from GPU support: {size}.")
+        if preview is not None and preview.writable is Writable.NO:
+            lines.append(
+                f"bg-be-gone can't write to {preview.folder}, so Update opens the release page."
+            )
         return " ".join(lines)
 
     def _on_response(self, dialog: Adw.AlertDialog, response: str, newer: Latest) -> None:
@@ -392,12 +484,64 @@ class UpdatePanel:
             self._hide_banner()
 
     def install(self, newer: Latest) -> None:
-        """Update: the release's page, in the browser.
+        """Update: the one place an update starts.
 
-        NOTE: the one place an update starts. Installing in place replaces it
-        (Setup on Windows, the AppImage on Linux).
+        An AppImage downloads its new self in the footer and renames it over
+        itself (appimageupdate.py). Every other install opens the release page.
+
+        NOTE: Setup installing in place on Windows comes here too.
         """
-        self.open_release_page(newer.tag)
+        if self.appimage is None or self._footer is None:
+            self.open_release_page(newer.tag)
+            return
+        if self.installing is not Installing.OFFERED:
+            return  # the footer shows the download, or the banner offers Restart
+        self._download(newer, self.appimage, self._footer)
+
+    def _download(self, newer: Latest, appimage: Path, footer: gpupanel.FooterTask) -> None:
+        target = appimageupdate.Target.of(appimage, newer, platform.machine())
+        endpoints, state = self._endpoints, Path(plat.state_dir())
+        self.installing = Installing.DOWNLOADING
+        self._sync_banner()
+
+        def job_for(task: gpupanel.FooterTask) -> gpupanel.Job[None]:
+            def work(report, cancel) -> None:
+                appimageupdate.update(endpoints, target, state, report, cancel)
+
+            def end(_result: None, error: BaseException | None) -> None:
+                self._downloaded(newer, task, error)
+
+            return gpupanel.Job(work, task.progress, end)
+
+        # The footer's own words, then the step: "bg-be-gone 1.6.0 · Downloading · 64 MB / …".
+        footer.start(f"bg-be-gone {newer.version}", job_for)
+
+    def _downloaded(
+        self, newer: Latest, task: gpupanel.FooterTask, error: BaseException | None
+    ) -> None:
+        if self._life is Life.STOPPED:
+            return  # the window closed, and its close canceled the download
+        if error is None:
+            self.installing, self._in_place = Installing.IN_PLACE, newer
+            task.succeeded(f"bg-be-gone {newer.version} is installed")
+            self._show_marker()  # the menu's row offers Restart too
+            return
+        self.installing = Installing.OFFERED
+        if isinstance(error, appimageupdate.UnwritableFolderError):
+            task.failed(f"Can't write to {error.folder}: the release page has {newer.version}.")
+            self.open_release_page(newer.tag)
+        else:
+            if isinstance(error, appimageupdate.AppImageUpdateError):
+                _log.warning("updating the AppImage stopped: %s", error)
+            else:
+                _log.error("updating the AppImage failed", exc_info=error)
+            task.failed(appimageupdate.failure_text(error))
+        self._sync_banner()
+
+    def restart(self) -> None:
+        """Restart into the version Update put in place, through the window's normal close."""
+        if self._restart is not None and self.appimage is not None:
+            self._restart(self.appimage)
 
     def open_release_page(self, tag: str) -> None:
         """Release ``tag``'s page on GitHub, in the browser."""
@@ -412,6 +556,8 @@ class UpdatePanel:
         launcher.launch(self.window, None, done)
 
     def about_line(self) -> str:
+        if self.installing is Installing.IN_PLACE and self._in_place is not None:
+            return f"{self._in_place.version} is installed. It starts when bg-be-gone restarts."
         return self.updates.about_line()
 
 

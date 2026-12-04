@@ -58,6 +58,7 @@ from engines.describe import (  # noqa: E402  (standard library only)
     engine_row_detail,
     engine_row_subtitle,
 )
+import appimageupdate  # noqa: E402
 import automation  # noqa: E402
 import gpubackend  # noqa: E402
 import gpupanel  # noqa: E402
@@ -714,6 +715,8 @@ class Window(Adw.ApplicationWindow):
         self._saves_writing = 0        # saves being rendered off the UI thread
         self._quit = Quit.NOT_ASKED
         self._quit_timer = 0           # the wait for a stopping batch, while one runs
+        # Restart's new AppImage, which starts once this window has closed; None when not asked.
+        self._restart_into = None
         self.busy = False
         self._holder = Holder.SINGLE   # whose job set busy: the page whose Cancel stops it
         self._gpu_notified = False
@@ -970,7 +973,9 @@ class Window(Adw.ApplicationWindow):
             self, INSTALL_KIND, RUNNING_VERSION, self._settings, self._remember, self._toast)
         # The switch goes just above About.
         menu.insert_item(menu.get_n_items() - 1, self.update_panel.switch_item())
-        self.update_panel.attach(menu, menu_btn, self.worker_banner)
+        # An AppImage's update downloads in the footer, as GPU support's own jobs do.
+        self.update_panel.attach(menu, menu_btn, self.worker_banner,
+                                 footer=self.gpu_task, restart=self.restart_into)
         menu_corner.add_overlay(self.update_panel.badge)
         # Below the worker banner, which keeps the top while it's up.
         tv.add_top_bar(self.update_panel.banner)
@@ -1537,6 +1542,13 @@ class Window(Adw.ApplicationWindow):
             done()
 
         whatsnew.LaunchQueue([self.offer_first_run, self.offer_whats_new, banner]).start()
+
+    def restart_into(self, appimage):
+        """Restart into the AppImage Update put at `appimage`: the window's normal close,
+        so a running batch still asks first. The new one starts once this one has
+        gone (main), or it would hand its launch to this one."""
+        self._restart_into = appimage
+        self.close()
 
     def _fetch_first_model(self):
         root = self._gpu_backend.root
@@ -5101,6 +5113,8 @@ class Window(Adw.ApplicationWindow):
             def answered(d, response):
                 if response == "quit":
                     self._stop_batch_then_quit()
+                else:
+                    self._restart_into = None   # kept working: a later close only closes
             dlg.connect("response", answered)
             dlg.present(self)
             return True
@@ -5151,6 +5165,10 @@ class Window(Adw.ApplicationWindow):
         # still waits, and the next start puts it in place (_start_first_worker).
         self._put_waiting_gpu_runtime_in_place()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+        # Restart: the new AppImage starts once the application has let go of its id.
+        app = self.get_application()
+        if self._restart_into is not None and isinstance(app, App):
+            app.restart_into = self._restart_into
 
 
 class App(Adw.Application):
@@ -5164,6 +5182,7 @@ class App(Adw.Application):
         self._automation_port = None
         self._pending_open = None
         self.opened = None             # the last file handed in to open; the self-test reports it
+        self.restart_into = None       # the AppImage Restart starts once run() returns
 
     def do_handle_local_options(self, options):
         self._automation_port = automation.port_of(options)
@@ -5272,6 +5291,13 @@ def main():
     status = app.run(sys.argv)
     if handed_off:
         plat.frontend_handed_off()
+    if app.restart_into is not None:
+        # After run(): it has let go of the application id the new one registers.
+        try:
+            appimageupdate.start(app.restart_into, os.environ)
+            _log.info("restarting into %s", app.restart_into)
+        except OSError as err:
+            _log.error("couldn't start %s: %s", app.restart_into, err)
     return status
 
 
