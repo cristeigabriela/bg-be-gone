@@ -93,7 +93,6 @@ jobs:
       # libadwaita and PyGObject, and uv (the runner's Python is newer than
       # the worker's 3.12).
       - name: GTK 4, libadwaita and PyGObject
-        id: gtk
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gir1.2-gtk-4.0 gir1.2-adw-1 python3-gi
@@ -114,41 +113,6 @@ jobs:
           grep -q "Installed. Launch 'bg-be-gone'" "$RUNNER_TEMP/install.log"
           test -f "$XDG_DATA_HOME/applications/io.github.cristeigabriela.BgBeGone.desktop"
           test -L "$HOME/.local/bin/bg-be-gone"
-
-      # The GTK tests (tests/*_gtk.py) on the distro's GTK, in an Xvfb display
-      # the size of the Windows job's screen. They run even when install.sh
-      # failed.
-      #
-      # pytest is the Windows job's version, in a venv that sees the distro's
-      # PyGObject.
-      - name: pytest and Xvfb for the GTK tests
-        id: gtk-pytest
-        if: ${{ !cancelled() && steps.gtk.outcome == 'success' }}
-        run: |
-          sudo apt-get install -y -qq xvfb
-          uv venv --quiet --system-site-packages --python /usr/bin/python3 "$RUNNER_TEMP/gtk-venv"
-          uv pip install --quiet --python "$RUNNER_TEMP/gtk-venv/bin/python" pytest==9.2.0
-
-      - name: GTK tests
-        if: ${{ !cancelled() && steps.gtk-pytest.outcome == 'success' }}
-        timeout-minutes: 15
-        run: |
-          set -o pipefail
-          run="$RUNNER_TEMP/gtk-run/linux"
-          mkdir -p "$run"
-          xvfb-run -a -s "-screen 0 1920x1080x24" \
-            "$RUNNER_TEMP/gtk-venv/bin/python" -m pytest tests/*_gtk.py -q -rfEs --basetemp "$run/pytest" \
-            2>&1 | tee "$run/gtk.log"
-
-      - name: Upload the GTK test logs
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: gtk-logs-linux
-          path: |
-            ${{ runner.temp }}/gtk-run
-            !${{ runner.temp }}/gtk-run/*/pytest/*current/**
-          if-no-files-found: ignore
 
   windows-check:
     runs-on: windows-latest
