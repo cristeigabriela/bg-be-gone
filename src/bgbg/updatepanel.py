@@ -39,6 +39,7 @@ import gpuruntime  # noqa: E402
 import gpusetup  # noqa: E402
 import offmain  # noqa: E402
 import plat  # noqa: E402
+import releasefile  # noqa: E402
 import releasenotes  # noqa: E402
 import updates  # noqa: E402
 from appimageupdate import Preview, Writable  # noqa: E402
@@ -531,7 +532,8 @@ class UpdatePanel:
             task.failed(f"Can't write to {error.folder}: the release page has {newer.version}.")
             self.open_release_page(newer.tag)
         else:
-            if isinstance(error, appimageupdate.AppImageUpdateError):
+            stopped = (appimageupdate.AppImageUpdateError, releasefile.ReleaseFileError)
+            if isinstance(error, stopped):
                 _log.warning("updating the AppImage stopped: %s", error)
             else:
                 _log.error("updating the AppImage failed", exc_info=error)
