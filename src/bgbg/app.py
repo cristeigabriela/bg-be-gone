@@ -16,6 +16,7 @@ import tempfile
 import threading
 import dataclasses
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Optional
 
 import plat
@@ -67,8 +68,11 @@ import saving  # noqa: E402
 import selftest  # noqa: E402
 import settings  # noqa: E402
 import setupcli  # noqa: E402
+import releasenotes  # noqa: E402
 import updatepanel  # noqa: E402
 import updates  # noqa: E402
+import whatsnew  # noqa: E402
+import whatsnewdialog  # noqa: E402
 from batchpage import BatchPage, Cancel  # noqa: E402
 import edgequality  # noqa: E402
 from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # noqa: E402
@@ -100,6 +104,8 @@ CODE_VERSION = "1.4.0"
 INSTALL_KIND = updates.install_kind(os.environ)
 RUNNING_VERSION = updates.running_version(INSTALL_KIND, os.environ, CODE_VERSION)
 APP_VERSION = str(RUNNING_VERSION)
+# Every version's notes, as this install ships them: "What's new" and About read them.
+METAINFO = whatsnew.metainfo_path(INSTALL_KIND, os.environ, Path(APP_DIR))
 _log = logging.getLogger("bgbg")
 
 
@@ -1475,16 +1481,23 @@ class Window(Adw.ApplicationWindow):
         self._engine_switch = "%s is in place." % gpusetup.NAMES[component]
         self._replace_worker_when_idle()
 
-    def offer_first_run(self):
-        """An AppImage's first start: the same choices as --setup, in a dialog, once."""
+    def offer_first_run(self, done):
+        """An AppImage's first start: the same choices as --setup, in a dialog, once.
+
+        done() runs once it and the GPU support dialog it may open are closed:
+        the launch's next dialog waits for it (whatsnew.LaunchQueue).
+        """
         if not isinstance(self._gpu_backend, gpubackend.AppImageRuntimes):
+            done()
             return
         if self._settings.get(setupcli.FIRST_RUN_KEY):
+            done()
             return
-        dialog = gpupanel.FirstRunDialog(self._gpu_backend, os.environ, self._on_first_run)
+        dialog = gpupanel.FirstRunDialog(
+            self._gpu_backend, os.environ, lambda picked: self._on_first_run(picked, done))
         dialog.present(self)
 
-    def _on_first_run(self, picked):
+    def _on_first_run(self, picked, done):
         self._remember(**{setupcli.FIRST_RUN_KEY: "offered"})
         if setupcli.Choice.MENU in picked:
             try:
@@ -1496,10 +1509,31 @@ class Window(Adw.ApplicationWindow):
         then = self._fetch_first_model if fetch_model else (lambda: None)
         if not runtimes:
             then()
+            done()
             return
         self._gpu_dialog = gpupanel.GpuDialog(
             self._gpu_backend, self._on_gpu_installed, queue=runtimes, on_queue_done=then)
+        self._gpu_dialog.connect("closed", lambda *_: done())
         self._gpu_dialog.present(self)
+
+    def offer_whats_new(self, done):
+        """The first launch after an update: "What's new", or its toast; done() once it's closed."""
+        whatsnewdialog.offer(
+            self, whatsnew.install_of(INSTALL_KIND, os.environ), METAINFO, RUNNING_VERSION,
+            self.update_panel.open_release_page, self.toast, done)
+
+    def start_launch_dialogs(self):
+        """The launch's dialogs, one at a time: the AppImage's first-run
+        setup, then "What's new", then the update banner. The worker banner
+        keeps the top over all of them."""
+        self.update_panel.hold_banner()
+        self.update_panel.start()       # the check runs while the dialogs show
+
+        def banner(done):
+            self.update_panel.release_banner()
+            done()
+
+        whatsnew.LaunchQueue([self.offer_first_run, self.offer_whats_new, banner]).start()
 
     def _fetch_first_model(self):
         root = self._gpu_backend.root
@@ -5150,10 +5184,12 @@ class App(Adw.Application):
             win._load_source(self._pending_open)
             self._pending_open = None
         win.present()
-        win.offer_first_run()
-        if not selftest.PATH:
-            # A self-test only asks whether the worker starts: it asks GitHub nothing.
-            win.update_panel.start()
+        if selftest.PATH:
+            # A self-test only asks whether the worker starts: it asks GitHub
+            # nothing, and claims no "What's new" from the user's next launch.
+            win.offer_first_run(lambda: None)
+        else:
+            win.start_launch_dialogs()
         plat.frontend_window(win)
         if self._automation_port is not None:
             automation.serve(win, self._automation_port)
@@ -5189,6 +5225,11 @@ class App(Adw.Application):
             comments=comments,
             license_type=Gtk.License.MIT_X11,
             website="https://github.com/cristeigabriela/bg-be-gone")
+        # About's "What's New": the running version's own entry.
+        entry = whatsnew.running_entry(whatsnewdialog.read_releases(METAINFO), RUNNING_VERSION)
+        if entry is not None and entry.blocks:
+            about.set_release_notes(releasenotes.markup(entry))
+            about.set_release_notes_version(APP_VERSION)
         about.present(win)
 
 

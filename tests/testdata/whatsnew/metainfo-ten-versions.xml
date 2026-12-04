@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A stand-in metainfo with ten versions past 1.4.0, each a line and bullets, for the
+     "What's new" dialog's tests: a title too long for one line, and notes that scroll.
+     Test fixtures, not real release notes. -->
+<component type="desktop-application">
+  <id>io.github.cristeigabriela.BgBeGone</id>
+  <name>bg-be-gone</name>
+  <releases>
+    <release version="1.5.9" date="2026-12-19">
+      <description>
+        <p>Keyboard shortcuts are listed in Help.</p>
+        <ul>
+          <li>F1 opens it from anywhere</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.8" date="2026-12-18">
+      <description>
+        <p>Export writes PNG, WebP or AVIF.</p>
+        <ul>
+          <li>AVIF keeps transparency</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.7" date="2026-12-17">
+      <description>
+        <p>The GPU support dialog shows each download's size.</p>
+        <ul>
+          <li>Canceling one keeps the others</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.6" date="2026-12-16">
+      <description>
+        <p>Saving keeps the color profile of the original.</p>
+        <ul>
+          <li>Wide-gamut photos keep their colors</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.5" date="2026-12-15">
+      <description>
+        <p>The brush follows edges more closely at high zoom.</p>
+        <ul>
+          <li>Shift paints a straight line</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.4" date="2026-12-14">
+      <description>
+        <p>Drag a folder onto Batch to queue every image in it.</p>
+        <ul>
+          <li>Images inside subfolders are queued too</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.3" date="2026-12-13">
+      <description>
+        <p>Split names each new object after its parent.</p>
+        <ul>
+          <li>Undo puts the parent back</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.2" date="2026-12-12">
+      <description>
+        <p>Edge quality runs on the GPU where it can.</p>
+        <ul>
+          <li>A CPU run says so in its toast</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.1" date="2026-12-11">
+      <description>
+        <p>Batch remembers every output folder you used.</p>
+        <ul>
+          <li>Pick one again from the folder menu</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.0" date="2026-12-10">
+      <description>
+        <p>Segment keeps your objects between sessions.</p>
+        <ul>
+          <li>Reopen an image and its objects come back</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.4.0" date="2026-12-03">
+      <description>
+        <p>GPU support on Linux, added from the window.</p>
+      </description>
+    </release>
+  </releases>
+</component>
