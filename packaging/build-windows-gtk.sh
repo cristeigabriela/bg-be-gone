@@ -13,6 +13,7 @@ ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 P=/ucrt64
 OUT="$ROOT/dist/BgBeGone"
 APP_ICON=io.github.cristeigabriela.BgBeGone.png
+METAINFO=io.github.cristeigabriela.BgBeGone.metainfo.xml
 
 PYLIB="$(basename "$(ls -d "$P"/lib/python3.*/ | head -1)")"   # e.g. python3.12
 echo "==> Bundling GTK4 + libadwaita ($PYLIB) -> $OUT"
@@ -74,6 +75,11 @@ done
 # The app's own icon, where the launcher points GTK's icon theme.
 mkdir -p "$OUT/share/icons/hicolor/512x512/apps"
 cp "$ROOT/data/$APP_ICON" "$OUT/share/icons/hicolor/512x512/apps/$APP_ICON"
+
+# Every version's release notes, where the AppImage keeps them too: the
+# "What's new" dialog and About read them offline (whatsnew.py).
+mkdir -p "$OUT/share/metainfo"
+cp "$ROOT/data/$METAINFO" "$OUT/share/metainfo/$METAINFO"
 
 # Compiled schemas are mandatory: libadwaita reads org.gtk.Settings.* at start.
 "$P/bin/glib-compile-schemas.exe" "$OUT/share/glib-2.0/schemas"

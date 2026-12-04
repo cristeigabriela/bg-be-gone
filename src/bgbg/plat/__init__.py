@@ -11,6 +11,10 @@ never checks ``os.name`` itself. Each platform module provides, for the worker:
 - ``models_dir()`` and ``config_dir()``: where downloaded models and settings
   live. Read them after ``prepare_process()``, which can change them.
 - ``kernel_cache_dir()``: where the PyTorch engine's GPU kernels are cached.
+- ``state_dir()``: where the app keeps records of its own, such as each
+  install's update history.
+- ``try_lock_file(file)`` and ``unlock_file(file)``: an OS lock held through an
+  open file, which the OS frees when the process dies. Taking it gives a ``Lock``.
 
 and for the frontend:
 
@@ -27,6 +31,8 @@ and for the frontend:
 
 import os
 
+from .filelock import Lock
+
 if os.name == "nt":
     from .windows import (
         config_dir,
@@ -40,7 +46,10 @@ if os.name == "nt":
         prepare_process,
         probe_vram,
         provider_options,
+        state_dir,
         subprocess_flags,
+        try_lock_file,
+        unlock_file,
         unusable_providers,
         worker_env,
         worker_log_path,
@@ -58,13 +67,17 @@ else:
         prepare_process,
         probe_vram,
         provider_options,
+        state_dir,
         subprocess_flags,
+        try_lock_file,
+        unlock_file,
         unusable_providers,
         worker_env,
         worker_log_path,
     )
 
 __all__ = [
+    "Lock",
     "config_dir",
     "default_worker_python",
     "frontend_handed_off",
@@ -76,7 +89,10 @@ __all__ = [
     "prepare_process",
     "probe_vram",
     "provider_options",
+    "state_dir",
     "subprocess_flags",
+    "try_lock_file",
+    "unlock_file",
     "unusable_providers",
     "worker_env",
     "worker_log_path",

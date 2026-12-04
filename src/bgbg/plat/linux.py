@@ -13,6 +13,8 @@ import subprocess
 
 import gpuruntime
 
+from .filelock import Lock
+
 
 _rocm_unsafe = False  # provider has no code for this card — skip ROCm
 # The GPU runtimes prepare_process put on sys.path (an AppImage's; none otherwise).
@@ -284,6 +286,39 @@ def kernel_cache_dir():
     """Where the PyTorch engine's GPU stack keeps compiled kernels (MIOpen's)."""
     cache_home = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
     return os.path.join(cache_home, "bg-be-gone", "miopen")
+
+
+def state_dir():
+    """Where the app keeps records of its own, such as each install's update history."""
+    state_home = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    return os.path.join(state_home, "bg-be-gone")
+
+
+# ---------------------------------------------------------------------------
+# File locks
+# ---------------------------------------------------------------------------
+def try_lock_file(file) -> Lock:
+    """Lock an open file for this open file alone, unless another holds it.
+
+    TRICK: flock ties the lock to the open file, so it's freed when the file
+    closes, and when the process dies, however it dies.
+    """
+    assert sys.platform != "win32"
+    import fcntl
+
+    try:
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:  # another open file holds it
+        return Lock.HELD_ELSEWHERE
+    return Lock.TAKEN
+
+
+def unlock_file(file):
+    """Free a lock `try_lock_file` took through the same open file."""
+    assert sys.platform != "win32"
+    import fcntl
+
+    fcntl.flock(file.fileno(), fcntl.LOCK_UN)
 
 
 # ---------------------------------------------------------------------------

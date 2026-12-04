@@ -30,9 +30,9 @@ def pytest_configure(config):
     )
 
 
-# Where the app keeps its settings, logs and downloaded models: %LOCALAPPDATA%
-# on Windows, the XDG folders elsewhere.
-_APP_FOLDERS = ("LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME")
+# Where the app keeps its settings, logs, downloaded models and install
+# records: %LOCALAPPDATA% on Windows, the XDG folders elsewhere.
+_APP_FOLDERS = ("LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
 
 
 @pytest.fixture(autouse=True)

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.cristeigabriela.BgBeGone</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>bg-be-gone</name>
+  <summary>Remove image backgrounds and segment objects locally</summary>
+  <developer id="io.github.cristeigabriela">
+    <name>bg-be-gone contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/cristeigabriela/bg-be-gone</url>
+  <url type="bugtracker">https://github.com/cristeigabriela/bg-be-gone/issues</url>
+  <description>
+    <p>
+      A local image background remover with a GTK interface. It runs BiRefNet and
+      other rembg models through ONNX Runtime, with GPU acceleration on NVIDIA and
+      AMD and a CPU fallback. Images are processed on your machine.
+    </p>
+    <p>
+      It also segments individual objects with Meta's Segment Anything (SAM 2.1),
+      running as a separate pass through ONNX Runtime. The right model is picked
+      automatically from your GPU and VRAM, stepping down on failure, and can run
+      without the background-removal dependency.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Single-image and batch background removal</li>
+      <li>Object segmentation: segment everything into pickable layers, or click to select</li>
+      <li>Automatic SAM model selection by GPU/VRAM, with a cancel/break control</li>
+      <li>Interactive panels: zoom, pan, rotate, flip</li>
+      <li>Drag and drop</li>
+      <li>Transparent or solid-color output</li>
+      <li>Subject presets and an advanced model picker</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.cristeigabriela.BgBeGone.desktop</launchable>
+  <categories>
+    <category>Graphics</category>
+    <category>Photography</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.3.0" date="2026-12-02">
+      <description>
+        <p>Edge quality redraws the edges the model was unsure of, like hair,
+           fur and soft outlines, with ViTMatte, and replaces the Alpha
+           matting switch. Stalled model downloads resume, and the anime
+           Subject runs ToonOut where PyTorch is installed.</p>
+      </description>
+    </release>
+    <release version="1.2.2" date="2026-12-01">
+      <description>
+        <p>Setup's Install PyTorch option now installs PyTorch, and the first
+           model downloads during Setup again. A failure is shown and can be
+           retried from the Start menu.</p>
+      </description>
+    </release>
+    <release version="1.2.1" date="2026-12-01">
+      <description>
+        <p>Fixes 18 bugs: Segment finds that stayed paused after a tab
+           switch, an empty Result after keeping again, EXIF-rotated and
+           16-bit photos, animated PNGs and turned animations on save, lost
+           color profiles, long Batch file names, and stale keys and toasts.</p>
+      </description>
+    </release>
+    <release version="1.2.0" date="2026-12-01">
+      <description>
+        <p>Rebuilds the Segment page as one workspace, with a layers panel,
+           drafts kept with Keep, cuts, and an edge-following brush. Models need
+           about half the VRAM, removing a background is twice as fast, and a
+           GPU fault falls back to the CPU instead of failing.</p>
+      </description>
+    </release>
+    <release version="1.1.0" date="2026-07-10">
+      <description>
+        <p>Adds object segmentation with Segment Anything (SAM 2.1), a new
+           interactive Segment page, VRAM-aware model selection, and an optional
+           segmentation-only build.</p>
+      </description>
+    </release>
+    <release version="1.0.0" date="2026-07-04">
+      <description>
+        <p>First release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

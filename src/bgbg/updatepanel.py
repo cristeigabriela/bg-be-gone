@@ -93,6 +93,13 @@ class Life(enum.Enum):
     STOPPED = "stopped"
 
 
+class Hold(enum.Enum):
+    """Whether the launch's dialogs keep the banner down: it rises after them."""
+
+    HELD = "held"
+    FREE = "free"
+
+
 class UpdatePanel:
     """The marker, the banner and the dialog of one window.
 
@@ -129,6 +136,7 @@ class UpdatePanel:
         self._marker_row: Gio.Menu | None = None  # the section holding "Update to …"
         self._worker_banner: Adw.Banner | None = None
         self._wanted = Banner.HIDDEN  # the banner, once the worker banner lets it show
+        self._hold = Hold.FREE
         self._details: tuple[str, Details] | None = None  # the dialog's, by tag
         self._notes_area: Gtk.Stack | None = None
         self.dialog: Adw.AlertDialog | None = None
@@ -278,12 +286,24 @@ class UpdatePanel:
         self._wanted = Banner.SHOWN
         self._sync_banner()
 
+    def hold_banner(self) -> None:
+        """Keep the banner down while the launch's dialogs show; `release_banner` lets it up.
+
+        A `show_banner` meanwhile is kept, and takes effect on release.
+        """
+        self._hold = Hold.HELD
+        self._sync_banner()
+
+    def release_banner(self) -> None:
+        self._hold = Hold.FREE
+        self._sync_banner()
+
     def _sync_banner(self) -> None:
         newer = self.updates.marker()
         if newer is None:
             self._wanted = Banner.HIDDEN
         worker = self._worker_banner is not None and self._worker_banner.get_revealed()
-        shown = self._wanted is Banner.SHOWN and not worker
+        shown = self._wanted is Banner.SHOWN and not worker and self._hold is Hold.FREE
         if newer is not None:
             self.banner.set_title(f"bg-be-gone {newer.version} is available")
         self.banner.set_revealed(shown)
@@ -377,7 +397,11 @@ class UpdatePanel:
         NOTE: the one place an update starts. Installing in place replaces it
         (Setup on Windows, the AppImage on Linux).
         """
-        launcher = Gtk.UriLauncher.new(self._endpoints.release_page(newer.tag))
+        self.open_release_page(newer.tag)
+
+    def open_release_page(self, tag: str) -> None:
+        """Release ``tag``'s page on GitHub, in the browser."""
+        launcher = Gtk.UriLauncher.new(self._endpoints.release_page(tag))
 
         def done(launcher: Gtk.UriLauncher, result: Gio.AsyncResult) -> None:
             try:

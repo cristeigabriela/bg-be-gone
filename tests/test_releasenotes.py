@@ -84,3 +84,19 @@ def test_versions_that_all_have_notes_are_all_shown_with_nothing_said():
 def test_a_file_that_isnt_a_usable_metainfo_is_refused(name):
     with pytest.raises(MalformedMetainfoError):
         read(name)
+
+
+def test_an_entry_reads_back_as_about_s_markup():
+    newest = read("metainfo-1.6.0.xml")[0]
+    assert releasenotes.markup(newest) == (
+        "<p>Segment remembers your objects between sessions.</p>"
+        "<ul><li>Reopen an image and its objects come back</li>"
+        "<li>Batch keeps every output folder you used</li></ul>"
+    ), "About shows the same paragraphs and bullets as the What's new dialog"
+
+
+def test_text_that_looks_like_markup_stays_text():
+    entry = releasenotes.Release("1.5.0", None, (Paragraph("Edges under 1 px <b> & more"),))
+    assert releasenotes.markup(entry) == "<p>Edges under 1 px &lt;b&gt; &amp; more</p>", (
+        "an entry's text must never turn into markup About would parse, or refuse"
+    )

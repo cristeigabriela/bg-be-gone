@@ -6,9 +6,10 @@ bulleted lists. The update dialog shows the entries of every version newer
 than the one running, from the new release's own metainfo; the "What's new"
 dialog shows them from the copy that ships with the app.
 
-This module reads the file, and leaves out entries with no notes (`with_notes`),
-for both dialogs. Which versions to show is the caller's call (updates.py),
-and drawing them is updatepanel.py's.
+This module reads the file, leaves out entries with no notes (`with_notes`)
+for both dialogs, and gives an entry back as markup for About's "What's New".
+Which versions to show is the caller's call (updates.py, whatsnew.py), and
+drawing them is updatepanel.py's.
 
 Standard library only, so it runs without GTK.
 """
@@ -18,6 +19,7 @@ from __future__ import annotations
 import enum
 import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
+from xml.sax.saxutils import escape
 
 # AppStream marks a translated paragraph with xml:lang; the app shows the untranslated text.
 _LANG = "{http://www.w3.org/XML/1998/namespace}lang"
@@ -108,6 +110,21 @@ def parse(data: bytes) -> list[Release]:
         blocks = () if description is None else tuple(_blocks(description))
         releases.append(Release(version, element.get("date"), blocks))
     return releases
+
+
+def markup(release: Release) -> str:
+    """The entry as AppStream description markup, which ``Adw.AboutDialog`` shows as its notes.
+
+    Paragraphs and items are escaped: they hold text, not markup.
+    """
+    parts = []
+    for block in release.blocks:
+        if isinstance(block, Paragraph):
+            parts.append(f"<p>{escape(block.text)}</p>")
+        else:
+            items = "".join(f"<li>{escape(item)}</li>" for item in block.items)
+            parts.append(f"<ul>{items}</ul>")
+    return "".join(parts)
 
 
 def _blocks(description: ElementTree.Element):

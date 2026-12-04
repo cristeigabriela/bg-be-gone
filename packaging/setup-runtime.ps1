@@ -64,6 +64,9 @@ function Install-Runtime {
         $null = Remove-Inventory $Staged
         throw "The new runtime didn't start, so the installed one stays: $_"
     }
+    # The version it replaces, for the app's "What's new": every upgrade
+    # comes through here, by hand or from the app.
+    Set-UpdatedFrom -Staged $Staged -Installed $Runtime
     Switch-OwnedFolder -Path $Runtime -Staged $Staged
     # So a source install's uninstall -Purge keeps the models this one uses.
     Register-DataUser -DataDir $DataDir -Prefix $App
