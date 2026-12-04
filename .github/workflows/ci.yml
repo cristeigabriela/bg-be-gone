@@ -161,24 +161,29 @@ jobs:
       - name: Tests
         run: python -m pytest tests -q --shard ${{ matrix.shard }}/3
 
-  # The UI suite (tests/ui, AGENTS.md): each test starts the app on a hidden
-  # desktop and drives it with posted input, on the pinned GTK runtime and a
-  # CPU worker. A failed or cancelled run uploads every test's session folder.
-  windows-ui:
+  # The GTK tests (tests/*_gtk.py, AGENTS.md) build widgets on a hidden
+  # desktop, around stand-in workers, so none loads a model and no worker is
+  # built. They need only the pinned GTK runtime and its Python.
+  #
+  # They run twice, at once: as a plain Windows shell starts them (MSYSTEM
+  # unset), and with MSYSTEM=MINGW64, as Git Bash does. MSYS2's Python then
+  # uses "/" as os.sep, and tests have failed only there.
+  windows-gtk:
+    name: windows-gtk (MSYSTEM ${{ matrix.msystem }})
     runs-on: windows-latest
-    timeout-minutes: 75
-    env:
-      U2NET_HOME: ${{ github.workspace }}\.u2net
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        msystem: [unset, MINGW64]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         with:
           version: "0.12.7"
-          enable-cache: true
-          cache-dependency-glob: packaging/locks/*.txt
 
-      # As release.yml: outside the MSYS2 root, which install-windows-gtk.ps1
+      # As ui.yml: outside the MSYS2 root, which install-windows-gtk.ps1
       # unpacks new and copies the cached package files into.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -191,16 +196,8 @@ jobs:
           ./packaging/install-windows-gtk.ps1 -Msys2Root "$env:RUNNER_TEMP\msys64" -Mode Owned
           -PackageCache "$env:RUNNER_TEMP\pacman-pkg"
 
-      # The CPU worker runs rembg for Single and MobileSAM for Segment.
-      - name: Build the cpu worker
-        shell: pwsh
-        run: ./packaging/build-windows-worker.ps1 -Variant cpu -Dest "$env:RUNNER_TEMP\worker"
-
-      # pytest is pure Python, so its wheels go straight into the GTK Python's
-      # site-packages; pacman would resolve against the live repo, past the lock.
-      # MSYS2's own python-packaging is already there.
+      # As ui.yml: pytest's wheels straight into the GTK Python's site-packages.
       - name: pytest for the GTK Python
-        id: gtk-pytest
         shell: pwsh
         run: |
           $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
@@ -210,78 +207,21 @@ jobs:
           & $py -m pytest --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # The suite's two models: Silueta for Single (about 44 MB, the smallest
-      # the window offers) and MobileSAM for Segment (about 45 MB), which a
-      # GPU-less worker picks.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: .u2net
-          key: u2net-silueta
-
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}\ui-models
-          key: sam-mobile-onnx
-
-      # Through the app's own downloads, which skip a file already there.
-      - name: Fetch the models
-        shell: pwsh
-        run: |
-          $py = "$env:RUNNER_TEMP\worker\python.exe"
-          & $py src/bgbg/prefetch.py onnx silueta $env:U2NET_HOME
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          # segmentation.MODELS_DIR is %LOCALAPPDATA%\bg-be-gone\models.
-          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\ui-models"
-          & $py -c "import sys; sys.path.insert(0, 'src/bgbg'); import segmentation; print(segmentation.ensure_model('mobile'))"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      # A hidden desktop has its session's screen size, 1024x768 on a runner,
-      # and the suite's windows (up to 1920x1032) must fit in its work area.
-      - name: A screen the suite's windows fit
+      # The screen the UI suite runs on, as when these ran after it.
+      - name: A screen the windows fit
         shell: pwsh
         run: ./tools/set-screen-size.ps1 -Width 1920 -Height 1080
 
-      # Every instance links the models in from one drive: the pytest folder
-      # stays beside them, in the runner's temp folder. The suite takes about
-      # 11 minutes here. A hang leaves evidence before the job's 75 minutes run
-      # out, with time left for the GTK tests and the uploads below:
-      # - a test past 20 minutes dumps every thread's stack into ui.log
-      #   (pytest's faulthandler_timeout);
-      # - uidrive's --timeout ends the suite at 30 minutes;
-      # - the step's own limit, 35 minutes, ends it if uidrive can't.
-      - name: UI suite
-        timeout-minutes: 35
-        shell: pwsh
-        run: |
-          $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
-          $run = "$env:RUNNER_TEMP\ui-run"
-          New-Item -ItemType Directory -Force $run | Out-Null
-          & $py -X utf8 tools/uidrive.py hidden --log "$run\ui.log" --timeout 1800 -- `
-            $py -X utf8 -m pytest tests/ui --ui -q -rfE -o faulthandler_timeout=1200 `
-            --ui-worker-python "$env:RUNNER_TEMP\worker\python.exe" `
-            --ui-models "$env:RUNNER_TEMP\ui-models\bg-be-gone\models" `
-            --basetemp "$run\pytest"
-          exit $LASTEXITCODE
-
-      # The GTK tests (tests/*_gtk.py, AGENTS.md) build widgets on a hidden
-      # desktop, around stand-in workers, so none loads a model. They need only
-      # the GTK Python, so they run even when the UI suite failed.
-      #
-      # They run twice: as a plain Windows shell starts them, then with
-      # MSYSTEM=MINGW64, as Git Bash does. MSYS2's Python then uses "/" as
-      # os.sep, and tests have failed only there.
-      #
       # -rfEs lists each failure, error and skip with its reason, so a module
-      # skipped for want of GTK or a display shows. A run takes about 4.5
-      # minutes on a desktop; uidrive ends one at 12, keeping its log.
+      # skipped for want of GTK or a display shows. A run takes about 4
+      # minutes on a runner; uidrive ends one at 12, keeping its log.
       - name: GTK tests
-        if: ${{ !cancelled() && steps.gtk-pytest.outcome == 'success' }}
         timeout-minutes: 15
         shell: pwsh
         run: |
-          Remove-Item Env:MSYSTEM -ErrorAction Ignore
+          if ('${{ matrix.msystem }}' -eq 'unset') { Remove-Item Env:MSYSTEM -ErrorAction Ignore } else { $env:MSYSTEM = '${{ matrix.msystem }}' }
           $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
-          $run = "$env:RUNNER_TEMP\gtk-run\windows"
+          $run = "$env:RUNNER_TEMP\gtk-run\${{ matrix.msystem }}"
           New-Item -ItemType Directory -Force $run | Out-Null
           $tests = Get-ChildItem tests -Filter *_gtk.py | ForEach-Object { "tests/$($_.Name)" }
           & $py -X utf8 tools/uidrive.py hidden --log "$run\gtk.log" --timeout 720 -- `
@@ -290,46 +230,13 @@ jobs:
           Get-Content "$run\gtk.log"
           exit $code
 
-      - name: GTK tests, MSYSTEM=MINGW64
-        if: ${{ !cancelled() && steps.gtk-pytest.outcome == 'success' }}
-        timeout-minutes: 15
-        shell: pwsh
-        env:
-          MSYSTEM: MINGW64
-        run: |
-          $py = "$env:RUNNER_TEMP\msys64\ucrt64\bin\python.exe"
-          $run = "$env:RUNNER_TEMP\gtk-run\mingw64"
-          New-Item -ItemType Directory -Force $run | Out-Null
-          $tests = Get-ChildItem tests -Filter *_gtk.py | ForEach-Object { "tests/$($_.Name)" }
-          & $py -X utf8 tools/uidrive.py hidden --log "$run\gtk.log" --timeout 720 -- `
-            $py -X utf8 -m pytest $tests -q -rfEs --basetemp "$run\pytest"
-          $code = $LASTEXITCODE
-          Get-Content "$run\gtk.log"
-          exit $code
-
-      # Each test's session folder (screenshots, state dumps, recordings,
-      # protocol), its instance's app.out and worker log, and ui.log. Not the
-      # models linked into each instance, nor pytest's "<test>current" links,
-      # which would upload each test's folder twice. A cancelled or timed-out
-      # suite uploads too: that's when they're needed most.
-      - name: Upload the UI sessions
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: ui-sessions
-          path: |
-            ${{ runner.temp }}/ui-run
-            !${{ runner.temp }}/ui-run/**/models/**
-            !${{ runner.temp }}/ui-run/pytest/*current/**
-          if-no-files-found: ignore
-
-      # Each GTK run's pytest output (gtk.log, also in the step's log) and its
+      # The run's pytest output (gtk.log, also in the step's log) and its
       # tests' folders, without pytest's "<test>current" links.
       - name: Upload the GTK test logs
         if: failure() || cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: gtk-logs-windows
+          name: gtk-logs-windows-${{ matrix.msystem }}
           path: |
             ${{ runner.temp }}/gtk-run
             !${{ runner.temp }}/gtk-run/*/pytest/*current/**

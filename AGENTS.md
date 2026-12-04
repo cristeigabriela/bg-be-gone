@@ -57,5 +57,8 @@ python -X utf8 -m pytest tests/ui --ui --ui-worker-python <worker python> -q
 - **Run it with the GTK Python,** on Windows, ideally through `tools/uidrive.py hidden` as above.
 - **`--ui-worker-python`** is the worker's interpreter, e.g. `%LOCALAPPDATA%\bg-be-gone\worker\python.exe` after `install.ps1`. Its timings are tuned for a CPU worker, where the model (MobileSAM) loads in seconds. A GPU worker works too, but its first SAM load can take minutes (MIOpen tunes kernels on ROCm); tests wait up to 15 minutes for it.
 - **`--ui-models <folder>`** hard-links an existing models folder in, so nothing downloads. Hard links need one drive: give `--ui-scratch <folder>` on the models' drive too.
-- **CI runs it** in the `windows-ui` job, on a CPU worker and a 1920×1080 screen (`tools/set-screen-size.ps1`: a runner's 1024×768 cuts the windows down). When it fails, the job's `ui-sessions` artifact holds each test's session folder and `ui.log`. A failed test's folder ends with a screenshot and a state dump of where it stopped (`NNN-failed`).
+- **CI runs it** in `ui.yml`, on a CPU worker and a 1920×1080 screen (`tools/set-screen-size.ps1`: a runner's 1024×768 cuts the windows down).
+  - **When:** on PRs that change `src/`, `tests/ui/` or what the suite runs on, and on `main`. Any other branch runs it by hand: `gh workflow run ui.yml --ref <branch>`.
+  - **Two runners** take half the tests each (`--shard 1/2` and `--shard 2/2`).
+  - **When a shard fails,** its `ui-sessions-<shard>` artifact holds each test's session folder and `ui.log`. A failed test's folder ends with a screenshot and a state dump of where it stopped (`NNN-failed`).
 - **Its tests assert on what the app reports:** rows, finds, markers, widget visibility and sizes, frame timings. Never on pixels.
