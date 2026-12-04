@@ -5,6 +5,7 @@ behaviour itself is tested without GTK in test_segment_binding.py.
 """
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -1087,7 +1088,7 @@ def test_compares_render_never_holds_up_an_edits(page, tmp_path):
     compare_rid, compare = render_after(page, host, lambda: answer_checks(page, host))
     assert "colors" not in compare, "Compare's render, of Result at Off"
     rendered(page, *render_after(page, host, page.binding.undo))
-    assert compare_rid in host.abandoned, (
+    assert compare_rid in host.canceled, (
         "the edit's render goes next: Compare's comes back out of the worker's queue")
     asked = len(results(host))
     rendered(page, *render_after(page, host, page.binding.redo))   # Shirt kept again
@@ -1095,6 +1096,31 @@ def test_compares_render_never_holds_up_an_edits(page, tmp_path):
     _rid, again = results(host)[-1]
     assert again["recipe"] == compare["recipe"] and "colors" not in again, (
         "once nothing else is out, Compare asks for its picture again")
+
+
+@pytest.mark.skipif(sys.platform != "win32",
+                    reason="only Windows refuses to delete a file a process has open")
+def test_refine_edge_goes_out_while_the_worker_still_writes_compares_render(page, tmp_path):
+    """Refine edge takes Compare's render back out of the worker's queue, while the worker
+    may still be writing its file. Deleting it then raised WinError 32: the refine never
+    went, and the page said "Refining" for good. The file goes with the worker's last reply."""
+    page, host = page
+    refined_result(page, host, tmp_path)
+    answer_checks(page, host)
+    person, shirt = page.binding.document.order
+    rendered(page, *render_after(page, host, lambda: page.binding.set_eye(shirt, Eye.ON)))
+    compare_rid, compare = render_after(page, host, lambda: answer_checks(page, host))
+    assert "colors" not in compare, "Compare's render, of Result at Off"
+    output = Path(compare["output"])
+    with output.open("xb") as writing:           # as the worker's _write_new opens it
+        page.refine_edge(person)
+        spin(lambda: len(refines(host)) == 2)
+        assert refines(host)[-1][1]["scope"] == [person], "the refine goes all the same"
+        assert compare_rid in host.canceled, "Compare's render comes back out of the queue"
+        assert output.exists(), "the worker still has it open"
+        writing.write(b"png")
+    page.on_reply(compare_rid, {"type": "seg_rendered", "output": str(output), "id": compare_rid})
+    assert not output.exists(), "its last reply came: the worker is done with it"
 
 
 def test_compares_render_waits_for_the_pages_own_work(page, tmp_path):
@@ -1874,10 +1900,15 @@ def test_a_render_out_when_nothing_is_kept_any_more_is_stopped(page, tmp_path):
     person, _shirt = found_all(page, host, tmp_path)
     page.binding.set_eye(person, Eye.ON)
     spin(lambda: host.requests("seg_render"))
-    (rid, _render), = host.requests("seg_render")
+    (rid, render), = host.requests("seg_render")
     page.binding.set_eye(person, Eye.OFF)
     spin(lambda: not page.result.view.has_image() and not page._render_timer)
-    assert rid in host.abandoned, "its reply would fill the empty Result with an un-kept object"
+    assert rid in host.canceled, "the worker stops it"
+    rendered_file(page, rid, render)                # it finished all the same
+    settle_ms(3 * RENDER_DELAY_MS)
+    assert not page.result.view.has_image(), (
+        "its reply would fill the empty Result with an un-kept object")
+    assert not Path(render["output"]).exists(), "written for nothing: its reply deletes it"
 
 
 class RenderLoss(Enum):

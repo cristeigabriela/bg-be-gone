@@ -72,6 +72,7 @@ import saving  # noqa: E402
 import selftest  # noqa: E402
 import settings  # noqa: E402
 import setupcli  # noqa: E402
+import tempfiles  # noqa: E402
 import releasenotes  # noqa: E402
 import updatepanel  # noqa: E402
 import updates  # noqa: E402
@@ -441,14 +442,6 @@ def plain_reason(exc):
     if isinstance(exc, GLib.Error):
         return exc.message
     return reason_text(exc)
-
-
-def _remove_quietly(path):
-    """Delete a temporary file of ours; one already gone is fine."""
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
 
 
 # The app is single-instance per application id, so a test launch with the
@@ -2094,7 +2087,7 @@ class Window(Adw.ApplicationWindow):
         self._recomposite_over()
         output = msg["output"]
         if self._kept is None or req.kept.folder != self._kept.folder:
-            _remove_quietly(output)       # for a result that's gone since
+            tempfiles.remove(output)       # for a result that's gone since
             return
         # The same result on another background: Result keeps its rotate,
         # flip and zoom, which Save bakes in.
@@ -2208,7 +2201,7 @@ class Window(Adw.ApplicationWindow):
         output = msg["output"]
 
         def loaded(texture):
-            _remove_quietly(output)       # the texture holds its pixels now
+            tempfiles.remove(output)       # the texture holds its pixels now
             if isinstance(texture, Exception):
                 _log.warning("Compare's picture didn't load: %s", texture)
                 return
@@ -2742,7 +2735,7 @@ class Window(Adw.ApplicationWindow):
                 self._report_failure("saving the pasted image", result,
                                      "Could not paste: %s." % plain_reason(result))
             elif gen != self._open_gen:
-                _remove_quietly(result)      # a newer image won; this file is ours
+                tempfiles.remove(result)      # a newer image won; this file is ours
             else:
                 self._load_source(result)
         offmain.run(encode, done)
@@ -3040,12 +3033,7 @@ class Window(Adw.ApplicationWindow):
         """
         if path in self._encoded_inputs:
             self._encoded_inputs.discard(path)
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                _log.warning("could not remove the temporary input %s: %s", path, e)
+            tempfiles.remove(path)
 
     def _in_tmpdir(self, path):
         """Whether `path` is one of this window's own temporary files."""
@@ -4261,8 +4249,8 @@ class Window(Adw.ApplicationWindow):
             self._remove_animation(old)
         if old in self._live_results and old != path:
             self._live_results.discard(old)
-            _remove_quietly(old)
-            _remove_quietly(old + ".preview.png")
+            tempfiles.remove(old)
+            tempfiles.remove(old + ".preview.png")
 
     def _hold_animation(self, path):
         """Keep animation result `path` for a save until the returned release()."""
@@ -4280,8 +4268,8 @@ class Window(Adw.ApplicationWindow):
         """Delete an animation result, and its first-frame preview, if it is one."""
         if path in self._animations:
             self._animations.discard(path)
-            _remove_quietly(path)
-            _remove_quietly(path + ".preview.png")
+            tempfiles.remove(path)
+            tempfiles.remove(path + ".preview.png")
 
     def _save_result(self, target, choices, render, rendered, finished=None, turn=None,
                      retry=None):
@@ -4312,14 +4300,14 @@ class Window(Adw.ApplicationWindow):
                     render(part, _PNG_FINAL)
                     os.replace(part, target.path)
                 finally:
-                    _remove_quietly(part)
+                    tempfiles.remove(part)
                 return None
             fd, staging = tempfile.mkstemp(suffix=rendered.suffix, dir=self.tmpdir)
             os.close(fd)
             try:
                 render(staging, _PNG_HANDOFF)
             except BaseException:
-                _remove_quietly(staging)
+                tempfiles.remove(staging)
                 raise
             return staging
 
@@ -4453,7 +4441,7 @@ class Window(Adw.ApplicationWindow):
         try:
             part = saving.part_beside(target)
         except OSError as e:
-            _remove_quietly(staging)
+            tempfiles.remove(staging)
             self._report_save_failure(target, e, retry or self._on_save)
             return
         req = {"op": "convert", "input": src, "output": part}
@@ -4464,16 +4452,16 @@ class Window(Adw.ApplicationWindow):
         rid = self._send_job(Job.SAVE, req,
                              save=_PendingSave(target, choices, staging, part, retry))
         if rid == -1:
-            _remove_quietly(staging)
-            _remove_quietly(part)
+            tempfiles.remove(staging)
+            tempfiles.remove(part)
             self._save_failed("Couldn't save %s" % os.path.basename(target.path),
                               "the background process isn't running", retry)
             self._after_save(SaveOutcome.FAILED)
 
     def _on_save_reply(self, pending, msg):
-        _remove_quietly(pending.staging)
+        tempfiles.remove(pending.staging)
         if msg["type"] == "error":
-            _remove_quietly(pending.part)
+            tempfiles.remove(pending.part)
             _log.warning("saving %s failed: %s", pending.target.path, msg["message"])
             self._save_failed("Couldn't save %s" % os.path.basename(pending.target.path),
                               msg["message"], pending.retry)
@@ -4482,7 +4470,7 @@ class Window(Adw.ApplicationWindow):
         try:
             os.replace(pending.part, pending.target.path)
         except OSError as e:
-            _remove_quietly(pending.part)
+            tempfiles.remove(pending.part)
             self._report_save_failure(pending.target, e, pending.retry)
             return
         self._report_saved(pending.target, pending.choices)
@@ -4619,7 +4607,7 @@ class Window(Adw.ApplicationWindow):
             if t == "recomposited":
                 # Written for nothing: a newer change replaced it.
                 for written in {msg["output"], msg.get("preview") or msg["output"]}:
-                    _remove_quietly(written)
+                    tempfiles.remove(written)
             return False
         if t in _JOB_ENDS:
             req = self._requests.end(rid)

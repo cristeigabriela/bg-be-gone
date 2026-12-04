@@ -94,6 +94,19 @@ def test_a_failed_render_is_asked_for_again(renders):
     assert retry.send is not None and retry.send.ticket.revision > failed.revision
 
 
+def test_a_withdrawn_attempt_keeps_its_file_and_the_same_ask_sends_again(renders):
+    """Compare's render, taken back while the worker may still write it: deleting its
+    file then failed on Windows (WinError 32), and the refine that took it back never went."""
+    document = person_scene()
+    document.set_eye(PERSON, Eye.ON)
+    taken = written(renders.result(document))
+    renders.withdraw(taken)
+    assert Path(taken.output).exists(), "the worker may still be writing it: its reply deletes it"
+    again = renders.result(document)
+    assert again.send is not None and again.send.ticket.output != taken.output, (
+        "unsent as far as the lane knows: the same ask sends a new attempt")
+
+
 def test_an_eye_toggle_during_a_held_scan_redraws_and_the_scans_suggestions_dont(renders):
     """Find all holds SAM; a keep made meanwhile must still reach Result."""
     session = SegmentSession(person_scene())
