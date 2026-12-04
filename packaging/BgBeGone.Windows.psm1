@@ -308,6 +308,9 @@ function Remove-Inventory {
       the release's runtime lists its worker, and Enable-PyTorch.ps1 adds
       files only the worker's inventory knows.
 
+      numba's cache files go too (Get-NumbaCacheFile): the worker writes
+      them beside its own code, so they are part of it.
+
     .OUTPUTS
       The paths of what is left under $Root, relative; empty when $Root is gone.
     #>
@@ -336,6 +339,11 @@ function Remove-Inventory {
         if ($rel.EndsWith('\') -and [IO.File]::Exists([IO.Path]::Combine($full, $script:InventoryName))) {
             $nested.Add($full.TrimEnd('\'))
         }
+    }
+    foreach ($rel in Get-NumbaCacheFile $rootFull) {
+        $full = [IO.Path]::Combine($rootFull, $rel)
+        Assert-NoReparseBelow -Root $rootFull -Path ([IO.Path]::GetDirectoryName($full)) -Cache $cache
+        $targets.Add($full)
     }
     foreach ($folder in $nested) { $null = Remove-Inventory $folder }
 
@@ -671,7 +679,9 @@ function Install-LockedPackage {
                      '--disable-pip-version-check', '--no-warn-script-location', '-r', $Lock) + $source
         Invoke-NativeShown $py $pipArgs
     }
-    if ($LASTEXITCODE -ne 0) { throw "Installing $Lock into $WorkerDir failed" }
+    # The lock by name: the worker is a copy, gone once it failed, and the
+    # reason is kept in the profile (Write-PyTorchFailure) after both moved.
+    if ($LASTEXITCODE -ne 0) { throw "Installing $(Split-Path -Leaf $Lock) failed" }
 }
 
 function New-WorkerStartInfo {
@@ -896,6 +906,30 @@ function Write-PyTorchFailure {
     Write-Utf8File $path ($record | ConvertTo-Json -Depth 5)
 }
 
+function Update-PyTorchFailurePath {
+    <#
+    .SYNOPSIS
+      Make a staged copy's "torch_failed" name its paths as they read once the
+      copy is swapped in: $From, the copy, becomes $To, the runtime.
+
+    .DESCRIPTION
+      Setup builds the new runtime in runtime.new-<hex>, so a PyTorch failure
+      recorded there names that folder. The window shows the reason after the
+      swap, when the folder is gone.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$WorkerDir,
+        [Parameter(Mandatory)][string]$From,
+        [Parameter(Mandatory)][string]$To
+    )
+    $path = Join-Path $WorkerDir 'profile.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return }
+    $reason = ([IO.File]::ReadAllText($path, $script:Utf8NoBom) | ConvertFrom-Json).torch_failed
+    if (-not $reason) { return }
+    $final = [regex]::Replace($reason, [regex]::Escape($From.TrimEnd('\')), $To.TrimEnd('\').Replace('$', '$$'), 'IgnoreCase')
+    if ($final -ne $reason) { Write-PyTorchFailure -WorkerDir $WorkerDir -Reason $final }
+}
+
 function Complete-Worker {
     <#
     .SYNOPSIS
@@ -959,24 +993,34 @@ function Switch-OwnedFolder {
       exists. Files someone added to the old folder stay, in the renamed
       folder, and are reported.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Staged)
-    $old = $null
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Staged,
+        # The name the old folder is renamed to; by default a new one. Setup
+        # names it first, so it can record it before the first rename.
+        [string]$Old,
+        # Remove: the old copy goes by its inventory right after the swap.
+        # Keep: the caller removes it, once nothing of it is in use.
+        [ValidateSet('Remove', 'Keep')][string]$OldCopy = 'Remove'
+    )
+    $oldPath = $null
     if (Test-Path -LiteralPath $Path) {
         if (-not (Test-Inventory $Path)) {
             throw "$Path has no $($script:InventoryName), so it may not be bg-be-gone's; not replacing it"
         }
-        $old = New-UniqueName $Path '.old'
-        Rename-Item -LiteralPath $Path (Split-Path -Leaf $old) -ErrorAction Stop
+        $oldPath = if ($Old) { $Old } else { New-UniqueName $Path '.old' }
+        Rename-Item -LiteralPath $Path (Split-Path -Leaf $oldPath) -ErrorAction Stop
     }
     try {
         Rename-Item -LiteralPath $Staged (Split-Path -Leaf $Path) -ErrorAction Stop
     } catch {
-        if ($old) { Rename-Item -LiteralPath $old (Split-Path -Leaf $Path) }
+        if ($oldPath) { Rename-Item -LiteralPath $oldPath (Split-Path -Leaf $Path) }
         throw "Could not move $Staged into place (is bg-be-gone still running?): $_"
     }
     # The rename above is the commit point: the new copy is live. Removing
     # the old one is cleanup, so a failure there is reported, not thrown, and
     # its inventory stays for the next run to finish the job.
+    $old = if ($OldCopy -eq 'Remove') { $oldPath } else { $null }
     if ($old) {
         try {
             $left = @(Remove-Inventory $old)
@@ -987,6 +1031,594 @@ function Switch-OwnedFolder {
             Write-Warning "$Path is in place; the old copy at $old is not fully removed yet: $_"
         }
     }
+}
+
+# ---------------------------------------------------------------------------
+# Upgrades that reuse what didn't change: parts.json, links, the staging record
+# ---------------------------------------------------------------------------
+# A release's runtime is four parts that change apart. The worker, the app's
+# code and Setup's tools each have a top folder; everything else is GTK's.
+$script:PartFolders = @{ worker = 'worker'; app = 'app'; tools = 'tools' }
+$script:GtkPart = 'gtk'
+$script:PartNames = @('gtk', 'worker', 'app', 'tools')
+$script:ManifestName = 'parts.json'
+$script:ManifestFormat = 1
+
+# Files each install writes for itself: always copied, never linked or compared.
+$script:WorkerRecordFiles = @('profile.json', 'versions.json', $script:InventoryName)
+$script:RecordFiles = @('versions.json', $script:ManifestName, $script:InventoryName) +
+    @($script:WorkerRecordFiles | ForEach-Object { "worker\$_" })
+
+# Two builds of one lock differ in these alone (C1): bytecode, pip's
+# Scripts\*.exe launchers and each package's RECORD. A part needs them, but
+# their bytes aren't compared.
+$script:UncomparedFile = '\.pyc$|(^|\\)Scripts\\[^\\]+\.exe$|\.dist-info\\RECORD$'
+
+# In {app}: where Setup records its staging folder, and the lock it holds.
+$script:StagingRecordName = 'setup-staging.txt'
+$script:StagingLockName = 'update.staging.lock'
+$script:StagingPattern = '^runtime\.new-[0-9a-f]{8}$'
+$script:OldRuntimePattern = '^runtime\.old-[0-9a-f]{8}$'
+
+function Import-FileLink {
+    <#
+    Compile the hard-link calls, and the part checks that loop over tens of
+    thousands of files, once per session. Matching and linking a worker's
+    16,000 files took 19 s as PowerShell loops; compiled, 10 s (both warm).
+    #>
+    if ('BgBeGone.FileLink' -as [type]) { return }
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+
+namespace BgBeGone {
+    public static class FileLink {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FileInformation {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool CreateHardLink(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out FileInformation info);
+
+        // Each folder from root down to dir, root included, must not be a reparse point.
+        static void CheckFolders(string root, string dir, HashSet<string> seen) {
+            for (string step = dir; step.Length >= root.Length && seen.Add(step); step = Path.GetDirectoryName(step)) {
+                if (Directory.Exists(step) && (File.GetAttributes(step) & FileAttributes.ReparsePoint) != 0) {
+                    throw new IOException(step + " is a junction or symbolic link");
+                }
+            }
+        }
+
+        // Why the files under root don't match their sha256 (lowercase hex;
+        // empty or null: must exist, not compared), or null when they all do.
+        public static string Mismatch(string root, string[] files, string[] hashes) {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            using (var sha = SHA256.Create()) {
+                for (int i = 0; i < files.Length; i++) {
+                    string full = Path.GetFullPath(Path.Combine(root, files[i]));
+                    if (!full.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)) {
+                        throw new IOException(files[i] + " is not inside " + root);
+                    }
+                    CheckFolders(root, Path.GetDirectoryName(full), seen);
+                    if (!File.Exists(full)) return files[i] + " is missing";
+                    if (string.IsNullOrEmpty(hashes[i])) continue;
+                    byte[] digest;
+                    using (var stream = new FileStream(full, FileMode.Open, FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete, 1 << 16, FileOptions.SequentialScan)) {
+                        digest = sha.ComputeHash(stream);
+                    }
+                    if (BitConverter.ToString(digest).Replace("-", "").ToLowerInvariant() != hashes[i]) {
+                        return files[i] + " differs";
+                    }
+                }
+            }
+            return null;
+        }
+
+        // Link files from one root into another, after making folders there.
+        // All or nothing: on a failure the links made so far go, and it throws.
+        public static void LinkAll(string from, string to, string[] files, string[] folders) {
+            var made = new List<string>();
+            var dirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try {
+                foreach (string rel in folders) Directory.CreateDirectory(Path.Combine(to, rel));
+                foreach (string rel in files) {
+                    string link = Path.Combine(to, rel);
+                    string dir = Path.GetDirectoryName(link);
+                    if (dirs.Add(dir)) Directory.CreateDirectory(dir);
+                    if (!CreateHardLink(link, Path.Combine(from, rel), IntPtr.Zero)) {
+                        throw new IOException("Could not link " + link + ": " +
+                            new Win32Exception(Marshal.GetLastWin32Error()).Message);
+                    }
+                    made.Add(link);
+                }
+            } catch {
+                foreach (string link in made) {
+                    try { File.Delete(link); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                }
+                throw;
+            }
+        }
+    }
+}
+'@
+}
+
+function New-FileLink {
+    <# Hard-link $Link to $Target, the same file under a second name; throws with Windows' reason. #>
+    param([Parameter(Mandatory)][string]$Link, [Parameter(Mandatory)][string]$Target)
+    Import-FileLink
+    if (-not [BgBeGone.FileLink]::CreateHardLink($Link, $Target, [IntPtr]::Zero)) {
+        $why = New-Object ComponentModel.Win32Exception ([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        throw "Could not link $Link to $($Target): $($why.Message)"
+    }
+}
+
+function Get-FileLinkCount {
+    <# How many names $Path's file has: 1 unless it is hard-linked. #>
+    param([Parameter(Mandatory)][string]$Path)
+    Import-FileLink
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+    try {
+        $info = New-Object BgBeGone.FileLink+FileInformation
+        if (-not [BgBeGone.FileLink]::GetFileInformationByHandle($stream.SafeFileHandle, [ref]$info)) {
+            throw (New-Object ComponentModel.Win32Exception ([Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+        }
+        [int]$info.Links
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-FileSha256 {
+    <# A file's sha256, in lowercase hex. $Sha is reused across files. #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][Security.Cryptography.HashAlgorithm]$Sha)
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        [BitConverter]::ToString($Sha.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-PartName {
+    <# The part a runtime-relative path belongs to: gtk, worker, app or tools. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $top = ($Path -split '\\', 2)[0]
+    foreach ($part in $script:PartFolders.Keys) {
+        if ($top -eq $script:PartFolders[$part]) { return $part }
+    }
+    $script:GtkPart
+}
+
+function Get-JsonSerializer {
+    <#
+    Windows PowerShell's ConvertFrom-Json refuses text over 2 MB, and a
+    release's parts.json is bigger. .NET Framework's own serializer takes any
+    size; PowerShell 7 (the release job's) has no 2 MB limit, nor this one.
+    #>
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+    $serializer = New-Object Web.Script.Serialization.JavaScriptSerializer
+    $serializer.MaxJsonLength = [int]::MaxValue
+    $serializer
+}
+
+function ConvertTo-ManifestJson {
+    <# JSON text for a manifest, in either PowerShell (Get-JsonSerializer). #>
+    param([Parameter(Mandatory)][Collections.IDictionary]$Manifest)
+    if ($PSVersionTable.PSEdition -eq 'Core') { return ConvertTo-Json -InputObject $Manifest -Depth 6 -Compress }
+    (Get-JsonSerializer).Serialize($Manifest)
+}
+
+function ConvertFrom-ManifestJson {
+    <# A manifest's JSON text as nested dictionaries, in either PowerShell (Get-JsonSerializer). #>
+    param([Parameter(Mandatory)][string]$Text)
+    if ($PSVersionTable.PSEdition -eq 'Core') { return ConvertFrom-Json -InputObject $Text -AsHashtable }
+    (Get-JsonSerializer).DeserializeObject($Text)
+}
+
+function Write-PartsManifest {
+    <#
+    .SYNOPSIS
+      Write $Root\parts.json: every file of each part of a release, with its
+      sha256, and each part's folders. Setup reads it to reuse the installed
+      parts that match (Test-PartMatch).
+
+    .DESCRIPTION
+      Its shape, with paths relative to the runtime:
+
+        { "format": 1, "app": "1.5.0", "variant": "directml",
+          "records": [ "versions.json", ... ],
+          "parts": { "gtk": { "files": { "bin\\python.exe": "<sha256>",
+                                         "lib\\...\\x.pyc": null },
+                              "folders": [ "bin\\", ... ] },
+                     "worker": ..., "app": ..., "tools": ... } }
+
+      A null hash is a file whose bytes differ between two builds of the same
+      input ($script:UncomparedFile): it must be there, but isn't compared.
+      The record files are in no part: each install writes its own.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$App,
+        [Parameter(Mandatory)][string]$Variant
+    )
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $records = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rel in $script:RecordFiles) { [void]$records.Add($rel) }
+    # Plain .NET objects, made with ::new(): the serializer can't walk the
+    # wrapper New-Object and @{} put around them.
+    $parts = [Collections.Generic.Dictionary[string, object]]::new()
+    foreach ($name in $script:PartNames) {
+        $entry = [Collections.Generic.Dictionary[string, object]]::new()
+        $entry['files'] = [Collections.Generic.Dictionary[string, object]]::new()
+        $entry['folders'] = [Collections.Generic.List[string]]::new()
+        $parts[$name] = $entry
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($rel in Get-TreeFiles $rootFull -Include FilesAndFolders) {
+            if ($records.Contains($rel)) { continue }
+            $part = $parts[(Get-PartName $rel)]
+            if ($rel.EndsWith('\')) {
+                $part['folders'].Add($rel)
+            } elseif ($rel -match $script:UncomparedFile) {
+                $part['files'][$rel] = $null
+            } else {
+                $part['files'][$rel] = [string](Get-FileSha256 ([IO.Path]::Combine($rootFull, $rel)) $sha)
+            }
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    $manifest = [Collections.Generic.Dictionary[string, object]]::new()
+    $manifest['format'] = [int]$script:ManifestFormat
+    $manifest['app'] = [string]$App
+    $manifest['variant'] = [string]$Variant
+    $manifest['records'] = [string[]]$script:RecordFiles
+    $manifest['parts'] = $parts
+    Write-Utf8File (Join-Path $rootFull $script:ManifestName) (ConvertTo-ManifestJson $manifest)
+}
+
+function Read-PartsManifest {
+    <# A parts.json Write-PartsManifest wrote, as nested dictionaries. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $manifest = ConvertFrom-ManifestJson ([IO.File]::ReadAllText($Path, $script:Utf8NoBom))
+    if ($manifest['format'] -ne $script:ManifestFormat) {
+        throw "$Path is format $($manifest['format']); this Setup reads format $($script:ManifestFormat)"
+    }
+    $manifest
+}
+
+function Test-PartMatch {
+    <#
+    .SYNOPSIS
+      Whether the runtime at $Runtime holds a part exactly as its manifest
+      entry lists it: every file there, and every compared file the same.
+
+    .DESCRIPTION
+      Files the runtime has beyond the list don't count against it: PyTorch
+      inside the worker, numba's cache. Nothing is read through a reparse point.
+
+    .OUTPUTS
+      @{ Matches = $true|$false; Reason = why not }
+    #>
+    param([Parameter(Mandatory)][string]$Runtime, [Parameter(Mandatory)]$Part)
+    Import-FileLink
+    $root = [IO.Path]::GetFullPath($Runtime).TrimEnd('\')
+    $files = [string[]]@($Part['files'].Keys)
+    # '' for an uncompared file: a $null in a [string[]] would become '' anyway.
+    $hashes = [string[]]@($files | ForEach-Object { [string]$Part['files'][$_] })
+    try {
+        $why = [BgBeGone.FileLink]::Mismatch($root, $files, $hashes)
+    } catch {
+        throw $_.Exception.InnerException
+    }
+    @{ Matches = $null -eq $why; Reason = $why }
+}
+
+function New-PartLink {
+    <#
+    .SYNOPSIS
+      Hard-link $Files from the runtime at $From into the staged copy at $To,
+      after making $Folders there. All runtime-relative.
+
+    .DESCRIPTION
+      All or nothing: on any failure (a full disk, a FAT32 or exFAT drive,
+      which have no hard links) the links made so far are removed, and it
+      throws. The folders stay, empty, for Setup to extract the part into.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$From,
+        [Parameter(Mandatory)][string]$To,
+        [string[]]$Files = @(),
+        [string[]]$Folders = @()
+    )
+    Import-FileLink
+    try {
+        [BgBeGone.FileLink]::LinkAll($From, $To, [string[]]$Files, [string[]]$Folders)
+    } catch {
+        throw $_.Exception.InnerException
+    }
+}
+
+function Get-NumbaCacheFile {
+    <#
+    .SYNOPSIS
+      numba's cache files in a worker, relative to $Root: the *.nbi and
+      *.nbc in each __pycache__ under Lib\site-packages.
+
+    .DESCRIPTION
+      numba writes them beside the code it compiles, the first time the
+      worker runs (E3: 58 files after one import of pymatting). No inventory
+      lists them, but they are the worker's: they go and are reused with it.
+    #>
+    param([Parameter(Mandatory)][string]$Root)
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $site = [IO.Path]::Combine($rootFull, 'Lib\site-packages')
+    if (-not [IO.Directory]::Exists($site)) { return }
+    foreach ($cacheDir in [IO.Directory]::EnumerateDirectories($site, '__pycache__', [IO.SearchOption]::AllDirectories)) {
+        foreach ($file in [IO.Directory]::EnumerateFiles($cacheDir)) {
+            if ($file -match '\.nb[ic]$') { $file.Substring($rootFull.Length + 1) }
+        }
+    }
+}
+
+function Get-TorchLockName {
+    <# The PyTorch lock a GPU's build comes from: windows-torch-rocm-<gfx>.txt for AMD, windows-torch-cuda.txt for NVIDIA. #>
+    param([Parameter(Mandatory)][string]$Vendor, [string]$Gfx)
+    if ($Vendor -eq 'amd') { "windows-torch-rocm-$Gfx.txt" } else { 'windows-torch-cuda.txt' }
+}
+
+function Get-WorkerTorchLock {
+    <# The lock the PyTorch in a worker was installed from, by its profile; none without PyTorch. #>
+    param([Parameter(Mandatory)][string]$WorkerDir)
+    $path = Join-Path $WorkerDir 'profile.json'
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $workerProfile = [IO.File]::ReadAllText($path, $script:Utf8NoBom) | ConvertFrom-Json
+    if (@($workerProfile.engines) -notcontains 'torch' -or -not $workerProfile.torch) { return $null }
+    Get-TorchLockName -Vendor $workerProfile.torch.vendor -Gfx $workerProfile.torch.gfx
+}
+
+function Get-RuntimeIdentity {
+    <#
+    .SYNOPSIS
+      Which install a staged copy was built from: a sha256 over the
+      runtime's and its worker's records, or 'none' with no runtime.
+
+    .DESCRIPTION
+      Any change to the installed runtime changes one of them: an upgrade,
+      PyTorch added from the window, a failed PyTorch recorded.
+    #>
+    param([Parameter(Mandatory)][string]$Runtime)
+    if (-not (Test-Inventory $Runtime)) { return 'none' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $lines = foreach ($rel in $script:RecordFiles) {
+            $path = [IO.Path]::Combine($Runtime, $rel)
+            if ([IO.File]::Exists($path)) { "$rel=$(Get-FileSha256 $path $sha)" } else { "$rel=-" }
+        }
+        [BitConverter]::ToString($sha.ComputeHash($script:Utf8NoBom.GetBytes(($lines -join "`n")))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Read-StagingRecord {
+    <#
+    .SYNOPSIS
+      {app}\setup-staging.txt as an ordered dictionary, or $null when there
+      is none: what Setup's staging folder is, and how far it got.
+
+    .DESCRIPTION
+      One key=value a line, which Setup, this module and the app all read:
+      - staging: the folder's name, runtime.new-<8 hex>
+      - state: staging (being built), ready (probed, waiting to be swapped
+        in) or swapping (between the two renames)
+      - source: Get-RuntimeIdentity of the install it was built from
+      - target: the update it builds (Setup's own words for it)
+      - old: while swapping, the name the installed runtime is renamed to
+    #>
+    param([Parameter(Mandatory)][string]$App)
+    $path = Join-Path $App $script:StagingRecordName
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $record = [ordered]@{}
+    foreach ($line in [IO.File]::ReadAllLines($path, $script:Utf8NoBom)) {
+        $eq = $line.IndexOf('=')
+        if ($eq -gt 0) { $record[$line.Substring(0, $eq)] = $line.Substring($eq + 1) }
+    }
+    $record
+}
+
+function Write-StagingRecord {
+    <# Replace {app}\setup-staging.txt with $Record in one step, so a power-off leaves the old one or the new one. #>
+    param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][Collections.IDictionary]$Record)
+    $path = Join-Path $App $script:StagingRecordName
+    $next = "$path.new"
+    Write-Utf8File $next ((@($Record.Keys | ForEach-Object { "$_=$($Record[$_])" }) -join "`r`n") + "`r`n")
+    # No backup: PowerShell would pass $null as '', which Replace refuses.
+    if ([IO.File]::Exists($path)) { [IO.File]::Replace($next, $path, [NullString]::Value) } else { [IO.File]::Move($next, $path) }
+}
+
+function Remove-StagingRecord {
+    <# Drop {app}\setup-staging.txt: no staging folder is left to finish. #>
+    param([Parameter(Mandatory)][string]$App)
+    $path = Join-Path $App $script:StagingRecordName
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+}
+
+function Enter-StagingLock {
+    <#
+    .SYNOPSIS
+      Hold {app}\update.staging.lock, unshared, so only one Setup, cleanup or
+      uninstall works on the staging folders at a time.
+
+    .DESCRIPTION
+      Windows drops the lock when its holder exits, killed or not, so a
+      crash never leaves it held. Setup holds it itself (bgbegone.iss) and
+      runs this module's steps inside it.
+
+    .OUTPUTS
+      The open stream: dispose of it to let go. $null when someone holds it.
+    #>
+    param([Parameter(Mandatory)][string]$App)
+    $path = Join-Path $App $script:StagingLockName
+    try {
+        [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    } catch [IO.IOException] {
+        $null
+    }
+}
+
+function Remove-StagingFolder {
+    <#
+    .SYNOPSIS
+      Remove a staging folder of Setup's in $App, whole.
+
+    .DESCRIPTION
+      All of it is Setup's own (links, extracted files, PyTorch's copy), so it
+      goes without an inventory, which a half-built copy doesn't have yet.
+      Only a folder right in $App named runtime.new-<8 hex>, with no reparse
+      point inside.
+    #>
+    param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$Name)
+    if ($Name -notmatch $script:StagingPattern) { throw "'$Name' isn't a staging folder's name" }
+    $dir = Join-Path ([IO.Path]::GetFullPath($App).TrimEnd('\')) $Name
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    if (Test-ReparsePoint $dir) { throw "$dir is a junction or symbolic link; not removing it" }
+    $entries = @(Get-TreeFiles $dir -Include FilesAndFolders)
+    foreach ($rel in $entries) {
+        if ($rel.EndsWith('\')) { continue }
+        $full = [IO.Path]::Combine($dir, $rel)
+        [IO.File]::SetAttributes($full, [IO.FileAttributes]::Normal)
+        [IO.File]::Delete($full)
+    }
+    foreach ($rel in ($entries | Where-Object { $_.EndsWith('\') } | Sort-Object Length -Descending)) {
+        [IO.Directory]::Delete([IO.Path]::Combine($dir, $rel))
+    }
+    [IO.Directory]::Delete($dir)
+}
+
+function Test-FolderInUse {
+    <#
+    .SYNOPSIS
+      Whether a program of $Root's runs, or a library of it is loaded: an
+      .exe, .dll or .pyd its inventories list that Windows won't open for
+      writing.
+
+    .DESCRIPTION
+      A loaded program or library can't be opened for writing, while an
+      exclusive read open of it still works (measured). Files with a second
+      name are skipped: after an upgrade they are the live runtime's too, and
+      the live app loading them says nothing about this folder.
+    #>
+    param([Parameter(Mandatory)][string]$Root)
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $roots = @($rootFull) + @(Read-Inventory $rootFull | Where-Object { $_.EndsWith('\') } |
+        ForEach-Object { [IO.Path]::Combine($rootFull, $_.TrimEnd('\')) } | Where-Object { Test-Inventory $_ })
+    foreach ($dir in $roots) {
+        foreach ($rel in Read-Inventory $dir) {
+            if ($rel -notmatch '\.(exe|dll|pyd)$') { continue }
+            $path = [IO.Path]::Combine($dir, $rel)
+            if (-not [IO.File]::Exists($path) -or (Get-FileLinkCount $path) -gt 1) { continue }
+            try {
+                [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete').Dispose()
+            } catch [IO.IOException] {
+                return $true
+            }
+        }
+    }
+    $false
+}
+
+function Remove-OldRuntime {
+    <#
+    .SYNOPSIS
+      Remove each runtime an upgrade renamed aside in $App (runtime.old-<8
+      hex>) by its inventory, unless it is still in use: that one stays,
+      whole, for the next Setup or app start (choice 14).
+    #>
+    param([Parameter(Mandatory)][string]$App)
+    $dirs = @(Get-ChildItem -LiteralPath $App -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $script:OldRuntimePattern -and (Test-Inventory $_.FullName) })
+    foreach ($dir in $dirs) {
+        if (Test-FolderInUse $dir.FullName) {
+            Write-Host "==> Kept $($dir.Name) for now: a program of it still runs"
+            continue
+        }
+        try {
+            $left = @(Remove-Inventory $dir.FullName)
+            if ($left.Count) { Write-Warning "Kept $($left.Count) file(s) in $($dir.FullName) that its inventory doesn't list" }
+            else { Write-Host "==> Removed $($dir.Name)" }
+        } catch {
+            Write-Warning "$($dir.FullName) is not fully removed yet: $_"
+        }
+    }
+}
+
+function Invoke-StagingRecovery {
+    <#
+    .SYNOPSIS
+      Finish what an interrupted Setup left in $App. The caller holds the
+      staging lock (Enter-StagingLock).
+
+    .DESCRIPTION
+      By the record's state (Read-StagingRecord):
+      - staging: power went, or Setup was killed, while it built the copy.
+        The copy goes.
+      - swapping: power went between the two renames. With no runtime, the
+        old one Setup recorded is renamed back, and the probed copy is ready.
+      - ready: the probed copy waits for Setup's next run to swap it in.
+      Then each old runtime nothing uses any more goes (Remove-OldRuntime).
+    #>
+    param([Parameter(Mandatory)][string]$App)
+    $App = [IO.Path]::GetFullPath($App).TrimEnd('\')
+    $runtime = Join-Path $App 'runtime'
+    $record = Read-StagingRecord $App
+    if ($record) {
+        if ($record.staging -notmatch $script:StagingPattern) {
+            Write-Warning "$(Join-Path $App $script:StagingRecordName) names no staging folder; dropping it"
+            Remove-StagingRecord $App
+            $record = $null
+        }
+    }
+    if ($record) {
+        $staged = Join-Path $App $record.staging
+        if ($record.state -eq 'swapping') {
+            if (-not (Test-Path -LiteralPath $runtime)) {
+                if ($record.old -notmatch $script:OldRuntimePattern -or -not (Test-Path -LiteralPath (Join-Path $App $record.old))) {
+                    throw "$App has no runtime, and the one Setup renamed aside ($($record.old)) is gone too"
+                }
+                Rename-Item -LiteralPath (Join-Path $App $record.old) 'runtime' -ErrorAction Stop
+                Write-Host "==> Restored $runtime from $($record.old), where an interrupted update left it"
+            }
+            if (Test-Path -LiteralPath $staged) {
+                $record.state = 'ready'
+                $record.Remove('old')
+                Write-StagingRecord $App $record
+            } else {
+                Remove-StagingRecord $App
+            }
+        } elseif ($record.state -eq 'ready') {
+            if (-not (Test-Path -LiteralPath $staged)) { Remove-StagingRecord $App }
+        } else {
+            Remove-StagingFolder -App $App -Name $record.staging
+            Remove-StagingRecord $App
+            Write-Host "==> Removed $($record.staging), which an interrupted Setup left"
+        }
+    }
+    Remove-OldRuntime $App
 }
 
 # ---------------------------------------------------------------------------
@@ -1188,7 +1820,7 @@ function Get-PyTorchBuild {
         }
     }
 
-    $lockName = if ($build.Vendor -eq 'amd') { "windows-torch-rocm-$($build.Gfx).txt" } else { 'windows-torch-cuda.txt' }
+    $lockName = Get-TorchLockName -Vendor $build.Vendor -Gfx $build.Gfx
     # Full, since pip and uv get it: programs don't share PowerShell's location.
     $lock = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $LockDir $lockName))
     if (-not (Test-Path -LiteralPath $lock -PathType Leaf)) {
@@ -1407,7 +2039,11 @@ Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName
     Remove-Inventory, Assert-InstallIdle, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
     Get-WorkerPython, New-WorkerPython,
     Install-LockedPackage, New-WorkerStartInfo, Invoke-WorkerPython, Test-Worker,
-    ConvertTo-WorkerProfile, Write-WorkerRecord, Write-PyTorchFailure, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,
+    ConvertTo-WorkerProfile, Write-WorkerRecord, Write-PyTorchFailure, Update-PyTorchFailurePath, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,
+    New-FileLink, Get-FileLinkCount, Get-FileSha256, Get-PartName, Write-PartsManifest, Read-PartsManifest,
+    Test-PartMatch, New-PartLink, Get-NumbaCacheFile, Get-TorchLockName, Get-WorkerTorchLock, Get-RuntimeIdentity,
+    Read-StagingRecord, Write-StagingRecord, Remove-StagingRecord, Enter-StagingLock, Remove-StagingFolder,
+    Test-FolderInUse, Remove-OldRuntime, Invoke-StagingRecovery,
     Get-GpuAdapter, Select-MainAdapter, Get-NvidiaGpuInfo, ConvertFrom-NvidiaSmi, Read-LockHeader,
     Get-PyTorchBuild, Find-PyTorchBuild, Format-DownloadSize,
     Get-LaunchCommand, Install-LaunchModule,
