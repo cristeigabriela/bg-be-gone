@@ -3,9 +3,9 @@
 updates.py decides what shows and when; this module only draws it, runs the
 checks off the GTK thread, and saves what each event says to save.
 
-- **The marker:** a dot on the main menu button's corner, over its own icon,
-  with a tooltip, and the menu's first row reads "Update to 1.5.0…". It's never
-  silenced.
+- **The marker:** a down arrow on the main menu button's corner, over its own
+  icon, with a tooltip, and the menu's first row reads "Update to 1.5.0…". It's
+  never silenced.
 - **The banner:** "bg-be-gone 1.5.0 is available", below the worker banner,
   and hidden while that one is up. Release installs only.
 - **The dialog:** the version, the download size, and the notes of every
@@ -39,21 +39,29 @@ _log = logging.getLogger("bgbg")
 
 MENU_ICON = "open-menu-symbolic"
 BADGE_CLASS = "update-badge"
-# The marker's badge: a dot on the menu icon's corner, ringed in the header bar's color
-# so it stands apart from the icon. The dot's shape carries the news; the accent is extra.
+# The marker's badge: a down arrow into a line, as a download reads, the app's own
+# symbolic icon so it needs no icon theme (the AppImage ships none).
+BADGE_ICON = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "assets", "icons", "update-badge-symbolic.svg"
+)
+# How big the arrow draws, in logical pixels: the badge is this plus its padding.
+BADGE_ICON_SIZE = 12
+# The arrow on an accent-blue disc, ringed in the header bar's color so it stands apart
+# from the menu icon in both color schemes. The arrow's shape carries the news; the blue
+# is extra.
 CSS = f"""
 .{BADGE_CLASS} {{
-  min-width: 8px;
-  min-height: 8px;
-  margin: 6px;
+  margin: 1px;
+  padding: 1px;
   border-radius: 9999px;
+  color: var(--accent-fg-color);
   background-color: var(--accent-bg-color);
   box-shadow: 0 0 0 2px var(--headerbar-bg-color);
 }}
 """
 UPDATE_ACTION = "update"  # the menu's "Update to 1.5.0…" row
 CHECKS_ACTION = "check-updates"  # the menu's switch
-SWITCH_LABEL = "Check for updates (GitHub sees your IP)"
+SWITCH_LABEL = "Check for updates"
 # How tall the dialog's notes may grow before they scroll, in logical pixels.
 NOTES_MAX_HEIGHT = 360
 
@@ -129,11 +137,13 @@ class UpdatePanel:
         self.checking = Checking.IDLE
 
         # The window puts it over the menu button's top-right corner, in a Gtk.Overlay.
-        self.badge = Gtk.Box(
+        self.badge = Gtk.Image(
+            gicon=Gio.FileIcon.new(Gio.File.new_for_path(BADGE_ICON)),
+            pixel_size=BADGE_ICON_SIZE,
             css_classes=[BADGE_CLASS],
             halign=Gtk.Align.END,
             valign=Gtk.Align.START,
-            can_target=False,  # a click on the dot opens the menu under it
+            can_target=False,  # a click on the arrow opens the menu under it
             visible=False,
             accessible_role=Gtk.AccessibleRole.PRESENTATION,  # the button says it
         )

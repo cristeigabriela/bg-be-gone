@@ -98,13 +98,25 @@ class Window:
         self.window.present()
 
     def marked(self) -> bool:
-        """The marker: the menu's own icon, with the badge on its corner on screen."""
+        """The marker: the menu's own icon, with the arrow badge on its corner on screen."""
         context = GLib.MainContext.default()
         while context.pending():  # what changed gets mapped, or unmapped
             context.iteration(False)
         return (
-            self.button.get_icon_name() == updatepanel.MENU_ICON and self.panel.badge.get_mapped()
+            self.button.get_icon_name() == updatepanel.MENU_ICON
+            and _draws_the_arrow(self.panel.badge)
+            and self.panel.badge.get_mapped()
         )
+
+    def labels(self) -> list[str]:
+        """The main menu's top-level rows, as their labels read."""
+        kind = GLib.VariantType.new("s")
+        found = []
+        for i in range(self.menu.get_n_items()):
+            label = self.menu.get_item_attribute_value(i, "label", kind)
+            if label is not None:
+                found.append(label.get_string())
+        return found
 
     def launch(self) -> None:
         """The launch step, and its check's answer if it asked."""
@@ -129,6 +141,21 @@ class Window:
         self.window.destroy()
 
 
+def _draws_the_arrow(badge: Gtk.Widget) -> bool:
+    """The badge is the app's own arrow, as a symbolic icon: it takes the badge's colors."""
+    if not isinstance(badge, Gtk.Image) or not isinstance(badge.get_gicon(), Gio.FileIcon):
+        return False
+    icon = badge.get_gicon()
+    assert isinstance(icon, Gio.FileIcon)
+    if icon.get_file().get_path() != updatepanel.BADGE_ICON:
+        return False
+    theme = Gtk.IconTheme.get_for_display(badge.get_display())
+    paintable = theme.lookup_by_gicon(
+        icon, updatepanel.BADGE_ICON_SIZE, 1, Gtk.TextDirection.NONE, Gtk.IconLookupFlags(0)
+    )
+    return paintable.is_symbolic()
+
+
 @pytest.fixture
 def windows() -> Iterator[Callable[..., Window]]:
     made: list[Window] = []
@@ -146,8 +173,13 @@ def test_a_newer_release_puts_a_badge_on_the_menu_s_own_icon(release, windows):
     window = windows(release.origin)
     assert not window.marked(), "no badge before the check"
     window.launch()
-    assert window.marked(), "the menu keeps its icon, and a dot's shape says there's news"
+    assert window.marked(), "the menu keeps its icon, and an arrow's shape says there's news"
     assert "1.6.0 is available" in (window.button.get_tooltip_text() or "")
+
+
+def test_the_switch_reads_check_for_updates(release, windows):
+    window = windows(release.origin)
+    assert "Check for updates" in window.labels(), "plain words, nothing to alarm anyone"
 
 
 def test_the_menu_s_first_row_offers_the_update(release, windows):

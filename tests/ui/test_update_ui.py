@@ -38,9 +38,9 @@ def update_banner(app) -> dict[str, Any] | None:
 
 
 def marker(app) -> dict[str, Any] | None:
-    """The badge on the main menu's corner, on screen; the menu keeps its own icon."""
+    """The arrow badge on the main menu's corner, on screen; the menu keeps its own icon."""
     menu = app.session.find({"type": "GtkMenuButton", "icon_name": updatepanel.MENU_ICON})
-    found = app.session.find({"class": updatepanel.BADGE_CLASS})
+    found = app.session.find({"type": "GtkImage", "class": updatepanel.BADGE_CLASS})
     return found[0] if found and menu else None
 
 
