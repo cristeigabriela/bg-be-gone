@@ -170,6 +170,8 @@ def _loaded_images():
     The path is the one it loaded from. After its folder was renamed, the
     same path names whatever file is there now.
     """
+    # Type checkers skip the rest off Windows, where ctypes has no WinDLL.
+    assert sys.platform == "win32"
     import ctypes
     from ctypes import wintypes
 
@@ -255,6 +257,8 @@ def hold_runtime(bundle, environ):
         return None, Runtime.CURRENT
     handoff = environ.pop(_HANDOFF_ENV, None)
     if handoff is not None:
+        # Only relaunch, on Windows, sets it; type checkers then skip the rest off Windows.
+        assert sys.platform == "win32"
         import _winapi
 
         # The launcher that started this one held the bundle until now.
@@ -279,6 +283,8 @@ def relaunch(argv, environ):
     Returns:
         This process's exit code.
     """
+    # Type checkers skip the rest off Windows, where msvcrt and handle inheritance don't exist.
+    assert sys.platform == "win32"
     import msvcrt
     import subprocess
 

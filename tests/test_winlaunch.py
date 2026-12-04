@@ -224,6 +224,8 @@ def loaded_library(tmp_path):
 
     Yields the bundle and the library's path; unloads it after.
     """
+    # Only windows_only tests use it.
+    assert sys.platform == "win32"  # for pyright: WinDLL is Windows'
     import ctypes
 
     bundle = tmp_path / "runtime"
@@ -294,6 +296,7 @@ def test_a_bundle_without_versions_json_starts_as_before(bundle):
 def test_a_handed_over_start_lets_its_launcher_go(bundle):
     """relaunch's old process waits on a pipe the new one closes once it holds
     the bundle; the handle must not reach the app's environment."""
+    assert sys.platform == "win32"  # for pyright: msvcrt is Windows'
     import msvcrt
 
     read_fd, write_fd = os.pipe()
