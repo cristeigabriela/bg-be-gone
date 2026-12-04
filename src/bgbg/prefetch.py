@@ -18,6 +18,7 @@ import os
 import sys
 
 import download
+from bytesize import size_text
 
 
 class Engine(enum.Enum):
@@ -27,7 +28,8 @@ class Engine(enum.Enum):
 
 def _progress(done, total):
     if total:
-        print(f"\r{done >> 20} / {total >> 20} MB", end="", flush=True)
+        # Padded: "\r" doesn't clear the line, and "10 MB" is shorter than "9.9 MB".
+        print(f"\r{size_text(done) + ' / ' + size_text(total):<20}", end="", flush=True)
 
 
 def _fetch_onnx(model, dest):

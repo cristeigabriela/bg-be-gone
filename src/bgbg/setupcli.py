@@ -33,6 +33,7 @@ import download
 import gpuruntime
 import gpusetup
 import settings
+from bytesize import size_text
 from gpuruntime import Component
 from gpusetup import Default, FileDetail, Offer, Progress, SetupError, State, Step
 
@@ -310,9 +311,7 @@ def _model_path(engine: Component) -> str | None:
 def _offer_item(choice: Choice, offer: Offer) -> Item:
     if not offer.available:
         return Item(choice, gpusetup.NAMES[offer.component], "", Pick.OFF, why_not=offer.why_not)
-    detail = (
-        f"{gpusetup.format_bytes(offer.download_bytes)} download · {gpusetup.RUNS[offer.component]}"
-    )
+    detail = f"{size_text(offer.download_bytes)} download · {gpusetup.RUNS[offer.component]}"
     note = {
         State.INSTALLED: "installed",
         State.OUTDATED: "update available",
@@ -358,7 +357,7 @@ def build_items(
     engine = Component.TORCH if with_torch else model_engine(root)
     path = _model_path(engine)
     have = bool(path and os.path.isfile(path))
-    size = gpusetup.format_bytes(_model_size(engine))
+    size = size_text(_model_size(engine))
     items.append(
         Item(
             Choice.MODEL,
@@ -750,7 +749,7 @@ def run_offer(screen: Screen, offer: Offer, gpu, ctx: gpusetup.Context, environ)
     host = offer.lock.index_url.split("/")[2] if "//" in offer.lock.index_url else ""
     details = {step: text.format(host=host, log=ctx.log_path) for step, text in STEP_DETAIL.items()}
     screen.line(
-        screen.bold(f"{offer.title}") + f"  {gpusetup.format_bytes(offer.download_bytes)}"
+        screen.bold(f"{offer.title}") + f"  {size_text(offer.download_bytes)}"
         f" · {f' {screen.arrow} '.join(s.value for s in steps)}"
     )
     try:

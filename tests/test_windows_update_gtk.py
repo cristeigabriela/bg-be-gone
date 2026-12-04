@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -285,6 +286,29 @@ def test_while_it_downloads_the_footer_shows_how_far_and_the_banner_waits(slow, 
     assert window.footer.label.get_label().startswith("bg-be-gone 1.6.0 · Downloading · ")
     assert window.footer.cancel.get_visible()
     assert not window.panel.banner.get_revealed(), "the footer says it; the banner waits"
+    window.downloaded()
+
+
+def test_the_dialog_and_the_footer_give_the_setup_one_size(slow, windows):
+    """The dialog said 180.9 MB, in 10^6 bytes, and the footer 172 MB, in 2^20: one file."""
+    window = windows(slow)
+    window.launch()
+    window.panel.open_dialog()
+    dialog = window.panel.dialog
+    assert dialog is not None, "the dialog is open"
+    spin_until(lambda: "download" in dialog.get_body(), "the notes and size loading")
+    said = re.search(r"The download is (.+?)\. ", dialog.get_body())
+    assert said is not None, dialog.get_body()
+    click_response(dialog, updatepanel.UPDATE)
+
+    def total() -> re.Match[str] | None:
+        return re.search(r"Downloading · .+? / (.+?)(?: · |$)", window.footer.label.get_label())
+
+    spin_until(total, "the footer's progress")
+    counted = total()
+    assert counted is not None
+    # The slow Setup is 4,352,000 bytes: 4.15 MB of 2^20 bytes.
+    assert (said[1], counted[1]) == ("4.2 MB", "4.2 MB"), "one file, one size, in one unit"
     window.downloaded()
 
 

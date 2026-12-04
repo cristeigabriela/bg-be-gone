@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 
 import download
 import gpuruntime
+from bytesize import size_text
 from gpuruntime import Component
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -100,7 +101,7 @@ class HashMismatchError(SetupError):
 class NoSpaceError(SetupError):
     def __init__(self, folder: str, needed: int, free: int):
         super().__init__(
-            f"{folder} has {format_bytes(free)} free; this needs about {format_bytes(needed)}"
+            f"{folder} has {size_text(free)} free; this needs about {size_text(needed)}"
         )
         self.folder, self.needed, self.free = folder, needed, free
 
@@ -1246,15 +1247,6 @@ def _write_binding(root: str, gpu: Gpu) -> None:
         gpuruntime.remove(path)
 
 
-def format_bytes(n: int) -> str:
-    """'1.9 GB', '250 MB', in the 2^30 units the installers use."""
-    if n >= 1 << 30:
-        return f"{n / (1 << 30):.1f} GB"
-    if n >= 1 << 20:
-        return f"{n / (1 << 20):.0f} MB"
-    return f"{max(n, 0) / 1024:.0f} KB"
-
-
 def format_duration(seconds: float | None) -> str:
     if seconds is None:
         return ""
@@ -1277,15 +1269,15 @@ def progress_text(progress: Progress, elapsed_s: float, file: FileDetail) -> str
     The terminal and the window both say it this way, after the step's name.
     """
     if progress.step is Step.DOWNLOADING and progress.total:
-        parts = [f"{format_bytes(progress.done)} / {format_bytes(progress.total)}"]
+        parts = [f"{size_text(progress.done)} / {size_text(progress.total)}"]
         if progress.rate:
-            parts.append(f"{progress.rate / (1 << 20):.1f} MB/s")
+            parts.append(f"{size_text(progress.rate)}/s")
         if progress.eta_s is not None:
             parts.append(f"{format_duration(progress.eta_s)} left")
         if file is FileDetail.SHOWN and progress.filename and progress.file_total:
             parts.append(
                 f"{_short(progress.filename)} "
-                f"{format_bytes(progress.file_done)} / {format_bytes(progress.file_total)}"
+                f"{size_text(progress.file_done)} / {size_text(progress.file_total)}"
             )
         return " · ".join(parts)
     if progress.step is Step.CHECKING and progress.total:
