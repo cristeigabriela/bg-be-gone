@@ -85,7 +85,7 @@ ignore = [
 
 # Type checking, in CI too: every file not listed in `ignore` must pass.
 [tool.pyright]
-include = ["src/bgbg", "tests", "tools"]
+include = ["src/bgbg", "tests", "tools", "packaging"]
 exclude = ["**/__pycache__"]
 ignore = [
     # Upstream's files, as in ruff's extend-exclude.
