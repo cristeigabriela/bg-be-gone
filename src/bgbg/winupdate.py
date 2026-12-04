@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import enum
 import json
+import ntpath
 import os
 import secrets
 import sys
@@ -224,8 +225,12 @@ class WindowsRegistry:
 
 
 def _folder_key(folder: str | Path) -> str:
-    """``folder`` as Windows compares folders: case and a trailing separator don't count."""
-    return os.path.normcase(os.path.normpath(folder))
+    """``folder`` as Windows compares folders: case and a trailing separator don't count.
+
+    ntpath, not os.path: these are Windows paths from the registry wherever
+    the comparison runs, tests on Linux included.
+    """
+    return ntpath.normcase(ntpath.normpath(folder))
 
 
 def find_scope(app_dir: Path, setup_id: str, registry: Registry) -> Scope:
@@ -575,18 +580,24 @@ def launcher_free(environ: Mapping[str, str], added: Mapping[str, str]) -> dict[
     one's BGBG_VERSION. A variable is the launcher's when it holds what the
     launcher sets; PATH loses the folder the launcher put first.
 
+    Both are Windows environments, so Windows' rules hold on any OS: names
+    ignore case (its own block spells ``Path``), and PATH's separator is ``;``.
+
     Args:
         added: what winlaunch.environment sets for this install, from an empty environment.
     """
     free = dict(environ)
+    spelled = {name.upper(): name for name in free}  # each name as `environ` spells it
     for name, value in added.items():
-        if name == "PATH":
-            prefix = value.rstrip(os.pathsep) + os.pathsep
-            path = free.get(name, "")
-            if path.startswith(prefix):
-                free[name] = path[len(prefix) :]
-        elif free.get(name) == value:
-            del free[name]
+        own = spelled.get(name.upper())
+        if own is None:
+            continue
+        if own.upper() == "PATH":
+            prefix = value.rstrip(ntpath.pathsep) + ntpath.pathsep
+            if free[own].startswith(prefix):
+                free[own] = free[own][len(prefix) :]
+        elif free[own] == value:
+            del free[own]
     return free
 
 

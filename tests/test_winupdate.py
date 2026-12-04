@@ -364,6 +364,13 @@ def test_the_launchers_own_variables_are_dropped_for_the_restarted_app():
     }
 
 
+def test_the_launchers_folder_leaves_path_however_windows_spells_its_name():
+    """Windows' variable names ignore case: its own environment block says Path."""
+    added = {"PATH": r"C:\app\runtime\bin;"}
+    environ = {"Path": r"C:\app\runtime\bin;C:\Windows"}
+    assert winupdate.launcher_free(environ, added) == {"Path": r"C:\Windows"}
+
+
 def test_a_variable_set_before_the_launcher_to_another_value_stays():
     """The launcher kept it, so it wasn't the launcher's: a developer's own setting."""
     environ = {"BGBG_VENV_PYTHON": r"C:\dev\worker\python.exe"}
