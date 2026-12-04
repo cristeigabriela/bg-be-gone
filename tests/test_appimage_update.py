@@ -44,6 +44,8 @@ ORT_LOCK = "linux-ort-rocm-gfx1031.txt"
 METAINFO = TESTDATA / "updates" / "metainfo-1.6.0.xml"
 HOLDER = TESTDATA / "whatsnew" / "hold_lock.py"
 FAKE_APPIMAGE = HERE / "fake-appimage.sh"
+# Holds its own file open while it runs, as a mounted AppImage does, under any name.
+RUNNING_APPIMAGE = HERE / "running-appimage.py"
 
 LATEST = Latest("v1.6.0", Version(1, 6, 0))
 ASSET = "bg-be-gone-1.6.0-x86_64.AppImage"
@@ -325,14 +327,24 @@ def test_an_appimage_replaced_while_it_runs_keeps_running(tmp_path):
     folder = tmp_path / "Applications"
     folder.mkdir()
     appimage = folder / NAME
-    appimage.write_bytes(Path("/bin/sleep").read_bytes())
+    old = RUNNING_APPIMAGE.read_bytes()
+    appimage.write_bytes(old)
     appimage.chmod(0o755)
-    running = subprocess.Popen([str(appimage), "60"])
+    running = subprocess.Popen(
+        [str(appimage)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert running.stdin is not None and running.stdout is not None
+    assert running.stdout.readline().strip() == "running", "the old AppImage started"
     new = FAKE_APPIMAGE.read_bytes()
     server = release_of({ASSET: new, appimageupdate.SUMS: sums(**{ASSET: new})})
     try:
         update(server, appimage, tmp_path / "state")
-        assert running.poll() is None, "the running copy keeps its own file"
+        assert running.poll() is None, "the running copy keeps running"
+        running.stdin.write("which file?\n")
+        running.stdin.flush()
+        assert running.stdout.readline().strip() == hashlib.sha256(old).hexdigest(), (
+            "it still reads its own, old file through the handle it holds"
+        )
         assert appimage.read_bytes() == new, "while its name holds the new one"
         rerun = subprocess.Popen([str(appimage)])  # the next launch
         _wait_for(folder / "started.env", "the new AppImage to start")
