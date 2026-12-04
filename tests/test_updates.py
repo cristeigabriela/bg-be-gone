@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import releasenotes
 import updates
 from releaseserver import ReleaseServer
 from updates import (
@@ -210,6 +211,14 @@ def test_a_size_that_fails_leaves_the_notes(release):
         "that file isn't in the release"
     )
     assert details.size is None and details.notes, "the notes still came"
+
+
+def test_a_metainfo_too_big_to_be_one_is_refused(release):
+    # A real metainfo, padded with whitespace it parses past: only the size refuses it.
+    real = (TESTDATA / "metainfo-1.6.0.xml").read_bytes()
+    release.metainfo = real + b" " * (updates.METAINFO_MAX_BYTES + 1 - len(real))
+    with pytest.raises(releasenotes.MalformedMetainfoError):
+        updates.release_notes(endpoints_of(release), "v1.6.0")
 
 
 # ---------- install kinds ----------

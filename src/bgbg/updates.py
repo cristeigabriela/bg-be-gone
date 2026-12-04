@@ -9,7 +9,8 @@ The check asks GitHub without its API, so no rate limit applies:
   It holds every version's entry, so the versions skipped are covered too.
 - **The size:** a ``HEAD`` on this install's release asset.
 
-Every request sends the User-Agent ``bg-be-gone`` and nothing else of ours.
+Each is a small read through download.ask, which sends the User-Agent
+``bg-be-gone`` and nothing else of ours.
 
 `Updates` holds the rules: when to check, what the marker and banner show,
 the 3-day silence, and what's saved in settings.json. updatepanel.py draws
@@ -27,12 +28,12 @@ import sys
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from http import HTTPStatus
+from http import HTTPMethod
 
+import download
 import releasenotes
 from releasenotes import Release
 
@@ -40,8 +41,6 @@ REPO = "cristeigabriela/bg-be-gone"
 GITHUB = "https://github.com"
 RAW = "https://raw.githubusercontent.com"
 METAINFO = "data/io.github.cristeigabriela.BgBeGone.metainfo.xml"
-USER_AGENT = "bg-be-gone"
-REQUEST_TIMEOUT_S = 10
 # The metainfo was 4,225 bytes at 1.4.0; anything far past that isn't one.
 METAINFO_MAX_BYTES = 1024 * 1024
 
@@ -65,14 +64,6 @@ LAUNCH_INTERVAL = timedelta(hours=1)
 WHILE_OPEN_INTERVAL = timedelta(hours=24)
 # Remind Me in 3 Days.
 SILENCE = timedelta(days=3)
-
-_REDIRECTS = {
-    HTTPStatus.MOVED_PERMANENTLY,
-    HTTPStatus.FOUND,
-    HTTPStatus.SEE_OTHER,
-    HTTPStatus.TEMPORARY_REDIRECT,
-    HTTPStatus.PERMANENT_REDIRECT,
-}
 
 
 class UpdateError(Exception):
@@ -277,18 +268,8 @@ class Latest:
     version: Version
 
 
-class _KeepRedirect(urllib.request.HTTPRedirectHandler):
-    """Hands a redirect back as an HTTPError, unfollowed, so its Location can be read."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-_UNFOLLOWED = urllib.request.build_opener(_KeepRedirect)
-
-
-def _request(url: str, method: str = "GET") -> urllib.request.Request:
-    return urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method=method)
+# What a failed read raises: no answer, an error status, or a broken protocol.
+_READ_FAILED = (urllib.error.URLError, OSError, http.client.HTTPException)
 
 
 def fetch_latest(endpoints: Endpoints) -> Latest:
@@ -301,18 +282,14 @@ def fetch_latest(endpoints: Endpoints) -> Latest:
     """
     url = endpoints.latest()
     try:
-        with _UNFOLLOWED.open(_request(url), timeout=REQUEST_TIMEOUT_S):
-            pass
+        answer = download.ask(url, redirect=download.Redirect.KEEP)
     except urllib.error.HTTPError as err:
-        with err:
-            if err.code not in _REDIRECTS:
-                raise CheckFailedError(url, f"HTTP {err.code}") from err
-            location = err.headers.get("Location")
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        raise CheckFailedError(url, f"HTTP {err.code}") from err
+    except (*_READ_FAILED, download.TooLargeError) as err:
         raise CheckFailedError(url, str(err)) from err
-    else:
+    if answer.status not in download.REDIRECTS:
         raise NoReleaseTagError(url, None)  # answered without a redirect
-    tag = tag_from_location(url, location)
+    tag = tag_from_location(url, answer.headers.get("Location"))
     return Latest(tag, Version.parse(tag))
 
 
@@ -342,13 +319,12 @@ def release_notes(endpoints: Endpoints, tag: str) -> list[Release]:
     """
     url = endpoints.metainfo(tag)
     try:
-        with urllib.request.urlopen(_request(url), timeout=REQUEST_TIMEOUT_S) as response:
-            data = response.read(METAINFO_MAX_BYTES + 1)
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        answer = download.ask(url, max_bytes=METAINFO_MAX_BYTES)
+    except download.TooLargeError as err:
+        raise releasenotes.MalformedMetainfoError(f"over {METAINFO_MAX_BYTES} bytes") from err
+    except _READ_FAILED as err:
         raise CheckFailedError(url, str(err)) from err
-    if len(data) > METAINFO_MAX_BYTES:
-        raise releasenotes.MalformedMetainfoError(f"over {METAINFO_MAX_BYTES} bytes")
-    return releasenotes.parse(data)
+    return releasenotes.parse(answer.body)
 
 
 def asset_size(endpoints: Endpoints, tag: str, name: str) -> int | None:
@@ -361,9 +337,8 @@ def asset_size(endpoints: Endpoints, tag: str, name: str) -> int | None:
     """
     url = endpoints.asset(tag, name)
     try:
-        with urllib.request.urlopen(_request(url, "HEAD"), timeout=REQUEST_TIMEOUT_S) as response:
-            length = response.headers.get("Content-Length")
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as err:
+        length = download.ask(url, method=HTTPMethod.HEAD).headers.get("Content-Length")
+    except _READ_FAILED as err:
         raise CheckFailedError(url, str(err)) from err
     try:
         return int(length) if length is not None else None

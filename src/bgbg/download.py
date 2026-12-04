@@ -8,8 +8,12 @@ with a Range request.
 rembg fetches its models through pooch, which rembg_downloads() hands this
 module's transfer.
 
+The app's small reads come here too: read_page() for a package index's page,
+and ask() for a header, a redirect or a short document, as the update check
+makes. They're one connection each, with fetch()'s stall timeout.
+
 Standard library only: the PyTorch engine downloads before torch is imported.
-tests/test_download_scan.py fails on a download anywhere else in src/.
+tests/test_download_scan.py fails on a URL opened anywhere else in src/.
 """
 
 from __future__ import annotations
@@ -22,7 +26,8 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from http import HTTPStatus
+from email.message import Message
+from http import HTTPMethod, HTTPStatus
 from typing import BinaryIO
 
 # progress(done, total) in bytes, after each block; total is 0 while the
@@ -265,6 +270,96 @@ def read_page(url: str, pace: DownloadPace | None = None) -> Page:
     """
     with urllib.request.urlopen(url, timeout=(pace or PACE).stall_s) as response:
         return Page(response.read(), response.geturl())
+
+
+# What ask() sends as the User-Agent: the app's name, no version.
+USER_AGENT = "bg-be-gone"
+# The most body ask() takes in, unless its caller says: past it, a read isn't small.
+SMALL_MAX_BYTES = 1 << 20
+REDIRECTS = frozenset(
+    {
+        HTTPStatus.MOVED_PERMANENTLY,
+        HTTPStatus.FOUND,
+        HTTPStatus.SEE_OTHER,
+        HTTPStatus.TEMPORARY_REDIRECT,
+        HTTPStatus.PERMANENT_REDIRECT,
+    }
+)
+
+
+class Redirect(enum.Enum):
+    """What ask() does with a redirect."""
+
+    FOLLOW = "follow"
+    KEEP = "keep"  # the redirect is the answer, so its Location can be read
+
+
+class TooLargeError(Exception):
+    """A small read's body ran past its cap."""
+
+    def __init__(self, url: str, max_bytes: int):
+        super().__init__(f"{url} answered with over {max_bytes} bytes")
+        self.url, self.max_bytes = url, max_bytes
+
+
+@dataclass(frozen=True)
+class Answer:
+    """What a small read got back."""
+
+    status: int
+    headers: Message
+    body: bytes  # empty for a HEAD, and for a kept redirect
+
+
+class _KeepRedirect(urllib.request.HTTPRedirectHandler):
+    """Hands a redirect back as an HTTPError, unfollowed, so ask() can answer with it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# urlopen's own handlers, proxies from the environment included, but for redirects.
+_KEEPS_REDIRECTS = urllib.request.build_opener(_KeepRedirect)
+
+
+def ask(
+    url: str,
+    method: HTTPMethod = HTTPMethod.GET,
+    redirect: Redirect = Redirect.FOLLOW,
+    max_bytes: int = SMALL_MAX_BYTES,
+    pace: DownloadPace | None = None,
+) -> Answer:
+    """Ask `url` something small: a header, where it redirects, or a short document.
+
+    For what the app reads about a file, not the file: one connection with
+    fetch()'s stall timeout, and no resume. A file goes through fetch().
+    The request sends the User-Agent USER_AGENT, and no other header of ours.
+
+    Raises:
+        urllib.error.HTTPError: an error status, or a redirect not kept that
+            couldn't be followed.
+        urllib.error.URLError, http.client.HTTPException: the server can't be
+            reached, or broke the protocol.
+        TimeoutError: it went silent.
+        TooLargeError: the body runs past `max_bytes`.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method=method)
+    timeout = (pace or PACE).stall_s
+    try:
+        if redirect is Redirect.KEEP:
+            response = _KEEPS_REDIRECTS.open(request, timeout=timeout)
+        else:
+            response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        if redirect is not Redirect.KEEP or err.code not in REDIRECTS:
+            raise
+        with err:
+            return Answer(err.code, err.headers, b"")
+    with response:
+        body = response.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise TooLargeError(url, max_bytes)
+        return Answer(response.status, response.headers, body)
 
 
 def _timed_out(err: OSError) -> bool:
