@@ -173,6 +173,17 @@ def default_profile_path(environ=os.environ) -> str:
     return environ.get(PROFILE_ENV_VAR) or os.path.join(sys.prefix, "profile.json")
 
 
+class NoticeAction(enum.Enum):
+    """A button the worker asks the window to put on a notice.
+
+    The worker's "notice" reply names it in "action"; the window adds the
+    button only where it can do what the button says.
+    """
+
+    # Opens GPU support, where adding PyTorch can be tried again.
+    GPU_SUPPORT = "gpu-support"
+
+
 def install_failure(profile_path: str | None = None, environ=os.environ) -> str | None:
     """Why adding PyTorch to this worker failed, or None.
 
