@@ -1,16 +1,23 @@
-"""Where the Windows launcher finds GTK, the app and the worker.
+"""Where the Windows launcher finds GTK, the app and the worker, and how it
+holds the release bundle against an upgrade's swap.
 
-Pure path logic, so these run on every system; the real start through a
-shortcut is checked on Windows by packaging/test-windows-launch.ps1.
+The path logic runs on every system; the hold and the stale-image check need
+Windows. The real start through a shortcut is checked on Windows by
+packaging/test-windows-launch.ps1.
 """
 
 import json
+import os
+import shutil
+import sys
 
 import pytest
 
 import updates
 import whatsnew
 from plat import winlaunch
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows file and loader rules")
 
 # The folder names a user can give that a shell would rewrite: an accent, a
 # space, and a literal %TEMP% that cmd.exe and WScript.Shell.Run would expand.
@@ -193,6 +200,113 @@ def test_a_launcher_setting_for_the_kind_wins(bundle):
     paths, _ = paths_for(script, bundle / "bin" / "pythonw.exe")
     env = winlaunch.environment(paths, {"BGBG_INSTALL_KIND": "windows-source"})
     assert "BGBG_INSTALL_KIND" not in env, "the setting already in the environment stays"
+
+
+def test_only_the_release_bundle_is_held_against_a_swap(tmp_path, bundle):
+    script = bundle / "app" / "src" / "bgbg" / "plat" / "winlaunch.py"
+    paths, _ = paths_for(script, bundle / "bin" / "pythonw.exe")
+    assert paths["bundle"] == str(bundle), (
+        "Setup swaps the release bundle, so the launcher holds it"
+    )
+    install = tmp_path / "source-install"
+    install.mkdir()
+    paths, _ = paths_for(
+        tmp_path / "src" / "bgbg" / "plat" / "winlaunch.py",
+        tmp_path / "ucrt64" / "bin" / "pythonw.exe",
+        f"--install={install}",
+    )
+    assert paths["bundle"] is None, "a source install's folders aren't swapped by Setup"
+
+
+@pytest.fixture
+def loaded_library(tmp_path):
+    """A library loaded from bundle\\bin, as the interpreter's own DLLs are.
+
+    Yields the bundle and the library's path; unloads it after.
+    """
+    import ctypes
+
+    bundle = tmp_path / "runtime"
+    (bundle / "bin").mkdir(parents=True)
+    library = bundle / "bin" / "probe.dll"
+    shutil.copy(os.path.join(os.environ["SystemRoot"], "System32", "version.dll"), library)
+    handle = ctypes.WinDLL(str(library))
+    yield bundle, library
+    ctypes.WinDLL("kernel32").FreeLibrary(ctypes.c_void_p(handle._handle))
+
+
+@windows_only
+def test_a_library_still_at_its_path_is_not_stale(loaded_library):
+    bundle, _ = loaded_library
+    assert winlaunch.stale_images(bundle) == [], (
+        "the loader rewrites only ImageBase, so a library matches its own file"
+    )
+
+
+@windows_only
+def test_a_library_swapped_out_after_it_loaded_is_stale(loaded_library):
+    """Setup renamed the bundle aside and a rebuilt one in, after this process
+    loaded its interpreter: the same path now names another file."""
+    bundle, library = loaded_library
+    os.rename(bundle, f"{bundle}.old-0000abcd")
+    (bundle / "bin").mkdir(parents=True)
+    rebuilt = bytearray(open(f"{bundle}.old-0000abcd\\bin\\probe.dll", "rb").read())
+    pe = int.from_bytes(rebuilt[0x3C:0x40], "little")
+    # A rebuild's time stamp, in the COFF header right after "PE\0\0".
+    rebuilt[pe + 8 : pe + 12] = (int.from_bytes(rebuilt[pe + 8 : pe + 12], "little") ^ 1).to_bytes(
+        4, "little"
+    )
+    library.write_bytes(bytes(rebuilt))
+    stale = winlaunch.stale_images(bundle)
+    # Compared as files: Windows spells the path with "\", and MSYS2's Python
+    # with MSYSTEM set spells str(library) with "/".
+    assert len(stale) == 1 and os.path.samefile(stale[0], library), (
+        f"the loaded library isn't the file at its path, so the launch must start again: {stale}"
+    )
+
+
+@windows_only
+def test_holding_the_bundle_refuses_its_swap_but_not_the_workers(bundle):
+    """Setup's swap renames the bundle; the window's GPU support renames
+    bundle\\worker while it runs. The hold must stop the first only."""
+    (bundle / "worker").mkdir()
+    held, runtime = winlaunch.hold_runtime(str(bundle), {})
+    assert held is not None, "the bundle has a versions.json to hold"
+    try:
+        assert runtime is winlaunch.Runtime.CURRENT, "nothing was swapped"
+        with pytest.raises(PermissionError):
+            os.rename(bundle, f"{bundle}.old-0000abcd")
+        os.rename(bundle / "worker", bundle / "worker.old-0000abcd")
+    finally:
+        held.close()
+    os.rename(bundle, f"{bundle}.old-0000abcd")
+
+
+def test_a_bundle_without_versions_json_starts_as_before(bundle):
+    (bundle / "versions.json").unlink()
+    held, runtime = winlaunch.hold_runtime(str(bundle), {})
+    assert (held, runtime) == (None, winlaunch.Runtime.CURRENT), (
+        "a bundle from before Setup kept versions.json has nothing to hold"
+    )
+
+
+@windows_only
+def test_a_handed_over_start_lets_its_launcher_go(bundle):
+    """relaunch's old process waits on a pipe the new one closes once it holds
+    the bundle; the handle must not reach the app's environment."""
+    import msvcrt
+
+    read_fd, write_fd = os.pipe()
+    environ = {"BGBG_LAUNCH_HANDOFF": str(msvcrt.get_osfhandle(write_fd))}
+    held, runtime = winlaunch.hold_runtime(str(bundle), environ)
+    assert held is not None, "the bundle has a versions.json to hold"
+    try:
+        assert os.read(read_fd, 1) == b"", "the old launcher must see the pipe closed"
+        assert runtime is winlaunch.Runtime.CURRENT, "its launcher already held the current bundle"
+        assert "BGBG_LAUNCH_HANDOFF" not in environ, "launcher plumbing must not reach the app"
+    finally:
+        held.close()
+        os.close(read_fd)
 
 
 def test_a_launcher_setting_for_the_worker_wins(bundle):
