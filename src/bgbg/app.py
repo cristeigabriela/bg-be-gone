@@ -369,6 +369,7 @@ class _PendingSave:
     choices: tuple
     staging: str             # our temporary copy of the result, deleted afterwards
     part: str                # the temp file beside the target the worker writes
+    retry: Callable[[], None]  # the save's start, for its failure's Try again
 
 
 # PNG options for render(path, png_options) in Window._save_result: the saved
@@ -3672,13 +3673,15 @@ class Window(Adw.ApplicationWindow):
             # No reply will come to end the busy state: end it here.
             self._seg_set_busy(False)
             self.seg_status.set_text("Couldn't save: the background process isn't running.")
-            self._toast_error("Could not save the selection: the background process "
-                              "isn't running.")
+            self._save_failed("Couldn't save the selection",
+                              "the background process isn't running", self._on_seg_save)
 
-    def _seg_save_file(self, src, alpha, view=None):
+    def _seg_save_file(self, src, alpha, view=None, retry=None):
         """Offer the export at `src`, whose background `alpha` describes; `view`'s
-        rotate/flip goes into the file."""
+        rotate/flip goes into the file. `retry` starts the save again, for its
+        failure's Try again: Save selection's, unless the Segment page's."""
         view = view or self.seg_res_panel.view
+        retry = retry or self._on_seg_save
 
         def save(target, choices):
             # The result panel's rotate/flip goes into the file, as on Single.
@@ -3690,7 +3693,7 @@ class Window(Adw.ApplicationWindow):
                 else:
                     pb = transform_pixbuf(GdkPixbuf.Pixbuf.new_from_file(src), transform)
                     pb.savev(path, "png", *png_options)
-            self._save_result(target, choices, render, formats.PNG)
+            self._save_result(target, choices, render, formats.PNG, retry=retry)
         self._ask_save_path("_object", formats.save_formats(alpha), save)
 
     def _on_seg_cancel(self):
@@ -3994,7 +3997,8 @@ class Window(Adw.ApplicationWindow):
         return self.segment_result
 
     def save_segment(self, path, background):
-        self._seg_save_file(path, _alpha_of(background), self.segment_result.view)
+        self._seg_save_file(path, _alpha_of(background), self.segment_result.view,
+                            retry=self.segment.save)
 
     def seg_detail(self):
         return self._seg_detail()
@@ -4230,7 +4234,7 @@ class Window(Adw.ApplicationWindow):
                 "_nobg", (animated,), lambda target, choices: self._save_result(
                     target, choices, lambda path, _: shutil.copyfile(result, path), animated,
                     turn=turn,
-                    finished=release),
+                    finished=release, retry=self._on_save),
                 dismissed=release)
             return
         # The shown result and its rotate/flip, taken at the press: the encode
@@ -4247,7 +4251,7 @@ class Window(Adw.ApplicationWindow):
             transform_pixbuf(shown, transform).savev(path, "png", keys, values)
         self._ask_save_path("_nobg", formats.save_formats(self._result_alpha),
                             lambda target, choices: self._save_result(
-                                target, choices, render, formats.PNG))
+                                target, choices, render, formats.PNG, retry=self._on_save))
 
     def _replace_result(self, path):
         """Make `path` the result Save offers; an animation it replaces goes
@@ -4279,8 +4283,12 @@ class Window(Adw.ApplicationWindow):
             _remove_quietly(path)
             _remove_quietly(path + ".preview.png")
 
-    def _save_result(self, target, choices, render, rendered, finished=None, turn=None):
+    def _save_result(self, target, choices, render, rendered, finished=None, turn=None,
+                     retry=None):
         """Write a result to `target` off the UI thread, whole or not at all.
+
+        `retry` starts the save again from where the user started it, for a
+        failure's Try again: Single's Save when not given.
 
         render(path, png_options) writes the result, in format `rendered`, to
         `path`, on a background thread. A failed or interrupted save leaves the
@@ -4295,6 +4303,7 @@ class Window(Adw.ApplicationWindow):
           a copy, and the worker turns every frame of it into the temp file.
         """
         direct = rendered is target.format and turn is None
+        retry = retry or self._on_save
 
         def work():
             if direct:
@@ -4319,14 +4328,15 @@ class Window(Adw.ApplicationWindow):
             if finished is not None:
                 finished()                   # render is done with what it read
             if isinstance(result, (OSError, GLib.Error)):
-                self._report_save_failure(target, result)
+                self._report_save_failure(target, result, retry)
             elif isinstance(result, Exception):
                 self._after_save(SaveOutcome.FAILED)
                 raise result                 # a bug, not a save failure
             elif direct:
                 self._report_saved(target, choices)
             else:
-                self._save_via_worker(result, target, choices, staging=result, turn=turn)
+                self._save_via_worker(result, target, choices, staging=result, turn=turn,
+                                      retry=retry)
         self._saves_writing += 1
         offmain.run(work, written)
 
@@ -4399,10 +4409,19 @@ class Window(Adw.ApplicationWindow):
         self._remember(save_folder=os.path.dirname(target.path))
         self._after_save(SaveOutcome.WRITTEN)
 
-    def _report_save_failure(self, target, exc):
-        self._report_failure("saving " + target.path, exc, "Could not save %s: %s." % (
-            os.path.basename(target.path), plain_reason(exc)))
+    def _report_save_failure(self, target, exc, retry):
+        _log.error("saving %s failed", target.path, exc_info=exc)
+        self._save_failed("Couldn't save %s" % os.path.basename(target.path),
+                          plain_reason(exc), retry)
         self._after_save(SaveOutcome.FAILED)
+
+    def _save_failed(self, heading, reason, retry):
+        """A save failed: a dialog with Try again and the log, which waits for any other."""
+        self.notice_dialogs.add(notices.save_failed(heading, reason, retry, self._on_open_log))
+
+    def save_failed(self, heading, reason, retry):
+        """The Segment page's save failed (segment_page.SegmentHost)."""
+        self._save_failed(heading, reason, retry)
 
     def _saves_running(self):
         """Saves still being written: rendered off the UI thread, or re-encoded
@@ -4421,7 +4440,7 @@ class Window(Adw.ApplicationWindow):
             self._quit = Quit.NOT_ASKED
             self.close()
 
-    def _save_via_worker(self, src, target, choices, staging, turn=None):
+    def _save_via_worker(self, src, target, choices, staging, turn=None, retry=None):
         """Have the worker re-encode `src` as `target`; `staging` is ours to delete.
 
         With `turn`, a view's (rot, fh, fv), `src` is an animation the worker
@@ -4435,18 +4454,20 @@ class Window(Adw.ApplicationWindow):
             part = saving.part_beside(target)
         except OSError as e:
             _remove_quietly(staging)
-            self._report_save_failure(target, e)
+            self._report_save_failure(target, e, retry or self._on_save)
             return
         req = {"op": "convert", "input": src, "output": part}
         if turn is not None:
             rot, fh, fv = turn
             req = {"op": "turn", "input": src, "output": part, "rot": rot, "fh": fh, "fv": fv}
-        rid = self._send_job(Job.SAVE, req, save=_PendingSave(target, choices, staging, part))
+        retry = retry or self._on_save
+        rid = self._send_job(Job.SAVE, req,
+                             save=_PendingSave(target, choices, staging, part, retry))
         if rid == -1:
             _remove_quietly(staging)
             _remove_quietly(part)
-            self._toast_error("Could not save %s: the background process isn't running."
-                              % os.path.basename(target.path))
+            self._save_failed("Couldn't save %s" % os.path.basename(target.path),
+                              "the background process isn't running", retry)
             self._after_save(SaveOutcome.FAILED)
 
     def _on_save_reply(self, pending, msg):
@@ -4454,15 +4475,15 @@ class Window(Adw.ApplicationWindow):
         if msg["type"] == "error":
             _remove_quietly(pending.part)
             _log.warning("saving %s failed: %s", pending.target.path, msg["message"])
-            self._toast_error("Could not save %s: %s" % (
-                os.path.basename(pending.target.path), msg["message"]))
+            self._save_failed("Couldn't save %s" % os.path.basename(pending.target.path),
+                              msg["message"], pending.retry)
             self._after_save(SaveOutcome.FAILED)
             return
         try:
             os.replace(pending.part, pending.target.path)
         except OSError as e:
             _remove_quietly(pending.part)
-            self._report_save_failure(pending.target, e)
+            self._report_save_failure(pending.target, e, pending.retry)
             return
         self._report_saved(pending.target, pending.choices)
 

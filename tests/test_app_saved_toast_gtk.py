@@ -91,7 +91,8 @@ def save(window: Window, folder: Path, written: Written) -> str:
     part.write_bytes(b"jpeg")
     staging = folder / "staging.png"
     staging.write_bytes(b"png")
-    pending = app._PendingSave(target, choices, str(staging), str(part))
+    # No Try again here: the save succeeds.
+    pending = app._PendingSave(target, choices, str(staging), str(part), lambda: None)
     window._on_save_reply(pending, {"type": "saved"})
     return target.path
 

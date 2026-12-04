@@ -412,6 +412,9 @@ class SegmentHost(Protocol):
 
     def remember(self, **values: Any) -> None: ...
 
+    def save_failed(self, heading: str, reason: str, retry: Callable[[], None]) -> None:
+        """Say a save failed, in a dialog with Try again, which runs ``retry``, and the log."""
+
     def toast(self, text: str, button: str = "",
               clicked: Callable[[], None] | None = None, timeout: int = 3) -> Any:
         """Show a toast; with ``button``, clicked() runs on it. Returns the Adw.Toast.
@@ -4035,8 +4038,10 @@ class SegmentPage:
                 or edges not in (Edges.FINISHING, Edges.FINISHED)):
             # Stopped, failed, edited, another level or image: the pending Save is off.
             if edges is Edges.FAILED:
-                # Only the failure is news: the user did the rest themselves.
-                self.host.toast(words.SAVE_DROPPED)
+                # Only the failure is news: the user did the rest themselves. Try
+                # again asks Save's question anew, beside the slot's Refine again.
+                self.host.save_failed(words.SAVE_DROPPED, words.SAVE_DROPPED_WHY,
+                                      lambda: self.save() and None)
             self._save_when = None
         self.result_toggle.set_label("Result • Preview edit" if binding is not None
                                      and binding.editing is not None else "Result")
