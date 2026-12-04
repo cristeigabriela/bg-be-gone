@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A stand-in release's metainfo, two versions past the code's 1.4.0 entry, for
+     the update check's tests: bullets, inline markup, a translated paragraph,
+     an entry with no description, and one whose version can't be placed. -->
+<component type="desktop-application">
+  <id>io.github.cristeigabriela.BgBeGone</id>
+  <name>bg-be-gone</name>
+  <releases>
+    <release version="1.6.0" date="2026-12-20">
+      <description>
+        <p>Segment remembers your
+           objects between sessions.</p>
+        <ul>
+          <li>Reopen an image and its objects come back</li>
+          <li>Batch keeps <em>every</em> output folder you used</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.5.1" date="2026-12-12"/>
+    <release version="1.5.0-preview" date="2026-12-08">
+      <description>
+        <p>A preview that never shipped.</p>
+      </description>
+    </release>
+    <release version="1.5.0" date="2026-12-10">
+      <description>
+        <p>bg-be-gone tells you when a new version is out.</p>
+        <p xml:lang="de">bg-be-gone sagt Bescheid, wenn eine neue Version da ist.</p>
+      </description>
+    </release>
+    <release version="1.4.0" date="2026-12-03">
+      <description>
+        <p>GPU support on Linux, added from the window.</p>
+      </description>
+    </release>
+  </releases>
+</component>

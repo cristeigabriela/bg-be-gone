@@ -1,9 +1,13 @@
-"""No model download in src/ bypasses download.py.
+"""No URL in src/ is opened around download.py.
 
 Every download goes through download.fetch, which resumes a connection that
 stalls or crawls. A download over a connection of its own fails for good on
 one timeout, as Segment's and rembg's did. This scan fails on any call
 outside download.py that opens a URL.
+
+A small read, such as the update check's redirect, metainfo and HEAD, goes
+through download.ask: one connection, fetch's stall timeout, the app's
+User-Agent, and a cap on the body, so a file can't pass as a small read.
 
 rembg calls pooch from its own code, outside src/: test_download_resume.py
 and test_worker_download.py cover that route.
@@ -94,6 +98,8 @@ MODULES_BUT_HELPER = [
 @pytest.mark.parametrize("module", MODULES_BUT_HELPER)
 def test_no_module_downloads_around_the_helper(module: Path):
     assert downloads_in(module) == [], (
-        f"{module.relative_to(SRC)} opens a URL itself: download through download.fetch "
-        "(or download.rembg_downloads for rembg), which resumes a stalled connection"
+        f"{module.relative_to(SRC)} opens a URL itself: download a file through download.fetch "
+        "(or download.rembg_downloads for rembg), which resumes a stalled connection; "
+        "read a header, a redirect or a short document through download.ask, "
+        "which caps the body and sends the app's User-Agent"
     )

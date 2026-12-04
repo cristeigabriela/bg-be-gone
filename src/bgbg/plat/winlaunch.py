@@ -20,6 +20,11 @@ GSETTINGS_SCHEMA_DIR under a "%TEMP%" folder would point somewhere else.
 - A source install runs the checkout's copy and names its install folder,
   where the worker and the app icon live; install.ps1 records the rest in
   that folder's bg-be-gone-install.json.
+
+The app learns what kind of install it is from here (updates.py): a release,
+a test build or a source install. A source install's version is left to the
+app, which takes the one its code carries: install.ps1 recorded the
+checkout's version once, and a later pull moves the code on.
 """
 
 import json
@@ -28,6 +33,13 @@ import sys
 
 _INSTALL_FLAG = "--install="
 _MANIFEST = "bg-be-gone-install.json"
+
+# updates.InstallKind's values, spelled out: this runs before the app's
+# modules can be imported. tests/test_winlaunch.py checks they agree.
+RELEASE = "windows-release"
+TEST_BUILD = "windows-test"  # package-windows.ps1 -TestName
+SOURCE = "windows-source"
+KINDS = (RELEASE, TEST_BUILD, SOURCE)
 
 
 class LaunchError(Exception):
@@ -68,13 +80,18 @@ def layout(argv, script=__file__, interpreter=sys.executable):
             app_argv.append(arg)
 
     app_id = None
+    variant = None
     if install is None:  # the release bundle: one folder holds it all
         root = gtk_root
-        version = _read_json(os.path.join(root, "versions.json")).get("app")
+        versions = _read_json(os.path.join(root, "versions.json"))
+        version = versions.get("app")
+        variant = versions.get("variant")
+        kind = TEST_BUILD if versions.get("test_name") else RELEASE
     else:
         root = install
         manifest = _read_json(os.path.join(root, _MANIFEST))
-        version = manifest.get("app_version")
+        version = None  # the code's own (module doc)
+        kind = SOURCE
         # install.ps1 -AppId: a second install that runs beside the usual one.
         app_id = manifest.get("app_id")
     paths = {
@@ -85,6 +102,8 @@ def layout(argv, script=__file__, interpreter=sys.executable):
         "icons": os.path.join(root, "share", "icons"),
         "version": version,
         "app_id": app_id,
+        "kind": kind,
+        "variant": variant,
     }
     return paths, app_argv
 
@@ -106,6 +125,10 @@ def environment(paths, environ):
         env["BGBG_VERSION"] = paths["version"]
     if paths["app_id"] and not environ.get("BGBG_APP_ID"):
         env["BGBG_APP_ID"] = paths["app_id"]
+    if not environ.get("BGBG_INSTALL_KIND"):
+        env["BGBG_INSTALL_KIND"] = paths["kind"]
+    if paths["variant"] and not environ.get("BGBG_VARIANT"):
+        env["BGBG_VARIANT"] = paths["variant"]
     return env
 
 

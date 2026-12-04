@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A <release> with no version: nothing can tell where its notes belong. -->
+<component type="desktop-application">
+  <releases>
+    <release date="2026-12-10">
+      <description>
+        <p>Which version is this?</p>
+      </description>
+    </release>
+  </releases>
+</component>

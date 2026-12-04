@@ -8,7 +8,8 @@
 
   - versions.json at its top: the app version, the variant, and the GTK,
     Python, onnxruntime and torch versions inside, so every artifact says
-    what it was built from;
+    what it was built from, and a test build's -TestName (the app then
+    offers no update: the release's Setup would install beside it);
   - the launch module the shortcuts run (-m bg_be_gone_launch);
   - tools\: the scripts Setup runs, and on directml the PyTorch add-on;
   - bytecode for the app from the worker's Python too;
@@ -79,6 +80,8 @@ $versions = [ordered]@{
     gtk     = Get-Content -LiteralPath $gtkRecord -Raw | ConvertFrom-Json
     worker  = Get-Content -LiteralPath (Join-Path $workerDir 'versions.json') -Raw | ConvertFrom-Json
 }
+# plat\winlaunch.py reads it: a test build shows the update marker only.
+if ($TestName) { $versions.test_name = $TestName }
 Remove-Item -LiteralPath $gtkRecord
 Write-Utf8File (Join-Path $Bundle 'versions.json') ($versions | ConvertTo-Json -Depth 5)
 
