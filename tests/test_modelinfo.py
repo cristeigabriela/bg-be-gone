@@ -17,7 +17,6 @@ from modelinfo import (
     precision_row_subtitle,
     precision_switch_cost,
     row_subtitle,
-    size_text,
     torch_stack,
 )
 
@@ -358,18 +357,3 @@ def test_the_full_precision_row_says_what_runs_and_what_switching_costs(
 )
 def test_a_precision_switch_costs_disk_only_where_it_needs_another_file(info, engine, cost):
     assert precision_switch_cost(info, engine) == cost
-
-
-@pytest.mark.parametrize(
-    "n_bytes, expected",
-    [
-        (4_574_861, "4.4 MB"),  # under 10 MB keeps a decimal
-        (44_173_029, "42 MB"),
-        (972_666_916, "928 MB"),
-        (1_024_331_469, "977 MB"),  # 1.02 GB on the wire, but under 1024 MiB
-        (1_200_000_000, "1.1 GB"),
-    ],
-    ids=["tiny", "small", "large", "just under a gibibyte", "over a gibibyte"],
-)
-def test_download_sizes_read_like_the_file_manager(n_bytes, expected):
-    assert size_text(n_bytes) == expected, "sizes are in binary units, as Windows and GNOME show"

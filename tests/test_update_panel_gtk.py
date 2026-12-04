@@ -276,9 +276,9 @@ def test_see_what_s_new_opens_the_dialog_with_the_size_and_the_notes(release, wi
     assert isinstance(dialog, Adw.AlertDialog)
     assert dialog.get_heading() == "bg-be-gone 1.6.0"
     spin_until(lambda: "download" in dialog.get_body(), "the notes and size loading")
+    # SETUP_BYTES in 2^20 bytes to a MB, as GPU support and the footer count it.
     assert dialog.get_body() == (
-        f"You have 1.4.0. The download is {GLib.format_size(SETUP_BYTES)}. "
-        "Your models and settings stay."
+        "You have 1.4.0. The download is 172 MB. Your models and settings stay."
     )
     labels = [w.get_label() for w in _descendants(dialog) if isinstance(w, Gtk.Label)]
     assert {"1.6.0", "1.5.0"} <= set(labels), "every version since 1.4.0 with notes has a heading"

@@ -38,6 +38,7 @@ import onnxruntime as ort
 import background
 import download
 import modelinfo
+from bytesize import size_text
 from engines.gpufault import ALLOCATION_FAILURES as _ALLOCATION_FAILURES
 from engines.selection import Engine
 from modelinfo import TorchStack
@@ -150,8 +151,8 @@ class SegDownloadIncompleteError(SegAcquireError):
         self.url = url
         self.done = done
         self.total = total
-        self.user_message = ("The Segment model's download stopped early (%d of %d MB). "
-                             "Try again." % (done >> 20, total >> 20))
+        self.user_message = ("The Segment model's download stopped early (%s of %s). "
+                             "Try again." % (size_text(done), size_text(total)))
 
 
 class SegModelArchiveError(SegAcquireError):

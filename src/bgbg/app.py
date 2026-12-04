@@ -46,6 +46,7 @@ import colorscheme  # noqa: E402
 import formats  # noqa: E402
 from gi.repository import GObject  # noqa: E402
 import modelinfo  # noqa: E402
+from bytesize import size_text  # noqa: E402
 from modelinfo import Device, Pick, TorchStack  # noqa: E402
 from engines import selection  # noqa: E402  (standard library only)
 from engines import HalfPrecision, Precision, TorchModel  # noqa: E402
@@ -1307,19 +1308,18 @@ class Window(Adw.ApplicationWindow):
 
     @staticmethod
     def _download_text(msg):
-        """A download reply as text, like "312 of 973 MB (32%)"; only the MB
-        when the server gave no size."""
-        mb = 1024 * 1024
+        """A download reply as text, like "312 MB of 973 MB (32%)"; only the
+        first size when the server gave no total."""
         if not msg.get("total"):
-            return "%d MB" % (msg["done"] // mb)
-        return "%d of %d MB (%d%%)" % (msg["done"] // mb, msg["total"] // mb,
-                                       100 * msg["done"] // msg["total"])
+            return size_text(msg["done"])
+        return "%s of %s (%d%%)" % (size_text(msg["done"]), size_text(msg["total"]),
+                                    100 * msg["done"] // msg["total"])
 
     def _footer_download(self, msg):
-        mb = 1024 * 1024
         if msg.get("total"):
-            self._footer_progress(msg["done"] // mb, msg["total"] // mb)
-            self.footer_progress.set_text("%d / %d MB" % (msg["done"] // mb, msg["total"] // mb))
+            self._footer_progress(msg["done"], msg["total"])
+            self.footer_progress.set_text(
+                "%s / %s" % (size_text(msg["done"]), size_text(msg["total"])))
         if msg.get("total") and msg["done"] >= msg["total"]:
             self._footer_loading()             # loading the model comes next
 
@@ -1980,7 +1980,7 @@ class Window(Adw.ApplicationWindow):
         self._vitmatte_noticed.add(edge)
         weights = VITMATTE[edge]
         self._toast("%s downloads ViTMatte %s (%s) once, then runs from disk."
-                    % (edge.label, weights.size_of.value, modelinfo.size_text(weights.size)))
+                    % (edge.label, weights.size_of.value, size_text(weights.size)))
 
     def _on_edge_device(self, msg):
         """A ViTMatte loaded: where it runs, and its weights are on disk now."""

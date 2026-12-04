@@ -26,6 +26,7 @@ from gi.repository import Adw, Gio, GLib, Gtk, Pango
 import gpubackend
 import gpusetup
 import setupcli
+from bytesize import size_text
 from gpubackend import AppImageRuntimes, Backend, Scan
 from gpuruntime import Component
 from gpusetup import Default, FileDetail, Offer, Progress, SetupError, State, Step
@@ -177,7 +178,7 @@ def describe_offer(offer: Offer, device: str | None = None) -> str:
     runs = gpusetup.RUNS[offer.component]
     if offer.state in (State.INSTALLED, State.STAGED):
         return f"Runs on {device} · {runs}" if device else f"{runs[:1].upper()}{runs[1:]}"
-    return f"{gpusetup.format_bytes(offer.download_bytes)} download · {runs}"
+    return f"{size_text(offer.download_bytes)} download · {runs}"
 
 
 def step_text(progress: Progress, elapsed_s: float) -> str:
@@ -309,7 +310,7 @@ class RuntimeRow(Adw.ActionRow):
         self.bar.set_text("Starting…")
         # Short while the bar takes the row's width: the bar says the rest.
         if self.offer is not None:
-            self.set_subtitle(f"{gpusetup.format_bytes(self.offer.download_bytes)} download")
+            self.set_subtitle(f"{size_text(self.offer.download_bytes)} download")
         self.action.set_label("Cancel")
         self.action.remove_css_class("suggested-action")
         self.action.set_visible(True)

@@ -31,11 +31,10 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 
+from bytesize import MIB, size_text
 from engines import HalfPrecision, Precision
 from engines.describe import TORCH_AMD, TORCH_NVIDIA
 from engines.selection import Engine
-
-MIB = 1 << 20
 
 
 class Family(enum.Enum):
@@ -478,29 +477,17 @@ class Device(enum.Enum):
     CPU_SINCE_GPU_FAILED = "cpu since the gpu failed"
 
 
-def size_text(n_bytes: int) -> str:
-    """A download size the way Windows and GNOME Files show it: 928 MB, 1.2 GB."""
-    mib = n_bytes / MIB
-    if mib >= 1024:
-        return "%.1f GB" % (mib / 1024)
-    if mib >= 10:
-        return "%d MB" % round(mib)
-    return "%.1f MB" % mib
-
-
 def vram_text(mib: int | Measured | None) -> str:
     if mib is None:
         return "VRAM unknown"
     if isinstance(mib, Measured):
         return mib.value
-    if mib >= 1024:
-        return "~%.1f GB VRAM" % (mib / 1024)
-    return "~%d MB VRAM" % mib
+    return f"~{size_text(mib * MIB)} VRAM"
 
 
 def free_text(free_mib: int) -> str:
     """Free VRAM, as Auto's reason: "11.2 GB free"."""
-    return "%.1f GB free" % (free_mib / 1024)
+    return f"{size_text(free_mib * MIB)} free"
 
 
 def entry_subtitle(

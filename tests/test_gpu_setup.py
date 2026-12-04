@@ -25,6 +25,7 @@ import download
 import gpubackend
 import gpuruntime
 import gpusetup
+from bytesize import size_text
 from gpuruntime import Component
 from gpusetup import Default, Gpu, State, Step, Vendor
 from indexserver import Body, IndexServer, make_wheel, write_lock
@@ -178,7 +179,7 @@ def test_a_runtime_installed_from_another_lock_is_an_update(tmp_path):
 def test_offers_name_the_build_and_its_download_size(tmp_path):
     offer = gpusetup.offers(amd("gfx1201"), str(tmp_path), str(LOCKS), system(Rocm.MISSING)).torch
     assert offer.title == "PyTorch (gfx1201)"
-    assert gpusetup.format_bytes(offer.download_bytes) == "1.9 GB", "the size the choice shows"
+    assert size_text(offer.download_bytes) == "1.9 GB", "the size the choice shows"
 
 
 # ---------------------------------------------------------------------------

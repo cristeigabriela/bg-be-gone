@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from modelinfo import size_text
+from bytesize import size_text
 
 
 class EdgeQuality(Enum):

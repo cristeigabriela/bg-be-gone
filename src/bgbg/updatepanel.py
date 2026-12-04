@@ -39,7 +39,6 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 import appimageupdate  # noqa: E402
 import gpupanel  # noqa: E402
 import gpuruntime  # noqa: E402
-import gpusetup  # noqa: E402
 import notices  # noqa: E402
 import offmain  # noqa: E402
 import plat  # noqa: E402
@@ -48,6 +47,7 @@ import releasenotes  # noqa: E402
 import updates  # noqa: E402
 import winupdatepanel  # noqa: E402
 from appimageupdate import Preview, Writable  # noqa: E402
+from bytesize import size_text  # noqa: E402
 from releasenotes import Bullets, Paragraph, Release  # noqa: E402
 from updates import Banner, Checks, Details, InstallKind, Latest, LaunchStep, Trigger  # noqa: E402
 from winupdate import After, Stage  # noqa: E402
@@ -487,11 +487,10 @@ class UpdatePanel:
         """
         lines = [f"You have {self.updates.running}."]
         if details is not None and details.size is not None:
-            lines.append(f"The download is {GLib.format_size(details.size)}.")
+            lines.append(f"The download is {size_text(details.size)}.")
         lines.append("Your models and settings stay.")
         for runtime in preview.runtimes if preview is not None else ():
-            # In GPU support's own units, so its Update shows the same size.
-            size = gpusetup.format_bytes(runtime.download_bytes)
+            size = size_text(runtime.download_bytes)
             lines.append(f"{runtime.title} needs an update too, from GPU support: {size}.")
         if preview is not None and preview.writable is Writable.NO:
             lines.append(
