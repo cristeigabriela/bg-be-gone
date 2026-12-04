@@ -65,6 +65,12 @@ def settle(until, deadline: float = DEADLINE_S) -> None:
 
 
 def assert_shows_all(menu: Gtk.PopoverMenu, what: str) -> None:
+    """Once `menu` is laid out, it shows all of its content, with no scrollbar.
+
+    A menu is mapped a frame before its first layout. Until then it has no size and
+    both its scrollbars show, and on a slow display the main loop can go quiet between.
+    """
+    settle(lambda: menu.get_width() > 0)
     view = view_of(menu)
     assert view.content == view.shown, (
         f"{what} has room on screen, so it must show all of itself, not scroll or clip"
