@@ -320,11 +320,10 @@ class Install(enum.Enum):
     SOURCE = TESTDATA / "engine" / "profile-torch-failed.json"
 
 
-# How each kind of install retries, as the notice words it.
+# How each kind of install's notice says to retry: a release's GPU support
+# button retries, so its text has none; a source install re-runs install.ps1.
 RETRY = {
-    Install.SETUP: (
-        'Retry: close bg-be-gone, then run "Add PyTorch to bg-be-gone" from the Start menu.'
-    ),
+    Install.SETUP: None,
     Install.SOURCE: "Retry: run install.ps1 again.",
 }
 
@@ -352,10 +351,33 @@ def test_pytorch_asked_for_after_its_install_failed_says_why_and_how_to_retry(
     assert w.ready["engine"] == "ort", "BiRefNet runs on ONNX Runtime meanwhile"
     notices = [m for m in startup_notices(w) if "PyTorch setup failed during install" in m]
     assert notices, "the user learns that adding PyTorch failed"
-    assert RETRY[install] in notices[0], f"and how to retry it: {notices[0]}"
+    if RETRY[install] is None:
+        assert "Retry:" not in notices[0], f"the button retries; the text needn't: {notices[0]}"
+    else:
+        assert RETRY[install] in notices[0], f"and how to retry it: {notices[0]}"
     assert notices[0].endswith(f"Why: {reason}"), (
         f"and why, last, since a long reason is cut off in the toast: {notices[0]}"
     )
+
+
+# The button each kind of install's notice asks for: GPU support retries in a
+# release; a source install has none to open.
+BUTTON = {Install.SETUP: "gpu-support", Install.SOURCE: None}
+
+
+@pytest.mark.parametrize("install", list(Install), ids=lambda i: i.name.lower())
+def test_a_failed_pytorch_install_offers_gpu_support_where_the_window_has_it(
+    start_worker, torch_env, install
+):
+    """An upgrade whose PyTorch failed goes ahead on DirectML; the next start
+    says so, with a way to retry that doesn't need closing the window."""
+    w = start_worker(failed_install(torch_env, install))
+    _, seen = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
+    notices = [
+        r for r in seen if r.get("type") == "notice" and "PyTorch setup failed" in r["message"]
+    ]
+    assert notices, "the user learns that adding PyTorch failed"
+    assert notices[0].get("action") == BUTTON[install], f"the notice's button: {notices[0]}"
 
 
 def test_automatic_after_pytorchs_install_failed_says_so(start_worker, torch_env):

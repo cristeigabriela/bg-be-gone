@@ -1,14 +1,19 @@
 <#
   A stand-in for setup-runtime.ps1 (test-setup-pytorch-step.ps1): the stand-in
-  release has no worker or frontend to probe, so Install just moves it into
-  place, and Uninstall removes it. Both work only inside the test's own
-  install folder, which Setup passes as -App.
+  release has no worker or frontend to probe. Prepare makes the staging folder
+  and plans PyTorch, Install just moves the folder into place, and Uninstall
+  removes it. Each records its arguments in setup-step-<action>.json in -App,
+  and works only inside the test's own install folder, which Setup passes.
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Install', 'Uninstall')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Install', 'Uninstall')][string]$Action,
     [Parameter(Mandatory)][string]$App,
     [string]$Staged,
+    [string]$Manifest,
+    [string]$PyTorchLock,
+    [string]$ResultFile,
+    [string]$PyTorch,
     [string]$LogFile
 )
 
@@ -16,7 +21,14 @@ $ErrorActionPreference = 'Stop'
 $runtime = Join-Path $App 'runtime'
 if ($LogFile) { $null = Start-Transcript -LiteralPath $LogFile -Force }
 try {
-    if ($Action -eq 'Install') {
+    $record = [ordered]@{ staged = $Staged; manifest = $Manifest; pytorch_lock = $PyTorchLock; pytorch = $PyTorch }
+    Set-Content -LiteralPath (Join-Path $App "setup-step-$($Action.ToLowerInvariant()).json") -Value ($record | ConvertTo-Json) -Encoding UTF8
+    if ($Action -eq 'Prepare') {
+        New-Item -ItemType Directory -Force $Staged | Out-Null
+        $plan = if ($PyTorchLock) { 'stage' } else { 'none' }
+        Set-Content -LiteralPath $ResultFile -Encoding ASCII -Value @(
+            "staging=$(Split-Path -Leaf $Staged)", 'mode=stage', "pytorch=$plan")
+    } elseif ($Action -eq 'Install') {
         Rename-Item -LiteralPath $Staged 'runtime'
         Write-Host "Stand-in runtime in place at $runtime"
     } elseif (Test-Path -LiteralPath $runtime) {

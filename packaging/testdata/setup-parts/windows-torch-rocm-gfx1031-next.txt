@@ -1,0 +1,2 @@
+# Stand-in for the next release's PyTorch lock: same name, new pins.
+torch==2.12.0+rocm7.3

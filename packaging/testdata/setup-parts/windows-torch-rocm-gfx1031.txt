@@ -1,0 +1,2 @@
+# Stand-in for a PyTorch lock: Setup compares its name and bytes, never installs it.
+torch==2.11.0+rocm7.2

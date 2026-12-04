@@ -6,16 +6,20 @@
 [CmdletBinding()]
 param(
     [switch]$WaitOnExit,
-    [string]$LogFile
+    [string]$LogFile,
+    [string]$Stage
 )
 
 $ErrorActionPreference = 'Stop'
-# tools\ in the runtime, in {app}.
+# tools\ in the staging folder, in {app}.
 $app = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $record = [ordered]@{
     script = $PSCommandPath
     command_line = [Environment]::CommandLine
     wait_on_exit = [bool]$WaitOnExit
+    stage = $Stage
+    # Whether the swap already ran: it must not have.
+    runtime_in_place = Test-Path -LiteralPath (Join-Path $app 'runtime')
 }
 Set-Content -LiteralPath (Join-Path $app 'pytorch-step.json') -Value ($record | ConvertTo-Json) -Encoding UTF8
 

@@ -537,6 +537,11 @@ class Writer:
         pass
 
 
+class UpdatePanel:
+    def stop(self) -> None:
+        pass
+
+
 class SwapWindow(Adw.Window):
     """Just what a Restart and closing the window run, with the worker stood in."""
 
@@ -554,6 +559,9 @@ class SwapWindow(Adw.Window):
         self._engine_switch = None
         self.batch = Batch()
         self._settings_writer = Writer()
+        # The real window builds its update panel in __init__, before it can
+        # be shown, so every close stops one.
+        self.update_panel = UpdatePanel()
         self.tmpdir = str(tmp_path / "tmp")
         self.toasts: list[str] = []
         self.gpu_task = gpupanel.FooterTask()

@@ -5,11 +5,15 @@ bin folder first on PATH, for the GTK frontend. The worker is a different
 CPython, which would read both as its own; a shared MSYS2 or Git's tools on
 PATH would lend it the wrong zlib or libstdc++. Pure Python, so these run on
 every system.
+
+Also what the app's start finishes after an interrupted upgrade, which runs
+Setup's own PowerShell on Windows.
 """
 
 import os
 import subprocess
 import sys
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -148,3 +152,93 @@ def test_the_nvidia_smi_fallback_measures_only_the_adapter_directml_uses(
         lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=output, stderr=""),
     )
     assert windows.probe_vram() == expected, "SAM picks its model by these numbers"
+
+
+PACKAGING = Path(__file__).resolve().parent.parent / "packaging"
+
+
+@pytest.fixture
+def setup_folder(tmp_path):
+    """Setup's folder with a release in it: runtime\\tools as Setup installs them.
+
+    Returns the path this module would have inside that release.
+    """
+    tools = tmp_path / "bg-be-gone" / "runtime" / "tools"
+    tools.mkdir(parents=True)
+    for name in ("setup-runtime.ps1", "BgBeGone.Windows.psm1"):
+        (tools / name).write_bytes((PACKAGING / name).read_bytes())
+    return tools.parent / "app" / "src" / "bgbg" / "plat" / "windows.py"
+
+
+def test_a_release_finds_setups_folder_around_it(setup_folder):
+    found = windows.release_folders(setup_folder)
+    assert found is not None, "a release Setup installed has Setup's folder around it"
+    runtime, folder = found
+    assert runtime == str(setup_folder.parents[4]), "the release is the runtime folder"
+    assert folder == str(setup_folder.parents[5]), "Setup's folder holds the runtime"
+
+
+def test_a_source_checkout_has_no_setup_folder(tmp_path):
+    here = tmp_path / "checkout" / "src" / "bgbg" / "plat" / "windows.py"
+    assert windows.release_folders(here) is None, "only a release Setup installed has leftovers"
+
+
+class Leftover(Enum):
+    NONE = "none"
+    STAGING_RECORD = "setup-staging.txt"
+    OLD_RUNTIME = "runtime.old-1234abcd"
+    UNRECORDED_STAGING = "runtime.new-1234abcd"
+    OTHER_FOLDER = "runtime.old-mine"
+
+
+class Start(Enum):
+    CLEANUP = "cleanup"  # the app runs Setup's cleanup
+    NOTHING = "nothing"  # no PowerShell starts
+
+
+@pytest.mark.parametrize(
+    ("leftover", "expected"),
+    [
+        # A fresh install, or one whose last upgrade finished cleanly.
+        (Leftover.NONE, Start.NOTHING),
+        # A staging folder Setup recorded: interrupted, or ready and waiting.
+        (Leftover.STAGING_RECORD, Start.CLEANUP),
+        # An old release that was still in use when Setup swapped it out.
+        (Leftover.OLD_RUNTIME, Start.CLEANUP),
+        # The odd one out: a staging folder without its record is only
+        # uninstall's, since nothing says it's Setup's whole.
+        (Leftover.UNRECORDED_STAGING, Start.NOTHING),
+        # A folder whose name isn't Setup's.
+        (Leftover.OTHER_FOLDER, Start.NOTHING),
+    ],
+    ids=lambda case: case.name.lower() if isinstance(case, Leftover) else case.value,
+)
+def test_only_what_setup_left_wakes_the_cleanup(tmp_path, leftover, expected):
+    if leftover is Leftover.STAGING_RECORD:
+        (tmp_path / leftover.value).write_text("staging=runtime.new-1234abcd\n", encoding="utf-8")
+    elif leftover is not Leftover.NONE:
+        (tmp_path / leftover.value).mkdir()
+    assert windows.update_leftovers(tmp_path) is (expected is Start.CLEANUP), (
+        "the app starts PowerShell only for Setup's leftovers"
+    )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs Setup's PowerShell")
+def test_the_apps_start_removes_a_staging_folder_setup_left(setup_folder, tmp_path, monkeypatch):
+    """A power-off while Setup built its copy: the next start removes it, and
+    the installed release stays."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "data"))
+    folder = setup_folder.parents[5]
+    staged = folder / "runtime.new-1234abcd"
+    (staged / "bin").mkdir(parents=True)
+    (staged / "bin" / "python.exe").write_bytes(b"half extracted")
+    (folder / "setup-staging.txt").write_text(
+        "staging=runtime.new-1234abcd\r\nstate=staging\r\nsource=none\r\ntarget=x\r\n",
+        encoding="utf-8",
+    )
+    windows.clear_update_leftovers(setup_folder)
+    assert not staged.exists(), "the interrupted staging folder must go"
+    assert not (folder / "setup-staging.txt").exists(), "its record goes with it"
+    assert (folder / "runtime" / "tools" / "setup-runtime.ps1").exists(), (
+        "the installed release stays"
+    )

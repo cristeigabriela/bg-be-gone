@@ -13,6 +13,8 @@
   - the launch module the shortcuts run (-m bg_be_gone_launch);
   - tools\: the scripts Setup runs, and on directml the PyTorch add-on;
   - bytecode for the app from the worker's Python too;
+  - parts.json: each part's files and their sha256, so Setup reuses the
+    installed parts that didn't change instead of extracting them;
   - last, its inventory, so Setup and uninstall know every file it holds.
 
   The script fails if the installer is missing, empty, or 2 GiB or more
@@ -37,6 +39,11 @@
 .PARAMETER TestName
   Build a test installer that installs beside the real one, under its own
   AppId, Start Menu entry and Open with entry (see bgbegone.iss).
+
+.PARAMETER IsolatedName
+  Build a release under its own name, for testing upgrades end to end: its
+  own AppId, Start Menu entry, Open with entry and folder, and a data folder
+  that follows %LOCALAPPDATA% (see bgbegone.iss). Not with -TestName.
 #>
 [CmdletBinding()]
 param(
@@ -44,8 +51,10 @@ param(
     [Parameter(Mandatory = $true)][ValidateSet('directml', 'cuda')][string]$Variant,
     [Parameter(Mandatory = $true)][string]$Msys2Root,
     [string]$Iscc,
-    [ValidatePattern('^[A-Za-z0-9]+$')][string]$TestName
+    [ValidatePattern('^[A-Za-z0-9]+$')][string]$TestName,
+    [ValidatePattern('^[A-Za-z0-9]+$')][string]$IsolatedName
 )
+if ($TestName -and $IsolatedName) { throw '-TestName and -IsolatedName are two kinds of build; pass one' }
 
 # 'Continue' + explicit checks: ISCC writes to stderr (see build-windows-worker.ps1).
 $ErrorActionPreference = 'Continue'
@@ -112,6 +121,7 @@ New-AppIcon -Png (Join-Path $Root 'data\io.github.cristeigabriela.BgBeGone.png')
 # runs the same files on its own Python, which may tag its .pyc differently.
 & (Get-WorkerPython $workerDir) -I -m compileall -q (Join-Path $Bundle 'app\src') | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Compiling the app with the worker's Python failed" }
+Write-PartsManifest -Root $Bundle -App $Version -Variant $Variant
 Write-Inventory $Bundle
 # The longest path inside the bundle: Setup refuses a folder that would put
 # it past Windows' 260-character limit.
@@ -125,6 +135,7 @@ if (-not $Iscc -or -not (Test-Path -LiteralPath $Iscc)) {
 $defines = @("/DAppVer=$Version", "/DVariant=$Variant", "/DBundle=$Bundle",
              "/DIcon=$Ico", "/DOutDir=$OutDir", "/DOutName=$Name-setup", "/DLongestPath=$longest")
 if ($TestName) { $defines += "/DTestName=$TestName" }
+if ($IsolatedName) { $defines += "/DIsolatedName=$IsolatedName" }
 & $Iscc /Q @defines (Join-Path $Here 'bgbegone.iss')
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 $Setup = Join-Path $OutDir "$Name-setup.exe"

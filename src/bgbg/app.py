@@ -27,7 +27,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Adw  # noqa: E402
+from gi.repository import Gtk, Gdk, GdkPixbuf, Gio, GLib, Adw, Pango  # noqa: E402
 
 from viewer import (  # noqa: E402
     ICC_PROFILE,
@@ -835,6 +835,9 @@ class Window(Adw.ApplicationWindow):
         menu = Gio.Menu()
         menu.append_section(None, colorscheme.menu_section())
         menu.append("How to use…", "app.help")
+        # What an interrupted or waiting upgrade left beside the install: gigabytes too.
+        threading.Thread(target=plat.clear_update_leftovers, name="update-leftovers",
+                         daemon=True).start()
         if self._gpu_backend is not None:
             # Copies of the worker a closed session left: gigabytes, on a thread.
             threading.Thread(target=self._gpu_backend.clear_leftovers, name="gpu-leftovers",
@@ -3839,6 +3842,25 @@ class Window(Adw.ApplicationWindow):
     def open_folder(self, path):
         self._open_folder(path)
 
+    def _show_notice(self, msg):
+        """The worker's "notice": a toast that stays, since it explains a slow
+        run, or why files were left out. Its "action" adds a button where this
+        window can do what it says."""
+        toast = Adw.Toast(timeout=0)
+        # A title label of its own, which wraps: the toast's own title is one
+        # line, and cut off the end of a long reason. It asks for the whole
+        # line's width, so it wraps only where the window is narrower.
+        title = Gtk.Label(label=msg["message"], wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                          natural_wrap_mode=Gtk.NaturalWrapMode.NONE, xalign=0)
+        title.add_css_class("heading")  # as the toast's own title
+        toast.set_custom_title(title)
+        if (msg.get("action") == selection.NoticeAction.GPU_SUPPORT.value
+                and self._gpu_backend is not None):
+            # Adding PyTorch failed: GPU support tries again, with the window open.
+            toast.set_button_label("GPU support…")  # as the menu names it
+            toast.connect("button-clicked", lambda *_: self._on_gpu_support())
+        self.toasts.add_toast(toast)
+
     def toast(self, text, button="", clicked=None, timeout=3):
         """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast.
         `timeout` in seconds; 0 keeps it until it's dismissed."""
@@ -4618,8 +4640,7 @@ class Window(Adw.ApplicationWindow):
         elif t == "precision":
             self._on_half_off(msg)
         elif t == "notice":
-            # Stays: it explains a slow run, or why files were left out.
-            self.toasts.add_toast(Adw.Toast(title=msg["message"], timeout=0))
+            self._show_notice(msg)
         elif t == "device":
             if msg.get("gpu_failed"):
                 self._on_gpu_failed(msg)

@@ -287,7 +287,8 @@ Responses (one JSON object per line on stdout):
    "kept_by":[k,...],"seconds":f,"id":N}
       # kept_by: rows still keeping pixels the action takes from another
   {"type":"seg_canceled","id":N}
-  {"type":"notice","message":str,"id":N|null}   # shown to the user; null at start-up
+  {"type":"notice","message":str,"id":N|null,"action":str?}   # shown to the user; null at start-up
+      # action: a button to add (selection.NoticeAction), e.g. "gpu-support"
   {"type":"error","message":str,"id":N}
   {"type":"exiting","part_left":bool}   # the last reply; part_left: a batch's
                                         # part file couldn't be deleted
@@ -445,9 +446,13 @@ def out(obj):
         stream.flush()
 
 
-def _notice(message, req_id=None):
+def _notice(message, req_id=None, action=None):
+    """Tell the user `message`; `action` (a selection.NoticeAction) asks for a button."""
     sys.stderr.write(message + "\n")
-    out({"type": "notice", "message": message, "id": req_id})
+    reply = {"type": "notice", "message": message, "id": req_id}
+    if action is not None:
+        reply["action"] = action.value
+    out(reply)
 
 
 def _asked_precision(req):
@@ -3921,10 +3926,10 @@ def _settle_engine():
     engine's VRAM. Skipped layers go to the worker log.
 
     Returns:
-        What to tell the user, for _apply_engine_choice: why PyTorch was
-        asked for but can't run (switched off, or not installed), or that
-        adding it failed during install, unless the user chose ONNX Runtime
-        themselves. Else None.
+        What to tell the user, for _apply_engine_choice, as an _EngineNotice:
+        why PyTorch was asked for but can't run (switched off, or not
+        installed), or that adding it failed during install, unless the user
+        chose ONNX Runtime themselves. Else None.
     """
     global _engine, _engine_why
     installed, off = torch_birefnet.installed(), torch_birefnet.switched_off()
@@ -3953,18 +3958,24 @@ def _settle_engine():
             if failed_install and not off:
                 return _install_failed_notice(failed_install)
             why = f"{off} is set" if off else "this install doesn't have PyTorch"
-            return (f"The PyTorch engine was asked for by {choice.source.value}, but {why}. "
-                    "Using ONNX Runtime.")
+            return _EngineNotice(f"The PyTorch engine was asked for by {choice.source.value}, "
+                                 f"but {why}. Using ONNX Runtime.")
     elif failed_install and automatic:
         return _install_failed_notice(failed_install)
     return None
 
 
+@dataclass(frozen=True)
+class _EngineNotice:
+    """What the start-up tells the user about the engine, and the button it asks for."""
+
+    message: str
+    action: Optional[selection.NoticeAction] = None
+
+
 # The Engine row's reason on Automatic when adding PyTorch failed: "Automatic:
 # ONNX Runtime, because PyTorch's install failed". The notice says why.
 _INSTALL_FAILED_WHY = "PyTorch's install failed"
-# The Start menu entry Setup adds to retry it (packaging/bgbegone.iss, [Icons]).
-_RETRY_SHORTCUT = "Add PyTorch to bg-be-gone"
 
 
 def _install_failed_text(reason):
@@ -3972,24 +3983,25 @@ def _install_failed_text(reason):
     return f"PyTorch setup failed during install: {reason.rstrip('. ')}"
 
 
-def _retry_hint():
-    """How to retry adding PyTorch, for the kind of install this worker is in.
-
-    Setup's release keeps Enable-PyTorch.ps1 in tools\\ beside the worker,
-    and adds a Start menu entry that runs it; a source install re-runs
-    install.ps1, which builds a new worker with PyTorch.
-    """
+def _in_release():
+    """Whether this worker is Setup's release, which keeps Enable-PyTorch.ps1
+    in tools\\ beside the worker: the window's GPU support runs it."""
     release = os.path.dirname(os.path.dirname(os.path.abspath(selection.default_profile_path())))
-    if os.path.isfile(os.path.join(release, "tools", "Enable-PyTorch.ps1")):
-        return f'close bg-be-gone, then run "{_RETRY_SHORTCUT}" from the Start menu'
-    return "run install.ps1 again"
+    return os.path.isfile(os.path.join(release, "tools", "Enable-PyTorch.ps1"))
 
 
 def _install_failed_notice(reason):
-    """What the toast says. The reason goes last: it can be long, and the toast's
-    one line cuts its end off, so how to retry comes before it."""
-    return (f"PyTorch setup failed during install, so ONNX Runtime runs instead. "
-            f"Retry: {_retry_hint()}. Why: {reason}")
+    """What the toast says, with how to retry before the reason, which can be long.
+
+    - A release: the toast's GPU support button retries, without closing
+      bg-be-gone, so the text needs no retry of its own.
+    - A source install: install.ps1 builds a new worker with PyTorch.
+    """
+    if _in_release():
+        return _EngineNotice(f"PyTorch setup failed during install, so ONNX Runtime runs instead. "
+                             f"Why: {reason}", selection.NoticeAction.GPU_SUPPORT)
+    return _EngineNotice(f"PyTorch setup failed during install, so ONNX Runtime runs instead. "
+                         f"Retry: run install.ps1 again. Why: {reason}")
 
 
 def _apply_engine_choice(refusal):
@@ -4001,7 +4013,7 @@ def _apply_engine_choice(refusal):
     so the Engine row can say what runs, without a job having to ask first.
     """
     if refusal:
-        _notice(refusal)
+        _notice(refusal.message, action=refusal.action)
     elif _engine is selection.Engine.TORCH:
         _torch.start()
 

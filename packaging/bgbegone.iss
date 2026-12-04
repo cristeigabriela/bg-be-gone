@@ -5,12 +5,13 @@
 ; cuda (for NVIDIA cards PyTorch's build doesn't run on).
 ;
 ; Per-user install by default (no admin). The release lives in {app}\runtime:
-; Setup extracts each one into a new folder beside it, and
+; Setup builds each one in a new folder beside it, and
 ; tools\setup-runtime.ps1 probes it and swaps it in, or removes it and keeps
-; the old one. Uninstall removes the runtime by its inventory, so files
-; bg-be-gone didn't write stay. Shortcuts and Open with run the bundled
-; MSYS2 pythonw.exe on the bg_be_gone_launch module; models download to
-; %LOCALAPPDATA%\bg-be-gone.
+; the old one. Parts of the installed runtime that match the release's
+; parts.json are hard-linked into the new folder instead of extracted.
+; Uninstall removes the runtime by its inventory, so files bg-be-gone didn't
+; write stay. Shortcuts and Open with run the bundled MSYS2 pythonw.exe on the
+; bg_be_gone_launch module; models download to %LOCALAPPDATA%\bg-be-gone.
 
 #ifndef AppVer
   #define AppVer "0.0.0"
@@ -26,12 +27,29 @@
 ; A test build (package-windows.ps1 -TestName X) installs as an app of its
 ; own: its AppId, Start Menu entry, Open with ProgID and default folder, so
 ; it can't change the real install's.
+;
+; An isolated build (package-windows.ps1 -IsolatedName X) is a release in
+; every other way, for testing upgrades end to end: its own AppId, Start Menu
+; entry, Open with ProgID and default folder, and a data folder that follows
+; %LOCALAPPDATA% as Setup's environment has it, so a test points it at a
+; scratch folder. ({localappdata} asks Windows, and ignores the environment.)
+#if defined(TestName) && defined(IsolatedName)
+  #error TestName and IsolatedName are two kinds of build; pass one
+#endif
 #ifdef TestName
   #define AppKey "bg-be-gone-" + TestName
   #define AppIdValue "io.github.cristeigabriela.BgBeGone." + TestName
+#elif defined(IsolatedName)
+  #define AppKey "bg-be-gone-" + IsolatedName
+  #define AppIdValue "io.github.cristeigabriela.BgBeGone." + IsolatedName
 #else
   #define AppKey "bg-be-gone"
   #define AppIdValue "io.github.cristeigabriela.BgBeGone"
+#endif
+#ifdef IsolatedName
+  #define LocalAppData "{%LOCALAPPDATA}"
+#else
+  #define LocalAppData "{localappdata}"
 #endif
 #define ProgId AppKey + ".Image"
 
@@ -44,6 +62,14 @@
 ; For a console the user reads: Enable-PyTorch.ps1 -WaitOnExit waits for Enter,
 ; which -NonInteractive refuses, and the console would close on a failure.
 #define PsConsoleArgs "-NoProfile -ExecutionPolicy Bypass -File"
+; The runtime's files no part holds: each install writes its own (parts.json's
+; "records"). Relative to the bundle, as [Files] Excludes reads them.
+#define TopRecords "\versions.json,\parts.json,\bg-be-gone-files.txt"
+#define WorkerRecords "\profile.json,\versions.json,\bg-be-gone-files.txt"
+; Each part's [Files] entry, in a solid block of its own: a part linked from
+; the installed runtime is skipped without decompressing it (E5: 0.2 s, against
+; 19.7 s extracted). setup-runtime.ps1 -Action Prepare decides which.
+#define PartFlags "recursesubdirs createallsubdirs ignoreversion uninsneveruninstall solidbreak"
 
 [Setup]
 AppId={#AppIdValue}
@@ -61,6 +87,8 @@ OutputDir={#OutDir}
 OutputBaseFilename={#OutName}
 SetupIconFile={#Icon}
 UninstallDisplayIcon={#AppIcon}
+; One Setup at a time: a second one refuses to start while this one runs.
+SetupMutex={#AppIdValue}.Setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -80,10 +108,14 @@ Name: "pytorch"; Description: "{code:PyTorchTaskText}"; GroupDescription: "GPU:"
 #endif
 
 [Files]
+; Run from {tmp} before anything is installed. First, so with solid
+; compression Setup reaches them without unpacking the whole release.
+; The step that links the parts that didn't change (PrepareToInstall):
+Source: "{#Bundle}\tools\setup-runtime.ps1"; DestDir: "{tmp}\setup"; Flags: dontcopy
+Source: "{#Bundle}\tools\BgBeGone.Windows.psm1"; DestDir: "{tmp}\setup"; Flags: dontcopy
+Source: "{#Bundle}\parts.json"; DestDir: "{tmp}\setup"; Flags: dontcopy
 #if Variant == "directml"
-; The GPU check, run from {tmp} before anything is installed (InitializeSetup).
-; First, so with solid compression Setup reaches them without unpacking the
-; whole release.
+; The GPU check (InitializeSetup):
 Source: "{#Bundle}\tools\Find-PyTorchGpu.ps1"; DestDir: "{tmp}\gpu"; Flags: dontcopy
 Source: "{#Bundle}\tools\BgBeGone.Windows.psm1"; DestDir: "{tmp}\gpu"; Flags: dontcopy
 Source: "{#Bundle}\tools\DxgiAdapters.cs"; DestDir: "{tmp}\gpu"; Flags: dontcopy
@@ -91,8 +123,20 @@ Source: "{#Bundle}\tools\locks\windows-torch-*.txt"; DestDir: "{tmp}\gpu\locks";
 #endif
 ; Into a new folder of this run's own; CurStepChanged swaps it in. Setup's
 ; own uninstall leaves these alone: the files move, and setup-runtime.ps1
-; removes the runtime by its inventory.
-Source: "{#Bundle}\*"; DestDir: "{code:StagingDir}"; Flags: recursesubdirs createallsubdirs ignoreversion uninsneveruninstall
+; removes the runtime by its inventory. A part, by its top folder, as
+; parts.json splits them (BgBeGone.Windows.psm1, Get-PartName):
+Source: "{#Bundle}\*"; Excludes: "\worker,\app,\tools,{#TopRecords}"; DestDir: "{code:StagingDir}"; Check: ExtractPart('gtk'); Flags: {#PartFlags}
+Source: "{#Bundle}\worker\*"; Excludes: "{#WorkerRecords}"; DestDir: "{code:StagingDir}\worker"; Check: ExtractPart('worker'); Flags: {#PartFlags}
+Source: "{#Bundle}\app\*"; DestDir: "{code:StagingDir}\app"; Check: ExtractPart('app'); Flags: {#PartFlags}
+Source: "{#Bundle}\tools\*"; DestDir: "{code:StagingDir}\tools"; Check: ExtractPart('tools'); Flags: {#PartFlags}
+; The records, which every install writes for itself. A worker whose PyTorch
+; stays brings its own (setup-runtime.ps1 copies them).
+Source: "{#Bundle}\versions.json"; DestDir: "{code:StagingDir}"; Check: ExtractRecords; Flags: ignoreversion uninsneveruninstall solidbreak
+Source: "{#Bundle}\parts.json"; DestDir: "{code:StagingDir}"; Check: ExtractRecords; Flags: ignoreversion uninsneveruninstall
+Source: "{#Bundle}\bg-be-gone-files.txt"; DestDir: "{code:StagingDir}"; Check: ExtractRecords; Flags: ignoreversion uninsneveruninstall
+Source: "{#Bundle}\worker\profile.json"; DestDir: "{code:StagingDir}\worker"; Check: ExtractWorkerRecords; Flags: ignoreversion uninsneveruninstall
+Source: "{#Bundle}\worker\versions.json"; DestDir: "{code:StagingDir}\worker"; Check: ExtractWorkerRecords; Flags: ignoreversion uninsneveruninstall
+Source: "{#Bundle}\worker\bg-be-gone-files.txt"; DestDir: "{code:StagingDir}\worker"; Check: ExtractWorkerRecords; Flags: ignoreversion uninsneveruninstall
 
 [Icons]
 ; No working folder: the shell would expand a %NAME% in it.
@@ -101,8 +145,6 @@ Name: "{group}\Uninstall {#AppKey}"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\{#AppKey}"; Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; IconFilename: "{#AppIcon}"; Tasks: desktopicon
 #if Variant == "directml"
 ; Adds PyTorch later, or retries it: in a console that stays open to read.
-; The app's notice of a failed PyTorch install names this entry
-; (worker.py, _RETRY_SHORTCUT).
 Name: "{group}\Add PyTorch to {#AppKey}"; Filename: "{#PowerShell}"; Parameters: "{#PsConsoleArgs} ""{app}\runtime\tools\Enable-PyTorch.ps1"" -WaitOnExit"; IconFilename: "{#AppIcon}"; Check: PyTorchOffered
 #endif
 
@@ -133,6 +175,11 @@ Filename: "{#Launcher}"; Parameters: "{#LaunchArgs}"; Description: "Launch bg-be
 ; From {app}, not from the runtime: a process's current folder can't be removed.
 Filename: "{#PowerShell}"; Parameters: "{#PsArgs} ""{app}\runtime\tools\setup-runtime.ps1"" -Action Uninstall -App ""{app}"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveRuntime"
 
+[UninstallDelete]
+; Setup's staging record and lock (setup-runtime.ps1), once the runtime is gone.
+Type: files; Name: "{app}\setup-staging.txt"
+Type: files; Name: "{app}\update.staging.lock"
+
 [Code]
 const
   // rembg 2.0.76's own URL and checksum for birefnet-general (the version the
@@ -145,12 +192,30 @@ const
   BytesPerGB = 1073741824.0;
   NotOurFolder = 'This folder is not empty and holds no bg-be-gone install. ' +
                  'Choose a new or empty folder, or the one bg-be-gone is installed in.';
+  // setup-runtime.ps1 -Action Install's exit code when bg-be-gone is open:
+  // the probed copy waits, ready, for the next Setup to swap it in.
+  InstallExitWaiting = 2;
+  // Setup's own exit code for that case, so a silent run can tell (Inno's
+  // own codes are 1 to 8).
+  SetupExitWaiting = 10;
+  // How long Setup waits for an app start's cleanup to let go of the staging lock.
+  LockWaitMs = 60000;
+  LockPollMs = 500;
+  WaitingText = 'bg-be-gone is open, so the update is ready but not in place yet. ' +
+                'Close bg-be-gone, then run Setup again: it only swaps the new version in.';
 
 type
-  // Where the runtime swap got to: not yet run, in place, or refused.
-  TRuntimeState = (rsPending, rsInstalled, rsFailed);
+  // Where the runtime swap got to: not yet run, in place, refused, or ready
+  // and waiting for bg-be-gone to close.
+  TRuntimeState = (rsPending, rsInstalled, rsFailed, rsWaiting);
   // What became of the PyTorch task: not run, PyTorch in, or failed (PyTorchWhy).
   TPyTorchState = (ptNotRun, ptInstalled, ptFailed);
+  // What setup-runtime.ps1 -Action Prepare decided: build the copy (linking
+  // what it could), or swap in the one an earlier run left ready.
+  TStageMode = (smStage, smSwap);
+  // What becomes of PyTorch: not wanted, kept from the installed worker, or
+  // staged into the copy before the swap.
+  TPyTorchPlan = (ppNone, ppKept, ppStage);
 
 var
   DownloadPage: TDownloadWizardPage;
@@ -159,9 +224,17 @@ var
   RuntimeState: TRuntimeState;
   // What tools\Find-PyTorchGpu.ps1 found (CheckGpu).
   GpuSupported: Boolean;
-  GpuNameText, GpuBytes, GpuReason: String;
+  GpuNameText, GpuBytes, GpuReason, GpuLock: String;
   PyTorchState: TPyTorchState;
   PyTorchWhy: String;
+  // Held from PrepareToInstall until Setup ends (setup-runtime.ps1, Enter-StagingLock).
+  StagingLock: TFileStream;
+  StageMode: TStageMode;
+  PyTorchPlan: TPyTorchPlan;
+  // The parts Prepare linked, each as ',<part>,'.
+  LinkedParts: String;
+  // A PyTorch worker staged in the copy (StagePyTorch), for the swap to put in.
+  StagedPyTorch: String;
 
 function IsEmptyDir(const Dir: String): Boolean;
 var
@@ -181,13 +254,16 @@ begin
   end;
 end;
 
-// A new or empty folder, or one with bg-be-gone's runtime in it. Setup only
-// ever removes files a runtime's inventory lists, but it won't move into a
-// folder that is someone else's.
+// A new or empty folder, or one with bg-be-gone's runtime in it, or what an
+// interrupted Setup left there (its staging record or lock). Setup only ever
+// removes files a runtime's inventory lists, or its own staging folder, but
+// it won't move into a folder that is someone else's.
 function IsOurFolder(const Dir: String): Boolean;
 begin
   Result := (not DirExists(Dir)) or IsEmptyDir(Dir) or
-            FileExists(AddBackslash(Dir) + 'runtime\' + InventoryName);
+            FileExists(AddBackslash(Dir) + 'runtime\' + InventoryName) or
+            FileExists(AddBackslash(Dir) + 'setup-staging.txt') or
+            FileExists(AddBackslash(Dir) + 'update.staging.lock');
 end;
 
 // {app}\runtime.new-<8 hex>, a name no folder has yet; fixed for the run.
@@ -203,6 +279,24 @@ end;
 function RuntimeInstalled: Boolean;
 begin
   Result := RuntimeState = rsInstalled;
+end;
+
+// [Files] checks: a part is extracted unless Prepare linked it, and nothing
+// is when an earlier run's copy is only swapped in.
+function ExtractPart(Part: String): Boolean;
+begin
+  Result := (StageMode = smStage) and (Pos(',' + Part + ',', LinkedParts) = 0);
+end;
+
+function ExtractRecords: Boolean;
+begin
+  Result := StageMode = smStage;
+end;
+
+// A worker whose PyTorch stays brings its own records; Prepare copied them.
+function ExtractWorkerRecords: Boolean;
+begin
+  Result := (StageMode = smStage) and (PyTorchPlan <> ppKept);
 end;
 
 #if Variant == "directml"
@@ -243,7 +337,9 @@ begin
     else if Key = 'bytes' then
       GpuBytes := Value
     else if Key = 'reason' then
-      GpuReason := Value;
+      GpuReason := Value
+    else if Key = 'lock' then
+      GpuLock := Value;
   end;
   if GpuSupported then
     Log('GPU check: PyTorch offered for ' + GpuNameText + ', ' + GpuBytes + ' bytes')
@@ -291,21 +387,29 @@ begin
     Result := '';
 end;
 
-// tools\Enable-PyTorch.ps1 on the worker just swapped in, in a console the
-// user can read: the download shows its progress, and a failure stays on
-// screen. Its output goes to Setup's log, and its "!! <why>" line to the
-// finished page. On any failure the directml worker stays as it was, and
-// DirectML runs BiRefNet.
-procedure AddPyTorch;
+// The copy's tools\Enable-PyTorch.ps1 builds a PyTorch worker beside the
+// copy's own (-Stage), before anything is swapped in. The swap then puts it
+// in (SwitchRuntime).
+//
+// - It runs in a console the user can read: the download shows its
+//   progress, and a failure stays on screen.
+// - Its output goes to Setup's log, and its "!! <why>" line to the
+//   finished page.
+// - On a failure the copy keeps its DirectML worker, whose profile records
+//   why, so the app says so.
+procedure StagePyTorch;
 var
-  Params, LogFile: String;
+  Params, LogFile, Dest: String;
   Lines: TArrayOfString;
   I, Code: Integer;
 begin
   PyTorchWhy := 'Enable-PyTorch.ps1 failed';
   LogFile := ExpandConstant('{tmp}\enable-pytorch.log');
+  repeat
+    Dest := Staging + '\worker.new-' + Format('%.8x', [Random($7FFFFFFF)]);
+  until not DirExists(Dest);
   WizardForm.StatusLabel.Caption := 'Installing PyTorch for ' + GpuNameText + ' (downloading ' + PyTorchSize('') + ')...';
-  Params := '{#PsConsoleArgs} "' + ExpandConstant('{app}\runtime\tools\Enable-PyTorch.ps1') + '"' +
+  Params := '{#PsConsoleArgs} "' + Staging + '\tools\Enable-PyTorch.ps1" -Stage "' + Dest + '"' +
             WaitOnExitArg + ' -LogFile "' + LogFile + '"';
   if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{app}'), SW_SHOWNORMAL,
               ewWaitUntilTerminated, Code) then begin
@@ -318,9 +422,9 @@ begin
       if Copy(Lines[I], 1, 3) = '!! ' then
         PyTorchWhy := Copy(Lines[I], 4, Length(Lines[I]));
     end;
-  if (Code = 0) and WorkerHasPyTorch then begin
-    PyTorchState := ptInstalled;
-    Log('PyTorch installed');
+  if (Code = 0) and DirExists(Dest) then begin
+    StagedPyTorch := Dest;
+    Log('PyTorch staged in ' + Dest);
     Exit;
   end;
   PyTorchState := ptFailed;
@@ -337,10 +441,10 @@ var
   Code: Integer;
 begin
   Engine := 'onnx';
-  Dest := '{localappdata}\bg-be-gone\u2net';
+  Dest := '{#LocalAppData}\bg-be-gone\u2net';
   if WorkerHasPyTorch then begin
     Engine := 'torch';
-    Dest := '{localappdata}\bg-be-gone\models\birefnet';
+    Dest := '{#LocalAppData}\bg-be-gone\models\birefnet';
   end;
   WizardForm.StatusLabel.Caption := 'Downloading BiRefNet General (about 1 GB)...';
   Params := '-I "' + ExpandConstant('{app}\runtime\app\src\bgbg\plat\windows.py') + '" "' +
@@ -376,7 +480,7 @@ end;
 
 function ModelTarget: String;
 begin
-  Result := ExpandConstant('{localappdata}\bg-be-gone\u2net\') + ModelFile;
+  Result := ExpandConstant('{#LocalAppData}\bg-be-gone\u2net\') + ModelFile;
 end;
 
 function WantsOnnxModel: Boolean;
@@ -446,8 +550,97 @@ begin
   end;
 end;
 
+// Hold {app}\update.staging.lock until Setup ends, so the app's start-up
+// cleanup or an uninstall never works on the staging folders meanwhile.
+// Windows lets go of it when Setup exits, killed or not. Waits a while for
+// an app start's cleanup to finish.
+function TakeStagingLock: Boolean;
+var
+  Path: String;
+  Waited: Integer;
+begin
+  Result := StagingLock <> nil;
+  if Result then
+    Exit;
+  Path := ExpandConstant('{app}\update.staging.lock');
+  ForceDirectories(ExpandConstant('{app}'));
+  Waited := 0;
+  repeat
+    try
+      if not FileExists(Path) then
+        SaveStringToFile(Path, '', False);
+      StagingLock := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+      Result := True;
+      Exit;
+    except
+      Log('The staging lock is held: ' + GetExceptionMessage);
+    end;
+    Sleep(LockPollMs);
+    Waited := Waited + LockPollMs;
+  until Waited >= LockWaitMs;
+end;
+
+// setup-runtime.ps1 -Action Prepare, from {tmp}, inside the staging lock:
+// finish what an interrupted Setup left, then link each installed part that
+// didn't change into the staging folder. Returns why it failed, or ''.
+function PrepareStaging: String;
+var
+  Dir, Params, LogFile, ResultFile, Key, Value: String;
+  Lines: TArrayOfString;
+  I, Code, Eq: Integer;
+begin
+  Result := 'setup-runtime.ps1 -Action Prepare failed';
+  Dir := ExpandConstant('{tmp}\setup');
+  ExtractTemporaryFiles('{tmp}\setup\*');
+  LogFile := ExpandConstant('{tmp}\setup-prepare.log');
+  ResultFile := Dir + '\prepare.txt';
+  Params := '{#PsArgs} "' + Dir + '\setup-runtime.ps1" -Action Prepare' +
+            ' -App "' + RemoveBackslash(ExpandConstant('{app}')) + '" -Staged "' + Staging + '"' +
+            ' -Manifest "' + Dir + '\parts.json" -ResultFile "' + ResultFile + '"' +
+            ' -LogFile "' + LogFile + '"';
+#if Variant == "directml"
+  if WizardIsTaskSelected('pytorch') and (GpuLock <> '') then
+    Params := Params + ' -PyTorchLock "' + GpuLock + '"';
+#endif
+  if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{tmp}'), SW_HIDE,
+              ewWaitUntilTerminated, Code) then
+    Code := -1;
+  if LoadStringsFromFile(LogFile, Lines) then
+    for I := 0 to GetArrayLength(Lines) - 1 do begin
+      Log('setup-prepare: ' + Lines[I]);
+      if Copy(Lines[I], 1, 3) = '!! ' then
+        Result := Copy(Lines[I], 4, Length(Lines[I]));
+    end;
+  if (Code <> 0) or not LoadStringsFromFile(ResultFile, Lines) then
+    Exit;
+  StageMode := smStage;
+  PyTorchPlan := ppNone;
+  LinkedParts := ',';
+  for I := 0 to GetArrayLength(Lines) - 1 do begin
+    Eq := Pos('=', Lines[I]);
+    if Eq = 0 then
+      Continue;
+    Key := Copy(Lines[I], 1, Eq - 1);
+    Value := Copy(Lines[I], Eq + 1, Length(Lines[I]));
+    if Key = 'staging' then
+      // An earlier run's ready copy has its own name.
+      Staging := ExpandConstant('{app}\') + Value
+    else if (Key = 'mode') and (Value = 'swap') then
+      StageMode := smSwap
+    else if Key = 'linked' then
+      LinkedParts := LinkedParts + Value + ','
+    else if (Key = 'pytorch') and (Value = 'kept') then
+      PyTorchPlan := ppKept
+    else if (Key = 'pytorch') and (Value = 'stage') then
+      PyTorchPlan := ppStage;
+  end;
+  Log('Prepared ' + Staging + ': mode ' + IntToStr(Ord(StageMode)) + ', linked ' + LinkedParts +
+      ', PyTorch plan ' + IntToStr(Ord(PyTorchPlan)));
+  Result := '';
+end;
+
 // The same guard for /SILENT and /DIR=, which skip the wizard pages and so
-// NextButtonClick. It runs before anything is written.
+// NextButtonClick. Then the staging folder, before any file is extracted.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Room: Integer;
@@ -460,13 +653,22 @@ begin
   // Windows refuses paths of 260 characters and more (MAX_PATH), and the
   // runtime's longest file sits {#LongestPath} characters below the staging folder.
   Room := 259 - {#LongestPath} - Length(AddBackslash(StagingDir('')));
-  if Room < 0 then
+  if Room < 0 then begin
     Result := Format('This folder''s path is too long for bg-be-gone''s files. ' +
                      'Choose one of at most %d characters.', [Length(ExpandConstant('{app}')) + Room]);
+    Exit;
+  end;
+  if not TakeStagingLock then begin
+    Result := 'bg-be-gone is still cleaning up after an update. Wait a minute, then run Setup again.';
+    Exit;
+  end;
+  Result := PrepareStaging;
+  if Result <> '' then
+    Result := 'Setup could not prepare bg-be-gone''s new version: ' + Result;
 end;
 
-// Probe the extracted release and swap it in (tools\setup-runtime.ps1). Its
-// output goes to Setup's log, and its last line to the user on failure.
+// Probe the new runtime and swap it in (the copy's tools\setup-runtime.ps1).
+// Its output goes to Setup's log, and its last line to the user on failure.
 procedure SwitchRuntime;
 var
   Params, LogFile, Why: String;
@@ -478,6 +680,8 @@ begin
   Params := '{#PsArgs} "' + Staging + '\tools\setup-runtime.ps1" -Action Install' +
             ' -App "' + RemoveBackslash(ExpandConstant('{app}')) + '" -Staged "' + Staging + '"' +
             ' -LogFile "' + LogFile + '"';
+  if StagedPyTorch <> '' then
+    Params := Params + ' -PyTorch "' + StagedPyTorch + '"';
   if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{app}'), SW_HIDE,
               ewWaitUntilTerminated, Code) then
     Code := -1;
@@ -490,6 +694,11 @@ begin
     end;
   if Code = 0 then begin
     RuntimeState := rsInstalled;
+    Exit;
+  end;
+  if Code = InstallExitWaiting then begin
+    RuntimeState := rsWaiting;
+    SuppressibleMsgBox(WaitingText, mbInformation, MB_OK, IDOK);
     Exit;
   end;
   RuntimeState := rsFailed;
@@ -505,6 +714,11 @@ begin
 #endif
   if CurStep <> ssPostInstall then
     Exit;
+#if Variant == "directml"
+  // Into the copy, before the swap, so the old version keeps running meanwhile.
+  if (StageMode = smStage) and (PyTorchPlan = ppStage) then
+    StagePyTorch;
+#endif
   SwitchRuntime;
   if (RuntimeState = rsInstalled) and ModelDownloaded then begin
     ForceDirectories(ExtractFileDir(ModelTarget));
@@ -512,13 +726,18 @@ begin
       Log('Could not copy the model to ' + ModelTarget);
   end;
 #if Variant == "directml"
-  // Here, on the runtime just swapped in. [Run] entries can't do it: Setup
+  // The probe falls back to the DirectML worker when PyTorch's won't start.
+  if (RuntimeState = rsInstalled) and (StagedPyTorch <> '') then
+    if WorkerHasPyTorch then
+      PyTorchState := ptInstalled
+    else begin
+      PyTorchState := ptFailed;
+      PyTorchWhy := 'the new version didn''t start with PyTorch (Setup''s log says why)';
+    end;
+  // Here, once PyTorch's result is known. [Run] entries can't do it: Setup
   // runs them before ssPostInstall, so before SwitchRuntime.
-  if (RuntimeState = rsInstalled) and WizardIsTaskSelected('pytorch') then begin
-    AddPyTorch;
-    if WizardIsTaskSelected('model') then
-      PrefetchModel;
-  end;
+  if (RuntimeState = rsInstalled) and WizardIsTaskSelected('pytorch') and WizardIsTaskSelected('model') then
+    PrefetchModel;
 #endif
 end;
 
@@ -527,5 +746,13 @@ function GetCustomSetupExitCode: Integer;
 begin
   Result := 0;
   if RuntimeState = rsFailed then
-    Result := 1;
+    Result := 1
+  else if RuntimeState = rsWaiting then
+    Result := SetupExitWaiting;
+end;
+
+procedure DeinitializeSetup;
+begin
+  if StagingLock <> nil then
+    StagingLock.Free;
 end;

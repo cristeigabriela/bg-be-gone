@@ -29,14 +29,34 @@ checkout's version once, and a later pull moves the code on.
 A release also names its own folder (BGBG_INSTALL_DIR), where the app finds
 the metainfo it ships and the version Setup replaced, and which keys its
 update history (whatsnew.py).
+
+The release bundle is Setup's runtime folder, which an upgrade replaces by
+renaming it aside and renaming the new one in. So the launcher holds the
+bundle's versions.json open for as long as the app runs: Windows then
+refuses that rename, and Setup waits for the app to close (hold_runtime).
 """
 
 import json
 import os
 import sys
+from enum import Enum
 
 _INSTALL_FLAG = "--install="
 _MANIFEST = "bg-be-gone-install.json"
+_VERSIONS = "versions.json"
+
+# Set on a start this launcher hands over to (relaunch): the handle of a
+# pipe to close once the new process holds the runtime. Launcher plumbing,
+# removed from the environment before the app starts.
+_HANDOFF_ENV = "BGBG_LAUNCH_HANDOFF"
+
+# PE header offsets (Microsoft's PE format), for comparing a loaded image
+# with its file. The loader rewrites ImageBase in memory, and nothing else.
+_PE_POINTER = 0x3C
+_PE_SIGNATURE_SIZE = 4
+_COFF_HEADER_SIZE = 20
+_SIZE_OF_HEADERS = 60
+_IMAGE_BASE = {0x10B: (28, 4), 0x20B: (24, 8)}  # optional header magic: (offset, size)
 
 # updates.InstallKind's values, spelled out: this runs before the app's
 # modules can be imported. tests/test_winlaunch.py checks they agree.
@@ -50,6 +70,16 @@ INSTALL_DIR_ENV = "BGBG_INSTALL_DIR"
 
 class LaunchError(Exception):
     """The install this launcher was pointed at can't be started."""
+
+
+class Runtime(Enum):
+    """What this process found when it took hold of the release bundle."""
+
+    # Every program and library it loaded is the bundle's current file.
+    CURRENT = "current"
+    # An upgrade swapped the bundle between this process's start and its
+    # hold: it runs the old interpreter, and must start again from the new.
+    REPLACED = "replaced"
 
 
 def _read_json(path):
@@ -90,7 +120,7 @@ def layout(argv, script=__file__, interpreter=sys.executable):
     bundle = None
     if install is None:  # the release bundle: one folder holds it all
         root = bundle = gtk_root
-        versions = _read_json(os.path.join(root, "versions.json"))
+        versions = _read_json(os.path.join(root, _VERSIONS))
         version = versions.get("app")
         variant = versions.get("variant")
         kind = TEST_BUILD if versions.get("test_name") else RELEASE
@@ -111,9 +141,167 @@ def layout(argv, script=__file__, interpreter=sys.executable):
         "app_id": app_id,
         "kind": kind,
         "variant": variant,
-        "bundle": bundle,  # None for a source install
+        # The release bundle Setup swaps on upgrade; None for a source install.
+        "bundle": bundle,
     }
     return paths, app_argv
+
+
+def image_matches_file(loaded, on_disk):
+    """Whether a loaded program or library is the file now at its path.
+
+    Both are the image's headers, as many bytes as its SizeOfHeaders: from
+    memory and from the file. A rebuilt file differs in them (its time stamp
+    at least), and the loader changes only ImageBase, which is skipped.
+    """
+    if len(on_disk) < len(loaded):
+        return False
+    pe = int.from_bytes(loaded[_PE_POINTER : _PE_POINTER + 4], "little")
+    optional = pe + _PE_SIGNATURE_SIZE + _COFF_HEADER_SIZE
+    magic = int.from_bytes(loaded[optional : optional + 2], "little")
+    offset, size = _IMAGE_BASE[magic]
+    start, end = optional + offset, optional + offset + size
+    return loaded[:start] == on_disk[:start] and loaded[end:] == on_disk[end : len(loaded)]
+
+
+def _loaded_images():
+    """(path, base address) of each program and library in this process.
+
+    The path is the one it loaded from. After its folder was renamed, the
+    same path names whatever file is there now.
+    """
+    # Type checkers skip the rest off Windows, where ctypes has no WinDLL.
+    assert sys.platform == "win32"
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetModuleFileNameW.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+    psapi.EnumProcessModules.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HMODULE),
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    count = 256
+    while True:
+        modules = (wintypes.HMODULE * count)()
+        needed = wintypes.DWORD()
+        if not psapi.EnumProcessModules(
+            kernel32.GetCurrentProcess(), modules, ctypes.sizeof(modules), ctypes.byref(needed)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if needed.value <= ctypes.sizeof(modules):
+            break
+        count = needed.value // ctypes.sizeof(wintypes.HMODULE)
+    name = ctypes.create_unicode_buffer(32768)
+    for module in modules[: needed.value // ctypes.sizeof(wintypes.HMODULE)]:
+        if kernel32.GetModuleFileNameW(module, name, len(name)):
+            yield name.value, module
+
+
+def stale_images(bundle, images=None):
+    """The programs and libraries loaded from ``bundle`` that aren't its files now.
+
+    Args:
+        bundle: the release bundle's folder.
+        images: (path, base address) pairs; by default this process's own.
+
+    Returns:
+        The paths, in load order.
+    """
+    import ctypes
+
+    prefix = os.path.normcase(os.path.abspath(bundle)) + os.sep
+    stale = []
+    for path, base in _loaded_images() if images is None else images:
+        if not os.path.normcase(path).startswith(prefix):
+            continue
+        pe = ctypes.c_uint32.from_address(base + _PE_POINTER).value
+        optional = base + pe + _PE_SIGNATURE_SIZE + _COFF_HEADER_SIZE
+        size = ctypes.c_uint32.from_address(optional + _SIZE_OF_HEADERS).value
+        loaded = ctypes.string_at(base, size)
+        try:
+            with open(path, "rb") as f:
+                on_disk = f.read(size)
+        except OSError:
+            on_disk = b""
+        if not image_matches_file(loaded, on_disk):
+            stale.append(path)
+    return stale
+
+
+def hold_runtime(bundle, environ):
+    """Hold the bundle's versions.json open, so Setup can't swap the bundle out.
+
+    Open read-only, sharing reading and writing but not deleting, which
+    makes Windows refuse a rename of any folder above it. The file object
+    must stay referenced for as long as the app runs.
+
+    The swap could have happened between this process's start and the open:
+    its interpreter would then be the old one, on the new one's code. So the
+    images it loaded from the bundle are compared with the bundle's files.
+
+    A start this launcher handed over to (relaunch) only closes the handoff.
+
+    Returns:
+        ``(file, Runtime)``, or ``(None, Runtime.CURRENT)`` when the bundle
+        has no versions.json, as before Setup kept one.
+    """
+    try:
+        # No `with`: the caller keeps it open while the app runs.
+        held = open(os.path.join(bundle, _VERSIONS), "rb")
+    except FileNotFoundError:
+        return None, Runtime.CURRENT
+    handoff = environ.pop(_HANDOFF_ENV, None)
+    if handoff is not None:
+        # Only relaunch, on Windows, sets it; type checkers then skip the rest off Windows.
+        assert sys.platform == "win32"
+        import _winapi
+
+        # The launcher that started this one held the bundle until now.
+        _winapi.CloseHandle(int(handoff))
+        return held, Runtime.CURRENT
+    if stale_images(bundle):
+        return held, Runtime.REPLACED
+    return held, Runtime.CURRENT
+
+
+def relaunch(argv, environ):
+    """Start this launch again from the bundle's current interpreter, then end.
+
+    The new process gets the write end of a pipe; it closes it once it holds
+    the bundle itself (hold_runtime), and this one holds it until then, so
+    no swap fits in between.
+
+    Args:
+        argv: the new process's command line, its program first.
+        environ: its environment.
+
+    Returns:
+        This process's exit code.
+    """
+    # Type checkers skip the rest off Windows, where msvcrt and handle inheritance don't exist.
+    assert sys.platform == "win32"
+    import msvcrt
+    import subprocess
+
+    read_fd, write_fd = os.pipe()
+    write_handle = msvcrt.get_osfhandle(write_fd)
+    os.set_handle_inheritable(write_handle, True)
+    startup = subprocess.STARTUPINFO()
+    # Only the pipe is inherited, not every handle this process has open.
+    startup.lpAttributeList = {"handle_list": [write_handle]}
+    env = dict(environ)
+    env[_HANDOFF_ENV] = str(write_handle)
+    subprocess.Popen(argv, env=env, startupinfo=startup, close_fds=True)
+    os.close(write_fd)
+    # Ends when the new process closes its end, or ends itself.
+    with os.fdopen(read_fd, "rb") as handoff:
+        handoff.read()
+    return 0
 
 
 def environment(paths, environ):
@@ -145,6 +333,11 @@ def environment(paths, environ):
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
     paths, app_argv = layout(argv)
+    held = None
+    if paths["bundle"]:
+        held, runtime = hold_runtime(paths["bundle"], os.environ)
+        if runtime is Runtime.REPLACED:
+            return relaunch([sys.executable, *sys.orig_argv[1:]], os.environ)
     os.environ.update(environment(paths, os.environ))
     # The app's folder instead of this one, so `import plat` finds the package
     # and nothing imports windows.py by its bare name.
@@ -152,7 +345,11 @@ def main(argv=None):
     sys.argv = app_argv
     import app
 
-    return app.main()
+    try:
+        return app.main()
+    finally:
+        if held is not None:
+            held.close()
 
 
 if __name__ == "__main__":
