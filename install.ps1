@@ -102,7 +102,7 @@ $ManifestPath = Join-Path $Prefix $ManifestName
 $WorkerDir = Join-Path $Prefix 'worker'
 $PngName = 'io.github.cristeigabriela.BgBeGone.png'
 $IconRel = "share\icons\hicolor\512x512\apps\$PngName"
-$Version = '1.4.0'
+$Version = '1.5.0'
 try {
     $tomlVer = Select-String -Path (Join-Path $Root 'pyproject.toml') -Pattern '^version\s*=\s*"([^"]+)"' -ErrorAction Stop
     if ($tomlVer) { $Version = $tomlVer.Matches[0].Groups[1].Value }

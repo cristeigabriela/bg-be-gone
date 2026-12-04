@@ -40,6 +40,24 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.5.0" date="2026-12-04">
+      <description>
+        <p>bg-be-gone now tells you when a new version is out, and updates
+           itself.</p>
+        <ul>
+          <li>A banner and an arrow on the menu say when an update is out.
+              Remind Me in 3 Days quiets them.</li>
+          <li>Update Now installs it when you close bg-be-gone, or at once
+              with Restart to Update. On Linux, the AppImage replaces
+              itself.</li>
+          <li>Updates reuse what didn't change, so they finish in about a
+              minute.</li>
+          <li>This dialog shows after each update.</li>
+          <li>A failed save, a GPU fault and a failed PyTorch install now
+              ask you what to do, instead of a note at the bottom.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.0" date="2026-12-03">
       <description>
         <p>GPU support on Linux, added from the window: bg-be-gone installs
