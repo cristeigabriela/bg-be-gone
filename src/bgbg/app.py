@@ -719,6 +719,8 @@ class Window(Adw.ApplicationWindow):
         self._quit_timer = 0           # the wait for a stopping batch, while one runs
         # Restart's new AppImage, which starts once this window has closed; None when not asked.
         self._restart_into = None
+        self._workers_started = 0      # each "ready": a GPU fault's dialog shows once per worker
+        self._ort_label = None         # what ONNX Runtime runs on, from "ready"
         # What this launch's "What's new" claim said: whether it follows an update.
         self._whats_new = None
         self.busy = False
@@ -3886,8 +3888,20 @@ class Window(Adw.ApplicationWindow):
 
     def _show_notice(self, msg):
         """The worker's "notice": a toast that stays, since it explains a slow
-        run, or why files were left out. Its "action" adds a button where this
-        window can do what it says."""
+        run, or why files were left out. Its "action" makes it a dialog where
+        this window can do what it says: GPU support for PyTorch's failed
+        install, a new worker for a GPU fault."""
+        action = msg.get("action")
+        if action == selection.NoticeAction.GPU_SUPPORT.value and self._gpu_backend is not None:
+            self.notice_dialogs.add(notices.pytorch_failed(
+                msg.get("reason") or msg["message"], self._ort_label, self._on_gpu_support,
+                msg.get("once") or msg["message"]))
+            return
+        if action == selection.NoticeAction.RESTART.value:
+            self.notice_dialogs.add(notices.gpu_fault(
+                msg.get("what") or "The model", msg.get("reason") or msg["message"],
+                self._restart_for_gpu, self._workers_started))
+            return
         toast = Adw.Toast(timeout=0)
         # A title label of its own, which wraps: the toast's own title is one
         # line, and cut off the end of a long reason. It asks for the whole
@@ -3896,12 +3910,17 @@ class Window(Adw.ApplicationWindow):
                           natural_wrap_mode=Gtk.NaturalWrapMode.NONE, xalign=0)
         title.add_css_class("heading")  # as the toast's own title
         toast.set_custom_title(title)
-        if (msg.get("action") == selection.NoticeAction.GPU_SUPPORT.value
-                and self._gpu_backend is not None):
-            # Adding PyTorch failed: GPU support tries again, with the window open.
-            toast.set_button_label("GPU support…")  # as the menu names it
-            toast.connect("button-clicked", lambda *_: self._on_gpu_support())
         self.toasts.add_toast(toast)
+
+    def _restart_for_gpu(self):
+        """A GPU fault's Restart: a new worker, with a new GPU context, once no job runs.
+
+        The fault lives in the worker process (worker.py's _bg_gpu_faults and
+        _sam_fault), and this window forgets its marks when the new worker is
+        ready (_set_bg_engine), so the window itself needn't restart.
+        """
+        self._engine_switch = "The background process restarted: the GPU is tried again."
+        self._replace_worker_when_idle()
 
     def toast(self, text, button="", clicked=None, timeout=3):
         """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast.
@@ -4643,6 +4662,9 @@ class Window(Adw.ApplicationWindow):
                                                msg.get("engine_why"))
             self._sync_engine_subtitle()
             provs = msg.get("providers") or []
+            self._workers_started += 1
+            # What ONNX Runtime runs on, for PyTorch's failure dialog.
+            self._ort_label = PROVIDER_LABELS.get(provs[0], provs[0]) if provs else None
             if provs:
                 # Installed is not proven: the first run says where it really ran.
                 self._set_device(provs[0],

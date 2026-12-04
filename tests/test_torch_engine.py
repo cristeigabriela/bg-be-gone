@@ -9,6 +9,7 @@ import enum
 import hashlib
 import json
 import os
+import shutil
 import sys
 import threading
 from dataclasses import replace
@@ -378,6 +379,54 @@ def test_a_failed_pytorch_install_offers_gpu_support_where_the_window_has_it(
     ]
     assert notices, "the user learns that adding PyTorch failed"
     assert notices[0].get("action") == BUTTON[install], f"the notice's button: {notices[0]}"
+
+
+def install_failed_notice(w):
+    """The start-up's notice that adding PyTorch failed."""
+    _, seen = w.ask({"op": "engine_status", "id": 1}, until={"engine_status"})
+    found = [
+        r for r in seen if r.get("type") == "notice" and "PyTorch setup failed" in r["message"]
+    ]
+    assert found, "the user learns that adding PyTorch failed"
+    return found[0]
+
+
+@pytest.fixture
+def release_copy(tmp_path):
+    """A copy of the release whose PyTorch failed, whose profile a test can write anew."""
+    copy = tmp_path / "release"
+    shutil.copytree(Install.SETUP.value.parent.parent, copy)
+    return copy / "worker" / "profile.json"
+
+
+def test_a_failed_pytorch_install_names_its_reason_for_the_dialog(start_worker, torch_env):
+    notice = install_failed_notice(start_worker(failed_install(torch_env, Install.SETUP)))
+    reason = json.loads(Install.SETUP.value.read_text(encoding="utf-8"))["torch_failed"]
+    assert notice.get("reason") == reason, "the dialog says why in its own words"
+
+
+def test_the_same_failure_is_named_alike_at_every_start(start_worker, torch_env, release_copy):
+    """So the window shows it once, not at every launch."""
+    env = dict(failed_install(torch_env, Install.SETUP), BGBG_PROFILE=str(release_copy))
+    first = install_failed_notice(start_worker(env)).get("once")
+    second = install_failed_notice(start_worker(env)).get("once")
+    assert first and first == second
+
+
+def test_a_later_failure_is_named_anew(start_worker, torch_env, release_copy):
+    """Another try of Enable-PyTorch.ps1 writes the profile again: the window shows that one too."""
+    env = dict(failed_install(torch_env, Install.SETUP), BGBG_PROFILE=str(release_copy))
+    first = install_failed_notice(start_worker(env)).get("once")
+    written = release_copy.stat().st_mtime_ns
+    os.utime(release_copy, ns=(written + 10**9, written + 10**9))  # written a second later
+    second = install_failed_notice(start_worker(env)).get("once")
+    assert first and second and first != second, "a new failure, even in the same words"
+
+
+def test_a_source_installs_failed_pytorch_stays_a_plain_notice(start_worker, torch_env):
+    """No GPU support to open there: it stays a toast, with no key to remember."""
+    notice = install_failed_notice(start_worker(failed_install(torch_env, Install.SOURCE)))
+    assert "once" not in notice and "action" not in notice
 
 
 def test_automatic_after_pytorchs_install_failed_says_so(start_worker, torch_env):
