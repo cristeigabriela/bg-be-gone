@@ -4,6 +4,8 @@ Binary units, labeled the way Windows Explorer labels them: a MB is 2^20
 bytes, a GB 2^30. Every size the app shows goes through size_text, so one
 file shows one size everywhere.
 
+tests/test_bytesize_scan.py fails on a size formatted anywhere else.
+
 NOTE: GLib.format_size counts 10^6 bytes to a MB, so a file reads about 5%
 bigger there than here. Don't use it.
 
