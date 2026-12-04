@@ -331,3 +331,36 @@ def test_compare_sets_times_only_recordings_side_by_side_by_their_numbers(tmp_pa
 
     assert entry["stats"]["before"]["frames"] == entry["stats"]["after"]["frames"] == 6
     assert "capture=times" in entry["video"], "no pictures, so no video: said, not crashed"
+
+
+# ---------- the stand-in GitHub ----------
+
+
+def stand_in_answer(config: uidrive.LaunchConfig, tmp_path: Path) -> str:
+    """What the update check of an instance launched with ``config`` hears, as a URL."""
+    import updates
+
+    stand_in = uidrive._stand_in(config)
+    try:
+        env = uidrive._environment(config, tmp_path, "test.app", stand_in.origin)
+        endpoints = updates.Endpoints.from_environ(env)
+        try:
+            return updates.fetch_latest(endpoints).tag
+        except updates.CheckFailedError as err:
+            assert err.url.startswith(stand_in.origin), "the check asked the stand-in"
+            return err.reason
+    finally:
+        stand_in.close()
+
+
+def test_a_driven_instance_asks_its_stand_in_github_which_has_no_release_by_default(tmp_path):
+    config = uidrive.LaunchConfig(uidrive.REPO, Path(sys.executable), Path(sys.executable))
+    # GitHub answers a repo with no release yet the same way.
+    assert stand_in_answer(config, tmp_path) == "HTTP 404", "no driven instance reaches GitHub"
+
+
+def test_a_driven_instance_s_stand_in_names_the_release_asked_for(tmp_path):
+    config = uidrive.LaunchConfig(
+        uidrive.REPO, Path(sys.executable), Path(sys.executable), release="v9.8.7"
+    )
+    assert stand_in_answer(config, tmp_path) == "v9.8.7"

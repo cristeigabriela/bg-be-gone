@@ -17,6 +17,8 @@ python -X utf8 tools/uidrive.py run SCRIPT.json --worker-python WORKER_PY --out 
 
 Each instance gets its own application id, port, `LOCALAPPDATA`, `XDG_*` folders and temp folder. A bg-be-gone already running is never reached: it has no automation port. Several instances run at once.
 
+**Each instance also gets its own stand-in GitHub** (`tests/releaseserver.py`), named by `BGBG_UPDATE_ORIGIN`, so its update check never reaches github.com. By default the stand-in has no release, and the check finds nothing. `--release v1.5.0` makes it name one, with the notes of `--release-notes METAINFO` (the tree's metainfo by default). A checkout shows the marker only; `--env BGBG_INSTALL_KIND=windows-release` makes it act as a release install, banner and dialog included. Both variables are for development and tests only.
+
 **The worker starts as an installed bg-be-gone starts it** (`plat.worker_env()`), from the environment `uidrive.py` runs in. On Windows nothing sets a GPU override: a ROCm worker's PyTorch is built for one card target, so `--worker-python` must be one built for this card. When the worker can't run on the GPU ("device kernel image is invalid"), the session stops at its next step with that line from the worker's log or a find's marker (`GpuError`), instead of leaving finds failing one by one. A fault the worker recovers from doesn't stop it: when the log says, within 60 s of the fault, that a fresh GPU session ran the model or that it runs on the CPU until bg-be-gone restarts, the session goes on. Its end waits out those 60 s.
 
 | Option | Default | Meaning |
@@ -27,6 +29,9 @@ Each instance gets its own application id, port, `LOCALAPPDATA`, `XDG_*` folders
 | `--size` | `1300x820` | The window's size, through its settings file. |
 | `--setting KEY=JSON` | | Any other `settings.json` value for the instance. |
 | `--env NAME=VALUE` | | An environment variable for the instance, e.g. `GDK_DEBUG=events` to log every event GDK makes (in `app.out`, once the instance closes). |
+| `--release TAG` | none | The latest release the instance's stand-in GitHub names, e.g. `v1.5.0`. |
+| `--release-notes METAINFO` | the tree's | The metainfo file the stand-in serves as that release's notes. |
+| `--release-latency SECONDS` | `0` | How long the stand-in waits before each answer, so a recording started after launch catches the banner rising. |
 | `--keep`, `--attach PORT` | | Leave the instance running; drive one already running. |
 
 The last line printed is the session folder.

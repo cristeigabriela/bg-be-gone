@@ -78,6 +78,8 @@ class App:
         size: tuple[int, int],
         settings: dict[str, Any],
         env: dict[str, str],
+        release: str | None = None,
+        release_notes: Path | None = None,
     ) -> App:
         model = settings.get("model")
         # The window ignores a model its picker doesn't offer and runs its first one,
@@ -96,6 +98,8 @@ class App:
             scratch=scratch,
             settings=settings,
             env=env,
+            release=release,
+            release_notes=release_notes,
         )
         instance = uidrive.launch(config)
         client = uidrive.Client(instance.port)

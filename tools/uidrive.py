@@ -46,7 +46,9 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src" / "bgbg"))
+sys.path.insert(1, str(REPO / "tests"))
 import rawpng  # noqa: E402
+from releaseserver import ReleaseServer  # noqa: E402
 
 REAL_APP_ID = "io.github.cristeigabriela.BgBeGone"  # the user's own app: never driven
 ROOT = Path(tempfile.gettempdir()) / "uidrive"
@@ -293,6 +295,44 @@ class LaunchConfig:
     scratch: Path | None = None
     settings: dict[str, Any] = field(default_factory=dict)
     env: dict[str, str] = field(default_factory=dict)  # extra variables, e.g. GDK_DEBUG
+    # The stand-in GitHub's latest release (e.g. v1.5.0); None: no release yet.
+    release: str | None = None
+    # Its metainfo, with that release's notes; by default the tree's own.
+    release_notes: Path | None = None
+    # How long it waits before each answer, so a recording can catch the banner rising.
+    release_latency_s: float = 0.0
+
+
+# What the stand-in release's files weigh, as v1.4.0's did, for the update dialog's size.
+STAND_IN_SIZES = {
+    "win64-setup.exe": 180_870_927,
+    "cuda-win64-setup.exe": 1_466_765_946,
+    "x86_64.AppImage": 225_778_168,
+}
+# Each instance's stand-in GitHub, by port, closed when the instance stops.
+_STAND_INS: dict[int, ReleaseServer] = {}
+
+
+def _stand_in(cfg: LaunchConfig) -> ReleaseServer:
+    """A stand-in GitHub for one instance: no driven instance ever asks the real one.
+
+    It serves ``cfg.release`` (none by default, so the check finds nothing),
+    that release's metainfo and its files' sizes.
+    """
+    notes = (
+        cfg.release_notes or cfg.tree / "data" / "io.github.cristeigabriela.BgBeGone.metainfo.xml"
+    )
+    sizes = {}
+    if cfg.release is not None:
+        version = cfg.release.removeprefix("v")
+        sizes = {f"bg-be-gone-{version}-{suffix}": n for suffix, n in STAND_IN_SIZES.items()}
+    return ReleaseServer(
+        cfg.release,
+        {},
+        sizes=sizes,
+        metainfo=notes.read_bytes(),
+        latency_s=cfg.release_latency_s,
+    )
 
 
 @dataclass
@@ -357,7 +397,9 @@ def _link_tree(source: Path, target: Path) -> None:
             ) from e
 
 
-def _environment(cfg: LaunchConfig, scratch: Path, app_id: str) -> dict[str, str]:
+def _environment(
+    cfg: LaunchConfig, scratch: Path, app_id: str, release_origin: str
+) -> dict[str, str]:
     env = dict(os.environ)
     for name in (
         "BGBG_SELFTEST",
@@ -376,6 +418,8 @@ def _environment(cfg: LaunchConfig, scratch: Path, app_id: str) -> dict[str, str
     env["BGBG_APP_ID"] = app_id
     env["BGBG_TMPDIR"] = str(scratch / "apptmp")
     env["BGBG_VENV_PYTHON"] = str(cfg.worker_python)
+    # The update check asks the instance's stand-in GitHub, never github.com.
+    env["BGBG_UPDATE_ORIGIN"] = release_origin
     env["PYTHONUTF8"] = "1"
     if cfg.renderer is Renderer.CAIRO:
         env["GSK_RENDERER"] = "cairo"
@@ -517,9 +561,15 @@ def launch(cfg: LaunchConfig) -> Instance:
     ]
     if cfg.image:
         command.append(str(cfg.image.resolve()))
-    env = _environment(cfg, scratch, app_id)
+    stand_in = _stand_in(cfg)
+    _STAND_INS[port] = stand_in
+    env = _environment(cfg, scratch, app_id, stand_in.origin)
     desktop_name = f"uidrive-{port}" if cfg.desktop is Desktop.HIDDEN else None
-    pi, desktop = _spawn(command, env, cfg.tree, log, desktop_name)
+    try:
+        pi, desktop = _spawn(command, env, cfg.tree, log, desktop_name)
+    except UidriveError:
+        _STAND_INS.pop(port).close()
+        raise
     W.kernel32.CloseHandle(pi.hThread)
     instance = Instance(pi.dwProcessId, port, app_id, scratch, desktop_name, log)
     instance.save()
@@ -533,6 +583,7 @@ def launch(cfg: LaunchConfig) -> Instance:
                 break
             except OSError:
                 if W.kernel32.WaitForSingleObject(pi.hProcess, 0) == W.WAIT_OBJECT_0:
+                    _STAND_INS.pop(port).close()
                     raise UidriveError(f"the app exited at start; its output: {log}") from None
                 if time.monotonic() > deadline:
                     stop(instance)
@@ -560,6 +611,9 @@ def stop(instance: Instance, wait_s: float = 30.0) -> None:
     if _alive(instance.pid):
         for pid in [instance.pid, *_children_of(instance.pid)]:
             _terminate(pid)
+    stand_in = _STAND_INS.pop(instance.port, None)
+    if stand_in is not None:
+        stand_in.close()
     path = ROOT / "instances" / f"{instance.port}.json"
     path.unlink(missing_ok=True)
 
@@ -2037,6 +2091,25 @@ def _launch_args(parser: argparse.ArgumentParser) -> None:
         metavar="NAME=VALUE",
         help="an environment variable for the instance, e.g. GDK_DEBUG=events",
     )
+    parser.add_argument(
+        "--release",
+        metavar="TAG",
+        help="the latest release the instance's stand-in GitHub names, e.g. v1.5.0 "
+        "(default: none, so the update check finds nothing)",
+    )
+    parser.add_argument(
+        "--release-notes",
+        type=Path,
+        metavar="METAINFO",
+        help="that release's metainfo file (default: the tree's own)",
+    )
+    parser.add_argument(
+        "--release-latency",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="how long the stand-in waits before each answer, e.g. to record the banner rising",
+    )
 
 
 def _config(args: argparse.Namespace) -> LaunchConfig:
@@ -2068,6 +2141,9 @@ def _config(args: argparse.Namespace) -> LaunchConfig:
         args.scratch,
         settings,
         env,
+        args.release,
+        args.release_notes,
+        args.release_latency,
     )
 
 

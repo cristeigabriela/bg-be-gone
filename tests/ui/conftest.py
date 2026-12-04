@@ -84,6 +84,9 @@ def _why_no_vitmatte(config) -> str:
 def app(request, tmp_path):
     """Start an instance: ``app(size=(w, h), settings={...}, env={...})`` -> a drive.App.
 
+    ``release="v1.5.0"`` makes its stand-in GitHub name that as the latest
+    release (none by default), with ``release_notes`` as its metainfo file.
+
     Each runs on a hidden desktop with posted input and Cairo drawing, and is
     closed after the test. Its session folder (screenshots, state dumps) is in
     the test's tmp_path, kept for a look when the test fails; a failed test
@@ -99,6 +102,8 @@ def app(request, tmp_path):
         size: tuple[int, int] = drive.SIZE,
         settings: dict | None = None,
         env: dict[str, str] | None = None,
+        release: str | None = None,
+        release_notes: Path | None = None,
     ) -> drive.App:
         name = f"{request.node.name[:40]}-{len(started)}"
         instance = drive.App.start(
@@ -109,6 +114,8 @@ def app(request, tmp_path):
             size=size,
             settings=settings or {},
             env=env or {},
+            release=release,
+            release_notes=release_notes,
         )
         started.append(instance)
         return instance
