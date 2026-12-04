@@ -80,6 +80,9 @@ class App:
         env: dict[str, str],
         release: str | None = None,
         release_notes: Path | None = None,
+        release_assets: Path | None = None,
+        release_raw: Path | None = None,
+        release_pace: uidrive.Pace = uidrive.Pace.WHOLE,
     ) -> App:
         model = settings.get("model")
         # The window ignores a model its picker doesn't offer and runs its first one,
@@ -100,6 +103,9 @@ class App:
             env=env,
             release=release,
             release_notes=release_notes,
+            release_assets=release_assets,
+            release_raw=release_raw,
+            release_pace=release_pace,
         )
         instance = uidrive.launch(config)
         client = uidrive.Client(instance.port)

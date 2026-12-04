@@ -231,9 +231,19 @@ def read_lock(path: str) -> Lock:
     """
     try:
         with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
+            text = f.read()
     except OSError as err:
         raise LockError(path, str(err)) from err
+    return parse_lock(path, text)
+
+
+def parse_lock(path: str, text: str) -> Lock:
+    """Parse a lock's text; `path` names it, as a file or a release's copy of one.
+
+    Raises:
+        LockError: a pin has no hash, or it pins nothing.
+    """
+    lines = text.splitlines()
     headers: dict[str, str] = {}
     pins: list[Pin] = []
     current: dict | None = None
@@ -845,8 +855,11 @@ def _cache_dir(name: str) -> str:
     return os.path.join(cache, "bg-be-gone", name)
 
 
-class _Meter:
-    """Overall bytes, speed and time left, over a sliding window."""
+class Meter:
+    """Overall bytes, speed and time left, over a sliding window.
+
+    The app's own update downloads with it too (appimageupdate.py).
+    """
 
     WINDOW_S = 5.0
 
@@ -897,7 +910,7 @@ def _check_space(ctx: Context, lock: Lock) -> None:
 
 def _download(ctx: Context, files: list[RemoteFile], lock: Lock) -> None:
     os.makedirs(ctx.cache, exist_ok=True)
-    meter = _Meter(lock.download_bytes)
+    meter = Meter(lock.download_bytes)
     for remote in files:
         if ctx.cancel.is_set():
             raise CanceledError()

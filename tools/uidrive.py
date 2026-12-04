@@ -48,7 +48,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src" / "bgbg"))
 sys.path.insert(1, str(REPO / "tests"))
 import rawpng  # noqa: E402
-from releaseserver import ReleaseServer  # noqa: E402
+from releaseserver import Pace, ReleaseServer  # noqa: E402
 
 REAL_APP_ID = "io.github.cristeigabriela.BgBeGone"  # the user's own app: never driven
 ROOT = Path(tempfile.gettempdir()) / "uidrive"
@@ -301,6 +301,12 @@ class LaunchConfig:
     release_notes: Path | None = None
     # How long it waits before each answer, so a recording can catch the banner rising.
     release_latency_s: float = 0.0
+    # A folder whose files are the release's downloads, e.g. an AppImage and SHA256SUMS.
+    release_assets: Path | None = None
+    # A folder standing in for the repository at the release's tag, e.g. packaging/locks/.
+    release_raw: Path | None = None
+    # How the stand-in sends its downloads: slow, so a download's progress shows.
+    release_pace: Pace = Pace.WHOLE
 
 
 # What the stand-in release's files weigh, as v1.4.0's did, for the update dialog's size.
@@ -317,7 +323,8 @@ def _stand_in(cfg: LaunchConfig) -> ReleaseServer:
     """A stand-in GitHub for one instance: no driven instance ever asks the real one.
 
     It serves ``cfg.release`` (none by default, so the check finds nothing),
-    that release's metainfo and its files' sizes.
+    that release's metainfo and its files' sizes, and the files and repository
+    files ``cfg.release_assets`` and ``cfg.release_raw`` hold.
     """
     notes = (
         cfg.release_notes or cfg.tree / "data" / "io.github.cristeigabriela.BgBeGone.metainfo.xml"
@@ -326,12 +333,24 @@ def _stand_in(cfg: LaunchConfig) -> ReleaseServer:
     if cfg.release is not None:
         version = cfg.release.removeprefix("v")
         sizes = {f"bg-be-gone-{version}-{suffix}": n for suffix, n in STAND_IN_SIZES.items()}
+    files = {}
+    if cfg.release_assets is not None:
+        files = {p.name: p.read_bytes() for p in cfg.release_assets.iterdir() if p.is_file()}
+    raw = {}
+    if cfg.release_raw is not None:
+        raw = {
+            p.relative_to(cfg.release_raw).as_posix(): p.read_bytes()
+            for p in cfg.release_raw.rglob("*")
+            if p.is_file()
+        }
     return ReleaseServer(
         cfg.release,
-        {},
+        files,
+        pace=cfg.release_pace,
         sizes=sizes,
         metainfo=notes.read_bytes(),
         latency_s=cfg.release_latency_s,
+        raw=raw,
     )
 
 
@@ -741,8 +760,12 @@ class Client:
         self.close()
 
     def close(self) -> None:
-        self._stream.close()
-        self._sock.close()
+        try:
+            self._stream.close()
+        except OSError:
+            pass  # the app closed itself, as Restart does: nothing left to flush to
+        finally:
+            self._sock.close()
 
     def request(self, op: str, failure: Failure = Failure.RAISE, **params: Any) -> dict[str, Any]:
         message = {"op": op, "id": self._next, **params}
@@ -2110,6 +2133,26 @@ def _launch_args(parser: argparse.ArgumentParser) -> None:
         metavar="SECONDS",
         help="how long the stand-in waits before each answer, e.g. to record the banner rising",
     )
+    parser.add_argument(
+        "--release-assets",
+        type=Path,
+        metavar="DIR",
+        help="a folder whose files the stand-in serves as the release's downloads, "
+        "e.g. an AppImage and SHA256SUMS",
+    )
+    parser.add_argument(
+        "--release-raw",
+        type=Path,
+        metavar="DIR",
+        help="a folder standing in for the repository at the release's tag, "
+        "e.g. holding packaging/locks/",
+    )
+    parser.add_argument(
+        "--release-pace",
+        choices=[p.value for p in (Pace.WHOLE, Pace.SLOW)],
+        default=Pace.WHOLE.value,
+        help="how the stand-in sends its downloads: slow, so a download's progress shows",
+    )
 
 
 def _config(args: argparse.Namespace) -> LaunchConfig:
@@ -2144,6 +2187,9 @@ def _config(args: argparse.Namespace) -> LaunchConfig:
         args.release,
         args.release_notes,
         args.release_latency,
+        args.release_assets,
+        args.release_raw,
+        Pace(args.release_pace),
     )
 
 

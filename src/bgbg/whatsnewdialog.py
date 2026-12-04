@@ -114,6 +114,7 @@ def offer(
     open_release_page: Callable[[str], None],
     toast: Toast,
     done: Callable[[], None],
+    claimed_as: Callable[[WhatsNew], None] = lambda _: None,
 ) -> None:
     """The launch's "What's new" step: claim it off the GTK thread, then show what it says.
 
@@ -124,6 +125,8 @@ def offer(
         install: whatsnew.install_of's; None for an install that never shows it.
         metainfo: the notes this install ships (whatsnew.metainfo_path).
         open_release_page: opens a tag's release page (UpdatePanel.open_release_page).
+        claimed_as: gets the claim's answer, before anything shows: whether
+            this launch follows an update.
     """
     if install is None:
         done()
@@ -134,11 +137,15 @@ def offer(
         return whatsnew.claim(root, install, running, read_releases(metainfo))
 
     def claimed(got: WhatsNew | Exception) -> None:
-        if isinstance(got, whatsnew.WhatsNewError):
-            _log.warning("not showing what's new: %s", got)
-        elif isinstance(got, Exception):
-            _log.error("claiming what's new failed", exc_info=got)
-        elif got.show is Show.DIALOG:
+        if isinstance(got, Exception):
+            if isinstance(got, whatsnew.WhatsNewError):
+                _log.warning("not showing what's new: %s", got)
+            else:
+                _log.error("claiming what's new failed", exc_info=got)
+            done()
+            return
+        claimed_as(got)
+        if got.show is Show.DIALOG:
             tag = f"v{got.running}"
             dialog = WhatsNewDialog(got, lambda: open_release_page(tag))
             dialog.connect("closed", lambda *_: done())

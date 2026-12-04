@@ -6,8 +6,8 @@ It answers what get.sh and the app ask GitHub, under the same paths:
   (a 404 when there's no release);
 - /<repo>/releases/download/<tag>/<file> serves a file of the release, or only
   its size to a HEAD, for a file given by size;
-- /<repo>/<tag>/data/<metainfo> serves the release's metainfo, as
-  raw.githubusercontent.com does;
+- /<repo>/<tag>/<path> serves a file of the repository at the tag, as
+  raw.githubusercontent.com does: the metainfo, or a GPU runtime's lock;
 - anything else is a 404.
 
 get.sh only knows https://github.com; tests put a `curl` first on PATH that
@@ -40,6 +40,7 @@ class Pace(enum.Enum):
 
     WHOLE = "whole"
     SLOW = "slow"  # a piece per tick, so a download's progress shows
+    CUT_OFF = "cut-off"  # the whole size announced, half the body sent, then the connection closed
 
 
 class Reply(enum.Enum):
@@ -55,8 +56,12 @@ class ReleaseServer:
     - `tag` None: no release yet, so the latest release is a 404.
     - `sizes` (name: bytes): files a HEAD tells the size of, with no body to download.
     - `metainfo`: the release's metainfo file; a 404 when None.
+    - `raw` (path in the repository: bytes): other files of the repository at
+      `tag`, such as "packaging/locks/linux-torch-rocm-gfx1031.txt".
     - `latency_s`: how long each answer waits, as a slow network does, so a
       recording can start before the app hears back.
+    - `paces` (name: Pace): a release file's own pace, over `pace`, such as
+      the AppImage cut off while SHA256SUMS comes whole.
     """
 
     def __init__(
@@ -67,13 +72,17 @@ class ReleaseServer:
         sizes: dict[str, int] | None = None,
         metainfo: bytes | None = None,
         latency_s: float = 0.0,
+        raw: dict[str, bytes] | None = None,
+        paces: dict[str, Pace] | None = None,
     ):
         self.tag = tag
         self.files = files
         self.pace = pace
         self.sizes = sizes or {}
         self.metainfo = metainfo
+        self.raw = raw or {}
         self.latency_s = latency_s
+        self.paces = paces or {}
         self.requests: list[str] = []
         # Each request's headers, in order, as the server read them.
         self.headers: list[dict[str, str]] = []
@@ -135,10 +144,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if self.path == f"/{REPO}/{owner.tag}/{METAINFO}" and owner.metainfo is not None:
             self._send(owner.metainfo, reply)
             return
+        repository = f"/{REPO}/{owner.tag}/"
+        path = self.path[len(repository) :] if self.path.startswith(repository) else None
+        if path in owner.raw:
+            self._send(owner.raw[path], reply)
+            return
         prefix = f"{releases}/download/{owner.tag}/"
         name = self.path[len(prefix) :] if self.path.startswith(prefix) else None
         if name in owner.files:
-            self._send(owner.files[name], reply)
+            self._send(owner.files[name], reply, owner.paces.get(name, owner.pace))
             return
         if name in owner.sizes and reply is Reply.HEADERS:
             self._send_headers(owner.sizes[name])
@@ -150,12 +164,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.end_headers()
 
-    def _send(self, data: bytes, reply: Reply) -> None:
+    def _send(self, data: bytes, reply: Reply, pace: Pace | None = None) -> None:
+        pace = pace or self.server.owner.pace
         self._send_headers(len(data))
         if reply is Reply.HEADERS:
             return
-        if self.server.owner.pace is Pace.WHOLE:
+        if pace is Pace.WHOLE:
             self.wfile.write(data)
+            return
+        if pace is Pace.CUT_OFF:
+            self.wfile.write(data[: len(data) // 2])
+            self.close_connection = True
             return
         for start in range(0, len(data), SLOW_PIECE):
             if self.server.owner.closing.wait(SLOW_TICK_S):

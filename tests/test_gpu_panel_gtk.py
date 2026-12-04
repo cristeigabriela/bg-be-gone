@@ -8,7 +8,10 @@ GPU backend stands in for the GPU, the download and the GPU test.
 
 from __future__ import annotations
 
+import ast
 import enum
+import inspect
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -562,6 +565,8 @@ class SwapWindow(Adw.Window):
         # The real window builds its update panel in __init__, before it can
         # be shown, so every close stops one.
         self.update_panel = UpdatePanel()
+        # No Restart asked: a close only closes.
+        self._restart_into = None
         self.tmpdir = str(tmp_path / "tmp")
         self.toasts: list[str] = []
         self.gpu_task = gpupanel.FooterTask()
@@ -635,3 +640,56 @@ def test_closing_the_window_stops_the_installs_it_runs(tmp_path):
         Component.ONNXRUNTIME,
         Component.TORCH,
     ], "both ended before the window was gone"
+
+
+# ---------- the double and the window it stands in for ----------
+
+
+def borrowed(double: type) -> list[str]:
+    """The app.Window methods ``double`` runs as they are: the same function, borrowed."""
+    return sorted(
+        name
+        for name, value in vars(double).items()
+        if inspect.isfunction(value) and vars(app.Window).get(name) is value
+    )
+
+
+def borrowed_reads(double: type) -> dict[str, str]:
+    """Each ``self.<name>`` the borrowed methods read, with the first method that reads it.
+
+    A call to another borrowed method is followed into it, since it runs on the
+    double too. A method the double defines itself ends the walk, and so does
+    any call on another object (``self.batch.shutdown()`` is the stand-in Batch's).
+    """
+    shared = set(borrowed(double))
+    reads: dict[str, str] = {}
+    todo, seen = sorted(shared), set()
+    while todo:
+        method = todo.pop(0)
+        if method in seen:
+            continue
+        seen.add(method)
+        source = textwrap.dedent(inspect.getsource(vars(app.Window)[method]))
+        for node in ast.walk(ast.parse(source)):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+                and isinstance(node.ctx, ast.Load)
+            ):
+                reads.setdefault(node.attr, f"Window.{method}")
+                if node.attr in shared:
+                    todo.append(node.attr)
+    return reads
+
+
+def test_the_double_has_everything_the_window_s_borrowed_methods_read(tmp_path):
+    """A new field Window._shut_down reads fails here by name, not as an AttributeError
+    in the middle of a GPU test."""
+    window = SwapWindow(tmp_path)
+    missing = [
+        f"{name}, read by {method}"
+        for name, method in sorted(borrowed_reads(SwapWindow).items())
+        if not hasattr(window, name)
+    ]
+    assert missing == [], "SwapWindow lacks what the methods it borrows from app.Window read"

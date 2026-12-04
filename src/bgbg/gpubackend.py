@@ -109,6 +109,11 @@ class AppImageRuntimes:
     def log_path(self) -> str:
         return self._context.log_path
 
+    @property
+    def locks_dir(self) -> str:
+        """The locks this AppImage ships, which its runtimes are judged against."""
+        return self._standin.get("locks_dir") or gpusetup.LOCKS_DIR
+
     def scan(self) -> Scan:
         """The GPU, and what each runtime offers on its own.
 

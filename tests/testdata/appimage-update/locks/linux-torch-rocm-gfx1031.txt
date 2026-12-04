@@ -1,0 +1,6 @@
+# Stand-in lock for tests/test_appimage_update.py: the next release's PyTorch lock for gfx1031,
+# changed from tests/testdata/gpu-setup/locks' (a newer torch). The hashes are placeholders.
+# Index-Url: https://stable.repo.amd.com/rocm/whl-next/
+# Download-Bytes: 1717986918
+torch==2.16.0+rocm10.3.0 \
+    --hash=sha256:1111111111111111111111111111111111111111111111111111111111111111
