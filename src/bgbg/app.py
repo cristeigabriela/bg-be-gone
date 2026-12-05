@@ -63,6 +63,7 @@ import appimageupdate  # noqa: E402
 import automation  # noqa: E402
 import gpubackend  # noqa: E402
 import gpupanel  # noqa: E402
+import keycaps  # noqa: E402
 import noticedialogs  # noqa: E402
 import notices  # noqa: E402
 import gpusetup  # noqa: E402
@@ -84,6 +85,7 @@ from edgequality import EDGE_KEY, STOPS, VITMATTE, EdgeQuality, EdgesDevice  # n
 from edgesbutton import (  # noqa: E402
     COMPARE_KEY, GPU_SUPPORT, CompareButton, EdgesButton, EdgesState, GpuLink, Width,
 )
+from keycaps import KeyLabel  # noqa: E402
 from segment_page import Fold, OutputLabel, SegmentPage, Visibility  # noqa: E402
 from options import (  # noqa: E402
     BGS, BG_SHORT_NAMES, CUSTOM_SUBJECT, ENGINES, SUBJECTS, TOONOUT_NEEDS_PYTORCH, subject_model,
@@ -1259,9 +1261,9 @@ class Window(Adw.ApplicationWindow):
 
         centre = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         centre.set_valign(Gtk.Align.CENTER)
-        self.footer_status = Gtk.Label(label="")
+        # The page's hint, its keys on caps; ellipsized at its end as a label would be.
+        self.footer_status = KeyLabel()
         self.footer_status.add_css_class("status-label")
-        self.footer_status.set_ellipsize(3)          # PANGO_ELLIPSIZE_END
         centre.append(self.footer_status)
         # Shared progress bar: long, frame-wise or step-wise work (GIF removal,
         # "segment everything") reports here so it's always visible in the footer.
@@ -1330,7 +1332,7 @@ class Window(Adw.ApplicationWindow):
         active — no call-site changes, just watch the label's text property."""
         def cb(*_):
             if self.stack.get_visible_child_name() == page:
-                self.footer_status.set_text(label.get_text())
+                self.footer_status.set_hint(label.get_text())
         label.connect("notify::label", cb)
 
     def _update_footer(self):
@@ -1339,7 +1341,7 @@ class Window(Adw.ApplicationWindow):
                "segment": getattr(getattr(self, "segment", None), "status", None),
                "batch": getattr(self, "batch_status", None)}.get(page)
         if cur is not None:
-            self.footer_status.set_text(cur.get_text())
+            self.footer_status.set_hint(cur.get_text())
         try:
             self.footer_context.set_text(self._footer_context())
         except AttributeError:
@@ -3754,10 +3756,10 @@ class Window(Adw.ApplicationWindow):
 
         self.gen_btn = primary_button("Generate", icon="image-x-generic-symbolic")
         self.gen_btn.set_sensitive(False)
-        self.gen_btn.set_tooltip_text("Remove the background (Ctrl+Return)")
+        keycaps.set_tooltip(self.gen_btn, "Remove the background ({Ctrl+Enter})")
         self.gen_btn.connect("clicked", lambda *_: self._on_generate())
         self.save_btn = save_button("Save result…")
-        self.save_btn.set_tooltip_text("Save the cut-out (Ctrl+S)")
+        keycaps.set_tooltip(self.save_btn, "Save the cut-out ({Ctrl+S})")
         self.save_btn.connect("clicked", lambda *_: self._on_save())
         self.gen_cancel_btn = pill_button("Cancel")
         self.gen_cancel_btn.set_sensitive(False)      # enabled while a pass runs
@@ -3916,7 +3918,7 @@ class Window(Adw.ApplicationWindow):
     def toast(self, text, button="", clicked=None, timeout=3):
         """A toast; with `button`, clicked() runs when it's pressed. Returns the Adw.Toast.
         `timeout` in seconds; 0 keeps it until it's dismissed."""
-        toast = Adw.Toast(title=GLib.markup_escape_text(text), timeout=timeout)
+        toast = keycaps.toast(text, timeout=timeout)
         if button and clicked is not None:
             toast.set_button_label(button)
             toast.connect("button-clicked", lambda *_: clicked())
@@ -5004,14 +5006,12 @@ class Window(Adw.ApplicationWindow):
         def group(title, description, rows):
             g = Adw.PreferencesGroup(title=title, description=description)
             for icon, t, s in rows:
-                r = Adw.ActionRow(title=t, subtitle=s)
-                r.add_prefix(Gtk.Image.new_from_icon_name(icon))
-                g.add(r)
+                g.add(keycaps.action_row(t, s, Gtk.Image.new_from_icon_name(icon)))
             page.add(g)
 
         group("Remove a background", "Single &amp; Batch tabs", [
             ("document-open-symbolic", "Open, drop or paste an image",
-             "Drag a file in, click Open in the header, or press Ctrl+V."),
+             "Drag a file in, click Open in the header, or press {Ctrl+V}."),
             ("applications-graphics-symbolic", "Pick a subject or model",
              "General, portrait, anime — or an exact model with Subject → Custom model…"),
             ("image-x-generic-symbolic", "Generate, then Save",
@@ -5021,29 +5021,29 @@ class Window(Adw.ApplicationWindow):
         ])
         page.add(self.segment.help_group())
         group("Keyboard &amp; mouse", None, [
-            ("document-open-symbolic", "Ctrl+O", "Open an image."),
-            ("edit-paste-symbolic", "Ctrl+V",
+            ("document-open-symbolic", "{Ctrl+O}", "Open an image."),
+            ("edit-paste-symbolic", "{Ctrl+V}",
              "Paste an image, or an image file copied in a file manager."),
-            ("media-playback-start-symbolic", "Ctrl+Return",
+            ("media-playback-start-symbolic", "{Ctrl+Enter}",
              "Generate · Find all objects · Run batch, on the page you're on."),
-            ("process-stop-symbolic", "Esc", "Cancel what the page is running."),
-            ("view-paged-symbolic", "Ctrl+Page Up · Ctrl+Page Down · Alt+1…3",
+            ("process-stop-symbolic", "{Esc}", "Cancel what the page is running."),
+            ("view-paged-symbolic", "{Ctrl+Page Up} · {Ctrl+Page Down} · {Alt+1}…{Alt+3}",
              "Switch between Single, Batch and Segment."),
-            ("object-select-symbolic", "Enter · Esc",
+            ("object-select-symbolic", "{Enter} · {Esc}",
              "In Segment's Edit shape: apply · discard."),
-            ("document-save-symbolic", "Ctrl+S", "Save the result or the selection."),
-            ("window-close-symbolic", "Ctrl+Q · Ctrl+W", "Quit."),
-            ("input-keyboard-symbolic", "Space", "Hold to pan the canvas."),
+            ("document-save-symbolic", "{Ctrl+S}", "Save the result or the selection."),
+            ("window-close-symbolic", "{Ctrl+Q} · {Ctrl+W}", "Quit."),
+            ("input-keyboard-symbolic", "{Space}", "Hold to pan the canvas."),
             ("input-mouse-symbolic", "Scroll · drag · double-click",
              "Zoom · pan · fit/100%."),
-            ("help-about-symbolic", "F1", "Open this help."),
+            ("help-about-symbolic", "{F1}", "Open this help."),
         ])
         tv.set_content(page)
         dlg.set_child(tv)
         dlg.present(self)
 
     def _toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=text, timeout=3))
+        self.toasts.add_toast(keycaps.toast(text, timeout=3))
 
     def _on_ask_cpu(self, job, msg):
         """The GPU couldn't refine (out of memory twice, or a fault): the job

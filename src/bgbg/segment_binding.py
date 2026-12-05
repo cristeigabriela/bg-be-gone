@@ -170,15 +170,15 @@ class Escape(Enum):
     """What Esc does now, in its order: a choice first, then the edit, then jobs."""
 
     NOTHING = ""
-    NEW_FIND = "Esc disarms New find"
-    DRAFT = "Esc discards the new object"
-    COMBINE = "Esc cancels Combine"
-    SPLIT = "Esc cancels Split"
-    CHOICE = "Esc drops the new find"
-    EDIT = "Esc discards the edit"
-    SCAN = "Esc cancels Find all"
-    SCAN_WITH_CLICK = "Esc cancels the scan, then your click runs"
-    FINDS = "Esc cancels the find"
+    NEW_FIND = "{Esc} disarms New find"
+    DRAFT = "{Esc} discards the new object"
+    COMBINE = "{Esc} cancels Combine"
+    SPLIT = "{Esc} cancels Split"
+    CHOICE = "{Esc} drops the new find"
+    EDIT = "{Esc} discards the edit"
+    SCAN = "{Esc} cancels Find all"
+    SCAN_WITH_CLICK = "{Esc} cancels the scan, then your click runs"
+    FINDS = "{Esc} cancels the find"
 
 
 class DraftStep(Enum):

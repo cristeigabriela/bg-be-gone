@@ -706,7 +706,7 @@ def test_stop_keeps_the_level_and_says_stopping_until_the_worker_answers(page, t
 def test_esc_stops_the_refine_and_keeps_the_level(page, tmp_path):
     page, host = page
     rid, _refine = refining(page, host, tmp_path, EdgeQuality.FINEST)
-    assert "Esc stops" in page.status.get_text()
+    assert "{Esc} stops" in page.status.get_text()
     assert page.escape() is True
     assert host.canceled == [rid] and host.matting is EdgeQuality.FINEST
     page.on_reply(rid, {"type": "seg_canceled", "id": rid})
@@ -1509,9 +1509,23 @@ def test_the_badge_names_the_click_and_edit_shape_swaps_the_bar(page, tmp_path):
     assert page.bars.get_visible_child_name() == "edit"
     assert page.editing_lbl.get_text() == f"✎ Editing {name}"
     assert page.waiting_lbl.get_text() == "Apply or discard the edit"
-    assert page.status.get_text().endswith("Esc discards the edit")
+    assert page.status.get_text().endswith("{Esc} discards the edit")
     assert page.escape() is True
     assert page.bars.get_visible_child_name() == "pick"
+
+
+def test_save_says_what_it_does_once_nothing_waits(page, tmp_path):
+    """Save's tooltip says why it waits while it does, and otherwise what it saves and its key."""
+    page, host = page
+    assert page.save_btn.get_tooltip_text() == "Keep an object to save", (
+        "with nothing kept, the tooltip says why Save waits")
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: results(host))
+    (rid, render), = results(host)
+    rendered(page, rid, render)
+    assert page.save_btn.get_tooltip_text() == "Save what Result shows · Ctrl+S", (
+        "nothing waits: the tooltip says what Save does, not nothing")
 
 
 def labels(menu):
@@ -1634,7 +1648,7 @@ def test_a_rows_menu_with_other_shapes_shows_all_of_itself(page, tmp_path):
 
 def test_the_changed_toast_shows_once(page, tmp_path):
     page, host = page
-    assert host.toasts.count("Segment changed: one workspace, drag draws a box, Space pans") == 1
+    assert host.toasts.count("Segment changed: one workspace, drag draws a box, {Space} pans") == 1
     page.page_shown(Visibility.HIDDEN)
     page.page_shown(Visibility.SHOWN)
     assert len(host.toasts) == 1
@@ -2062,7 +2076,7 @@ def test_a_found_again_choice_gets_the_footer_with_real_buttons(page, tmp_path):
     page.on_reply(rid, {"type": "seg_found", "id": rid, "best_index": 0,
                         "candidates": [{**again, "output": 0, "score": 0.9}]})
     spin(lambda: page.binding.choice() is not None)
-    assert page.status.get_text() == "Esc drops the new find", \
+    assert page.status.get_text() == "{Esc} drops the new find", \
         "the choice fills the footer: only what Esc does stays beside it"
     buttons = host.footer.get_last_child()
     assert buttons.has_css_class("linked"), "Replace and Keep separate read as one question"

@@ -223,7 +223,7 @@ STAYS = 0
 """A toast timeout that keeps it until it's answered or dismissed: the see-through
 warning and the CPU question."""
 
-EDGES_REFINED = "Edges refined · hold \\ to compare"
+EDGES_REFINED = "Edges refined · hold {\\} to compare"
 """The toast after a refine. It can't hold a Compare button: a toast's button
 can't be held, so it names the key."""
 UNDO = "Undo"
