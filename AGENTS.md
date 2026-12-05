@@ -104,5 +104,4 @@ Every release follows the same shape. Read the closest example before writing on
 - **Credit any art or photo** in a `>` line under it.
 - **Tables for comparisons:** downloads, levels, before and after numbers.
 - **`## Fixed`** for bugs users could have hit, one bullet each.
-- **No `## Updating` section:** since 1.5.0, bg-be-gone updates itself. Add one only when a release needs a step by hand, and keep it to a line or two.
 - **Then `---`, and GitHub's generated "What's Changed" list,** with its "Full Changelog" link.
