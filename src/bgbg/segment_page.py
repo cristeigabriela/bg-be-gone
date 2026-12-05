@@ -31,6 +31,7 @@ from typing import Any, Protocol
 
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gtk, Pango
 
+import keycaps
 import menus
 import offmain
 import segment_paint as paint
@@ -38,6 +39,8 @@ import edgequality
 import segment_words as words
 import tempfiles
 from edgequality import EdgeQuality, EdgesDevice, Kernels, Phase, Unrefined, at
+from keycaps import KeyLabel
+from keys import cap
 from edgesbutton import (
     COMPARE_KEY,
     EDGES_TIP,
@@ -255,8 +258,8 @@ BLUR_BACKGROUND = "blur"
 
 # What a brush tool's tooltip adds after its key: the modifiers that change it.
 _BRUSH_KEYS = {
-    Tool.PAINT_IN: " · Ctrl paints out · Shift paints the whole disc",
-    Tool.PAINT_OUT: " · Shift paints the whole disc",
+    Tool.PAINT_IN: " · {Ctrl} paints out · {Shift} paints the whole disc",
+    Tool.PAINT_OUT: " · {Shift} paints the whole disc",
 }
 
 THINNED_HATCH = 120
@@ -266,10 +269,10 @@ THINNED_HATCH = 120
 _HATCH_ALPHA = bytes({Loss.THINNED.value: THINNED_HATCH, Loss.REMOVED.value: OPAQUE}.get(byte, 0)
                      for byte in range(256))
 
-ESC_STOPS = "Esc stops"
+ESC_STOPS = "{Esc} stops"
 """What Esc does while a refine runs, or Soft's edges finish, and nothing comes before it."""
 
-REFINE_TIP = "Refine its edge with ViTMatte · R"
+REFINE_TIP = "Refine its edge with ViTMatte · {R}"
 """The Edit bar's Refine edge, where ViTMatte can run."""
 
 REFINE_SHARE = 0.7
@@ -918,7 +921,7 @@ class SegmentPage:
         bar.append(self.find_all_btn)
         self.find_cancel_btn = Gtk.Button(label="Cancel")
         self.find_cancel_btn.add_css_class("pill")
-        self.find_cancel_btn.set_tooltip_text("Stop Find all; the list stays as it was · Esc")
+        keycaps.set_tooltip(self.find_cancel_btn, "Stop Find all; the list stays as it was · {Esc}")
         self.find_cancel_btn.connect("clicked", lambda *_: self.escape())
         bar.append(self.find_cancel_btn)
         self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic")
@@ -954,19 +957,22 @@ class SegmentPage:
         bar.append(self.editing_lbl)
         self.edit_tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.tool_group = Adw.ToggleGroup()
+        tips = []
         for tool, label, key in ((Tool.POINTS, "Points", "1"), (Tool.PAINT_IN, "Paint in", "2"),
                                  (Tool.PAINT_OUT, "Paint out", "3")):
-            toggle = Adw.Toggle(name=tool.value, label=label,
-                                tooltip=f"{label} · {key}" + _BRUSH_KEYS.get(tool, ""))
-            self.tool_group.add(toggle)
+            self.tool_group.add(Adw.Toggle(name=tool.value, label=label))
+            tips.append(f"{label} · {cap(key)}" + _BRUSH_KEYS.get(tool, ""))
+        keycaps.set_toggle_tooltips(self.tool_group, tips)
         self.tool_group.set_active_name(Tool.POINTS.value)
         self.tool_group.connect("notify::active-name", lambda *_: self._set_tool(
             Tool(self.tool_group.get_active_name() or Tool.POINTS.value)))
         self.edit_tools.append(self.tool_group)
-        smaller = Gtk.Button(icon_name="list-remove-symbolic", tooltip_text="Smaller brush · [")
+        smaller = Gtk.Button(icon_name="list-remove-symbolic")
+        keycaps.set_tooltip(smaller, "Smaller brush · {[}")
         smaller.add_css_class("flat")
         smaller.connect("clicked", lambda *_: self._bound(lambda b: b.brush(-1)))
-        bigger = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Bigger brush · ]")
+        bigger = Gtk.Button(icon_name="list-add-symbolic")
+        keycaps.set_tooltip(bigger, "Bigger brush · {]}")
         bigger.add_css_class("flat")
         bigger.connect("clicked", lambda *_: self._bound(lambda b: b.brush(1)))
         self.brush_lbl = Gtk.Label()
@@ -996,16 +1002,19 @@ class SegmentPage:
         self.edit_tools_menu.set_tooltip_text("Tools")
         bar.append(self.edit_tools_menu)
         # Refine edge inside Edit: an edit step, which Undo and Discard take back.
-        self.edit_refine_btn = Gtk.Button(label=words.REFINE_EDGE, tooltip_text=REFINE_TIP)
+        self.edit_refine_btn = Gtk.Button(label=words.REFINE_EDGE)
+        keycaps.set_tooltip(self.edit_refine_btn, REFINE_TIP)
         self.edit_refine_btn.add_css_class("flat")
         self.edit_refine_btn.connect("clicked", lambda *_: self._bound(
             lambda b: self.refine_edge(b.editing.target) if b.editing is not None else None))
         bar.append(self.edit_refine_btn)
         bar.append(Gtk.Box(hexpand=True))
-        discard = Gtk.Button(label="Discard", tooltip_text="Leave the object as it was · Esc")
+        discard = Gtk.Button(label="Discard")
+        keycaps.set_tooltip(discard, "Leave the object as it was · {Esc}")
         discard.add_css_class("pill")
         discard.connect("clicked", lambda *_: self._bound(lambda b: b.discard_edit()))
-        apply = Gtk.Button(label="Apply", tooltip_text="Keep the new shape · Enter")
+        apply = Gtk.Button(label="Apply")
+        keycaps.set_tooltip(apply, "Keep the new shape · {Enter}")
         apply.add_css_class("pill")
         apply.add_css_class("suggested-action")
         apply.connect("clicked", lambda *_: self._bound(lambda b: b.apply_edit()))
@@ -1025,7 +1034,8 @@ class SegmentPage:
                          ellipsize=3, width_chars=6)
         hint.add_css_class("dim-label")
         bar.append(hint)
-        cancel = Gtk.Button(label="Cancel", tooltip_text="Leave Combine · Esc")
+        cancel = Gtk.Button(label="Cancel")
+        keycaps.set_tooltip(cancel, "Leave Combine · {Esc}")
         cancel.add_css_class("pill")
         cancel.connect("clicked", lambda *_: self._bound(lambda b: b.cancel_combine()))
         self.combine_btn = Gtk.Button(label="Combine")
@@ -1054,10 +1064,12 @@ class SegmentPage:
         self.split_shape_btn.add_css_class("pill")
         self.split_shape_btn.connect("clicked",
                                      lambda *_: self._bound(lambda b: b.split_other_shape()))
-        cancel = Gtk.Button(label="Cancel", tooltip_text="Leave Split · Esc")
+        cancel = Gtk.Button(label="Cancel")
+        keycaps.set_tooltip(cancel, "Leave Split · {Esc}")
         cancel.add_css_class("pill")
         cancel.connect("clicked", lambda *_: self._bound(lambda b: b.cancel_split()))
-        self.split_btn = Gtk.Button(label="Split", tooltip_text="Split · Enter")
+        self.split_btn = Gtk.Button(label="Split")
+        keycaps.set_tooltip(self.split_btn, "Split · {Enter}")
         self.split_btn.add_css_class("pill")
         self.split_btn.add_css_class("suggested-action")
         self.split_btn.connect("clicked", lambda *_: self._bound(lambda b: b.finish_split()))
@@ -1073,15 +1085,16 @@ class SegmentPage:
         title = Gtk.Label(label=words.DRAFT_TITLE)
         title.add_css_class("heading")
         bar.append(title)
-        hint = Gtk.Label(label=words.DRAFT_HINT, ellipsize=Pango.EllipsizeMode.END)
+        hint = KeyLabel(words.DRAFT_HINT)
         hint.add_css_class("dim-label")
         bar.append(hint)
         bar.append(Gtk.Box(hexpand=True))
-        discard = Gtk.Button(label="Discard", tooltip_text="Drop it; nothing is found · Esc")
+        discard = Gtk.Button(label="Discard")
+        keycaps.set_tooltip(discard, "Drop it; nothing is found · {Esc}")
         discard.add_css_class("pill")
         discard.connect("clicked", lambda *_: self._bound(lambda b: b.discard_draft()))
-        self.draft_keep_btn = Gtk.Button(label="Keep", tooltip_text="Find the object the outline "
-                                                                    "shows · Enter")
+        self.draft_keep_btn = Gtk.Button(label="Keep")
+        keycaps.set_tooltip(self.draft_keep_btn, "Find the object the outline shows · {Enter}")
         self.draft_keep_btn.add_css_class("pill")
         self.draft_keep_btn.add_css_class("suggested-action")
         self.draft_keep_btn.connect("clicked", lambda *_: self._bound(lambda b: b.keep_draft()))
@@ -1278,8 +1291,8 @@ class SegmentPage:
                              halign=Gtk.Align.START, valign=Gtk.Align.START, visible=False)
         self.badge.add_css_class("seg-badge")
         self.badge.set_can_target(False)
-        self.badge_lbl = Gtk.Label(xalign=0)
-        self.hint_lbl = Gtk.Label(xalign=0, visible=False)
+        self.badge_lbl = KeyLabel()
+        self.hint_lbl = KeyLabel(visible=False)
         self.hint_lbl.add_css_class("hint")
         self.badge.append(self.badge_lbl)
         self.badge.append(self.hint_lbl)
@@ -1431,34 +1444,32 @@ class SegmentPage:
             ("↩", "Put back", "A click on a hole a cut left puts that cut back."),
             ("○", "Un-keep", "A click inside a kept object takes the largest one out, whole."),
             ("＋", "Keep", "A click on a found object keeps it; on nothing, starts a new object."),
-            ("−", "Cut · Ctrl-click", "Cuts the next object down out of the kept one under it."),
+            ("−", "Cut · {Ctrl}-click", "Cuts the next object down out of the kept one under it."),
             ("▭", "Drag a box", "Starts a new object in the box; its handles resize it. "
-                                "Ctrl-drag cuts it from the kept one."),
-            ("◌", "New object", "Its outline shows first. Click adds ＋, Ctrl-click adds −, "
-                                "drag sets the box, Ctrl+Z steps back; Keep or Enter keeps it."),
-            ("◆", "Shift+scroll · Up/Down", "Walk through the objects under the pointer."),
-            ("✎", "E · Enter on a row", "Edit shape: points, a box, Paint in and Paint out."),
-            ("✦", "R", "Refine edge: ViTMatte refines the object under the pointer, or the "
-                       "focused row. Strokes after it paint on top."),
-            ("⇧", "Paint · Shift+paint", "The paint stops at the photo's edges: keep the "
-                                         "brush's center on what you paint. Shift paints "
-                                         "the whole disc."),
-            ("N", "N", "The next click or box is a fresh find, even over known objects."),
+                                "{Ctrl}-drag cuts it from the kept one."),
+            ("◌", "New object", "Its outline shows first. Click adds ＋, {Ctrl}-click adds −, "
+                                "drag sets the box, {Ctrl+Z} steps back; Keep or {Enter} keeps "
+                                "it."),
+            ("◆", "{Shift}+scroll · {Up}/{Down}", "Walk through the objects under the pointer."),
+            ("✎", "{E} · {Enter} on a row", "Edit shape: points, a box, Paint in and Paint out."),
+            ("✦", "{R}", "Refine edge: ViTMatte refines the object under the pointer, or the "
+                         "focused row. Strokes after it paint on top."),
+            ("⇧", "Paint · {Shift}+paint", "The paint stops at the photo's edges: keep the "
+                                           "brush's center on what you paint. {Shift} paints "
+                                           "the whole disc."),
+            ("N", "{N}", "The next click or box is a fresh find, even over known objects."),
             ("⋯", "Right-click", "Objects here, Find object here, Cut from, Edit shape, "
                                  "Refine edge, Delete, Show in list, Fit, 100%."),
-            ("✋", "Space+drag · middle-drag", "Pan. Scroll zooms."),
-            ("⎋", "Esc", "New find, a new object or a choice first, then the edit, then a "
-                         "running job."),
+            ("✋", "{Space}+drag · middle-drag", "Pan. Scroll zooms."),
+            ("⎋", "{Esc}", "New find, a new object or a choice first, then the edit, then a "
+                           "running job."),
             ("⌘", "Ctrl+Return · Ctrl+Z · Ctrl+Shift+Z or Ctrl+Y",
              "Find all objects · undo · redo, naming each step."),
         )
         for glyph, title, subtitle in rows:
-            row = Adw.ActionRow(title=GLib.markup_escape_text(title),
-                                subtitle=GLib.markup_escape_text(subtitle))
             label = Gtk.Label(label=glyph)
             label.add_css_class("seg-glyph")
-            row.add_prefix(label)
-            group.add(row)
+            group.add(keycaps.action_row(title, subtitle, label))
         tips = Adw.ActionRow(title="Tips", subtitle="Hints on the badge retire once you've used "
                                                     "what they teach.")
         hide = Gtk.Button(label="Hide tips", valign=Gtk.Align.CENTER)
@@ -1798,9 +1809,9 @@ class SegmentPage:
             self._sync_status()
             return
         text = hover.badge.line(hover.size)
-        self.badge_lbl.set_text(text)
+        self.badge_lbl.set_hint(text)
         hint = hover.hint.value if hover.hint is not None else ""
-        self.hint_lbl.set_text(hint)
+        self.hint_lbl.set_hint(hint)
         self.hint_lbl.set_visible(bool(hint))
         # Centered under the pointer, never over the pixel it aims at. _place_strip
         # places it at layout time, once its new text has its real width: measured
@@ -2564,9 +2575,9 @@ class SegmentPage:
         self.find_cancel_btn.set_visible(scanning)
         undo, redo = binding.undo_label(), binding.redo_label()
         self.undo_btn.set_sensitive(undo is not None)
-        self.undo_btn.set_tooltip_text(words.undo_tooltip(undo))
+        keycaps.set_tooltip(self.undo_btn, words.undo_tooltip(undo))
         self.redo_btn.set_sensitive(redo is not None)
-        self.redo_btn.set_tooltip_text(words.redo_tooltip(redo))
+        keycaps.set_tooltip(self.redo_btn, words.redo_tooltip(redo))
         self._sync_save()
         self.banner.set_revealed(binding.held is Held.PAUSED)
         self._sync_strip()
@@ -2633,7 +2644,8 @@ class SegmentPage:
         if isinstance(action, Gio.SimpleAction):
             action.set_enabled(unavailable is None)
         self.edit_refine_btn.set_sensitive(unavailable is None)
-        self.edit_refine_btn.set_tooltip_text(
+        keycaps.set_tooltip(
+            self.edit_refine_btn,
             REFINE_TIP if unavailable is None else words.refine_unavailable(unavailable))
 
     def _sync_save(self) -> None:
@@ -2836,7 +2848,7 @@ class SegmentPage:
                 # A Refine edge in Edit says how it goes, as it does outside.
                 state = self._edge_stage
             else:
-                state = "Click adds ＋, Ctrl-click adds −, drag draws a box · Enter applies"
+                state = "Click adds ＋, {Ctrl}-click adds −, drag draws a box · {Enter} applies"
         elif binding.find_draft is not None:
             state = words.draft_status(binding.document, binding.find_draft.base)
         elif self._edge_stage and binding.scanning() is None:
@@ -2951,7 +2963,7 @@ class SegmentPage:
 
     def _ask_apply(self, question: AskApply) -> None:
         """Apply's question; it reads as a notice: Enter applies, Esc keeps editing."""
-        dialog = Adw.AlertDialog(heading=question.heading, body=question.body)
+        dialog = keycaps.alert(question.heading, question.body)
         dialog.add_response(ApplyAnswer.STAY.value, "Keep editing")
         dialog.add_response(ApplyAnswer.SHOW.value, "Show")
         dialog.add_response(ApplyAnswer.APPLY.value, "Apply")
@@ -3060,7 +3072,7 @@ class SegmentPage:
         chip.add_css_class("seg-chip")
         text = marker.text or {Mark.PAUSED: "Paused", Mark.WAITING: "Waiting"}.get(
             marker.mark, "")
-        chip.append(Gtk.Label(label=f"{marker.number} · {text}" if marker.number else text))
+        chip.append(KeyLabel(f"{marker.number} · {text}" if marker.number else text))
         if marker.mark is Mark.FAILED:
             retry = Gtk.Button(label="Retry")
             retry.add_css_class("flat")

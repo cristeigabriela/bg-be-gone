@@ -21,18 +21,18 @@ RETIRE_AFTER_USES = 3
 RETIRE_AFTER_SHOWINGS = 8
 
 STRIP_TEXT = "Click an object, or drag a box around it"
-CHANGED_TOAST = "Segment changed: one workspace, drag draws a box, Space pans"
+CHANGED_TOAST = "Segment changed: one workspace, drag draws a box, {Space} pans"
 CHANGED_BUTTON = "What's new"
 
 
 class Hint(Enum):
     """A hint, by the sentence it shows."""
 
-    CTRL_CUTS = "Ctrl cuts a part out"
-    SHIFT_SCROLL = "Shift+scroll to choose"
-    EDIT_SHAPE = "E to edit shape"
-    SPACE_PANS = "Space+drag pans"
-    NEW_FIND = "N finds a new object here"
+    CTRL_CUTS = "{Ctrl} cuts a part out"
+    SHIFT_SCROLL = "{Shift}+scroll to choose"
+    EDIT_SHAPE = "{E} to edit shape"
+    SPACE_PANS = "{Space}+drag pans"
+    NEW_FIND = "{N} finds a new object here"
 
 
 class Lesson(Enum):

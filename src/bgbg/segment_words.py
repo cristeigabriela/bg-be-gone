@@ -12,6 +12,7 @@ from enum import Enum
 
 from bytesize import size_text
 from edgequality import Download, EdgeQuality, Kernels, Phase, Runs, cost
+from keys import cap
 from segment_controller import (
     Action,
     Blocked,
@@ -137,7 +138,7 @@ def _shrink(links: Sequence[int]) -> Shrink:
 def refusal(reason: Refusal) -> str:
     """A refusal as the badge says it, with the way forward where there is one."""
     if reason is Refusal.NO_SEPARATE_SHAPE:
-        return "No separate shape found · E to edit shape"
+        return "No separate shape found · {E} to edit shape"
     if reason is Refusal.NOTHING_FOUND:
         return "Nothing found here · try a box"
     return str(reason.value)
@@ -197,7 +198,7 @@ DRAFT_WAITING = "Waiting for the model"
 """On a new object's outline while SAM loads: it decodes as soon as the model is ready."""
 
 DRAFT_TITLE = "New object"
-DRAFT_HINT = "Click adds ＋, Ctrl-click adds −, drag for a box"
+DRAFT_HINT = "Click adds ＋, {Ctrl}-click adds −, drag for a box"
 DRAFT_STEP = "new object step"
 """What Ctrl+Z takes back while a new object waits: its last point or box."""
 
@@ -222,12 +223,12 @@ def draft_badge(place: DraftPlace, sign: PointSign) -> Badge:
 def draft_status(document: Document, base: int | None) -> str:
     """The footer while a find draft is open: how to refine it, and how to keep it."""
     keeps = "keeps it" if base is None else f"cuts it from {name(document, base)}"
-    return f"{DRAFT_HINT} · Ctrl+Z steps back · Enter {keeps}"
+    return f"{DRAFT_HINT} · {cap('Ctrl+Z')} steps back · {cap('Enter')} {keeps}"
 
 
 def waiting_badge() -> Badge:
     """A click now waits behind Find all."""
-    return Badge("", "Waiting for Find all", "Esc cancels the scan")
+    return Badge("", "Waiting for Find all", "{Esc} cancels the scan")
 
 
 def walk_badge(document: Document, stack: Sequence[int], walked: int) -> Badge:
@@ -364,11 +365,11 @@ def refining(document: Document, idents: Sequence[int], phase: Phase, kernels: K
 
 
 def undo_tooltip(label: str | None) -> str:
-    return f"Undo {label} · Ctrl+Z" if label else "Nothing to undo"
+    return f"Undo {label} · {cap('Ctrl+Z')}" if label else "Nothing to undo"
 
 
 def redo_tooltip(label: str | None) -> str:
-    return f"Redo {label} · Ctrl+Shift+Z" if label else "Nothing to redo"
+    return f"Redo {label} · {cap('Ctrl+Shift+Z')}" if label else "Nothing to redo"
 
 
 def kept_wholes(count: int) -> str:
@@ -398,7 +399,7 @@ def off_screen(parts: Sequence[str]) -> str:
 def apply_off_screen(edited: str, parts: Sequence[str]) -> tuple[str, str]:
     """Apply's question when the edit changes objects off screen: (heading, body)."""
     return (f"Editing {edited} also changes {_few(parts)}",
-            "That part of the result is off screen. Show takes you there; Enter applies.")
+            "That part of the result is off screen. Show takes you there; {Enter} applies.")
 
 
 def finding(done: int, total: int) -> str:

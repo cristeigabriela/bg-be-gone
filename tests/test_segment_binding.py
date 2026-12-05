@@ -449,7 +449,7 @@ def test_a_ctrl_find_that_finds_its_base_again_leaves_no_undo_step(tmp_path):
     assert binding.session.history.slots[-1].intent.request.base == PERSON
     found(binding, rid, record(tmp_path, "person-again", 0, 24))
     (marker,) = binding.markers()
-    assert marker.text == "No separate shape found · E to edit shape"
+    assert marker.text == "No separate shape found · {E} to edit shape"
     assert binding.document.cuts == {} and binding.undo_label() is None
 
 
