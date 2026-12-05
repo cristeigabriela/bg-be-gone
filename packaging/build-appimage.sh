@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 WORK="${WORK:-$ROOT/build}"
 APPDIR="$WORK/AppDir"
 ARCH="$(uname -m)"
-VERSION="${VERSION:-1.5.0}"; export VERSION
+VERSION="${VERSION:-1.5.1}"; export VERSION
 ID=io.github.cristeigabriela.BgBeGone
 export APPIMAGE_EXTRACT_AND_RUN=1   # so the tool AppImages run without FUSE
 

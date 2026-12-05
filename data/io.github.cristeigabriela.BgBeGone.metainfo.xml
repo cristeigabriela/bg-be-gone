@@ -40,6 +40,16 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.5.1" date="2026-12-04">
+      <description>
+        <p>Keys show as keycaps wherever bg-be-gone names one: the status
+           bar, the pointer's badge, tooltips and How to use.</p>
+        <ul>
+          <li>The Enter key is called Enter everywhere, never Return.</li>
+          <li>Segment's Save button shows its tooltip again.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-12-04">
       <description>
         <p>bg-be-gone now tells you when a new version is out, and updates
