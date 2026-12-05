@@ -70,9 +70,10 @@ Under the hood it's [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) for backg
 
 ## Install
 
-Everything is on the [releases page](../../releases/latest), with a `SHA256SUMS` file to check it against. You install it once: after that, bg-be-gone updates itself.
+Everything is on the [releases page](../../releases/latest), with a `SHA256SUMS` file to check it against.
 
-### Windows 11
+<details>
+<summary><b>Windows 11</b></summary>
 
 1. Download `bg-be-gone-<version>-win64-setup.exe`.
 2. Run it. SmartScreen will clutch its pearls, because the app isn't signed yet: choose *More info*, then *Run anyway*.
@@ -84,7 +85,10 @@ PyTorch doesn't run on NVIDIA's GTX 900 and GTX 10 cards. On those, `bg-be-gone-
 
 **[Install on Windows →](../../wiki/Install-on-Windows)** for the CUDA build, and building from source.
 
-### Linux
+</details>
+
+<details>
+<summary><b>Linux</b></summary>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cristeigabriela/bg-be-gone/main/get.sh | sh
@@ -95,6 +99,8 @@ It downloads the AppImage, checks it against `SHA256SUMS`, puts it in `~/Applica
 Or download `bg-be-gone-<version>-x86_64.AppImage` yourself, `chmod +x` it, and run it. Its first start offers the same setup.
 
 **[Install on Linux →](../../wiki/Install-on-Linux)** for what setup adds for each GPU, and installing from source.
+
+</details>
 
 > [!NOTE]
 > The first run downloads its model: about 1 GB for backgrounds, and 110 to 770 MB for Segment, sized to your GPU. After that, everything works offline.
