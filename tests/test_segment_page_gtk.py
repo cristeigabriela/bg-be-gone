@@ -1514,6 +1514,20 @@ def test_the_badge_names_the_click_and_edit_shape_swaps_the_bar(page, tmp_path):
     assert page.bars.get_visible_child_name() == "pick"
 
 
+def test_save_says_what_it_does_once_nothing_waits(page, tmp_path):
+    """Save's tooltip says why it waits while it does, and otherwise what it saves and its key."""
+    page, host = page
+    assert page.save_btn.get_tooltip_text() == "Keep an object to save", (
+        "with nothing kept, the tooltip says why Save waits")
+    person, _shirt = found_all(page, host, tmp_path)
+    page.binding.set_eye(person, Eye.ON)
+    spin(lambda: results(host))
+    (rid, render), = results(host)
+    rendered(page, rid, render)
+    assert page.save_btn.get_tooltip_text() == "Save what Result shows · Ctrl+S", (
+        "nothing waits: the tooltip says what Save does, not nothing")
+
+
 def labels(menu):
     return [menu.get_item_attribute_value(i, "label").unpack() for i in range(menu.get_n_items())]
 

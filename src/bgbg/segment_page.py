@@ -275,6 +275,9 @@ ESC_STOPS = "{Esc} stops"
 REFINE_TIP = "Refine its edge with ViTMatte · {R}"
 """The Edit bar's Refine edge, where ViTMatte can run."""
 
+SAVE_TIP = "Save what Result shows · {Ctrl+S}"
+"""Save's tooltip whenever nothing makes it wait; a wait's reason takes its place."""
+
 REFINE_SHARE = 0.7
 """How much of the Edges button's bar a refine's tiles fill; its colors fill the rest.
 
@@ -942,7 +945,7 @@ class SegmentPage:
         self.save_btn.set_child(Adw.ButtonContent(icon_name="document-save-symbolic",
                                                   label="Save…"))
         self.save_btn.add_css_class("pill")
-        self.save_btn.set_tooltip_text("Save what Result shows · Ctrl+S")
+        keycaps.set_tooltip(self.save_btn, SAVE_TIP)
         self.save_btn.connect("clicked", lambda *_: self.save())
         bar.append(self.save_btn)
         # At the right end, over the panel it opens.
@@ -2652,7 +2655,7 @@ class SegmentPage:
         """Save, and why it waits: beside it, or only in its tooltip when Result says it."""
         waiting, where = self._waiting()
         self.waiting_lbl.set_text(waiting if where is Said.BESIDE_SAVE else "")
-        self.save_btn.set_tooltip_text(waiting or None)
+        keycaps.set_tooltip(self.save_btn, waiting or SAVE_TIP)
         self.save_btn.set_sensitive(not waiting)
 
     def _waiting(self) -> tuple[str, Said]:
