@@ -1,7 +1,8 @@
 name: Packaging
 
-# The installers, Setup and the release worker, on PRs that change them, and on
-# main. Any other branch runs it by hand: gh workflow run packaging.yml --ref <branch>.
+# The installers, Setup, and the release's GTK bundle and worker, on PRs that
+# change them, and on main. Any other branch runs it by hand:
+# gh workflow run packaging.yml --ref <branch>.
 on:
   push:
     branches: [main]
@@ -14,6 +15,7 @@ on:
       - uninstall.ps1
       - bin/**
       - data/**
+      - tools/check_bundle_python.py
       - .github/workflows/packaging.yml
   workflow_dispatch:
 
@@ -157,6 +159,41 @@ jobs:
           $py = "$env:RUNNER_TEMP\worker\python.exe"
           uv pip install --quiet --python $py pytest
           & $py -m pytest "tests/test_worker.py::test_a_single_cutout_succeeds" -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # The release's GTK half, as release.yml collects it: every extension module
+  # its Python ships must import, and its update check must reach GitHub over
+  # verified HTTPS. 1.5.0 shipped _ssl without OpenSSL's DLLs.
+  windows-bundle:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Outside the MSYS2 root, as in release.yml.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}\pacman-pkg
+          key: msys2-${{ hashFiles('packaging/locks/msys2-*.txt') }}
+
+      - name: Pinned GTK runtime
+        shell: pwsh
+        run: >-
+          ./packaging/install-windows-gtk.ps1 -Msys2Root "$env:RUNNER_TEMP\msys64" -Mode Owned
+          -BuildTools -PackageCache "$env:RUNNER_TEMP\pacman-pkg"
+
+      - name: Collect the GTK bundle
+        shell: pwsh
+        env:
+          MSYSTEM: UCRT64
+          CHERE_INVOKING: "1"
+        run: |
+          & "$env:RUNNER_TEMP\msys64\usr\bin\bash.exe" -lc "./packaging/build-windows-gtk.sh"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: The bundle's Python imports what it ships, and reaches GitHub
+        shell: pwsh
+        run: |
+          & dist/BgBeGone/bin/python.exe -I tools/check_bundle_python.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 

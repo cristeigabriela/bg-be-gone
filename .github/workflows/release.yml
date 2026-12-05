@@ -93,6 +93,19 @@ jobs:
           chmod +x packaging/build-appimage.sh
           ./packaging/build-appimage.sh
 
+      # Every extension module the AppImage's own Python ships imports, and the
+      # update check reaches GitHub over verified HTTPS, run as AppRun runs it.
+      - name: The AppImage's Python imports what it ships, and reaches GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d)"
+          image="$(readlink -f dist/*.AppImage)"
+          (cd "$scratch" && APPIMAGE_EXTRACT_AND_RUN=1 "$image" --appimage-extract >/dev/null)
+          PYTHONHOME="$scratch/squashfs-root/usr" "$scratch/squashfs-root/usr/bin/python3" \
+            tools/check_bundle_python.py
+          rm -rf "$scratch"
+
       # --setup on a runner, which has no GPU: the menu entry, then real GPU
       # runtime locks installed with the AppImage's own Python up to the GPU
       # test, which must fail here. The log doubles as a terminal transcript.
@@ -170,6 +183,14 @@ jobs:
           CHERE_INVOKING: "1"
         run: |
           & "$env:RUNNER_TEMP\msys64\usr\bin\bash.exe" -lc "./packaging/build-windows-gtk.sh"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Every extension module the bundle ships imports, and the update check
+      # reaches GitHub over verified HTTPS. 1.5.0 shipped _ssl without OpenSSL.
+      - name: The bundle's Python imports what it ships, and reaches GitHub
+        shell: pwsh
+        run: |
+          & dist/BgBeGone/bin/python.exe -I tools/check_bundle_python.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build the ${{ matrix.variant }} worker
