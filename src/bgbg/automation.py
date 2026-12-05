@@ -888,29 +888,41 @@ def _popup_offset(surface: Gdk.Surface | None, top: Gdk.Surface) -> tuple[float,
 
 
 def _draw_popovers(window: Gtk.Window, snapshot: Gtk.Snapshot) -> None:
-    """Draw each open popover (a menu, a dropdown's list) where it sits over the window.
+    """Draw each open popover (a menu, a dropdown's list) and tooltip where it sits over
+    the window.
 
     A popover is a surface of its own, so the window's paintable never holds
-    it, and captures showed menus as if they were closed.
+    it, and captures showed menus as if they were closed. A tooltip is one too.
     """
     top = window.get_surface()
     if top is None:  # not realized: no popover can be open
         return
     window_origin = window.get_surface_transform()
     for widget, _path in _walk(window, "", Visible.MAPPED):
-        if not isinstance(widget, Gtk.Popover):
+        # GtkTooltipWindow isn't in GTK's API: its CSS name says what it is.
+        if not (isinstance(widget, Gtk.Popover) or widget.get_css_name() == "tooltip"):
             continue
-        offset = _popup_offset(widget.get_surface(), top)
+        native = widget.get_native()  # a popup is a native: itself
+        if native is None:
+            continue
+        offset = _popup_offset(native.get_surface(), top)
         if offset is None:
             continue
-        origin = widget.get_surface_transform()
+        origin = native.get_surface_transform()
+        # The paintable draws the widget's bounds, which reach past it for a CSS shadow
+        # (a tooltip's starts 11 px left of it): drawn at the widget's own size, it was squeezed.
+        paintable = Gtk.WidgetPaintable.new(widget)
+        _found, bounds = widget.compute_bounds(widget)
         snapshot.save()
         snapshot.translate(
             Graphene.Point().init(
-                offset[0] + origin[0] - window_origin[0], offset[1] + origin[1] - window_origin[1]
+                offset[0] + origin[0] - window_origin[0] + bounds.get_x(),
+                offset[1] + origin[1] - window_origin[1] + bounds.get_y(),
             )
         )
-        Gtk.WidgetPaintable.new(widget).snapshot(snapshot, widget.get_width(), widget.get_height())
+        paintable.snapshot(
+            snapshot, paintable.get_intrinsic_width(), paintable.get_intrinsic_height()
+        )
         snapshot.restore()
 
 
