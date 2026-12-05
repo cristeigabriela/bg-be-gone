@@ -107,7 +107,7 @@ WORKER = os.environ.get("BGBG_WORKER", os.path.join(APP_DIR, "worker.py"))
 LOG = plat.worker_log_path()
 # The version this code carries, which a release sets with pyproject.toml's. A
 # source install runs it; a release runs the version it recorded at build time.
-CODE_VERSION = "1.5.1"
+CODE_VERSION = "1.5.2"
 INSTALL_KIND = updates.install_kind(os.environ)
 RUNNING_VERSION = updates.running_version(INSTALL_KIND, os.environ, CODE_VERSION)
 APP_VERSION = str(RUNNING_VERSION)
