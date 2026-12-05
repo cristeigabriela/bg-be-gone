@@ -22,6 +22,7 @@ from enum import Enum
 
 from gi.repository import Gdk, GObject, Gtk
 
+import keycaps
 from edgequality import STOPS, EdgeQuality
 
 
@@ -53,7 +54,7 @@ ARMED_NOTE = "Applies at the next Generate"
 GPU_SUPPORT = "GPU support…"
 CANCEL = "Cancel"
 COMPARE = "Compare"
-COMPARE_TIP = "Hold to see the model's own edges (\\ key)"
+COMPARE_TIP = "Hold to see the model's own edges ({\\} key)"
 COMPARE_KEY = Gdk.KEY_backslash
 """Held, Compare's key: Lightroom's before and after. Space already pans."""
 PREFIX = "Edges: "
@@ -211,7 +212,8 @@ class CompareButton(Gtk.Button):
     }
 
     def __init__(self, tooltip: str = COMPARE_TIP) -> None:
-        super().__init__(label=COMPARE, tooltip_text=tooltip, sensitive=False)
+        super().__init__(label=COMPARE, sensitive=False)
+        keycaps.set_tooltip(self, tooltip)
         self.add_css_class("flat")
         press = Gtk.GestureClick()
         press.connect("pressed", lambda *_: self.emit("held"))
@@ -259,7 +261,7 @@ RETRY = "Retry"
 # Each action: its name, icon, and tooltip.
 _SLOTS = {
     Slot.COMPARE: (COMPARE, "view-dual-symbolic", COMPARE_TIP),
-    Slot.STOP: (STOP, "media-playback-stop-symbolic", "Stop; the level stays (Esc)"),
+    Slot.STOP: (STOP, "media-playback-stop-symbolic", "Stop; the level stays ({Esc})"),
     Slot.REFINE_AGAIN: (REFINE_AGAIN, "view-refresh-symbolic", "Refine Result as it is now"),
     Slot.RESUME: (RESUME, "media-playback-start-symbolic", "Finish the edges"),
     Slot.RETRY: (RETRY, "view-refresh-symbolic", "Try finishing the edges again"),
@@ -298,7 +300,8 @@ class ActionSlot(Gtk.Stack):
                 button.connect("held", lambda *_: self.emit("held"))
                 button.connect("let-go", lambda *_: self.emit("let-go"))
             else:
-                button = Gtk.Button(tooltip_text=tip)
+                button = Gtk.Button()
+                keycaps.set_tooltip(button, tip)
                 button.connect("clicked", lambda _b, signal=slot.value: self.emit(signal))
             button.set_name(f"edges-slot-{slot.value}")
             button.add_css_class("suggested-action" if slot is Slot.REFINE_AGAIN else "flat")
