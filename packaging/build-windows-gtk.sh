@@ -22,6 +22,16 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/share/glib-2.0" "$OUT/share/icons" \
          "$OUT/app"
 
+# --- Python stdlib + gi/cairo (one copy gets stdlib and site-packages) ------
+# First, so the DLL closure below walks the extension modules that ship.
+cp -r "$P/lib/$PYLIB" "$OUT/lib/$PYLIB"
+find "$OUT/lib/$PYLIB" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+rm -rf "$OUT/lib/$PYLIB"/{test,idlelib,turtledemo,tkinter,curses} 2>/dev/null || true
+# Their extension modules go too: nothing that ships imports them, and they
+# would need Tcl/Tk's DLLs and scripts, or ncurses and its terminfo data.
+# Windows' own CPython has no curses either.
+rm -f "$OUT/lib/$PYLIB"/lib-dynload/{_tkinter,_curses,_curses_panel}.*.pyd
+
 # --- DLL closure ------------------------------------------------------------
 # Seed with the interpreter plus every library that is dlopened through a
 # typelib or a pixbuf loader: ntldd can't find those from the exe alone.
@@ -36,9 +46,13 @@ seeds=(
   "$P"/lib/"$PYLIB"/site-packages/cairo/*.pyd
 )
 
-# Resolve recursive deps, keep only UCRT64 DLLs, copy into bin/.
+# Resolve recursive deps, keep only UCRT64 DLLs, copy into bin/. The stdlib's
+# extension modules are walked too: _ssl needs OpenSSL's DLLs and _decimal
+# libmpdec's, which nothing in GTK pulls in. Without them, 1.5.0 and 1.5.1
+# couldn't reach GitHub to check for an update.
+# tools/check_bundle_python.py imports each module to prove it.
 {
-  for s in "${seeds[@]}"; do
+  for s in "${seeds[@]}" "$OUT/lib/$PYLIB"/lib-dynload/*.pyd; do
     [ -e "$s" ] || continue
     ntldd -R "$s" 2>/dev/null | sed -n 's/.*=> \(.*\) (0x[0-9a-fA-F]*).*/\1/p'
   done
@@ -53,11 +67,6 @@ for s in "${seeds[@]}"; do
 done
 cp -u "$P"/bin/gspawn-win64-helper*.exe "$OUT/bin/" 2>/dev/null || true
 cp -u "$P"/bin/gdbus.exe "$OUT/bin/" 2>/dev/null || true
-
-# --- Python stdlib + gi/cairo (one copy gets stdlib and site-packages) ------
-cp -r "$P/lib/$PYLIB" "$OUT/lib/$PYLIB"
-find "$OUT/lib/$PYLIB" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
-rm -rf "$OUT/lib/$PYLIB"/{test,idlelib,turtledemo,tkinter} 2>/dev/null || true
 
 # --- Typelibs (PyGObject resolves these at import), pixbuf loaders ----------
 # MSYS2's loaders.cache names each loader relative to the GTK root, so it
