@@ -104,5 +104,4 @@ Every release follows the same shape. Read the closest example before writing on
 - **Credit any art or photo** in a `>` line under it.
 - **Tables for comparisons:** downloads, levels, before and after numbers.
 - **`## Fixed`** for bugs users could have hit, one bullet each.
-- **`## Updating`** last, per platform: which file to run, and what carries over.
 - **Then `---`, and GitHub's generated "What's Changed" list,** with its "Full Changelog" link.
