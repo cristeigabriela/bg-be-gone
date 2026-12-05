@@ -70,15 +70,13 @@ Under the hood it's [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) for backg
 
 ## Install
 
-Everything is on the [releases page](../../releases/latest), with a `SHA256SUMS` file to check it against.
+Everything is on the [releases page](../../releases/latest), with a `SHA256SUMS` file to check it against. You install it once: after that, bg-be-gone updates itself.
 
 ### Windows 11
 
 1. Download `bg-be-gone-<version>-win64-setup.exe`.
 2. Run it. SmartScreen will clutch its pearls, because the app isn't signed yet: choose *More info*, then *Run anyway*.
 3. Open **bg-be-gone** from the Start Menu.
-
-From then on, bg-be-gone updates itself: it says when a new version is out, and **Update Now** installs it when you close bg-be-gone.
 
 Setup offers a faster engine (PyTorch) when it finds an AMD or NVIDIA card it knows. Saying yes is usually worth it. Without it, bg-be-gone runs on any DirectX 12 GPU, or the CPU.
 
@@ -92,7 +90,7 @@ PyTorch doesn't run on NVIDIA's GTX 900 and GTX 10 cards. On those, `bg-be-gone-
 curl -fsSL https://raw.githubusercontent.com/cristeigabriela/bg-be-gone/main/get.sh | sh
 ```
 
-It downloads the AppImage, checks it against `SHA256SUMS`, puts it in `~/Applications`, and sets it up: a menu entry, GPU support for your card, and the first model. From then on, bg-be-gone updates itself.
+It downloads the AppImage, checks it against `SHA256SUMS`, puts it in `~/Applications`, and sets it up: a menu entry, GPU support for your card, and the first model.
 
 Or download `bg-be-gone-<version>-x86_64.AppImage` yourself, `chmod +x` it, and run it. Its first start offers the same setup.
 
