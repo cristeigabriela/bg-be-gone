@@ -23,6 +23,7 @@ import background
 import batchformat
 import batchnames
 import formats
+import keycaps
 import offmain
 from batchformat import BatchFormat
 from edgequality import EDGE_KEY, SEE_THROUGH_WARN, STOPS, EdgeQuality, at
@@ -680,7 +681,7 @@ class BatchPage:
 
     def _build_run_bar(self):
         self.run_btn = primary_button("Run batch", icon="view-grid-symbolic")
-        self.run_btn.set_tooltip_text("Run the batch (Ctrl+Return)")
+        keycaps.set_tooltip(self.run_btn, "Run the batch ({Ctrl+Enter})")
         self.run_btn.connect("clicked", lambda *_: self.run())
         self.cancel_btn = pill_button("Cancel")
         self.cancel_btn.connect("clicked", lambda *_: self._host.cancel_batch())

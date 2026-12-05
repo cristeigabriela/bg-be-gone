@@ -3756,7 +3756,7 @@ class Window(Adw.ApplicationWindow):
 
         self.gen_btn = primary_button("Generate", icon="image-x-generic-symbolic")
         self.gen_btn.set_sensitive(False)
-        self.gen_btn.set_tooltip_text("Remove the background (Ctrl+Return)")
+        keycaps.set_tooltip(self.gen_btn, "Remove the background ({Ctrl+Enter})")
         self.gen_btn.connect("clicked", lambda *_: self._on_generate())
         self.save_btn = save_button("Save result…")
         keycaps.set_tooltip(self.save_btn, "Save the cut-out ({Ctrl+S})")
@@ -5024,7 +5024,7 @@ class Window(Adw.ApplicationWindow):
             ("document-open-symbolic", "{Ctrl+O}", "Open an image."),
             ("edit-paste-symbolic", "{Ctrl+V}",
              "Paste an image, or an image file copied in a file manager."),
-            ("media-playback-start-symbolic", "Ctrl+Return",
+            ("media-playback-start-symbolic", "{Ctrl+Enter}",
              "Generate · Find all objects · Run batch, on the page you're on."),
             ("process-stop-symbolic", "{Esc}", "Cancel what the page is running."),
             ("view-paged-symbolic", "{Ctrl+Page Up} · {Ctrl+Page Down} · {Alt+1}…{Alt+3}",

@@ -915,8 +915,8 @@ class SegmentPage:
         self.find_all_btn.set_child(self.find_all_content)
         self.find_all_btn.add_css_class("suggested-action")
         self.find_all_btn.add_css_class("pill")
-        self.find_all_btn.set_tooltip_text("Find every object, as unticked suggestions "
-                                           "· Ctrl+Return")
+        keycaps.set_tooltip(self.find_all_btn, "Find every object, as unticked suggestions "
+                                               "· {Ctrl+Enter}")
         self.find_all_btn.connect("clicked", lambda *_: self.find_all())
         bar.append(self.find_all_btn)
         self.find_cancel_btn = Gtk.Button(label="Cancel")
@@ -1463,7 +1463,7 @@ class SegmentPage:
             ("✋", "{Space}+drag · middle-drag", "Pan. Scroll zooms."),
             ("⎋", "{Esc}", "New find, a new object or a choice first, then the edit, then a "
                            "running job."),
-            ("⌘", "Ctrl+Return · Ctrl+Z · Ctrl+Shift+Z or Ctrl+Y",
+            ("⌘", "{Ctrl+Enter} · {Ctrl+Z} · {Ctrl+Shift+Z} or {Ctrl+Y}",
              "Find all objects · undo · redo, naming each step."),
         )
         for glyph, title, subtitle in rows:
