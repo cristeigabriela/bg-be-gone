@@ -1071,7 +1071,9 @@ function Switch-OwnedFolder {
         Rename-Item -LiteralPath $Staged (Split-Path -Leaf $Path) -ErrorAction Stop
     } catch {
         if ($oldPath) { Rename-Item -LiteralPath $oldPath (Split-Path -Leaf $Path) }
-        throw "Could not move $Staged into place (is bg-be-gone still running?): $_"
+        # The folder that refused, for a caller that names what holds it; the first rename's error names $Path.
+        $why = New-Object IO.IOException "Could not move $Staged into place (is bg-be-gone still running?): $_"
+        throw (New-Object Management.Automation.ErrorRecord $why, 'StagedFolderHeld', 'ResourceUnavailable', $Staged)
     }
     # The rename above is the commit point: the new copy is live. Removing
     # the old one is cleanup, so a failure there is reported, not thrown, and
