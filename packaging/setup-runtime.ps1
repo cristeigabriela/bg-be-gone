@@ -21,22 +21,31 @@
     stays, ready, and the next Setup only swaps it in (exit 2). Its reason
     names what holds the folder. If the probe fails, the copy goes and the
     old runtime stays (exit 1).
+  - Swap, which the launcher runs at start, before it holds the runtime,
+    from the installed runtime's tools\: the same swap, for a ready copy
+    built from this install (its source) that holds the release Setup
+    staged it for (its target's app). Exit 0 when it went in, 2 when it is
+    still refused, 3 when there is nothing to swap or Setup runs.
   - Cleanup, which the app runs at start: Prepare's first step, inside the
     staging lock, and nothing else. Quietly nothing while Setup runs.
   - Uninstall: remove {app}\runtime by its inventory, and any folder a
     failed run left beside it. Files bg-be-gone didn't write stay.
 
   Prepare and Install run inside the staging lock Setup itself holds;
-  Cleanup and Uninstall take it.
+  Swap, Cleanup and Uninstall take it.
 
 .PARAMETER Action
-  Prepare, Install, Cleanup or Uninstall.
+  Prepare, Install, Swap, Cleanup or Uninstall.
 
 .PARAMETER App
   Setup's {app} folder.
 
 .PARAMETER Staged
-  Prepare and Install: the staging folder, runtime.new-<8 hex> in {app}.
+  Prepare, Install and Swap: the staging folder, runtime.new-<8 hex> in {app}.
+
+.PARAMETER LauncherPid
+  Swap: the launcher's own process. It runs from the runtime, so it isn't
+  another bg-be-gone the swap must wait for.
 
 .PARAMETER Manifest
   Prepare: the new release's parts.json.
@@ -60,9 +69,10 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare', 'Install', 'Cleanup', 'Uninstall')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Install', 'Swap', 'Cleanup', 'Uninstall')][string]$Action,
     [Parameter(Mandatory)][string]$App,
     [string]$Staged,
+    [int]$LauncherPid,
     [string]$Manifest,
     [string]$PyTorchLock,
     [string]$ResultFile,
@@ -83,10 +93,12 @@ $FrontendProbe = "import gi; gi.require_version('Gtk', '4.0'); gi.require_versio
 # The worker's own records: a kept PyTorch's worker brings them along, copied.
 $WorkerRecords = @('profile.json', 'versions.json', 'bg-be-gone-files.txt')
 
-# Install's outcomes, as its exit code tells Setup.
+# Install's and Swap's outcomes, as their exit code tells Setup and the launcher.
 $Installed = 'Installed'
 $Waiting = 'Waiting'
+$Nothing = 'Nothing'
 $ExitWaiting = 2
+$ExitNothing = 3
 
 # How long the swap tries again while another program holds a file in the
 # folders it renames: an antivirus scan or the search indexer lets go in
@@ -348,6 +360,10 @@ function Install-Runtime {
 function Get-NextStep {
     <# What the user does about a ready copy that couldn't go in, after the reason. #>
     param([Parameter(Mandatory)][ValidateSet('App', 'Holder', 'Unknown')][string]$Held)
+    if ($Action -eq 'Swap') {
+        if ($Held -eq 'App') { return 'This start runs the version installed now.' }
+        return 'This start runs the version installed now; the next Setup names what holds it.'
+    }
     switch ($Held) {
         'App' { 'Close bg-be-gone, then run Setup again: it only swaps the new version in.' }
         'Holder' { 'Run Setup again once it lets go: it only swaps the new version in.' }
@@ -473,6 +489,56 @@ function Switch-ReadyRuntime {
     $Installed
 }
 
+function Get-TargetApp {
+    <# The release a staging record's target names (Get-UpdateTarget's app=), or ''. #>
+    param([string]$Target)
+    foreach ($field in "$Target".Split(';')) {
+        if ($field.StartsWith('app=')) { return $field.Substring(4) }
+    }
+    ''
+}
+
+function Invoke-Swap {
+    <#
+    .SYNOPSIS
+      The launcher's start: swap in a copy Setup left ready, when it was
+      built from this install for the release it holds. Returns $Installed,
+      $Waiting or $Nothing.
+    #>
+    $dest = Resolve-StagedFolder
+    if (-not $LauncherPid) { throw '-LauncherPid is required for Swap' }
+    $lock = Enter-StagingLock $App
+    if (-not $lock) {
+        Write-Host '==> Setup is running; it swaps its copy in itself'
+        return $Nothing
+    }
+    try {
+        $record = Read-StagingRecord $App
+        if (-not $record -or $record.staging -ne (Split-Path -Leaf $dest) -or $record.state -ne 'ready' -or
+            -not (Test-Inventory $dest)) {
+            Write-Host "==> $dest isn't a copy Setup left ready"
+            return $Nothing
+        }
+        # Built from another install (an upgrade since, PyTorch added): only Setup rebuilds it.
+        if ($record.source -ne (Get-RuntimeIdentity $Runtime)) {
+            Write-Host "==> Leaving $($record.staging) alone: it was built from another install; the next Setup discards it"
+            return $Nothing
+        }
+        # It must hold the release Setup staged it for, read from its own versions.json.
+        $want = Get-TargetApp $record.target
+        $versions = Join-Path $dest 'versions.json'
+        $have = if (Test-Path -LiteralPath $versions) { ([IO.File]::ReadAllText($versions) | ConvertFrom-Json).app } else { $null }
+        if (-not $want -or "$have" -ne $want) {
+            Write-Host "==> Leaving $($record.staging) alone: it holds '$have', not the '$want' Setup staged it for"
+            return $Nothing
+        }
+        Write-Host "==> Swapping in $($record.staging), bg-be-gone $want, which Setup left ready"
+        Switch-ReadyRuntime -Dest $dest -Record $record -RetrySeconds $LaunchRetrySeconds -LauncherPid $LauncherPid
+    } finally {
+        $lock.Dispose()
+    }
+}
+
 function Invoke-Cleanup {
     $lock = Enter-StagingLock $App
     if (-not $lock) {
@@ -519,6 +585,10 @@ try {
     switch ($Action) {
         'Prepare' { Invoke-Prepare }
         'Install' { if ((Install-Runtime) -eq $Waiting) { $code = $ExitWaiting } }
+        'Swap' {
+            $outcome = Invoke-Swap
+            if ($outcome -eq $Waiting) { $code = $ExitWaiting } elseif ($outcome -eq $Nothing) { $code = $ExitNothing }
+        }
         'Cleanup' { Invoke-Cleanup }
         'Uninstall' { Uninstall-Runtime }
     }

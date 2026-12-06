@@ -9,6 +9,8 @@ packaging/test-windows-launch.ps1.
 import json
 import os
 import shutil
+import stat
+import subprocess
 import sys
 
 import pytest
@@ -319,3 +321,170 @@ def test_a_launcher_setting_for_the_worker_wins(bundle):
     assert env["BGBG_VENV_PYTHON"] == "D:\\dev\\worker\\python.exe", (
         "a developer or a test can point the app at another worker"
     )
+
+
+# ---------------------------------------------------------------------------
+# A copy Setup left ready: swapped in at start, before the hold
+# ---------------------------------------------------------------------------
+PACKAGING = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "packaging")
+# What a release carries in tools\ for its swap (package-windows.ps1).
+SWAP_TOOLS = ("setup-runtime.ps1", "BgBeGone.Windows.psm1", "RestartManager.cs")
+# Named as Setup names it: the hex in capitals (bgbegone.iss, StagingDir).
+STAGED = "runtime.new-0000AAAA"
+
+
+def powershell(script):
+    """Run Windows PowerShell on ``script``, with the packaging module loaded; its output."""
+    assert sys.platform == "win32"  # for pyright: CREATE_NO_WINDOW is Windows'
+    module = os.path.join(PACKAGING, "BgBeGone.Windows.psm1")
+    done = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            f"$ErrorActionPreference = 'Stop'; Import-Module '{module}'; {script}",
+        ],
+        capture_output=True,
+        text=True,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+        check=True,
+    )
+    return done.stdout.strip()
+
+
+def stand_in_runtime(folder, version):
+    """A release's runtime at ``folder``: its tools, a file, versions.json."""
+    (folder / "tools").mkdir(parents=True)
+    for name in SWAP_TOOLS:
+        shutil.copy(os.path.join(PACKAGING, name), folder / "tools" / name)
+    (folder / "bin").mkdir()
+    (folder / "bin" / "held.txt").write_text("a file a scan could hold", encoding="utf-8")
+    (folder / "versions.json").write_text(json.dumps({"app": version}), encoding="utf-8")
+
+
+@pytest.fixture
+def ready_install(tmp_path, monkeypatch):
+    """Setup's folder with runtime at 1.5.0 and a copy of 1.5.1 Setup left ready.
+
+    Returns the runtime's path. The swap's data folder is a scratch one.
+    """
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    folder = tmp_path / "bg-be-gone"
+    stand_in_runtime(folder / "runtime", "1.5.0")
+    stand_in_runtime(folder / STAGED, "1.5.1")
+    source = powershell(
+        f"Write-Inventory '{folder / 'runtime'}'; Write-Inventory '{folder / STAGED}'; "
+        f"Get-RuntimeIdentity '{folder / 'runtime'}'"
+    )
+    write_record(folder, source=source, target_app="1.5.1")
+    return folder / "runtime"
+
+
+def write_record(folder, source, target_app, state="ready"):
+    (folder / "setup-staging.txt").write_text(
+        f"staging={STAGED}\r\nstate={state}\r\nsource={source}\r\n"
+        f"target=app={target_app};variant=directml;parts=0000;pytorch=none\r\n",
+        encoding="utf-8",
+    )
+
+
+def installed_version(runtime):
+    return json.loads((runtime / "versions.json").read_text(encoding="utf-8"))["app"]
+
+
+def no_powershell(*args, **kwargs):
+    raise AssertionError(f"PowerShell started with nothing to swap: {args}")
+
+
+@windows_only
+def test_a_ready_copy_goes_in_and_the_start_begins_again_from_it(ready_install, monkeypatch):
+    """main() swaps before it holds the bundle, then starts the new runtime's interpreter."""
+    relaunched = []
+    paths = {
+        "app": str(ready_install / "app"),
+        "gtk": str(ready_install),
+        "worker_python": "",
+        "icons": "",
+        "version": "1.5.0",
+        "app_id": None,
+        "kind": winlaunch.RELEASE,
+        "variant": None,
+        "bundle": str(ready_install),
+    }
+    monkeypatch.setattr(winlaunch, "layout", lambda argv: (paths, argv))
+    monkeypatch.setattr(winlaunch, "relaunch", lambda argv, environ: relaunched.append(argv) or 0)
+    monkeypatch.delenv("BGBG_LAUNCH_HANDOFF", raising=False)
+    assert winlaunch.main(["winlaunch.py"]) == 0
+    assert installed_version(ready_install) == "1.5.1", "the ready copy is the runtime now"
+    assert not (ready_install.parent / "setup-staging.txt").exists(), "Setup's record goes with it"
+    assert len(relaunched) == 1, "this process runs the old runtime, so the start begins again"
+
+
+@windows_only
+def test_a_start_from_inside_the_runtime_steps_out_for_the_swap(ready_install, monkeypatch):
+    """Windows refuses to rename a folder that is a process's current one."""
+    monkeypatch.chdir(ready_install / "bin")
+    assert winlaunch.finish_ready_update(str(ready_install), os.environ) is winlaunch.Update.SWAPPED
+    assert installed_version(ready_install) == "1.5.1", "the ready copy is the runtime now"
+    assert os.path.samefile(os.getcwd(), ready_install / "bin"), "the start is back where it was"
+
+
+@windows_only
+def test_a_refused_swap_starts_the_version_installed_now(ready_install):
+    """Another program holds a file in the runtime past the swap's retries."""
+    with open(ready_install / "bin" / "held.txt", "rb"):
+        update = winlaunch.finish_ready_update(str(ready_install), os.environ)
+    assert update is winlaunch.Update.KEPT, "the swap was refused"
+    assert installed_version(ready_install) == "1.5.0", "the installed runtime stays"
+    record = (ready_install.parent / "setup-staging.txt").read_text(encoding="utf-8")
+    assert "state=ready" in record, "the copy waits, ready, for the next start or Setup"
+
+
+@windows_only
+def test_a_ready_copy_from_another_install_is_left_alone(ready_install):
+    write_record(ready_install.parent, source="0" * 64, target_app="1.5.1")
+    assert winlaunch.finish_ready_update(str(ready_install), os.environ) is winlaunch.Update.KEPT
+    assert installed_version(ready_install) == "1.5.0", (
+        "a copy built from another install never goes in"
+    )
+    assert (ready_install.parent / STAGED).is_dir(), "it stays for Setup to discard"
+
+
+@windows_only
+def test_a_ready_copy_of_another_release_than_its_record_names_is_left_alone(ready_install):
+    """A leftover of another Setup: the copy holds 1.5.1, its record says 1.5.0 was staged."""
+    source = powershell(f"Get-RuntimeIdentity '{ready_install}'")
+    write_record(ready_install.parent, source=source, target_app="1.5.0")
+    assert winlaunch.finish_ready_update(str(ready_install), os.environ) is winlaunch.Update.KEPT
+    assert installed_version(ready_install) == "1.5.0", "only the release Setup staged goes in"
+
+
+def test_no_ready_copy_starts_no_powershell(tmp_path):
+    runtime = tmp_path / "bg-be-gone" / "runtime"
+    runtime.mkdir(parents=True)
+    update = winlaunch.finish_ready_update(str(runtime), {}, run=no_powershell)
+    assert update is winlaunch.Update.NONE, "most starts have nothing to swap"
+    write_record(runtime.parent, source="x", target_app="1.5.1", state="staging")
+    (runtime.parent / STAGED).mkdir()
+    update = winlaunch.finish_ready_update(str(runtime), {}, run=no_powershell)
+    assert update is winlaunch.Update.NONE, "a copy Setup is still building isn't ready"
+
+
+@windows_only
+def test_an_install_this_user_cant_change_starts_no_powershell(tmp_path):
+    """An install for every user, started without admin: the record is read-only to it."""
+    runtime = tmp_path / "bg-be-gone" / "runtime"
+    runtime.mkdir(parents=True)
+    (runtime.parent / STAGED).mkdir()
+    write_record(runtime.parent, source="x", target_app="1.5.1")
+    record = runtime.parent / "setup-staging.txt"
+    # On Windows, no write bit is FILE_ATTRIBUTE_READONLY: opening it for writing is refused.
+    os.chmod(record, stat.S_IREAD)
+    try:
+        update = winlaunch.finish_ready_update(str(runtime), {}, run=no_powershell)
+    finally:
+        os.chmod(record, stat.S_IREAD | stat.S_IWRITE)
+    assert update is winlaunch.Update.NONE, "it can't swap, so it doesn't try"

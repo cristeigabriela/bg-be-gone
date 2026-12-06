@@ -17,6 +17,14 @@
   - a file in the ready copy held: that holder is named;
   - bg-be-gone itself running: it says so at once, without retrying.
 
+  The launcher's swap:
+  - a ready copy built from this install for its release goes in, while
+    the launcher itself runs from the runtime;
+  - one built from another install, or holding another release than its
+    record says, stays where it is;
+  - a refused swap leaves the installed runtime as it was;
+  - while Setup holds its lock, nothing happens.
+
   Every process the test starts is ended at the end. The file holder is
   testdata\swap-held\Hold-File.ps1.
 #>
@@ -36,6 +44,7 @@ $failures = New-Object System.Collections.Generic.List[string]
 # setup-runtime.ps1's exit codes, as the checks below expect them.
 $ExitSwapped = 0
 $ExitWaiting = 2
+$ExitNothing = 3
 
 function Assert-That([bool]$Condition, [string]$Promise) {
     Write-Host ("  {0} {1}" -f $(if ($Condition) { 'ok  ' } else { 'FAIL' }), $Promise)
@@ -131,6 +140,13 @@ function Invoke-Install {
     Invoke-SetupRuntime @('-Action', 'Install', '-App', $App, '-Staged', (Join-Path $App 'runtime.new-0000aaaa'))
 }
 
+function Invoke-LaunchSwap {
+    <# The swap the launcher runs at start, as process $LauncherPid. #>
+    param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][int]$LauncherPid)
+    Invoke-SetupRuntime @('-Action', 'Swap', '-App', $App, '-Staged', (Join-Path $App 'runtime.new-0000aaaa'),
+                          '-LauncherPid', $LauncherPid)
+}
+
 function Test-StillReady {
     <# The copy waits, ready, and the installed runtime is the one it was. #>
     param([Parameter(Mandatory)][string]$App, [Parameter(Mandatory)][string]$Case)
@@ -193,6 +209,62 @@ try {
     Assert-That ("$($run.Reason)" -like "*bg-be-gone is open as pythonw.exe (pid $($running.Id))*") 'it says bg-be-gone is open, naming it'
     Assert-That ($run.Seconds -lt 9) ("it doesn't retry for bg-be-gone itself ({0:N1} s)" -f $run.Seconds)
     Test-StillReady $app 'bg-be-gone running'
+
+    Write-Host "-- Launcher: a ready copy for this install, while the launcher runs from the runtime"
+    $app = New-StandInInstall 'launch'
+    $launcher = Start-Lingering (Join-Path $app 'runtime\bin\pythonw.exe')
+    $run = Invoke-LaunchSwap $app $launcher.Id
+    Assert-That ($run.Code -eq $ExitSwapped) "the copy went in (exit $($run.Code))"
+    Assert-That ((Get-InstalledApp $app) -eq '1.5.1') 'the new runtime is in place'
+    Assert-That (-not (Read-StagingRecord $app)) 'the staging record is gone'
+    Assert-That (@(Get-ChildItem -LiteralPath $app -Directory -Filter 'runtime.old-*').Count -eq 1) 'the old runtime stays for the app to remove'
+
+    Write-Host '-- Launcher: a ready copy built from another install'
+    $app = New-StandInInstall 'stale' -Source ('0' * 64)
+    $launcher = Start-Lingering (Join-Path $app 'runtime\bin\pythonw.exe')
+    $run = Invoke-LaunchSwap $app $launcher.Id
+    Assert-That ($run.Code -eq $ExitNothing) "nothing was swapped (exit $($run.Code))"
+    Assert-That ([bool]($run.Output -match 'built from another install')) 'it says why'
+    Test-StillReady $app 'stale source'
+
+    # A leftover from another Setup: the copy holds 1.5.2, its record says another release.
+    Write-Host "-- Launcher: a ready copy that isn't the release its record names"
+    $app = New-StandInInstall 'other' -Ready '1.5.2' -TargetApp '1.5.0'
+    $launcher = Start-Lingering (Join-Path $app 'runtime\bin\pythonw.exe')
+    $run = Invoke-LaunchSwap $app $launcher.Id
+    Assert-That ($run.Code -eq $ExitNothing) "nothing was swapped (exit $($run.Code))"
+    Assert-That ([bool]($run.Output -match "holds '1\.5\.2', not the '1\.5\.0'")) 'it says why'
+    Test-StillReady $app 'another release'
+
+    Write-Host '-- Launcher: a file in the runtime held for good'
+    $app = New-StandInInstall 'launchheld'
+    $launcher = Start-Lingering (Join-Path $app 'runtime\bin\pythonw.exe')
+    $holder = Start-FileHolder (Join-Path $app 'runtime\bin\held.txt') 600
+    $run = Invoke-LaunchSwap $app $launcher.Id
+    Assert-That ($run.Code -eq $ExitWaiting) "the copy waits (exit $($run.Code))"
+    Assert-That ($run.Seconds -lt 9) ("the start isn't held up for long ({0:N1} s)" -f $run.Seconds)
+    Assert-That ("$($run.Reason)" -notmatch 'bg-be-gone is open') "it doesn't take the launcher for another bg-be-gone"
+    Test-StillReady $app 'launcher refused'
+
+    Write-Host '-- Launcher: another bg-be-gone running'
+    $app = New-StandInInstall 'other-app'
+    $launcher = Start-Lingering (Join-Path $app 'runtime\bin\pythonw.exe')
+    $other = Start-Lingering (Join-Path $app 'runtime\bin\pythonw.exe')
+    $run = Invoke-LaunchSwap $app $launcher.Id
+    Assert-That ($run.Code -eq $ExitWaiting) "the copy waits (exit $($run.Code))"
+    Assert-That ("$($run.Reason)" -like "*pythonw.exe (pid $($other.Id))*" -and "$($run.Reason)" -notlike "*pid $($launcher.Id))*") 'it names the other one, not the launcher'
+    Test-StillReady $app 'another bg-be-gone'
+
+    Write-Host '-- Launcher: while Setup holds its lock'
+    $app = New-StandInInstall 'locked'
+    $lock = Enter-StagingLock $app
+    try {
+        $run = Invoke-LaunchSwap $app $PID
+        Assert-That ($run.Code -eq $ExitNothing) "nothing was swapped (exit $($run.Code))"
+        Test-StillReady $app 'Setup running'
+    } finally {
+        $lock.Dispose()
+    }
 } finally {
     $env:LOCALAPPDATA = $savedLocal
     foreach ($p in $started) { if (-not $p.HasExited) { $p.Kill(); $null = $p.WaitForExit(5000) } }
