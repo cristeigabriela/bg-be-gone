@@ -601,6 +601,62 @@ function Assert-InstallIdle {
     }
 }
 
+function Import-RestartManager {
+    <# Compile RestartManager.cs once per session. #>
+    if (-not ('BgBeGone.RestartManager' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot 'RestartManager.cs') -ErrorAction Stop
+    }
+}
+
+function Get-FolderHolder {
+    <#
+    .SYNOPSIS
+      The programs that have a file under $Path open, as Windows' Restart
+      Manager finds them. None when nothing holds a file there.
+
+    .DESCRIPTION
+      Only files: Restart Manager refuses a folder, so a process whose
+      current folder is under $Path, or that holds the folder itself, isn't
+      found. This process is left out. Measured: 5 s for 40,000 small files,
+      5 to 22 s for a release's 22,000.
+
+    .OUTPUTS
+      @{ ProcessId; Name; Path; Service; Kind } each. Name is the program's
+      file name, or Restart Manager's name for it when the process is gone or
+      protected. Path is $null when Windows won't say. Kind is App for
+      bg-be-gone itself (python.exe or pythonw.exe from under $AppDir), and
+      Other for any other program.
+    #>
+    param([Parameter(Mandatory)][string]$Path, [string]$AppDir)
+    Import-RestartManager
+    $root = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $files = [string[]]@(Get-TreeFiles $root | ForEach-Object { [IO.Path]::Combine($root, $_) })
+    if (-not $files.Count) { return }
+    $appPrefix = if ($AppDir) { [IO.Path]::GetFullPath($AppDir).TrimEnd('\') + '\' } else { $null }
+    foreach ($holder in [BgBeGone.RestartManager]::Find($files)) {
+        if ($holder.ProcessId -eq $PID) { continue }
+        $proc = Get-Process -Id $holder.ProcessId -ErrorAction SilentlyContinue
+        $exe = if ($proc) { $proc.Path } else { $null }
+        $name = if ($exe) { Split-Path -Leaf $exe } elseif ($proc) { "$($proc.ProcessName).exe" } else { $holder.AppName }
+        $ours = $exe -and $appPrefix -and $name -match '^pythonw?\.exe$' -and
+            $exe.StartsWith($appPrefix, [StringComparison]::OrdinalIgnoreCase)
+        @{
+            ProcessId = $holder.ProcessId
+            Name      = $name
+            Path      = $exe
+            Service   = $holder.ServiceName
+            Kind      = if ($ours) { 'App' } else { 'Other' }
+        }
+    }
+}
+
+function Format-FolderHolder {
+    <# A holder Get-FolderHolder found, in words: "MsMpEng.exe (pid 4242, the WinDefend service)". #>
+    param([Parameter(Mandatory)][hashtable]$Holder)
+    $service = if ($Holder.Service) { ", the $($Holder.Service) service" } else { '' }
+    "$($Holder.Name) (pid $($Holder.ProcessId)$service)"
+}
+
 function Get-WorkerPython {
     <# The interpreter inside a worker folder. #>
     param([Parameter(Mandatory)][string]$WorkerDir)
@@ -2058,7 +2114,7 @@ function Set-UpdatedFrom {
 Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName, New-PrivateTempDir,
     Test-ReparsePoint, Assert-NoReparseBelow, Get-TreeFiles, Write-Inventory, Test-Inventory,
     Read-Inventory, Update-Inventory, Test-LegacyInstall,
-    Remove-Inventory, Assert-InstallIdle, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
+    Remove-Inventory, Assert-InstallIdle, Get-InventoryProcess, Get-FolderHolder, Format-FolderHolder, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
     Get-WorkerPython, New-WorkerPython,
     Install-LockedPackage, New-WorkerStartInfo, Invoke-WorkerPython, Test-Worker,
     ConvertTo-WorkerProfile, Write-WorkerRecord, Write-PyTorchFailure, Update-PyTorchFailurePath, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,

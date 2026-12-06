@@ -109,8 +109,9 @@ $tools = Join-Path $Bundle 'tools'
 if (Test-Path -LiteralPath $tools) { Remove-Item -LiteralPath $tools -Recurse -Force -ErrorAction Stop }
 New-Item -ItemType Directory -Force $tools -ErrorAction Stop | Out-Null
 # Apply-Update.ps1: the app runs it as it closes, to install a downloaded update.
+# RestartManager.cs: setup-runtime.ps1 names what holds the runtime with it.
 Copy-Item -LiteralPath (Join-Path $Here 'setup-runtime.ps1'), (Join-Path $Here 'BgBeGone.Windows.psm1'),
-    (Join-Path $Here 'ShellLink.cs'), (Join-Path $Here 'Apply-Update.ps1') -Destination $tools -ErrorAction Stop
+    (Join-Path $Here 'ShellLink.cs'), (Join-Path $Here 'RestartManager.cs'), (Join-Path $Here 'Apply-Update.ps1') -Destination $tools -ErrorAction Stop
 # The directml build carries the script and the pinned lists that add PyTorch
 # for the user's GPU on their PC, so no multi-GB variant has to ship.
 if ($Variant -eq 'directml') {

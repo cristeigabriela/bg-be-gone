@@ -121,6 +121,7 @@ tools\DxgiAdapters.cs
 tools\Enable-PyTorch.ps1
 tools\Find-PyTorchGpu.ps1
 tools\locks\
+tools\RestartManager.cs
 tools\setup-runtime.ps1
 tools\ShellLink.cs
 versions.json
