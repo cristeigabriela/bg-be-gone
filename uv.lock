@@ -17,7 +17,7 @@ wheels = [
 
 [[package]]
 name = "bg-be-gone"
-version = "1.5.2"
+version = "1.5.0"
 source = { virtual = "." }
 
 [package.optional-dependencies]

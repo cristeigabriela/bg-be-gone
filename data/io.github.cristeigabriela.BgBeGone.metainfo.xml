@@ -40,23 +40,7 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.5.2" date="2026-12-05">
-      <description>
-        <p>On Windows, bg-be-gone can now check for updates. 1.5.0 and
-           1.5.1 couldn't reach GitHub, so they never offered one.</p>
-      </description>
-    </release>
-    <release version="1.5.1" date="2026-12-04">
-      <description>
-        <p>Keys show as keycaps wherever bg-be-gone names one: the status
-           bar, the pointer's badge, tooltips and How to use.</p>
-        <ul>
-          <li>The Enter key is called Enter everywhere, never Return.</li>
-          <li>Segment's Save button shows its tooltip again.</li>
-        </ul>
-      </description>
-    </release>
-    <release version="1.5.0" date="2026-12-04">
+    <release version="1.5.0" date="2026-12-06">
       <description>
         <p>bg-be-gone now tells you when a new version is out, and updates
            itself.</p>
@@ -71,6 +55,7 @@
           <li>This dialog shows after each update.</li>
           <li>A failed save, a GPU fault and a failed PyTorch install now
               ask you what to do, instead of a note at the bottom.</li>
+          <li>Keys show as keycaps wherever bg-be-gone names one.</li>
         </ul>
       </description>
     </release>
