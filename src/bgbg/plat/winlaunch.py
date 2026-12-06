@@ -34,10 +34,17 @@ The release bundle is Setup's runtime folder, which an upgrade replaces by
 renaming it aside and renaming the new one in. So the launcher holds the
 bundle's versions.json open for as long as the app runs: Windows then
 refuses that rename, and Setup waits for the app to close (hold_runtime).
+
+When Setup couldn't swap, it leaves its new copy ready beside the bundle.
+The launcher swaps that copy in before it takes its hold, then starts again
+from it (finish_ready_update). If the swap is still refused, the version
+installed now starts, as before.
 """
 
 import json
 import os
+import re
+import subprocess
 import sys
 from enum import Enum
 
@@ -49,6 +56,22 @@ _VERSIONS = "versions.json"
 # pipe to close once the new process holds the runtime. Launcher plumbing,
 # removed from the environment before the app starts.
 _HANDOFF_ENV = "BGBG_LAUNCH_HANDOFF"
+
+# What Setup keeps beside the bundle, as tools\setup-runtime.ps1 names it:
+# the record of its staging folder, and that folder's name.
+_RUNTIME = "runtime"
+_STAGING_RECORD = "setup-staging.txt"
+# Any case: Setup writes the hex in capitals (runtime.new-48FCBAF7), and
+# PowerShell's -match, which checks it there, ignores case.
+_STAGING_NAME = re.compile(r"^runtime\.new-[0-9a-f]{8}$", re.IGNORECASE)
+_SETUP_SCRIPT = os.path.join("tools", "setup-runtime.ps1")
+# Where setup-runtime.ps1 -Action Swap writes what it did, in the data folder.
+_SWAP_LOG = "setup-swap.log"
+# setup-runtime.ps1 -Action Swap's exit code when the ready copy went in.
+_SWAP_DONE = 0
+# How long the start waits for the swap at most. It tries for 2 s itself;
+# past this, something is stuck, and the version installed now starts.
+_SWAP_TIMEOUT_SECONDS = 60
 
 # PE header offsets (Microsoft's PE format), for comparing a loaded image
 # with its file. The loader rewrites ImageBase in memory, and nothing else.
@@ -80,6 +103,18 @@ class Runtime(Enum):
     # An upgrade swapped the bundle between this process's start and its
     # hold: it runs the old interpreter, and must start again from the new.
     REPLACED = "replaced"
+
+
+class Update(Enum):
+    """What became of a copy Setup left ready beside the bundle."""
+
+    # None is there, or none this start may swap in (Setup runs, or the
+    # install's folder isn't this user's to change).
+    NONE = "none"
+    # It is the bundle now: this process runs the old one, and starts again.
+    SWAPPED = "swapped"
+    # It stays ready: the swap was refused, or found it isn't for this install.
+    KEPT = "kept"
 
 
 def _read_json(path):
@@ -286,7 +321,6 @@ def relaunch(argv, environ):
     # Type checkers skip the rest off Windows, where msvcrt and handle inheritance don't exist.
     assert sys.platform == "win32"
     import msvcrt
-    import subprocess
 
     read_fd, write_fd = os.pipe()
     write_handle = msvcrt.get_osfhandle(write_fd)
@@ -302,6 +336,124 @@ def relaunch(argv, environ):
     with os.fdopen(read_fd, "rb") as handoff:
         handoff.read()
     return 0
+
+
+def ready_copy(bundle):
+    """The copy Setup left ready beside ``bundle``, or None.
+
+    Only a release Setup installed has one: ``bundle`` is its folder's
+    runtime, and setup-staging.txt there says ``state=ready`` for a folder
+    of Setup's that exists. The record must open for writing too: an
+    install for every user, started without admin, can't swap, so it
+    doesn't try. Whether the copy is for this install is the swap's to check.
+    """
+    if os.path.basename(os.path.normpath(bundle)) != _RUNTIME:
+        return None
+    folder = os.path.dirname(os.path.normpath(bundle))
+    record = {}
+    try:
+        # r+b, not r: the write access the swap needs, without writing.
+        with open(os.path.join(folder, _STAGING_RECORD), "r+b") as f:
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        key, eq, value = line.partition("=")
+        if eq:
+            record[key] = value
+    name = record.get("staging", "")
+    if record.get("state") != "ready" or not _STAGING_NAME.match(name):
+        return None
+    staged = os.path.join(folder, name)
+    return staged if os.path.isdir(staged) else None
+
+
+def _inside(path, folder):
+    path, folder = (
+        os.path.normcase(os.path.abspath(path)),
+        os.path.normcase(os.path.abspath(folder)),
+    )
+    return path == folder or path.startswith(folder + os.sep)
+
+
+def finish_ready_update(bundle, environ, run=subprocess.run):
+    """Swap in the copy Setup left ready, before this launcher holds the bundle.
+
+    Setup leaves its probed copy ready when something kept it from renaming
+    the bundle: bg-be-gone open, or another program holding a file in it.
+    The bundle's own tools\\setup-runtime.ps1 -Action Swap does what the
+    next Setup would: under Setup's lock, it checks the copy was built from
+    this install for the release it holds, and makes the same two renames.
+    It never waits for another bg-be-gone, which holds the bundle while it
+    runs.
+
+    This process runs from the bundle, so it must not be inside it either:
+    Windows refuses to rename a folder that is any process's current one.
+    It steps out for the swap, and back to the same path after.
+
+    Args:
+        bundle: the release bundle's folder, Setup's {app}\\runtime.
+        environ: this process's environment, for the log's place.
+        run: subprocess.run, or a stand-in for a test.
+
+    Returns:
+        An Update.
+    """
+    staged = ready_copy(bundle)
+    if staged is None:
+        return Update.NONE
+    # Type checkers skip the rest off Windows, where CREATE_NO_WINDOW doesn't exist.
+    assert sys.platform == "win32"
+    folder = os.path.dirname(os.path.normpath(bundle))
+    data = os.path.join(environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "bg-be-gone")
+    os.makedirs(data, exist_ok=True)
+    powershell = os.path.join(
+        environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    here = os.getcwd()
+    if _inside(here, bundle):
+        os.chdir(folder)
+    try:
+        done = run(
+            [
+                powershell,
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                os.path.join(bundle, _SETUP_SCRIPT),
+                "-Action",
+                "Swap",
+                "-App",
+                folder,
+                "-Staged",
+                staged,
+                "-LauncherPid",
+                str(os.getpid()),
+                "-LogFile",
+                os.path.join(data, _SWAP_LOG),
+            ],
+            cwd=folder,  # not inside a folder it renames
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=_SWAP_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return Update.KEPT
+    finally:
+        try:
+            os.chdir(here)
+        except OSError:
+            pass  # the new bundle lacks that folder: stay outside
+    return Update.SWAPPED if done.returncode == _SWAP_DONE else Update.KEPT
 
 
 def environment(paths, environ):
@@ -335,8 +487,14 @@ def main(argv=None):
     paths, app_argv = layout(argv)
     held = None
     if paths["bundle"]:
+        update = Update.NONE
+        # A handed-over start's launcher holds the bundle: no swap can happen.
+        if _HANDOFF_ENV not in os.environ:
+            update = finish_ready_update(paths["bundle"], os.environ)
         held, runtime = hold_runtime(paths["bundle"], os.environ)
-        if runtime is Runtime.REPLACED:
+        # Swapped: this process runs the old bundle's files, even where they
+        # match the new one's, so it starts again from the new.
+        if update is Update.SWAPPED or runtime is Runtime.REPLACED:
             return relaunch([sys.executable, *sys.orig_argv[1:]], os.environ)
     os.environ.update(environment(paths, os.environ))
     # The app's folder instead of this one, so `import plat` finds the package
