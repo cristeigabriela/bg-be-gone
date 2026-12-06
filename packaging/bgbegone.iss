@@ -200,8 +200,9 @@ const
   BytesPerGB = 1073741824.0;
   NotOurFolder = 'This folder is not empty and holds no bg-be-gone install. ' +
                  'Choose a new or empty folder, or the one bg-be-gone is installed in.';
-  // setup-runtime.ps1 -Action Install's exit code when bg-be-gone is open:
-  // the probed copy waits, ready, for the next Setup to swap it in.
+  // setup-runtime.ps1 -Action Install's exit code when bg-be-gone is open, or
+  // another program holds its folder: the probed copy waits, ready, for the
+  // next Setup to swap it in.
   InstallExitWaiting = 2;
   // Setup's own exit code for that case, so a silent run can tell (Inno's
   // own codes are 1 to 8).
@@ -209,7 +210,8 @@ const
   // How long Setup waits for an app start's cleanup to let go of the staging lock.
   LockWaitMs = 60000;
   LockPollMs = 500;
-  WaitingText = 'bg-be-gone is open, so the update is ready but not in place yet. ' +
+  // Said when the script gave no reason of its own.
+  WaitingText = 'The update is ready but not in place yet. ' +
                 'Close bg-be-gone, then run Setup again: it only swaps the new version in.';
   // The switch tools\Apply-Update.ps1 passes: this run updates the install
   // in {app}, for the scope it was given, and nothing else (CheckAppUpdate).
@@ -758,7 +760,10 @@ begin
   end;
   if Code = InstallExitWaiting then begin
     RuntimeState := rsWaiting;
-    SuppressibleMsgBox(WaitingText, mbInformation, MB_OK, IDOK);
+    // The script's reason names what holds the folder; bg-be-gone only when it is.
+    if Why = 'setup-runtime.ps1 failed' then
+      Why := WaitingText;
+    SuppressibleMsgBox(Why, mbInformation, MB_OK, IDOK);
     Exit;
   end;
   RuntimeState := rsFailed;

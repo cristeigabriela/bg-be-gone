@@ -108,6 +108,17 @@ jobs:
         shell: pwsh
         run: ./packaging/test-setup-parts.ps1
 
+      # The swap with a file or folder of the runtime held: Setup tries
+      # again, then names the holder; the launcher swaps a ready copy in at
+      # start. Setup and the launcher run it in Windows PowerShell.
+      - name: The swap when something holds the runtime
+        shell: powershell
+        run: ./packaging/test-swap-held.ps1
+
+      - name: The swap when something holds the runtime (PowerShell 7)
+        shell: pwsh
+        run: ./packaging/test-swap-held.ps1
+
   # The worker as releases build it: a standalone CPython from the real script,
   # probed for "ready" before it is kept.
   windows-worker:

@@ -289,6 +289,25 @@ try {
     }
     $null = Invoke-SetupRuntime @('-Action', 'Cleanup', '-App', $app)
 
+    # --- A ready copy of a withdrawn release, then a Setup that reuses its version number
+    # Built from this very install, so only the release it holds tells them apart.
+    $withdrawn = Join-Path $work 'release-1.5.2-withdrawn'
+    New-StandInRelease $withdrawn -App '1.5.2' -AppCode 'x = 152'
+    $run = Invoke-Prepare -App $app -Release $withdrawn -Staged (Join-Path $app 'runtime.new-0000152a')
+    $record = Read-StagingRecord $app
+    $record.state = 'ready'
+    Write-StagingRecord $app $record
+    $fresh = Join-Path $work 'release-1.5.0-fresh'
+    New-StandInRelease $fresh -App '1.5.0' -AppCode 'x = 150'
+    $run = Invoke-Prepare -App $app -Release $fresh -Staged (Join-Path $app 'runtime.new-0000150a')
+    Write-Host "Prepare over a ready 1.5.2 copy, for a fresh 1.5.0: $($run.Result -join ' ')"
+    if ($run.Result -notcontains 'mode=stage' -or $run.Result -notcontains 'staging=runtime.new-0000150a') {
+        Add-Failure "the fresh release didn't stage a copy of its own: $($run.Result -join ' ')"
+    }
+    if (Test-Path -LiteralPath (Join-Path $app 'runtime.new-0000152a')) { Add-Failure 'the ready copy of the withdrawn release was kept' }
+    if (-not ($run.Output -match 'Discarding runtime\.new-0000152a')) { Add-Failure "Setup's log doesn't say it discarded the withdrawn copy" }
+    $null = Invoke-SetupRuntime @('-Action', 'Cleanup', '-App', $app)
+
     # --- PyTorch stays when its lock is the same, by name and bytes -----------
     Add-StandInPyTorch (Join-Path $app 'runtime')
     $run = Invoke-Prepare -App $app -Release $next -Staged (Join-Path $app 'runtime.new-0000eeee') -PyTorchLock $lockName

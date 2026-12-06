@@ -42,7 +42,7 @@ try {
     $tools = Join-Path $bundle 'tools'
     New-Item -ItemType Directory -Force (Join-Path $tools 'locks') | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup-runtime.ps1'), (Join-Path $PSScriptRoot 'BgBeGone.Windows.psm1'),
-        (Join-Path $PSScriptRoot 'ShellLink.cs'), (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1'),
+        (Join-Path $PSScriptRoot 'ShellLink.cs'), (Join-Path $PSScriptRoot 'RestartManager.cs'), (Join-Path $PSScriptRoot 'Enable-PyTorch.ps1'),
         (Join-Path $PSScriptRoot 'Find-PyTorchGpu.ps1'), (Join-Path $PSScriptRoot 'DxgiAdapters.cs') -Destination $tools
     Copy-Item -Path (Join-Path $PSScriptRoot 'locks\windows-torch-*.txt') -Destination (Join-Path $tools 'locks')
     $ico = Join-Path $bundle 'bg-be-gone.ico'

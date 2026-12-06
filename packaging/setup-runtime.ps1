@@ -16,25 +16,36 @@
   - Install, from the staging folder's tools\: probe the new runtime (the
     worker answers, and the frontend's Python loads GTK and libadwaita),
     with the PyTorch worker Setup staged in it if any, then swap it in for
-    {app}\runtime. If bg-be-gone is open, the probed copy stays, ready, and
-    the next Setup only swaps it in (exit 2). If the probe fails, the copy
-    goes and the old runtime stays (exit 1).
+    {app}\runtime. If bg-be-gone is open, or another program holds a file in
+    either folder for longer than the swap tries again, the probed copy
+    stays, ready, and the next Setup only swaps it in (exit 2). Its reason
+    names what holds the folder. If the probe fails, the copy goes and the
+    old runtime stays (exit 1).
+  - Swap, which the launcher runs at start, before it holds the runtime,
+    from the installed runtime's tools\: the same swap, for a ready copy
+    built from this install (its source) that holds the release Setup
+    staged it for (its target's app). Exit 0 when it went in, 2 when it is
+    still refused, 3 when there is nothing to swap or Setup runs.
   - Cleanup, which the app runs at start: Prepare's first step, inside the
     staging lock, and nothing else. Quietly nothing while Setup runs.
   - Uninstall: remove {app}\runtime by its inventory, and any folder a
     failed run left beside it. Files bg-be-gone didn't write stay.
 
   Prepare and Install run inside the staging lock Setup itself holds;
-  Cleanup and Uninstall take it.
+  Swap, Cleanup and Uninstall take it.
 
 .PARAMETER Action
-  Prepare, Install, Cleanup or Uninstall.
+  Prepare, Install, Swap, Cleanup or Uninstall.
 
 .PARAMETER App
   Setup's {app} folder.
 
 .PARAMETER Staged
-  Prepare and Install: the staging folder, runtime.new-<8 hex> in {app}.
+  Prepare, Install and Swap: the staging folder, runtime.new-<8 hex> in {app}.
+
+.PARAMETER LauncherPid
+  Swap: the launcher's own process. It runs from the runtime, so it isn't
+  another bg-be-gone the swap must wait for.
 
 .PARAMETER Manifest
   Prepare: the new release's parts.json.
@@ -58,9 +69,10 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Prepare', 'Install', 'Cleanup', 'Uninstall')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('Prepare', 'Install', 'Swap', 'Cleanup', 'Uninstall')][string]$Action,
     [Parameter(Mandatory)][string]$App,
     [string]$Staged,
+    [int]$LauncherPid,
     [string]$Manifest,
     [string]$PyTorchLock,
     [string]$ResultFile,
@@ -81,10 +93,20 @@ $FrontendProbe = "import gi; gi.require_version('Gtk', '4.0'); gi.require_versio
 # The worker's own records: a kept PyTorch's worker brings them along, copied.
 $WorkerRecords = @('profile.json', 'versions.json', 'bg-be-gone-files.txt')
 
-# Install's outcomes, as its exit code tells Setup.
+# Install's and Swap's outcomes, as their exit code tells Setup and the launcher.
 $Installed = 'Installed'
 $Waiting = 'Waiting'
+$Nothing = 'Nothing'
 $ExitWaiting = 2
+$ExitNothing = 3
+
+# How long the swap tries again while another program holds a file in the
+# folders it renames: an antivirus scan or the search indexer lets go in
+# moments. Setup can wait; the launcher's start shouldn't.
+$SetupRetrySeconds = 10
+$LaunchRetrySeconds = 2
+$FirstRetryMs = 250
+$LongestRetryMs = 2000
 
 function Resolve-StagedFolder {
     <# -Staged, checked: a folder right in {app} named runtime.new-<8 hex>. #>
@@ -332,37 +354,189 @@ function Install-Runtime {
         $record.state = 'ready'
         Write-StagingRecord $App $record
     }
+    Switch-ReadyRuntime -Dest $dest -Record $record -RetrySeconds $SetupRetrySeconds
+}
 
-    # A 1.4.0 launcher holds no handle on the runtime, so its processes are looked for.
-    if (Test-Path -LiteralPath $Runtime) {
-        try {
-            Assert-InstallIdle -Roots @($Runtime)
-        } catch {
-            Write-Host "!! bg-be-gone is open, so the update waits, ready: close it, then run Setup again. $_"
+function Get-NextStep {
+    <# What the user does about a ready copy that couldn't go in, after the reason. #>
+    param([Parameter(Mandatory)][ValidateSet('App', 'Holder', 'Unknown')][string]$Held)
+    if ($Action -eq 'Swap') {
+        if ($Held -eq 'App') { return 'This start runs the version installed now.' }
+        return 'This start runs the version installed now; the next Setup names what holds it.'
+    }
+    switch ($Held) {
+        'App' { 'Close bg-be-gone, then run Setup again: it only swaps the new version in.' }
+        'Holder' { 'Run Setup again once it lets go: it only swaps the new version in.' }
+        'Unknown' { 'Close it, then run Setup again: it only swaps the new version in.' }
+    }
+}
+
+function Get-RunningApp {
+    <# bg-be-gone itself, python.exe or pythonw.exe from the runtime: not the launcher asking for the swap. #>
+    param([int]$IgnorePid)
+    @(Get-InventoryProcess @($Runtime) | Where-Object { $_.Name -match '^pythonw?\.exe$' -and $_.ProcessId -ne $IgnorePid })
+}
+
+function Get-HeldReason {
+    <#
+    .SYNOPSIS
+      Why the swap was refused, in one sentence for the user: what holds a
+      file in $Folder (Get-FolderHolder). It says bg-be-gone is open only
+      when the holder is bg-be-gone.
+    #>
+    param([Parameter(Mandatory)][string]$Folder)
+    $ready = 'so the update is ready but not in place yet.'
+    # Seconds over a whole runtime (5 to 22 s for 22,000 files, measured): said, so the wait reads as work.
+    Write-Host "==> Looking for what holds $Folder"
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        $holders = @(Get-FolderHolder -Path $Folder -AppDir $App)
+        Write-Host ("==> Restart Manager found {0} holder(s) in {1:N1} s" -f $holders.Count, $clock.Elapsed.TotalSeconds)
+    } catch {
+        Write-Host "==> Restart Manager couldn't say what holds $($Folder): $_"
+        $holders = @()
+    }
+    $app = @($holders | Where-Object { $_.Kind -eq 'App' })
+    if ($app.Count) {
+        return "bg-be-gone is open as $(($app | ForEach-Object { Format-FolderHolder $_ }) -join ' and '), $ready $(Get-NextStep App)"
+    }
+    if ($holders.Count) {
+        return "A file in bg-be-gone's folder is open in $(($holders | ForEach-Object { Format-FolderHolder $_ }) -join ' and '), $ready $(Get-NextStep Holder)"
+    }
+    # A process whose current folder is in there, or one holding the folder itself: Restart Manager sees files only.
+    "Something has bg-be-gone's folder $Folder open, like a window or a console in it, $ready $(Get-NextStep Unknown)"
+}
+
+function Switch-ReadyRuntime {
+    <#
+    .SYNOPSIS
+      Swap the probed copy at $Dest in for {app}\runtime: Setup's last step,
+      and the launcher's at start. Returns $Installed or $Waiting.
+
+    .DESCRIPTION
+      Two renames (Switch-OwnedFolder). Windows refuses them while any file
+      under either folder is open, or a process has its current folder
+      there, which is the check that bg-be-gone is closed: it holds
+      runtime\versions.json while it runs.
+
+      - bg-be-gone running from the runtime: the copy waits at once.
+      - Any other refusal is tried again for $RetrySeconds, backing off, so
+        a brief hold (an antivirus scan, the search indexer) passes. After
+        that the copy waits, and the reason names what holds the folder.
+      - Between tries the record says ready, and swapping only across the
+        two renames: a power-off there is undone by the next Setup
+        (Invoke-StagingRecovery).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Dest,
+        [Parameter(Mandatory)][Collections.IDictionary]$Record,
+        [Parameter(Mandatory)][int]$RetrySeconds,
+        # The launcher's own process, which runs from the runtime; 0 for Setup.
+        [int]$LauncherPid = 0
+    )
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $delay = $FirstRetryMs
+    $tries = 0
+    while ($true) {
+        $tries++
+        # A 1.4.0 launcher holds no handle on the runtime, so its processes are looked for.
+        $open = @(if (Test-Path -LiteralPath $Runtime) { Get-RunningApp -IgnorePid $LauncherPid })
+        if ($open.Count) {
+            $names = ($open | ForEach-Object { "$($_.Name) (pid $($_.ProcessId))" }) -join ' and '
+            Write-Host "!! bg-be-gone is open as $names, so the update is ready but not in place yet. $(Get-NextStep App)"
             return $Waiting
         }
+        $old = New-UniqueName $Runtime '.old'
+        try {
+            # Setup: helpers bg-be-gone left (GLib's gdbus.exe) get their grace, then end.
+            # The launcher's start doesn't wait for them.
+            if (-not $LauncherPid -and (Test-Path -LiteralPath $Runtime)) { Assert-InstallIdle -Roots @($Runtime) }
+            $Record.state = 'swapping'
+            $Record.old = Split-Path -Leaf $old
+            Write-StagingRecord $App $Record
+            Switch-OwnedFolder -Path $Runtime -Staged $Dest -Old $old -OldCopy Keep
+            break
+        } catch {
+            $why = $_
+            # Halfway, with the old runtime not renamed back: the record stays
+            # "swapping", so the next Setup or app start restores it.
+            if (-not (Test-Path -LiteralPath $Runtime)) { throw }
+            $Record.state = 'ready'
+            $Record.Remove('old')
+            Write-StagingRecord $App $Record
+            if ($clock.ElapsedMilliseconds + $delay -gt $RetrySeconds * 1000) {
+                Write-Host ("==> Still refused after {0} tries in {1:N1} s: {2}" -f $tries, $clock.Elapsed.TotalSeconds, $why)
+                $held = if ($why.TargetObject -eq $Dest) { $Dest } else { $Runtime }
+                if ($LauncherPid) {
+                    # Restart Manager takes seconds over a whole runtime: too long for a start.
+                    Write-Host "!! Something holds $held, so the update is ready but not in place yet. $(Get-NextStep Unknown)"
+                } else {
+                    Write-Host "!! $(Get-HeldReason -Folder $held)"
+                }
+                return $Waiting
+            }
+            Write-Host "==> Refused, trying again in $delay ms: $why"
+            Start-Sleep -Milliseconds $delay
+            $delay = [Math]::Min($delay * 2, $LongestRetryMs)
+        }
     }
-    # Recorded before the first rename: a power-off between the two is undone
-    # by the next Setup, which renames this one back (Invoke-StagingRecovery).
-    $old = New-UniqueName $Runtime '.old'
-    $record.state = 'swapping'
-    $record.old = Split-Path -Leaf $old
-    Write-StagingRecord $App $record
-    try {
-        # The rename is the check: a running bg-be-gone holds runtime\versions.json, which refuses it.
-        Switch-OwnedFolder -Path $Runtime -Staged $dest -Old $old -OldCopy Keep
-    } catch {
-        $record.state = 'ready'
-        $record.Remove('old')
-        Write-StagingRecord $App $record
-        Write-Host "!! bg-be-gone is open, so the update waits, ready: close it, then run Setup again. $_"
-        return $Waiting
-    }
+    Write-Host ("==> Swapped in after {0} tr{1} in {2:N1} s" -f $tries, $(if ($tries -eq 1) { 'y' } else { 'ies' }), $clock.Elapsed.TotalSeconds)
     Remove-StagingRecord $App
-    Remove-OldRuntime $App
+    # The launcher still runs from the old runtime: the app's start-up cleanup removes it later.
+    if (-not $LauncherPid) { Remove-OldRuntime $App }
     # So a source install's uninstall -Purge keeps the models this one uses.
     Register-DataUser -DataDir $DataDir -Prefix $App
     $Installed
+}
+
+function Get-TargetApp {
+    <# The release a staging record's target names (Get-UpdateTarget's app=), or ''. #>
+    param([string]$Target)
+    foreach ($field in "$Target".Split(';')) {
+        if ($field.StartsWith('app=')) { return $field.Substring(4) }
+    }
+    ''
+}
+
+function Invoke-Swap {
+    <#
+    .SYNOPSIS
+      The launcher's start: swap in a copy Setup left ready, when it was
+      built from this install for the release it holds. Returns $Installed,
+      $Waiting or $Nothing.
+    #>
+    $dest = Resolve-StagedFolder
+    if (-not $LauncherPid) { throw '-LauncherPid is required for Swap' }
+    $lock = Enter-StagingLock $App
+    if (-not $lock) {
+        Write-Host '==> Setup is running; it swaps its copy in itself'
+        return $Nothing
+    }
+    try {
+        $record = Read-StagingRecord $App
+        if (-not $record -or $record.staging -ne (Split-Path -Leaf $dest) -or $record.state -ne 'ready' -or
+            -not (Test-Inventory $dest)) {
+            Write-Host "==> $dest isn't a copy Setup left ready"
+            return $Nothing
+        }
+        # Built from another install (an upgrade since, PyTorch added): only Setup rebuilds it.
+        if ($record.source -ne (Get-RuntimeIdentity $Runtime)) {
+            Write-Host "==> Leaving $($record.staging) alone: it was built from another install; the next Setup discards it"
+            return $Nothing
+        }
+        # It must hold the release Setup staged it for, read from its own versions.json.
+        $want = Get-TargetApp $record.target
+        $versions = Join-Path $dest 'versions.json'
+        $have = if (Test-Path -LiteralPath $versions) { ([IO.File]::ReadAllText($versions) | ConvertFrom-Json).app } else { $null }
+        if (-not $want -or "$have" -ne $want) {
+            Write-Host "==> Leaving $($record.staging) alone: it holds '$have', not the '$want' Setup staged it for"
+            return $Nothing
+        }
+        Write-Host "==> Swapping in $($record.staging), bg-be-gone $want, which Setup left ready"
+        Switch-ReadyRuntime -Dest $dest -Record $record -RetrySeconds $LaunchRetrySeconds -LauncherPid $LauncherPid
+    } finally {
+        $lock.Dispose()
+    }
 }
 
 function Invoke-Cleanup {
@@ -411,6 +585,10 @@ try {
     switch ($Action) {
         'Prepare' { Invoke-Prepare }
         'Install' { if ((Install-Runtime) -eq $Waiting) { $code = $ExitWaiting } }
+        'Swap' {
+            $outcome = Invoke-Swap
+            if ($outcome -eq $Waiting) { $code = $ExitWaiting } elseif ($outcome -eq $Nothing) { $code = $ExitNothing }
+        }
         'Cleanup' { Invoke-Cleanup }
         'Uninstall' { Uninstall-Runtime }
     }
