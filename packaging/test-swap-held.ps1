@@ -46,6 +46,11 @@ $ExitSwapped = 0
 $ExitWaiting = 2
 $ExitNothing = 3
 
+# Setup gives up once its next wait would pass its 10 s ($SetupRetrySeconds),
+# and a wait is at most 2 s ($LongestRetryMs): a held folder fails no sooner
+# than 8 s. The exact moment depends on how long each try takes.
+$SoonestGiveUpSeconds = 8
+
 function Assert-That([bool]$Condition, [string]$Promise) {
     Write-Host ("  {0} {1}" -f $(if ($Condition) { 'ok  ' } else { 'FAIL' }), $Promise)
     if (-not $Condition) { $failures.Add($Promise) }
@@ -180,7 +185,7 @@ try {
     Assert-That ($run.Code -eq $ExitWaiting) "the copy waits (exit $($run.Code))"
     Assert-That ("$($run.Reason)" -like "*open in $shellName (pid $($holder.Id))*") "the holder is named: $shellName, pid $($holder.Id)"
     Assert-That ("$($run.Reason)" -notmatch 'bg-be-gone is open') "it doesn't say bg-be-gone is open"
-    Assert-That ($run.Seconds -ge 9) ("it tried for the whole window first ({0:N1} s)" -f $run.Seconds)
+    Assert-That ($run.Seconds -ge $SoonestGiveUpSeconds) ("it tried for the whole window first ({0:N1} s)" -f $run.Seconds)
     Test-StillReady $app 'held for good'
     $holder.Kill(); $null = $holder.WaitForExit(5000)
 
