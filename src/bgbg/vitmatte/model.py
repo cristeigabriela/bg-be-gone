@@ -91,9 +91,9 @@ class VitDetEmbeddings(nn.Module):
         return embeddings.permute(0, 3, 1, 2)
 
 
-def _relative(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor:
-    """The relative position embeddings for every (query, key) pair along one axis."""
-    max_rel_dist = int(2 * max(q_size, k_size) - 1)
+def _relative(size: int, rel_pos: torch.Tensor) -> torch.Tensor:
+    """Relative positions along one axis of a self-attention grid."""
+    max_rel_dist = 2 * size - 1
     if rel_pos.shape[0] != max_rel_dist:
         resized = F.interpolate(
             rel_pos.reshape(1, rel_pos.shape[0], -1).permute(0, 2, 1),
@@ -101,10 +101,10 @@ def _relative(q_size: int, k_size: int, rel_pos: torch.Tensor) -> torch.Tensor:
             mode="linear",
         )
         rel_pos = resized.reshape(-1, max_rel_dist).permute(1, 0)
-    q_coords = torch.arange(q_size)[:, None] * max(k_size / q_size, 1.0)
-    k_coords = torch.arange(k_size)[None, :] * max(q_size / k_size, 1.0)
-    relative_coords = (q_coords - k_coords) + (k_size - 1) * max(q_size / k_size, 1.0)
-    return rel_pos[relative_coords.long()]
+    # Queries and keys share the same grid. Index the table on its own
+    # device rather than copying an index matrix from the CPU for each axis.
+    coords = torch.arange(size, device=rel_pos.device)
+    return rel_pos[coords[:, None] - coords[None, :] + (size - 1)]
 
 
 class VitDetAttention(nn.Module):
@@ -127,16 +127,16 @@ class VitDetAttention(nn.Module):
         qkv = qkv.permute(2, 0, 3, 1, 4)
         queries, keys, values = qkv.reshape(3, batch * self.num_heads, height * width, -1).unbind(0)
         scores = (queries * self.scale) @ keys.transpose(-2, -1)
-        along_h = _relative(height, height, self.rel_pos_h)
-        along_w = _relative(width, width, self.rel_pos_w)
+        along_h = _relative(height, self.rel_pos_h)
+        along_w = _relative(width, self.rel_pos_w)
         r_q = queries.reshape(queries.shape[0], height, width, queries.shape[-1])
         rel_h = torch.einsum("bhwc,hkc->bhwk", r_q, along_h)
         rel_w = torch.einsum("bhwc,wkc->bhwk", r_q, along_w)
-        scores = (
-            scores.view(-1, height, width, height, width)
-            + rel_h[:, :, :, :, None]
-            + rel_w[:, :, :, None, :]
-        ).view(-1, height * width, height * width)
+        # Only softmax needs these scores. Add each axis in order without
+        # allocating another full attention matrix.
+        grid = scores.view(-1, height, width, height, width)
+        grid.add_(rel_h[:, :, :, :, None])
+        grid.add_(rel_w[:, :, :, None, :])
         out = scores.softmax(dim=-1) @ values
         out = out.view(batch, self.num_heads, height, width, -1).permute(0, 2, 3, 1, 4)
         return self.proj(out.reshape(batch, height, width, -1))
