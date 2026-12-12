@@ -3150,16 +3150,16 @@ def handle_seg_refine(req):
     box = _clamped_box(req.get("box"), _seg["size"])
     clean, smooth = _cleanup_of(req), _smoothing_of(req)
     prior = None
-    if req.get("mask"):
+    # A matching correction already has its starting mask. Only a miss
+    # needs to read and resize the object's full-size PNG.
+    if req.get("after") and seg.Prompt.MASK in session.prompts:
+        prior = _seg["steps"].prior_after(req["after"], points, labels, box)
+    if prior is None and req.get("mask"):
         prior = session.prior_from_mask(seg.load_union([req["mask"]]))
     ignored = []
     if prior is not None and seg.Prompt.MASK not in session.prompts:
         ignored.append(seg.Prompt.MASK.value)
         prior = None
-    if req.get("after") and seg.Prompt.MASK in session.prompts:
-        last = _seg["steps"].prior_after(req["after"], points, labels, box)
-        if last is not None:
-            prior = last                # in place of the object's PNG, when both came
     purpose = Purpose(req.get("purpose", Purpose.SELECT.value))
     if purpose is Purpose.FIND and not req.get("draft"):
         _answer_find(rid, points, labels, box, prior, ignored, clean, smooth)
