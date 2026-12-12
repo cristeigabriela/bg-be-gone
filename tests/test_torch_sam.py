@@ -9,6 +9,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from engines import torch_sam  # noqa: E402
+from sam2_image import Sam2Image  # noqa: E402
 from sam2_image.position_encoding import PositionEmbeddingSine  # noqa: E402
 
 GIB = 1 << 30
@@ -53,21 +54,16 @@ def test_on_the_cpu_the_grid_batch_is_full_and_reads_no_vram(monkeypatch):
     assert backend.provider() == "CPUExecutionProvider", "the window labels it CPU"
 
 
-class Encoder(torch.nn.Module):
-    """An image encoder with SAM 2's position encoding inside, as its neck has it."""
-
-    def __init__(self):
-        super().__init__()
-        self.pe = PositionEmbeddingSine(num_pos_feats=16, warmup_cache=False)
-
-
-def test_releasing_the_encoder_lets_go_of_its_cached_positions():
-    """They were 85 MiB on the GPU, out of reach of .to("cpu")."""
-    model = Encoderless()
-    model.image_encoder = Encoder()
-    backend = torch_sam.TorchSam2(model, device="cpu")
-    for side in (64, 32):
-        model.image_encoder.pe(torch.zeros(1, 1, side, side))
-    assert len(model.image_encoder.pe.cache) == 2, "encoding fills the cache"
-    backend.release_encoder()
-    assert len(model.image_encoder.pe.cache) == 0, "no cached position outlives the release"
+def test_photos_keep_the_same_features_without_video_positions():
+    """The mask decoder reads all three outputs, including the two fine-detail maps."""
+    with torch.random.fork_rng(devices=[]), torch.inference_mode():
+        torch.random.default_generator.manual_seed(0)
+        model = Sam2Image("tiny").eval()
+        image = torch.randn(1, 3, 64, 64)
+        features = model.encode(image)
+        model.image_encoder.neck.position_encoding = PositionEmbeddingSine(
+            num_pos_feats=features[0].shape[1], normalize=True, warmup_cache=False
+        )
+        reference = model.encode(image)
+    for actual, expected in zip(features, reference, strict=True):
+        assert torch.equal(actual, expected), "the decoder must see exactly the same features"
