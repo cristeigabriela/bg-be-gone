@@ -505,6 +505,7 @@ def _torch_session(model, precision, req_id):
         out({"type": "loading", "model": model, "id": req_id})
         if model in modelinfo.ONNX_STAND_INS:
             _fetch_checkpoint(model, req_id)
+        _make_room_for(model, selection.Engine.TORCH, precision)
         try:
             session = _torch.new_session(model, precision,
                                          progress=_download_reporter(model, req_id))
@@ -609,7 +610,6 @@ def get_session(key, req_id):
     if key not in _sessions:
         model, precision = key
         _drop_sessions_of(model)
-        _make_room_for(model, precision)
         session = _torch_session(model, precision, req_id)
         if session is not None:
             _sessions[key] = session
@@ -621,6 +621,8 @@ def get_session(key, req_id):
             # next request, for the stand-in by name, loads nothing more.
             sess = get_session((stand_in, Precision.FULL), req_id)
         else:
+            # A fallback can need much more memory than the PyTorch load did.
+            _make_room_for(model, selection.Engine.ORT, Precision.FULL)
             out({"type": "loading", "model": model, "id": req_id})
             with _rembg_download(model, _download_reporter(model, req_id)):
                 sess = ort_engine.new_session(model, ort_engine.preferred_providers())
@@ -2683,25 +2685,17 @@ def _release_sam_encoder(why):
     sys.stderr.write(f"seg: released SAM's encoder: {why}\n")
 
 
-def _vram_need(model, precision):
-    """`model`'s measured peak VRAM in MiB in `precision`, on the engine that runs it, or None."""
-    info = modelinfo.BG_MODELS.get(model)
-    if _engine is selection.Engine.TORCH:
-        _torch.wait()               # its GPU stack says which of PyTorch's figures applies
-    stack = modelinfo.torch_stack(_torch.device)
-    need = info.vram_mib(_engine, stack, precision) if info else None
-    return need if isinstance(need, int) else None
-
-
-def _make_room_for(model, precision):
-    """Before a background-removal model loads in `precision`: free SAM's encoder
-    if the model needs more VRAM than is free. The VRAM is probed only while
-    the encoder is on the GPU."""
+def _make_room_for(model, engine, precision):
+    """Free SAM's encoder only if the engine about to load needs its GPU memory."""
     session = _seg["session"] if _seg is not None else None
-    if session is None or not session.encoder_loaded:
+    if session is None or not session.encoder_loaded or not _on_gpu(session):
         return
-    need = _vram_need(model, precision)
-    vram = plat.probe_vram() if need is not None else None
+    if engine is selection.Engine.ORT and not _gpu_hint():
+        return
+    info = modelinfo.BG_MODELS.get(model)
+    stack = modelinfo.torch_stack(_torch.device)
+    need = info.vram_mib(engine, stack, precision) if info else None
+    vram = plat.probe_vram() if isinstance(need, int) else None
     if vram and need > vram["free"]:
         _release_sam_encoder(f"{model} needs {need} MiB, {vram['free']} MiB is free")
 

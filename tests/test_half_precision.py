@@ -71,6 +71,15 @@ def load_sam(w, tmp_path):
     assert probe(w)["encoder_loaded"] is True, "SAM's encoder is on the GPU to begin with"
 
 
+def test_onnx_fallback_makes_room_even_when_pytorch_would_fit(start, tmp_path):
+    """3,000 MiB fits the PyTorch model in fp16 but not its ONNX export."""
+    w = start(BGBG_TEST_FREE_MIB="3000", BGBG_TEST_HALF="load-fails")
+    load_sam(w, tmp_path)
+    reply, _ = generate(w, tmp_path)
+    assert reply["device"]["provider"] == "CPUExecutionProvider", "ONNX ran the cut-out"
+    assert probe(w)["encoder_loaded"] is False, "SAM made room for the larger ONNX model"
+
+
 def test_a_broken_fp16_result_is_redone_in_fp32_which_alone_needs_sams_room(start, tmp_path):
     """3,000 MiB free, SAM resident: fp16 (2,225 MiB) fits beside its encoder,
     fp32 (4,102) doesn't. The broken fp16 cut-out is redone in fp32 from the
