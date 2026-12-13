@@ -3514,8 +3514,8 @@ def handle_seg_render(req, cancel):
 COLORS_CACHE_BYTES = 128 * 1024 * 1024
 _colors_cache = edge_refine.TileCache(COLORS_CACHE_BYTES)
 _colors_lock = threading.Lock()
-# The colors each tile last showed, under (image key, tile): a tile whose coverage changed
-# shows them until its new ones land.
+# Keep the input key with the last colors shown. Eviction from the bounded cache
+# doesn't make a displayed tile stale, but an edit in its overlap does.
 _colors_shown = {}
 
 
@@ -3543,23 +3543,24 @@ def _soft_colors(picture, alpha, image_key, source, cancel=None):
     for rect in edge_refine.soft_tiles(alpha):
         _stop_if(cancel)
         key = edge_refine.colors_key(image_key, rect, alpha, edge_refine.OVERLAP)
+        slot = (image_key, rect)
         with _colors_lock:
-            known = _colors_cache.get(key)
+            last_key, last = _colors_shown.get(slot, (None, None))
+            known = last if key == last_key else _colors_cache.get(key)
+            if known is not None and key != last_key:
+                _colors_shown[slot] = (key, known)
         if known is None and source is ColorsFrom.ESTIMATE:
             known = edge_refine.estimate_colors(image, alpha, rect, edge_refine.OVERLAP,
                                                 _estimate_foreground)
             solved += 1
             with _colors_lock:
                 _colors_cache.put(key, known)
+                _colors_shown[slot] = (key, known)
         if known is None:
             pending += 1
-            with _colors_lock:
-                known = _colors_shown.get((image_key, rect))
-            if known is None:
+            if last is None:
                 continue
-        else:
-            with _colors_lock:
-                _colors_shown[(image_key, rect)] = known
+            known = last
         left, top, right, bottom = rect
         window = (slice(top, bottom), slice(left, right))
         here = (alpha[window] > 0) & (alpha[window] < edge_refine.KEPT)
