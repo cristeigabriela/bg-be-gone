@@ -292,6 +292,28 @@ def test_a_tiny_cut_hole_stays_a_hole(start, tmp_path):
     )
 
 
+def test_a_stroke_on_another_object_can_paint_inside_a_cut(start, tmp_path):
+    def scene():
+        document = ring_with_its_hole_cut()
+        document.add(Row(RIGHT_HALF, "Neighbour", block(80, 50, 20, 28), Eye.ON))
+        return document
+
+    painted = scene()
+    stroke = Stroke(PaintSign.IN, 4.0, ((85.0, 64.0), (61.0, 64.0)), Edge.EXACT)
+    hard, alpha = paint(painted.hard(RIGHT_HALF), painted.coverage(RIGHT_HALF), [stroke], 128, 128)
+    painted.replace(RIGHT_HALF, hard, alpha)
+    painted.remember_draft(RIGHT_HALF, Draft(strokes=(stroke,)))
+    store = AssetStore(tmp_path)
+    recipe = compile_recipe(painted, store)
+    intent = compile_intent(recipe, painted, store, replayed_strokes, lambda stroke: None)
+    w = start(BGBG_TEST_MATTE="darkness")
+    _, _, rgba = edges(
+        w, painted, tmp_path, "paint-in", base=scene(), intent=[i.to_json() for i in intent]
+    )
+    assert rgba[64, 64, 3] == 255, "the neighbour's paint covers part of the hole"
+    assert rgba[55, 64, 3] == 0, "the untouched part of the cut stays clear"
+
+
 def test_a_painted_out_strand_stays_out(start, tmp_path):
     base = Document(128, 128)
     base.add(Row(SQUARE, "Square", block(16, 16, 96, 96), Eye.ON))

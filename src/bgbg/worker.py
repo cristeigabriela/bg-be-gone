@@ -3733,6 +3733,9 @@ def _edges_plan(req, cancel):
         raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
     inside_cuts = (edge_refine.window_count(after.cutters, CUT_SEAM)
                    == (2 * CUT_SEAM + 1) ** 2) & (before.coverage == 0)
+    if before is not after:
+        # A stroke on a different kept object can reach inside this cut.
+        inside_cuts &= after.coverage == 0
     intent = segment_render.result_intent(
         recipe, crops, [segment_recipe.RowIntent.from_json(entry)
                         for entry in req.get("intent", ())])
