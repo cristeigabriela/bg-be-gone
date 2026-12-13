@@ -23,7 +23,6 @@ from torch import nn
 from .hieradet import Hiera
 from .image_encoder import FpnNeck, ImageEncoder
 from .mask_decoder import MaskDecoder
-from .position_encoding import PositionEmbeddingSine
 from .prompt_encoder import PromptEncoder
 from .transformer import TwoWayTransformer
 
@@ -78,9 +77,9 @@ class Sam2Image(nn.Module):
     def __init__(self, rung):
         super().__init__()
         neck = FpnNeck(
-            position_encoding=PositionEmbeddingSine(
-                num_pos_feats=_HIDDEN, normalize=True, scale=None, temperature=10000
-            ),
+            # A photo uses only backbone_fpn. Pass its features through the
+            # unused video position output without building a second pyramid.
+            position_encoding=nn.Identity(),
             d_model=_HIDDEN,
             backbone_channel_list=_CHANNELS[rung],
             fpn_top_down_levels=[2, 3],

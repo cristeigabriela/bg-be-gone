@@ -505,6 +505,7 @@ def _torch_session(model, precision, req_id):
         out({"type": "loading", "model": model, "id": req_id})
         if model in modelinfo.ONNX_STAND_INS:
             _fetch_checkpoint(model, req_id)
+        _make_room_for(model, selection.Engine.TORCH, precision)
         try:
             session = _torch.new_session(model, precision,
                                          progress=_download_reporter(model, req_id))
@@ -609,7 +610,6 @@ def get_session(key, req_id):
     if key not in _sessions:
         model, precision = key
         _drop_sessions_of(model)
-        _make_room_for(model, precision)
         session = _torch_session(model, precision, req_id)
         if session is not None:
             _sessions[key] = session
@@ -621,6 +621,8 @@ def get_session(key, req_id):
             # next request, for the stand-in by name, loads nothing more.
             sess = get_session((stand_in, Precision.FULL), req_id)
         else:
+            # A fallback can need much more memory than the PyTorch load did.
+            _make_room_for(model, selection.Engine.ORT, Precision.FULL)
             out({"type": "loading", "model": model, "id": req_id})
             with _rembg_download(model, _download_reporter(model, req_id)):
                 sess = ort_engine.new_session(model, ort_engine.preferred_providers())
@@ -2683,25 +2685,17 @@ def _release_sam_encoder(why):
     sys.stderr.write(f"seg: released SAM's encoder: {why}\n")
 
 
-def _vram_need(model, precision):
-    """`model`'s measured peak VRAM in MiB in `precision`, on the engine that runs it, or None."""
-    info = modelinfo.BG_MODELS.get(model)
-    if _engine is selection.Engine.TORCH:
-        _torch.wait()               # its GPU stack says which of PyTorch's figures applies
-    stack = modelinfo.torch_stack(_torch.device)
-    need = info.vram_mib(_engine, stack, precision) if info else None
-    return need if isinstance(need, int) else None
-
-
-def _make_room_for(model, precision):
-    """Before a background-removal model loads in `precision`: free SAM's encoder
-    if the model needs more VRAM than is free. The VRAM is probed only while
-    the encoder is on the GPU."""
+def _make_room_for(model, engine, precision):
+    """Free SAM's encoder only if the engine about to load needs its GPU memory."""
     session = _seg["session"] if _seg is not None else None
-    if session is None or not session.encoder_loaded:
+    if session is None or not session.encoder_loaded or not _on_gpu(session):
         return
-    need = _vram_need(model, precision)
-    vram = plat.probe_vram() if need is not None else None
+    if engine is selection.Engine.ORT and not _gpu_hint():
+        return
+    info = modelinfo.BG_MODELS.get(model)
+    stack = modelinfo.torch_stack(_torch.device)
+    need = info.vram_mib(engine, stack, precision) if info else None
+    vram = plat.probe_vram() if isinstance(need, int) else None
     if vram and need > vram["free"]:
         _release_sam_encoder(f"{model} needs {need} MiB, {vram['free']} MiB is free")
 
@@ -3150,16 +3144,16 @@ def handle_seg_refine(req):
     box = _clamped_box(req.get("box"), _seg["size"])
     clean, smooth = _cleanup_of(req), _smoothing_of(req)
     prior = None
-    if req.get("mask"):
+    # A matching correction already has its starting mask. Only a miss
+    # needs to read and resize the object's full-size PNG.
+    if req.get("after") and seg.Prompt.MASK in session.prompts:
+        prior = _seg["steps"].prior_after(req["after"], points, labels, box)
+    if prior is None and req.get("mask"):
         prior = session.prior_from_mask(seg.load_union([req["mask"]]))
     ignored = []
     if prior is not None and seg.Prompt.MASK not in session.prompts:
         ignored.append(seg.Prompt.MASK.value)
         prior = None
-    if req.get("after") and seg.Prompt.MASK in session.prompts:
-        last = _seg["steps"].prior_after(req["after"], points, labels, box)
-        if last is not None:
-            prior = last                # in place of the object's PNG, when both came
     purpose = Purpose(req.get("purpose", Purpose.SELECT.value))
     if purpose is Purpose.FIND and not req.get("draft"):
         _answer_find(rid, points, labels, box, prior, ignored, clean, smooth)
@@ -3514,8 +3508,8 @@ def handle_seg_render(req, cancel):
 COLORS_CACHE_BYTES = 128 * 1024 * 1024
 _colors_cache = edge_refine.TileCache(COLORS_CACHE_BYTES)
 _colors_lock = threading.Lock()
-# The colors each tile last showed, under (image key, tile): a tile whose coverage changed
-# shows them until its new ones land.
+# Keep the input key with the last colors shown. Eviction from the bounded cache
+# doesn't make a displayed tile stale, but an edit in its overlap does.
 _colors_shown = {}
 
 
@@ -3543,23 +3537,24 @@ def _soft_colors(picture, alpha, image_key, source, cancel=None):
     for rect in edge_refine.soft_tiles(alpha):
         _stop_if(cancel)
         key = edge_refine.colors_key(image_key, rect, alpha, edge_refine.OVERLAP)
+        slot = (image_key, rect)
         with _colors_lock:
-            known = _colors_cache.get(key)
+            last_key, last = _colors_shown.get(slot, (None, None))
+            known = last if key == last_key else _colors_cache.get(key)
+            if known is not None and key != last_key:
+                _colors_shown[slot] = (key, known)
         if known is None and source is ColorsFrom.ESTIMATE:
             known = edge_refine.estimate_colors(image, alpha, rect, edge_refine.OVERLAP,
                                                 _estimate_foreground)
             solved += 1
             with _colors_lock:
                 _colors_cache.put(key, known)
+                _colors_shown[slot] = (key, known)
         if known is None:
             pending += 1
-            with _colors_lock:
-                known = _colors_shown.get((image_key, rect))
-            if known is None:
+            if last is None:
                 continue
-        else:
-            with _colors_lock:
-                _colors_shown[(image_key, rect)] = known
+            known = last
         left, top, right, bottom = rect
         window = (slice(top, bottom), slice(left, right))
         here = (alpha[window] > 0) & (alpha[window] < edge_refine.KEPT)
@@ -3733,6 +3728,9 @@ def _edges_plan(req, cancel):
         raise RenderSizeError(req["input"], picture.size, (recipe.width, recipe.height))
     inside_cuts = (edge_refine.window_count(after.cutters, CUT_SEAM)
                    == (2 * CUT_SEAM + 1) ** 2) & (before.coverage == 0)
+    if before is not after:
+        # A stroke on a different kept object can reach inside this cut.
+        inside_cuts &= after.coverage == 0
     intent = segment_render.result_intent(
         recipe, crops, [segment_recipe.RowIntent.from_json(entry)
                         for entry in req.get("intent", ())])

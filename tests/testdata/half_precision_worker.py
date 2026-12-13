@@ -16,6 +16,7 @@ BGBG_TEST_HALF says how fp16 goes:
 - unset: it works.
 - "nonfinite": every fp16 result is non-finite, as an overflow would be.
 - "check-fails": the start-up's fp16 check fails.
+- "load-fails": the model fails to load, so ONNX Runtime runs it.
 
 A {"op":"probe"} request answers what was built, and where SAM's encoder is.
 """
@@ -70,6 +71,8 @@ class StandInSession:
 
 
 def new_session(model, precision, progress=None):
+    if HALF == "load-fails":
+        raise torch_birefnet.TorchEngineError("the stand-in failed to load")
     built.append(precision.value)
     return StandInSession(model, precision)
 

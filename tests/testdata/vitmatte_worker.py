@@ -11,6 +11,7 @@ tile, on a "GPU" that is the CPU in all but name.
 - BGBG_TEST_FAULT=oom: they raise torch.OutOfMemoryError instead.
 - BGBG_TEST_SLOW=S: each tile takes S seconds, so a request can land mid-run.
 - BGBG_TEST_GPU=none: PyTorch sees no GPU.
+- BGBG_TEST_COLORS_BYTES=N: budget for cached foreground colors, in bytes.
 - BGBG_TEST_HALF=broken: every fp16 alpha comes out non-finite.
 - BGBG_TEST_MATTE=darkness: the alpha is how dark the picture is, from the
   ring's light gray (0) to its dark (1): the true matte of a dark subject on
@@ -44,6 +45,9 @@ import worker  # noqa: E402  (prepares the process first, as the worker does)
 import edge_refine  # noqa: E402
 import segment_render  # noqa: E402
 from engines import Device, Precision, torch_vitmatte  # noqa: E402
+
+if "BGBG_TEST_COLORS_BYTES" in os.environ:
+    worker._colors_cache = edge_refine.TileCache(int(os.environ["BGBG_TEST_COLORS_BYTES"]))
 
 faults_left = int(os.environ.get("BGBG_TEST_FAULTS", "0"))
 # ring.png's grays (make_ring_fixture.py), for BGBG_TEST_MATTE=darkness.

@@ -399,6 +399,33 @@ def test_a_refine_step_after_the_first_starts_from_the_last_steps_logits(start):
     assert started_from(w) is Prior.LOGITS, "the next starts from the step it corrects"
 
 
+def test_a_correction_does_not_need_the_original_png_once_the_step_is_known(start):
+    w = start()
+    found = refine(w, box=BOX)["mask"]
+    step = refine(w, points=[KEEP], box=BOX, mask=found)
+    os.remove(found)
+    reply = refine(w, points=[KEEP, REMOVE], box=BOX, mask=found, after=step["mask"])
+    assert reply["type"] == "seg_mask", "the previous step is enough to correct the object"
+    assert started_from(w) is Prior.LOGITS, "the correction starts from the mask shown"
+
+
+def test_a_changed_box_still_uses_the_original_png(start):
+    w = start()
+    found = refine(w, box=BOX)["mask"]
+    step = refine(w, points=[KEEP], box=BOX, mask=found)
+    refine(w, points=[KEEP, REMOVE], box=[60, 60, 190, 190], mask=found, after=step["mask"])
+    assert started_from(w) is Prior.PNG, "a different box invalidates the previous step"
+
+
+def test_a_missing_original_is_still_an_error_without_a_matching_step(start):
+    w = start()
+    found = refine(w, box=BOX)["mask"]
+    step = refine(w, points=[KEEP], box=BOX, mask=found)
+    os.remove(found)
+    reply = refine(w, points=[REMOVE], box=BOX, mask=found, after=step["mask"])
+    assert reply["type"] == "error", "a different first click needs the original mask"
+
+
 def test_a_draft_leaves_no_logits_to_start_from(start):
     """A draft's mask is smaller than the image: it's no step to correct."""
     w = start()

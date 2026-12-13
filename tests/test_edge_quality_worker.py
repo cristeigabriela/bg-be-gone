@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from edge_refine import TILE
 from segment_binding import replayed_strokes
 from segment_document import Alpha, Document, Draft, Eye, Row
 from segment_geometry import HitMask
@@ -292,6 +293,28 @@ def test_a_tiny_cut_hole_stays_a_hole(start, tmp_path):
     )
 
 
+def test_a_stroke_on_another_object_can_paint_inside_a_cut(start, tmp_path):
+    def scene():
+        document = ring_with_its_hole_cut()
+        document.add(Row(RIGHT_HALF, "Neighbour", block(80, 50, 20, 28), Eye.ON))
+        return document
+
+    painted = scene()
+    stroke = Stroke(PaintSign.IN, 4.0, ((85.0, 64.0), (61.0, 64.0)), Edge.EXACT)
+    hard, alpha = paint(painted.hard(RIGHT_HALF), painted.coverage(RIGHT_HALF), [stroke], 128, 128)
+    painted.replace(RIGHT_HALF, hard, alpha)
+    painted.remember_draft(RIGHT_HALF, Draft(strokes=(stroke,)))
+    store = AssetStore(tmp_path)
+    recipe = compile_recipe(painted, store)
+    intent = compile_intent(recipe, painted, store, replayed_strokes, lambda stroke: None)
+    w = start(BGBG_TEST_MATTE="darkness")
+    _, _, rgba = edges(
+        w, painted, tmp_path, "paint-in", base=scene(), intent=[i.to_json() for i in intent]
+    )
+    assert rgba[64, 64, 3] == 255, "the neighbour's paint covers part of the hole"
+    assert rgba[55, 64, 3] == 0, "the untouched part of the cut stays clear"
+
+
 def test_a_painted_out_strand_stays_out(start, tmp_path):
     base = Document(128, 128)
     base.add(Row(SQUARE, "Square", block(16, 16, 96, 96), Eye.ON))
@@ -535,6 +558,22 @@ def test_colors_run_on_their_own_and_only_where_the_coverage_changed(start, tmp_
     edited = render_colors(w, grown, tmp_path, "edited", 4)
     assert edited["colors_pending"] == 1, "NEAR's tile changed; FAR's kept its colors"
     assert estimate_colors(w, grown, tmp_path, 5)["solved"] == 1
+
+
+def test_finished_colors_stay_current_when_the_cache_holds_only_one_tile(start, tmp_path):
+    # One full-width tile with three bytes of color per pixel.
+    w = start(BGBG_TEST_COLORS_BYTES=str(TILE * TALL * 3))
+    original = soft_two_apart()
+    assert estimate_colors(w, original, tmp_path, 1)["solved"] == 2
+    shown = render_colors(w, original, tmp_path, "done", 2)
+    assert shown["colors_pending"] == 0, "eviction must not keep Save waiting"
+    assert estimate_colors(w, original, tmp_path, 3)["solved"] == 0, "both tiles are current"
+
+    grown = soft_two_apart(Change.ITS_SHAPE)
+    edited = render_colors(w, grown, tmp_path, "changed", 4)
+    assert edited["colors_pending"] == 1, "only the edited tile needs new colors"
+    assert estimate_colors(w, grown, tmp_path, 5)["solved"] == 1
+    assert render_colors(w, grown, tmp_path, "ready", 6)["colors_pending"] == 0
 
 
 def test_segment_keeps_the_photo_s_own_transparency(start, tmp_path):

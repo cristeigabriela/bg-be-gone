@@ -53,11 +53,14 @@ MASKS = pytest.mark.parametrize("make", [
     diagonal_touch,
     at_the_edges,
     speckled,
+    # Part order follows the view's rows, not the backing array's storage.
+    lambda: speckled().T,
+    lambda: speckled()[::-1, ::-1],
     # The odd ones out: nothing set, and everything set.
     lambda: np.zeros((9, 9), bool),
     lambda: np.ones((9, 9), bool),
 ], ids=["two islands and a hole", "diagonal touch", "at the edges", "speckled",
-        "empty", "full"])
+        "transposed", "reversed", "empty", "full"])
 
 
 @MASKS
@@ -89,6 +92,15 @@ def test_outlines_come_out_as_with_the_flood_fill(make, monkeypatch):
     fast = seg.contour(mask)
     monkeypatch.setattr(seg, "_label", flood_fill_label)
     assert fast == seg.contour(mask), "every outline and hole, point for point, in order"
+
+
+def test_resizing_a_transposed_mask_keeps_the_part_and_hole_outlines_in_order():
+    mask = two_islands_and_a_hole()
+    enlarged = np.repeat(np.repeat(mask, 2, axis=0), 2, axis=1).T
+    expected = seg.contour(mask.T, epsilon=1, min_area=10)
+    scaled = [[[x * 2, y * 2] for x, y in polygon] for polygon in expected]
+    actual = seg.contour(enlarged, epsilon=2, min_area=40, max_dim=max(mask.shape))
+    assert actual == scaled, "scaling up preserves every outline"
 
 
 def test_an_island_and_a_hole_each_get_an_outline():

@@ -34,6 +34,7 @@ from uuid import uuid4
 import numpy as np
 from PIL import Image, ImageFilter
 import onnxruntime as ort
+from scipy import ndimage
 
 import background
 import download
@@ -1456,15 +1457,14 @@ def _trace_boundary(mask):
     H, W = mask.shape
     m = np.zeros((H + 2, W + 2), bool)
     m[1:-1, 1:-1] = mask
-    ys, xs = np.nonzero(m)
-    if xs.size == 0:
+    # The first true pixel in row order is topmost, then leftmost.
+    start = divmod(int(m.argmax()), m.shape[1])
+    if not m[start]:
         return []
-    k = np.lexsort((xs, ys))[0]              # topmost, then leftmost
-    start = (int(ys[k]), int(xs[k]))
     cur = start
     back = (start[0], start[1] - 1)          # approached from the West (bg)
     out = [cur]
-    limit = 8 * int(m.sum()) + 16
+    limit = 8 * np.count_nonzero(m) + 16
     for _ in range(limit):
         bi = _CW.index((back[0] - cur[0], back[1] - cur[1]))
         nxt = None
@@ -1516,62 +1516,18 @@ def _rdp(pts, eps):
     return [pts[i] for i in range(n) if keep[i]]
 
 
+_NEIGHBOURS = {
+    4: ndimage.generate_binary_structure(rank=2, connectivity=1),  # holes share a side
+    8: ndimage.generate_binary_structure(rank=2, connectivity=2),  # parts can touch diagonally
+}
+
+
 def _label(mask, connectivity=8):
-    """Label the connected parts of a bool array: (labels, count), label 0 outside.
-
-    `connectivity` is 8 (diagonal neighbours touch) or 4. Parts are numbered
-    from 1 in the order their first pixel comes in row-major order, as a
-    flood fill from each unlabelled pixel in turn would number them.
-
-    Union-find over row runs: a run joins every run it
-    touches in the row below. A 480 px outline mask has a few thousand runs,
-    so this takes about 3 ms where a flood fill per pixel takes 0.16 s.
-    """
-    h, w = mask.shape
-    edges = np.diff(np.pad(mask, ((0, 0), (1, 1))).astype(np.int8), axis=1)
-    run_y, run_x0 = np.nonzero(edges == 1)       # each run's row and first column
-    run_x1 = np.nonzero(edges == -1)[1]          # and its end column, exclusive
-    labels = np.zeros((h, w), np.int32)
-    n = len(run_x0)
-    if n == 0:
-        return labels, 0
-    # The runs below a run that it touches, for every run at once. Each run's
-    # columns as one sorted key, row * stride + column, so a search over all
-    # runs finds them in the next row only. With 8-connectivity a run also
-    # touches the runs that start or end one column past it, diagonally.
-    reach = 1 if connectivity == 8 else 0
-    stride = w + 2
-    starts = run_y * stride + run_x0
-    ends = run_y * stride + run_x1
-    below = (run_y + 1) * stride
-    first = np.searchsorted(ends, below + run_x0 - reach, side="right")
-    past = np.searchsorted(starts, below + run_x1 + reach, side="left")
-    counts = np.maximum(past - first, 0)
-    upper = np.repeat(np.arange(n), counts)
-    lower = np.repeat(first - (np.cumsum(counts) - counts), counts) + np.arange(counts.sum())
-    parent = list(range(n))
-
-    def root(a):
-        while parent[a] != a:
-            parent[a] = parent[parent[a]]
-            a = parent[a]
-        return a
-
-    for a, b in zip(upper.tolist(), lower.tolist()):
-        ra, rb = root(a), root(b)
-        if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
-    roots = np.array([root(i) for i in range(n)], np.int64)
-    # Runs come in row-major order, so a part's first run holds its first pixel.
-    _, first_run, part_of = np.unique(roots, return_index=True, return_inverse=True)
-    number = np.empty(len(first_run), np.int32)
-    number[np.argsort(first_run)] = np.arange(1, len(first_run) + 1, dtype=np.int32)
-    lengths = run_x1 - run_x0
-    # Each pixel of each run, as a flat index: the run's first pixel, plus 0..length-1.
-    firsts = np.repeat(run_y * w + run_x0 - (np.cumsum(lengths) - lengths), lengths)
-    labels.reshape(-1)[np.arange(lengths.sum()) + firsts] = np.repeat(
-        number[part_of.reshape(-1)], lengths)
-    return labels, len(first_run)
+    """Number parts by their first pixel in row order, with 0 outside."""
+    # Keep the output in row order even when the input is a transposed view.
+    labels = np.empty(mask.shape, dtype=np.int32)
+    count = ndimage.label(mask, structure=_NEIGHBOURS[connectivity], output=labels)
+    return labels, count
 
 
 # An object smaller than this many px gets no outline.
@@ -1590,8 +1546,10 @@ def contour(mask, epsilon=1.8, min_area=_OUTLINE_MIN_AREA, max_pts=500, max_dim=
     if max(H, W) > max_dim:
         sc = max_dim / max(H, W)
         sw, sh = max(1, round(W * sc)), max(1, round(H * sc))
-        small = np.asarray(Image.fromarray(_as_l(mask)).resize(
-            (sw, sh), Image.NEAREST)) > 127
+        # Nearest takes one byte unchanged. Only the reduced mask needs
+        # a comparison, not a full-size conversion to 0 and 255.
+        pixels = Image.fromarray(mask.view(np.uint8))
+        small = np.asarray(pixels.resize((sw, sh), Image.NEAREST)) != 0
     else:
         small, sw, sh = mask, W, H
     up = W / sw                                  # small px -> original px

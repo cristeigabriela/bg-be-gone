@@ -80,3 +80,49 @@ def test_a_checkpoint_saved_from_a_wrapped_net_loads_strictly(tmp_path, monkeypa
     torch.save({prefix + k: v for k, v in saved.state_dict().items()}, path)
     loaded = torch_session.TorchSession("birefnet-test", str(path), "swin_v1_t", device="cpu")
     assert torch.equal(loaded.net.bb.weight, saved.bb.weight), "every weight is the saved one"
+
+
+def test_a_layer_that_needs_real_values_during_setup_still_loads(tmp_path, monkeypatch):
+    class ReadsValue(TinyNet):
+        def __init__(self, bb):
+            super().__init__(bb)
+            # A tensor on the meta device has a shape but no value to read.
+            self.scale = torch.ones(1).item()
+
+    monkeypatch.setattr(torch_session, "BiRefNet", ReadsValue)
+    saved = TinyNet()
+    path = tmp_path / "checkpoint.pth"
+    torch.save({"module." + k: v for k, v in saved.state_dict().items()}, path)
+    loaded = torch_session.TorchSession("birefnet-test", str(path), "swin_v1_t", device="cpu")
+    assert torch.equal(loaded.net.bb.weight, saved.bb.weight), "PyTorch kept the saved weights"
+
+
+def test_a_buffer_not_saved_in_the_checkpoint_keeps_its_initial_value(tmp_path, monkeypatch):
+    class HasBuffer(TinyNet):
+        def __init__(self, bb):
+            super().__init__(bb)
+            self.register_buffer("scale", torch.ones(1), persistent=False)
+
+    monkeypatch.setattr(torch_session, "BiRefNet", HasBuffer)
+    path = tmp_path / "checkpoint.pth"
+    torch.save(TinyNet().state_dict(), path)
+    loaded = torch_session.TorchSession("birefnet-test", str(path), "swin_v1_t", device="cpu")
+    assert loaded.net.scale.item() == 1, "the buffer has storage and its original value"
+
+
+def test_a_checkpoint_too_old_to_memory_map_still_loads(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch_session, "BiRefNet", TinyNet)
+    saved = TinyNet()
+    path = tmp_path / "legacy.pth"
+    torch.save(saved.state_dict(), path, _use_new_zipfile_serialization=False)
+    # The GPU load maps the checkpoint on the CPU, before the device transfer.
+    loaded = torch_session._load_net(path, "swin_v1_t", torch.device("cuda"))
+    assert torch.equal(loaded.bb.weight, saved.bb.weight), "the original loader reads this format"
+
+
+def test_an_incomplete_checkpoint_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch_session, "BiRefNet", TinyNet)
+    path = tmp_path / "incomplete.pth"
+    torch.save({"bb.weight": TinyNet().bb.weight}, path)
+    with pytest.raises(RuntimeError, match="bb.bias"):
+        torch_session.TorchSession("birefnet-test", str(path), "swin_v1_t", device="cpu")

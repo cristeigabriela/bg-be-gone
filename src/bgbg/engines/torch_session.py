@@ -4,10 +4,13 @@
 calls ``predict(img)`` and gets a list with one 'L' mask.
 """
 
+import sys
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
+from torch.overrides import TorchFunctionMode
 from torchvision.ops import deform_conv2d
 
 from birefnet import BiRefNet
@@ -82,6 +85,65 @@ def unwrapped_key(key: str) -> str:
         key = key[len(prefix) :]
 
 
+class _SwinSchedule(TorchFunctionMode):
+    """Swin reads its drop rates as Python numbers while building the layers.
+
+    Only that short schedule needs storage before the checkpoint is assigned.
+    Keep the override local to this thread and leave upstream Swin untouched.
+    """
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        options = kwargs or {}
+        if func is torch.linspace:
+            options = {**options, "device": "cpu"}
+        return func(*args, **options)
+
+
+def _weights(checkpoint, **options):
+    sd = torch.load(checkpoint, map_location="cpu", weights_only=True, **options)
+    return {unwrapped_key(k): v for k, v in sd.items()}
+
+
+def _fast_net(checkpoint, backbone, device):
+    # Build just the shapes. The checkpoint supplies the tensors without a
+    # second copy or a round of random initialization.
+    with torch.device("meta"), _SwinSchedule():
+        net = BiRefNet(bb=backbone)
+    # A CPU session keeps the tensors. Don't keep the file mapped on Windows.
+    weights = _weights(checkpoint, mmap=device.type == "cuda")
+    net.load_state_dict(weights, strict=True, assign=True)
+    return net
+
+
+def _load_net(checkpoint, backbone, device):
+    """Stay on PyTorch if this build or checkpoint can't use the fast loader."""
+    try:
+        net = _fast_net(checkpoint, backbone, device)
+    except torch.OutOfMemoryError:
+        raise
+    except (RuntimeError, TypeError) as err:
+        # PyTorch has no separate exception for these features. Don't retry
+        # invalid weights or the transfer to the GPU that follows this load.
+        reason = str(err)
+        message = reason.lower()
+        features = ("meta tensor", "meta device", "device meta", "mmap", "create a map", "'assign'")
+        if not any(feature in message for feature in features):
+            raise
+    else:
+        # A buffer built by the layer but not saved in the checkpoint still
+        # needs real storage before the model can move to the GPU.
+        if not any(buffer.is_meta for buffer in net.buffers()):
+            return net
+        del net
+        reason = "a buffer needs initialization outside the checkpoint"
+
+    # Leave the exception handler first so its traceback doesn't hold the tensors.
+    print(f"BiRefNet: using the original PyTorch loader: {reason}", file=sys.stderr)
+    net = BiRefNet(bb=backbone)
+    net.load_state_dict(_weights(checkpoint), strict=True)
+    return net
+
+
 class TorchSession:
     """A rembg-compatible session running one BiRefNet model in PyTorch."""
 
@@ -90,9 +152,7 @@ class TorchSession:
         self.device = torch.device(device)
         self.precision = precision
         self.dtype = _DTYPES[precision]
-        net = BiRefNet(bb=backbone)
-        sd = torch.load(checkpoint, map_location="cpu", weights_only=True)
-        net.load_state_dict({unwrapped_key(k): v for k, v in sd.items()}, strict=True)
+        net = _load_net(checkpoint, backbone, self.device)
         self.net = net.eval().to(self.device, self.dtype)
         self._mean = torch.tensor(_MEAN, device=self.device).view(1, 3, 1, 1)
         self._std = torch.tensor(_STD, device=self.device).view(1, 3, 1, 1)
