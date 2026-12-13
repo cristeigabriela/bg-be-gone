@@ -141,6 +141,13 @@ class Decoder(nn.Module):
 
         _p1 = torch.cat((_p1, self._ipt(self.ipt_blk2, x, _p1)), 1)
         _p1 = self.decoder_block1(_p1)
-        _p1 = _up(_p1, x.shape[2:])
-        _p1 = torch.cat((_p1, self._ipt(self.ipt_blk1, x, _p1)), 1)
-        return [self.conv_out1(_p1)]
+        # Write the final resize into the convolution's input. Concatenating
+        # at this resolution would hold a second full-size feature map.
+        detail = self._ipt(self.ipt_blk1, x, x)
+        split = _p1.shape[1]
+        joined = _p1.new_empty((x.shape[0], split + detail.shape[1], *x.shape[2:]))
+        torch.ops.aten.upsample_bilinear2d.out(
+            _p1, x.shape[2:], align_corners=True, out=joined[:, :split]
+        )
+        joined[:, split:].copy_(detail)
+        return [self.conv_out1(joined)]
