@@ -40,6 +40,20 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.5.3" date="2026-12-13">
+      <description>
+        <p>Segment processes masks faster. On PyTorch, BiRefNet loads faster
+           and refining edges uses less GPU memory.</p>
+        <ul>
+          <li>Painting one object into a hole you cut in another now keeps
+              the whole stroke.</li>
+          <li>On large images, Save no longer waits for edge colors that
+              Segment has already finished.</li>
+          <li>If PyTorch switches to ONNX Runtime, bg-be-gone makes room
+              for the larger model without losing your selection.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-12-06">
       <description>
         <p>bg-be-gone now tells you when a new version is out, and updates
