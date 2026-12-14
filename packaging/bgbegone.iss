@@ -418,7 +418,7 @@ procedure StagePyTorch;
 var
   Params, LogFile, Dest: String;
   Lines: TArrayOfString;
-  I, Code: Integer;
+  I, Code, Show: Integer;
 begin
   PyTorchWhy := 'Enable-PyTorch.ps1 failed';
   LogFile := ExpandConstant('{tmp}\enable-pytorch.log');
@@ -428,7 +428,10 @@ begin
   WizardForm.StatusLabel.Caption := 'Installing PyTorch for ' + GpuNameText + ' (downloading ' + PyTorchSize('') + ')...';
   Params := '{#PsConsoleArgs} "' + Staging + '\tools\Enable-PyTorch.ps1" -Stage "' + Dest + '"' +
             WaitOnExitArg + ' -LogFile "' + LogFile + '"';
-  if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{app}'), SW_SHOWNORMAL,
+  Show := SW_SHOWNORMAL;
+  if WizardSilent then
+    Show := SW_HIDE;
+  if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{app}'), Show,
               ewWaitUntilTerminated, Code) then begin
     PyTorchWhy := 'PowerShell didn''t start: ' + SysErrorMessage(Code);
     Code := -1;
@@ -495,6 +498,18 @@ begin
 end;
 #endif
 
+function HasSwitch(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then begin
+      Result := True;
+      Exit;
+    end;
+end;
+
 function ModelTarget: String;
 begin
   Result := ExpandConstant('{#LocalAppData}\bg-be-gone\u2net\') + ModelFile;
@@ -502,7 +517,7 @@ end;
 
 function WantsOnnxModel: Boolean;
 begin
-  Result := WizardIsTaskSelected('model');
+  Result := not HasSwitch(AppUpdateSwitch) and WizardIsTaskSelected('model');
 #if Variant == "directml"
   Result := Result and not WizardIsTaskSelected('pytorch');
 #endif
@@ -656,18 +671,6 @@ begin
   Result := '';
 end;
 
-function HasSwitch(const Name: String): Boolean;
-var
-  I: Integer;
-begin
-  Result := False;
-  for I := 1 to ParamCount do
-    if CompareText(ParamStr(I), Name) = 0 then begin
-      Result := True;
-      Exit;
-    end;
-end;
-
 function ScopeName: String;
 begin
   Result := 'this user';
@@ -724,6 +727,16 @@ begin
     Result := 'bg-be-gone is still cleaning up after an update. Wait a minute, then run Setup again.';
     Exit;
   end;
+#if Variant == "directml"
+  // GPU support can change after Setup. An update follows the live worker,
+  // not the tasks remembered from the last install.
+  if HasSwitch(AppUpdateSwitch) and PyTorchOffered then begin
+    if WorkerHasPyTorch then
+      WizardSelectTasks('pytorch')
+    else
+      WizardSelectTasks('!pytorch');
+  end;
+#endif
   Result := PrepareStaging;
   if Result <> '' then
     Result := 'Setup could not prepare bg-be-gone''s new version: ' + Result;
@@ -744,6 +757,8 @@ begin
             ' -LogFile "' + LogFile + '"';
   if StagedPyTorch <> '' then
     Params := Params + ' -PyTorch "' + StagedPyTorch + '"';
+  if HasSwitch(AppUpdateSwitch) then
+    Params := Params + ' -InstallMode AppUpdate';
   if not Exec(ExpandConstant('{#PowerShell}'), Params, ExpandConstant('{app}'), SW_HIDE,
               ewWaitUntilTerminated, Code) then
     Code := -1;
@@ -801,7 +816,8 @@ begin
     end;
   // Here, once PyTorch's result is known. [Run] entries can't do it: Setup
   // runs them before ssPostInstall, so before SwitchRuntime.
-  if (RuntimeState = rsInstalled) and WizardIsTaskSelected('pytorch') and WizardIsTaskSelected('model') then
+  if (RuntimeState = rsInstalled) and not HasSwitch(AppUpdateSwitch) and
+     WizardIsTaskSelected('pytorch') and WizardIsTaskSelected('model') then
     PrefetchModel;
 #endif
 end;

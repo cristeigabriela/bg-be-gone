@@ -544,11 +544,10 @@ function Get-InventoryProcess {
     @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $owned.ContainsKey($_.ExecutablePath.ToLowerInvariant()) })
 }
 
-function Assert-InstallIdle {
+function Wait-InstallExit {
     <#
     .SYNOPSIS
-      Before an install's files go: nothing of it runs, and none of its
-      programs or libraries is open. Throws, with nothing deleted, otherwise.
+      Refuse a running app and give its helpers time to exit.
 
     .DESCRIPTION
       Only processes whose program is listed in one of $Roots' inventories
@@ -559,10 +558,6 @@ function Assert-InstallIdle {
       - Any other program of ours, like gdbus.exe, which GLib starts and
         which outlives the app for a moment, gets $HelperGraceSeconds to
         exit, then is ended, with a warning.
-
-      Then every .exe, .dll and .pyd the inventories list is opened without
-      sharing, so a file some other program holds open stops the removal
-      before it starts instead of halfway through.
     #>
     param([Parameter(Mandatory)][string[]]$Roots)
     $running = @(Get-InventoryProcess $Roots)
@@ -579,7 +574,16 @@ function Assert-InstallIdle {
             $null = $proc.WaitForExit(5000)
         }
     }
+}
 
+function Assert-InstallIdle {
+    <#
+    Before deleting files one by one, refuse any open program or library
+    so removal doesn't stop halfway. A folder swap needs only Wait-InstallExit:
+    the rename itself refuses an open file without removing anything.
+    #>
+    param([Parameter(Mandatory)][string[]]$Roots)
+    Wait-InstallExit -Roots $Roots
     $busy = New-Object System.Collections.Generic.List[string]
     foreach ($root in $Roots) {
         if (-not (Test-Inventory $root)) { continue }
@@ -1123,10 +1127,11 @@ $script:WorkerRecordFiles = @('profile.json', 'versions.json', $script:Inventory
 $script:RecordFiles = @('versions.json', $script:ManifestName, $script:InventoryName) +
     @($script:WorkerRecordFiles | ForEach-Object { "worker\$_" })
 
-# Two builds of one lock differ in these alone (C1): bytecode, pip's
-# Scripts\*.exe launchers and each package's RECORD. A part needs them, but
-# their bytes aren't compared.
-$script:UncomparedFile = '\.pyc$|(^|\\)Scripts\\[^\\]+\.exe$|\.dist-info\\RECORD$'
+# A build writes its own bytecode, pip launchers and RECORD files. Numba's
+# launcher embeds the build's Python path and its compiled cache varies too.
+# A part still needs each file; sources and package libraries compare by hash.
+$script:UncomparedFile = '\.pyc$|(^|\\)Scripts\\[^\\]+\.exe$|\.dist-info\\RECORD$' +
+    '|^worker\\Scripts\\numba$|^worker\\Lib\\site-packages\\.*\\__pycache__\\[^\\]+\.nb[ic]$'
 
 # In {app}: where Setup records its staging folder, and the lock it holds.
 $script:StagingRecordName = 'setup-staging.txt'
@@ -2116,7 +2121,7 @@ function Set-UpdatedFrom {
 Export-ModuleMember -Function Write-Utf8File, Invoke-NativeShown, New-UniqueName, New-PrivateTempDir,
     Test-ReparsePoint, Assert-NoReparseBelow, Get-TreeFiles, Write-Inventory, Test-Inventory,
     Read-Inventory, Update-Inventory, Test-LegacyInstall,
-    Remove-Inventory, Assert-InstallIdle, Get-InventoryProcess, Get-FolderHolder, Format-FolderHolder, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
+    Remove-Inventory, Assert-InstallIdle, Wait-InstallExit, Get-InventoryProcess, Get-FolderHolder, Format-FolderHolder, Write-LegacyInventory, Get-OwnedDataFile, Remove-OwnedData, Register-DataUser, Unregister-DataUser, Test-InstallAt, Get-OtherDataUser,
     Get-WorkerPython, New-WorkerPython,
     Install-LockedPackage, New-WorkerStartInfo, Invoke-WorkerPython, Test-Worker,
     ConvertTo-WorkerProfile, Write-WorkerRecord, Write-PyTorchFailure, Update-PyTorchFailurePath, Complete-Worker, Copy-InventoriedTree, Switch-OwnedFolder,

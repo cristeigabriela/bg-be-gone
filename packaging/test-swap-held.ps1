@@ -191,12 +191,25 @@ try {
 
     Write-Host '-- Setup: a process whose current folder is in the runtime'
     $app = New-StandInInstall 'cwd'
-    $null = Start-Lingering $ping (Join-Path $app 'runtime\bin')
+    $directoryHolder = Start-Lingering $ping (Join-Path $app 'runtime\bin')
     $run = Invoke-Install $app
     Assert-That ($run.Code -eq $ExitWaiting) "the copy waits (exit $($run.Code))"
     Assert-That ("$($run.Reason)" -like "*Something has bg-be-gone's folder $app\runtime open*") 'it says something has the folder open, with its path'
     Assert-That ("$($run.Reason)" -notmatch 'bg-be-gone is open') "it doesn't say bg-be-gone is open"
     Test-StillReady $app 'current folder'
+
+    # A silent restart has no one to read the interactive holder diagnostic.
+    # After the hold ends, the launcher can put the ready copy in at once.
+    $run = Invoke-SetupRuntime @('-Action', 'Install', '-App', $app, '-InstallMode', 'AppUpdate',
+                                 '-Staged', (Join-Path $app 'runtime.new-0000aaaa'))
+    Assert-That ($run.Code -eq $ExitWaiting) 'a silent update also leaves the held runtime intact'
+    Assert-That ("$($run.Reason)" -like "*Something holds $app\runtime,*") 'a silent restart reports the held folder'
+    Test-StillReady $app 'silent update'
+    $directoryHolder.Kill()
+    $null = $directoryHolder.WaitForExit(5000)
+    $run = Invoke-LaunchSwap $app $PID
+    Assert-That ($run.Code -eq $ExitSwapped) 'the restart finished the swap once the folder was free'
+    Assert-That ((Get-InstalledApp $app) -eq '1.5.1') 'the restart runs the ready version'
 
     Write-Host '-- Setup: a file in the ready copy held for good'
     $app = New-StandInInstall 'copyheld'

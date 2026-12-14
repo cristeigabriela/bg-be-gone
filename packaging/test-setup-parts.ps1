@@ -46,6 +46,9 @@ function New-StandInRelease {
         'worker\Lib\site-packages\pymatting\util.py'              = 'def f(): pass'
         'worker\Lib\site-packages\pkg-1.0.dist-info\RECORD'       = "pkg/__init__.py,sha256=$App"
         'worker\Scripts\tool.exe'                                 = "a pip launcher, built $App"
+        'worker\Scripts\numba'                                    = "#!build-$App\python.exe"
+        'worker\Lib\site-packages\pymatting\__pycache__\alpha.f-1.py312.nbi' = $Bytecode
+        'worker\Lib\site-packages\pymatting\__pycache__\alpha.f-1.py312.1.nbc' = $Bytecode
         'worker\versions.json'                                    = '{"python": "3.12.14"}'
         'app\src\bgbg\app.py'                                     = $AppCode
         'tools\setup-runtime.ps1'                                 = 'stand-in'
@@ -170,6 +173,10 @@ try {
         $check = Test-PartMatch -Runtime $installed -Part $manifest['parts'][$part]
         if (-not $check.Matches) { Add-Failure "the installed $part part didn't match a release with the same files: $($check.Reason)" }
     }
+    # Generated code differs across builds, but its source still has to match.
+    Set-Content -LiteralPath (Join-Path $installed 'worker\Lib\site-packages\pymatting\util.py') -Value 'changed'
+    $check = Test-PartMatch -Runtime $installed -Part $manifest['parts']['worker']
+    if ($check.Matches -or $check.Reason -notmatch 'util\.py differs') { Add-Failure 'a changed worker source matched' }
     $changed = Join-Path $work 'match\changed'
     New-StandInRelease $changed -AppCode 'x = 2'
     $check = Test-PartMatch -Runtime $changed -Part $manifest['parts']['app']

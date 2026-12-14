@@ -14,6 +14,7 @@ param(
     [string]$PyTorchLock,
     [string]$ResultFile,
     [string]$PyTorch,
+    [string]$InstallMode,
     [string]$LogFile
 )
 
@@ -29,6 +30,9 @@ try {
         Set-Content -LiteralPath $ResultFile -Encoding ASCII -Value @(
             "staging=$(Split-Path -Leaf $Staged)", 'mode=stage', "pytorch=$plan")
     } elseif ($Action -eq 'Install') {
+        if (Test-Path -LiteralPath $runtime) {
+            Rename-Item -LiteralPath $runtime "previous-$([guid]::NewGuid())"
+        }
         Rename-Item -LiteralPath $Staged 'runtime'
         Write-Host "Stand-in runtime in place at $runtime"
     } elseif (Test-Path -LiteralPath $runtime) {
