@@ -99,6 +99,24 @@ try {
     }
     if (-not ($lines -match 'enable-pytorch: !! The stand-in')) { $failures.Add("Enable-PyTorch.ps1's output isn't in Setup's log") }
     if (-not (Test-Path -LiteralPath $retryEntry)) { $failures.Add("Setup made no Start Menu entry to retry: $retryEntry") }
+
+    # The install asked for PyTorch but ended up with DirectML. A silent
+    # update must not retry that download on the strength of the old tick.
+    Remove-Item -LiteralPath $marker
+    $update = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /APPUPDATE /DIR=`"$app`" /LOG=`"$log`""
+    $p = Start-Process -FilePath (Join-Path $work "$name.exe") -Wait -PassThru -ArgumentList $update
+    if ($p.ExitCode -ne 0) { throw "DirectML update exited $($p.ExitCode)" }
+    if (Test-Path -LiteralPath $marker) {
+        $failures.Add('an update tried adding PyTorch to a DirectML-only worker')
+        Remove-Item -LiteralPath $marker
+    }
+
+    # Add PyTorch outside Setup, as the app can. The saved choice is still off.
+    $profile = Join-Path $PSScriptRoot 'testdata\setup-parts\profile-torch-amd.json'
+    Copy-Item -LiteralPath $profile -Destination (Join-Path $app 'runtime\worker\profile.json') -Force
+    $p = Start-Process -FilePath (Join-Path $work "$name.exe") -Wait -PassThru -ArgumentList "$update /TASKS=`"`""
+    if ($p.ExitCode -ne 0) { throw "PyTorch update exited $($p.ExitCode)" }
+    if (-not (Test-Path -LiteralPath $marker)) { $failures.Add('an update dropped PyTorch added outside Setup') }
 } finally {
     $uninstaller = Join-Path $app 'unins000.exe'
     if (Test-Path -LiteralPath $uninstaller) {

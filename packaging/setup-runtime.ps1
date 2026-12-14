@@ -64,6 +64,10 @@
   Install: a PyTorch worker Setup staged inside the copy (Enable-PyTorch.ps1
   -Stage <copy>\worker.new-<8 hex>), to put in place of its DirectML one.
 
+.PARAMETER InstallMode
+  An app update leaves a blocked swap to the next start without enumerating
+  the whole installation for an interactive diagnostic.
+
 .PARAMETER LogFile
   Where to keep what this run prints, for Setup's log.
 #>
@@ -77,6 +81,7 @@ param(
     [string]$PyTorchLock,
     [string]$ResultFile,
     [string]$PyTorch,
+    [ValidateSet('Setup', 'AppUpdate')][string]$InstallMode = 'Setup',
     [string]$LogFile
 )
 
@@ -434,7 +439,7 @@ function Switch-ReadyRuntime {
         # The launcher's own process, which runs from the runtime; 0 for Setup.
         [int]$LauncherPid = 0
     )
-    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $clock = New-Object Diagnostics.Stopwatch
     $delay = $FirstRetryMs
     $tries = 0
     while ($true) {
@@ -448,9 +453,12 @@ function Switch-ReadyRuntime {
         }
         $old = New-UniqueName $Runtime '.old'
         try {
-            # Setup: helpers bg-be-gone left (GLib's gdbus.exe) get their grace, then end.
-            # The launcher's start doesn't wait for them.
-            if (-not $LauncherPid -and (Test-Path -LiteralPath $Runtime)) { Assert-InstallIdle -Roots @($Runtime) }
+            # Give helpers like gdbus.exe their grace once, outside the
+            # rename budget. The launcher's start doesn't wait for them.
+            if ($tries -eq 1 -and -not $LauncherPid -and (Test-Path -LiteralPath $Runtime)) {
+                Wait-InstallExit -Roots @($Runtime)
+            }
+            $clock.Start()
             $Record.state = 'swapping'
             $Record.old = Split-Path -Leaf $old
             Write-StagingRecord $App $Record
@@ -467,8 +475,9 @@ function Switch-ReadyRuntime {
             if ($clock.ElapsedMilliseconds + $delay -gt $RetrySeconds * 1000) {
                 Write-Host ("==> Still refused after {0} tries in {1:N1} s: {2}" -f $tries, $clock.Elapsed.TotalSeconds, $why)
                 $held = if ($why.TargetObject -eq $Dest) { $Dest } else { $Runtime }
-                if ($LauncherPid) {
-                    # Restart Manager takes seconds over a whole runtime: too long for a start.
+                if ($LauncherPid -or $InstallMode -eq 'AppUpdate') {
+                    # Restart Manager can spend minutes scanning a PyTorch install.
+                    # Only interactive Setup can show the user which file to close.
                     Write-Host "!! Something holds $held, so the update is ready but not in place yet. $(Get-NextStep Unknown)"
                 } else {
                     Write-Host "!! $(Get-HeldReason -Folder $held)"
@@ -482,8 +491,9 @@ function Switch-ReadyRuntime {
     }
     Write-Host ("==> Swapped in after {0} tr{1} in {2:N1} s" -f $tries, $(if ($tries -eq 1) { 'y' } else { 'ies' }), $clock.Elapsed.TotalSeconds)
     Remove-StagingRecord $App
-    # The launcher still runs from the old runtime: the app's start-up cleanup removes it later.
-    if (-not $LauncherPid) { Remove-OldRuntime $App }
+    # The launcher can still run from the old runtime. Its start-up cleanup
+    # also keeps a silent restart from waiting for thousands of file deletions.
+    if (-not $LauncherPid -and $InstallMode -eq 'Setup') { Remove-OldRuntime $App }
     # So a source install's uninstall -Purge keeps the models this one uses.
     Register-DataUser -DataDir $DataDir -Prefix $App
     $Installed

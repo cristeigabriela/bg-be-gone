@@ -131,7 +131,14 @@ function Invoke-Update {
     <# Wait, check, run Setup; returns Setup's exit code, or throws with the reason Setup never ran. #>
     Wait-AppExit -Ids $WaitPid -Seconds $WaitSeconds
     if (-not (Test-Path -LiteralPath $Setup -PathType Leaf)) { throw "the downloaded Setup is gone: $Setup" }
-    $actual = (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Windows PowerShell can inherit a module path without Get-FileHash.
+    Import-Module (Join-Path $PSScriptRoot 'BgBeGone.Windows.psm1')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actual = Get-FileSha256 -Path $Setup -Sha $sha
+    } finally {
+        $sha.Dispose()
+    }
     if ($actual -ne $Sha256.ToLowerInvariant()) {
         throw "the downloaded Setup changed since its check: its sha256 is $actual, not $Sha256"
     }
@@ -149,11 +156,20 @@ function Invoke-Update {
     return $process.ExitCode
 }
 
+# A second shortcut click mustn't start the old app while Restart to Update
+# is waiting for it to exit. Windows drops the marker even if this helper dies.
+$marker = $null
 try {
+    if ($Restart) {
+        $folder = [IO.Path]::GetFullPath($App).TrimEnd('\').Replace('\', '/').ToLowerInvariant()
+        $marker = [Threading.Mutex]::new($false, "Local\bg-be-gone.restart.$folder")
+    }
     $code = Invoke-Update
     Write-Result -ExitCode $code -Reason ''
 } catch {
     # -1: no Setup exit code, since Setup never ran.
     Write-Result -ExitCode -1 -Reason "$_"
+} finally {
+    if ($marker) { $marker.Dispose() }
 }
 if ($Restart) { Start-App }

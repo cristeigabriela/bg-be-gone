@@ -51,6 +51,8 @@
               Segment has already finished.</li>
           <li>If PyTorch switches to ONNX Runtime, bg-be-gone makes room
               for the larger model without losing your selection.</li>
+          <li>Windows updates keep PyTorch even if you added it after
+              installing bg-be-gone.</li>
         </ul>
       </description>
     </release>

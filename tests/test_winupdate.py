@@ -40,6 +40,7 @@ SETUP_SHA256 = hashlib.sha256(SETUP_BYTES).hexdigest()
 # Many of the server's slow pieces, so a download can be stopped partway.
 BIG = SETUP_BYTES * 200
 SETUP_ID = "io.github.cristeigabriela.BgBeGone.UpdSetup"
+RUNNING = Version(1, 5, 0)
 NEWER = Version(1, 6, 0)
 
 
@@ -409,7 +410,7 @@ def write_result(records: Records, exit_code: int, version: str = "1.6.0", reaso
 def test_a_ready_update_is_still_ready_at_the_next_launch(records, tmp_path):
     """Closed without the helper (it couldn't start), or the app crashed: the next close runs it."""
     records.write_pending(a_pending(tmp_path))
-    launch = winupdate.at_launch(records)
+    launch = winupdate.at_launch(records, RUNNING)
     assert launch.stage is Stage.READY and launch.pending == a_pending(tmp_path)
 
 
@@ -417,10 +418,30 @@ def test_an_installed_update_removes_its_setup_and_its_record(records, tmp_path)
     pending = a_pending(tmp_path, Stage.APPLYING)
     records.write_pending(pending)
     write_result(records, winupdate.SetupExit.INSTALLED)
-    launch = winupdate.at_launch(records)
+    launch = winupdate.at_launch(records, RUNNING)
     assert launch.stage is Stage.OFFERED and launch.installed == NEWER
     assert not pending.setup.exists(), "an installed Setup is removed"
     assert not records.pending.exists() and not records.result.exists()
+
+
+@pytest.mark.parametrize(
+    "running",
+    [
+        # The launcher put in the copy that Setup left ready.
+        pytest.param(NEWER, id="launcher-finished-swap"),
+        # A newer manual install must never run an older Setup on close.
+        pytest.param(Version(1, 6, 1), id="manual-upgrade"),
+    ],
+)
+def test_a_finished_update_does_not_offer_restart_again(records, tmp_path, running):
+    pending = a_pending(tmp_path, Stage.APPLYING)
+    records.write_pending(pending)
+    write_result(records, winupdate.SetupExit.WAITING)
+    launch = winupdate.at_launch(records, running)
+    assert launch.stage is Stage.OFFERED and launch.pending is None
+    assert launch.installed == running, "the running version takes precedence over the old result"
+    assert not records.pending.exists() and not records.result.exists()
+    assert not pending.setup.exists(), "the next close has no older installer to run"
 
 
 def test_an_update_waiting_on_the_reopened_app_stays_ready_for_the_next_close(records, tmp_path):
@@ -428,7 +449,7 @@ def test_an_update_waiting_on_the_reopened_app_stays_ready_for_the_next_close(re
     pending = a_pending(tmp_path, Stage.APPLYING)
     records.write_pending(pending)
     write_result(records, winupdate.SetupExit.WAITING)
-    launch = winupdate.at_launch(records)
+    launch = winupdate.at_launch(records, RUNNING)
     assert launch.stage is Stage.READY and launch.failed is None
     assert records.read_pending() == a_pending(tmp_path, Stage.READY)
     assert pending.setup.exists(), "the next close runs the same Setup"
@@ -451,11 +472,11 @@ def test_a_failed_update_is_reported_once_and_isnt_run_again(records, tmp_path, 
     pending = a_pending(tmp_path, Stage.APPLYING)
     records.write_pending(pending)
     write_result(records, exit_code, reason=reason)
-    launch = winupdate.at_launch(records)
+    launch = winupdate.at_launch(records, RUNNING)
     assert launch.failed is not None and launch.failed.outcome is Outcome.FAILED
     assert launch.stage is Stage.OFFERED, "a close mustn't run a Setup that just failed again"
     assert pending.setup.exists(), "kept for Update to try again, until a newer one replaces it"
-    again = winupdate.at_launch(records)
+    again = winupdate.at_launch(records, RUNNING)
     assert again.failed is None, "the failure is reported at one launch, not at every one"
     assert again.stage is Stage.OFFERED, "nor does a later launch's close run that Setup again"
 
@@ -464,7 +485,7 @@ def test_another_updates_result_doesnt_settle_this_one(records, tmp_path):
     """A result for 1.5.9, from before a newer Update started over, says nothing of 1.6.0."""
     records.write_pending(a_pending(tmp_path))
     write_result(records, winupdate.SetupExit.INSTALLED, version="1.5.9")
-    launch = winupdate.at_launch(records)
+    launch = winupdate.at_launch(records, RUNNING)
     assert launch.stage is Stage.READY and launch.installed is None
 
 
@@ -475,14 +496,14 @@ def test_one_installs_result_never_shows_in_another_install(tmp_path):
     isolated = Records.of(state, r"C:\scratch\bg-be-gone-UpdSetup\runtime")
     isolated.write_pending(a_pending(tmp_path, Stage.APPLYING))
     write_result(isolated, 1)
-    assert winupdate.at_launch(release) == winupdate.Launch(Stage.OFFERED, None)
-    assert winupdate.at_launch(isolated).failed is not None
+    assert winupdate.at_launch(release, RUNNING) == winupdate.Launch(Stage.OFFERED, None)
+    assert winupdate.at_launch(isolated, RUNNING).failed is not None
 
 
 def test_a_record_that_cant_be_read_is_no_update(records):
     records.pending.parent.mkdir(parents=True, exist_ok=True)
     records.pending.write_text("{ not json", encoding="utf-8")
-    assert winupdate.at_launch(records).stage is Stage.OFFERED
+    assert winupdate.at_launch(records, RUNNING).stage is Stage.OFFERED
 
 
 @pytest.mark.parametrize(

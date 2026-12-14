@@ -436,10 +436,11 @@ class Launch:
     installed: Version | None = None  # Setup put this version in, since the last launch
 
 
-def at_launch(records: Records) -> Launch:
+def at_launch(records: Records, running: Version) -> Launch:
     """Read this install's record and result, and settle them for this launch.
 
-    - **Installed:** the Setup and the record go.
+    - **Installed:** the Setup and the record go. The launcher can have
+      finished the swap after Setup wrote that it was waiting.
     - **Waiting:** the record stays ready, so the next close runs the helper
       again, which only swaps.
     - **Failed:** the record goes, so a close doesn't run it again; the
@@ -451,11 +452,16 @@ def at_launch(records: Records) -> Launch:
     """
     pending = records.read_pending()
     result = read_result(records.result)
+    if result is not None:
+        _remove_quietly(records.result)
+    if pending is not None and pending.version <= running:
+        _remove_quietly(records.pending)
+        _remove_quietly(pending.setup)
+        return Launch(Stage.OFFERED, None, installed=running)
     if result is None:
         if pending is None:
             return Launch(Stage.OFFERED, None)
         return Launch(pending.stage, pending)
-    _remove_quietly(records.result)
     if pending is not None and pending.version != result.version:
         # Another update's result: a later Update started over since.
         return Launch(pending.stage, pending)
