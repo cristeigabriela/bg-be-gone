@@ -97,7 +97,7 @@ class WindowsUpdate:
 
     def at_launch(self) -> winupdate.Launch:
         """Settle what the last close's helper did; the window reports a failure."""
-        launch = winupdate.at_launch(self.records)
+        launch = winupdate.at_launch(self.records, self.running)
         self.stage, self.pending = launch.stage, launch.pending
         if launch.installed is not None:
             _log.info("the update to %s was installed", launch.installed)

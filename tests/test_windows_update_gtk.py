@@ -115,6 +115,7 @@ class Window:
         install: Install,
         kind: InstallKind,
         environ: dict[str, str],
+        running: Version,
     ):
         self.window = Adw.ApplicationWindow()
         self.menu = Gio.Menu()
@@ -134,7 +135,7 @@ class Window:
         self.panel = updatepanel.UpdatePanel(
             self.window,
             kind,
-            RUNNING,
+            running,
             {},
             lambda **values: self.saved.update(values),
             self.toasts.append,
@@ -237,8 +238,9 @@ def windows(install, started, monkeypatch) -> Iterator[Callable[..., Window]]:
         server: ReleaseServer,
         kind: InstallKind = InstallKind.WINDOWS_RELEASE,
         environ: dict[str, str] | None = None,
+        running: Version = RUNNING,
     ) -> Window:
-        made.append(Window(server, install, kind, environ or {}))
+        made.append(Window(server, install, kind, environ or {}, running))
         # The real one opens the browser.
         monkeypatch.setattr(made[-1].panel, "open_release_page", made[-1].opened.append)
         return made[-1]
@@ -446,6 +448,25 @@ def test_a_ready_update_is_offered_again_at_the_next_launch(release, install, wi
     later.launch()
     assert later.panel.installing is Installing.READY
     assert later.panel.banner.get_title() == "bg-be-gone 1.6.0 installs when you close bg-be-gone"
+
+
+def test_a_restart_that_swapped_the_ready_copy_never_installs_it_again(
+    release, install, windows, started
+):
+    first = windows(release)
+    first.launch()
+    first.update()
+    first.downloaded()
+    first.close()
+    result = {"version": "1.6.0", "exit_code": winupdate.SetupExit.WAITING}
+    install.records.result.write_text(json.dumps(result), encoding="utf-8")
+
+    # Setup couldn't rename the runtime, but the launcher could.
+    later = windows(release, running=Version(1, 6, 0))
+    assert later.panel.installing is Installing.OFFERED, "there is nothing left to restart for"
+    assert later.panel.update_failed is None
+    later.close()
+    assert len(started) == 1, "closing the updated window must not start another helper"
 
 
 def test_a_failed_update_is_reported_once_at_the_next_launch(release, install, windows):
