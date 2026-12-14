@@ -482,6 +482,28 @@ def environment(paths, environ):
     return env
 
 
+def _restart_pending(bundle):
+    """Whether Apply-Update.ps1 will start this install after Setup exits.
+
+    Only the helper holds this named mutex. A shortcut click in the meantime
+    would open the old runtime and keep Setup from replacing it.
+    """
+    assert sys.platform == "win32"
+    import _winapi
+    import ctypes
+    from ctypes import wintypes
+
+    folder = os.path.dirname(os.path.abspath(bundle)).replace("\\", "/").lower()
+    name = f"Local\\bg-be-gone.restart.{folder}"
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenMutexW.restype = wintypes.HANDLE
+    handle = kernel32.OpenMutexW(_winapi.SYNCHRONIZE, False, name)
+    if not handle:
+        return False
+    _winapi.CloseHandle(handle)
+    return True
+
+
 def main(argv=None):
     argv = list(sys.argv if argv is None else argv)
     paths, app_argv = layout(argv)
@@ -490,6 +512,10 @@ def main(argv=None):
         update = Update.NONE
         # A handed-over start's launcher holds the bundle: no swap can happen.
         if _HANDOFF_ENV not in os.environ:
+            # A shortcut can yield to the promised restart. Open with has
+            # files to deliver, so it must still launch.
+            if len(app_argv) == 1 and _restart_pending(paths["bundle"]):
+                return 0
             update = finish_ready_update(paths["bundle"], os.environ)
         held, runtime = hold_runtime(paths["bundle"], os.environ)
         # Swapped: this process runs the old bundle's files, even where they

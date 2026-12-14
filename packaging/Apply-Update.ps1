@@ -149,11 +149,20 @@ function Invoke-Update {
     return $process.ExitCode
 }
 
+# A second shortcut click mustn't start the old app while Restart to Update
+# is waiting for it to exit. Windows drops the marker even if this helper dies.
+$marker = $null
 try {
+    if ($Restart) {
+        $folder = [IO.Path]::GetFullPath($App).TrimEnd('\').Replace('\', '/').ToLowerInvariant()
+        $marker = [Threading.Mutex]::new($false, "Local\bg-be-gone.restart.$folder")
+    }
     $code = Invoke-Update
     Write-Result -ExitCode $code -Reason ''
 } catch {
     # -1: no Setup exit code, since Setup never ran.
     Write-Result -ExitCode -1 -Reason "$_"
+} finally {
+    if ($marker) { $marker.Dispose() }
 }
 if ($Restart) { Start-App }

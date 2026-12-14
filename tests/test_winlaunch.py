@@ -6,17 +6,22 @@ Windows. The real start through a shortcut is checked on Windows by
 packaging/test-windows-launch.ps1.
 """
 
+import hashlib
 import json
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 
 import updates
 import whatsnew
+import winupdate
 from plat import winlaunch
 
 windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows file and loader rules")
@@ -397,6 +402,59 @@ def installed_version(runtime):
 
 def no_powershell(*args, **kwargs):
     raise AssertionError(f"PowerShell started with nothing to swap: {args}")
+
+
+@windows_only
+def test_a_shortcut_during_restart_leaves_the_runtime_free_for_setup(ready_install, monkeypatch):
+    """A real helper waiting for the app to exit already owes this install a launch."""
+    assert sys.platform == "win32"
+    packaging = Path(PACKAGING)
+    fixtures = packaging / "testdata" / "apply-update"
+    folder = ready_install.parent
+    setup = fixtures / "stand-in-setup.cmd"
+    closed = folder / "closed"
+    result = folder / "result.json"
+    monkeypatch.setenv("BGBG_TEST_ARGS", str(folder / "args"))
+    monkeypatch.setenv("BGBG_TEST_EXIT", "0")
+    monkeypatch.delenv("BGBG_LAUNCH_HANDOFF", raising=False)
+    shell = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
+    app = subprocess.Popen(
+        [*shell, fixtures / "stand-in-app.ps1", "-Until", closed],
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    apply = winupdate.Apply(
+        setup=setup,
+        sha256=hashlib.sha256(setup.read_bytes()).hexdigest(),
+        version=updates.Version(1, 5, 1),
+        scope=winupdate.Scope.CURRENT_USER,
+        app_dir=folder,
+        wait_pids=(app.pid,),
+        setup_log=folder / "setup.log",
+        result=result,
+        after=winupdate.After.RESTART,
+    )
+    helper = None
+    try:
+        shutil.copy(packaging / "Apply-Update.ps1", ready_install / "tools")
+        command = winupdate.helper_command(Path("powershell.exe"), ready_install, apply)
+        helper = subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW)
+        deadline = time.monotonic() + 10
+        tick = threading.Event()
+        while not winlaunch._restart_pending(ready_install):
+            assert helper.poll() is None and time.monotonic() < deadline, "no restart promised"
+            tick.wait(0.05)
+        assert not winlaunch._restart_pending(folder / "other" / "runtime"), "only this install"
+        paths = {"bundle": str(ready_install)}
+        monkeypatch.setattr(winlaunch, "layout", lambda argv: (paths, argv))
+        assert winlaunch.main(["winlaunch.py"]) == 0
+        assert installed_version(ready_install) == "1.5.0", "Setup owns the swap during restart"
+    finally:
+        closed.touch()
+        app.wait(timeout=10)
+        if helper is not None:
+            helper.wait(timeout=15)
+    assert json.loads(result.read_text())["exit_code"] == 0
+    assert not winlaunch._restart_pending(ready_install), "the helper's own launch must go through"
 
 
 @windows_only
