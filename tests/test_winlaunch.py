@@ -411,10 +411,12 @@ def test_a_shortcut_during_restart_leaves_the_runtime_free_for_setup(ready_insta
     packaging = Path(PACKAGING)
     fixtures = packaging / "testdata" / "apply-update"
     folder = ready_install.parent
-    setup = fixtures / "stand-in-setup.cmd"
+    setup = folder / "stand-in-setup.cmd"
+    shutil.copy(fixtures / setup.name, setup)
     closed = folder / "closed"
     result = folder / "result.json"
-    monkeypatch.setenv("BGBG_TEST_ARGS", str(folder / "args"))
+    arguments = folder / "args"
+    monkeypatch.setenv("BGBG_TEST_ARGS", str(arguments))
     monkeypatch.setenv("BGBG_TEST_EXIT", "0")
     monkeypatch.delenv("BGBG_LAUNCH_HANDOFF", raising=False)
     shell = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
@@ -453,7 +455,9 @@ def test_a_shortcut_during_restart_leaves_the_runtime_free_for_setup(ready_insta
         app.wait(timeout=10)
         if helper is not None:
             helper.wait(timeout=15)
-    assert json.loads(result.read_text())["exit_code"] == 0
+    receipt = json.loads(result.read_text(encoding="utf-8"))
+    assert receipt["exit_code"] == 0, receipt["reason"]
+    assert "/APPUPDATE" in arguments.read_text(), "Setup ran after the app closed"
     assert not winlaunch._restart_pending(ready_install), "the helper's own launch must go through"
 
 
