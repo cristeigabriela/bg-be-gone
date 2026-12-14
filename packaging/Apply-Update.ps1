@@ -131,7 +131,14 @@ function Invoke-Update {
     <# Wait, check, run Setup; returns Setup's exit code, or throws with the reason Setup never ran. #>
     Wait-AppExit -Ids $WaitPid -Seconds $WaitSeconds
     if (-not (Test-Path -LiteralPath $Setup -PathType Leaf)) { throw "the downloaded Setup is gone: $Setup" }
-    $actual = (Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Windows PowerShell can inherit a module path without Get-FileHash.
+    Import-Module (Join-Path $PSScriptRoot 'BgBeGone.Windows.psm1')
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $actual = Get-FileSha256 -Path $Setup -Sha $sha
+    } finally {
+        $sha.Dispose()
+    }
     if ($actual -ne $Sha256.ToLowerInvariant()) {
         throw "the downloaded Setup changed since its check: its sha256 is $actual, not $Sha256"
     }
